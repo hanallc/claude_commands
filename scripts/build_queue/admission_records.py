@@ -515,6 +515,8 @@ class Reservation(TypedDict):
     package: NotRequired[str]
     filters: NotRequired[list[str]]
     shape: NotRequired[str]
+    # The Cargo build profile of a test step.
+    cargo_profile: NotRequired[str]
     reservation_id: NotRequired[str]
     scoped: NotRequired[bool]
     finalization: NotRequired[FinalizationIntent]
@@ -1285,6 +1287,10 @@ WaitReason = (StartSpacingWait | PressureUnavailable | EstimateExpired | NeedsMe
               | HomeHeld | BuildSpaceHold | placement.CargoFolderWait)
 
 
+# These causes end after some seconds and name no kind of wait. Another cause or a grant follows.
+PASSING_CAUSES = (StartSpacingWait, ReadyForAdmission)
+
+
 class MachineChoiceWait(_FieldlessTag):
     """The step waits for placement to choose a machine for it, such as a Mac Linux guest."""
 
@@ -1442,7 +1448,7 @@ USAGE_COUNT_FORMAT = "{used} of {limit}"
 
 
 def aws_gate_state_text(state: AwsGateRefusal) -> str:
-    """Use the Build limits labels for the AWS gate state."""
+    """Tell why the AWS gate refuses new boxes."""
     if isinstance(state, AwsGateOff):
         return f"{AWS_LABEL}: {OFF_LABEL}"
     if isinstance(state, AwsGateLimitReached):

@@ -117,7 +117,7 @@ Image: __PATH__
   if(url.startsWith('/console/save-picture?')){
    const query=new URL(url,location.href).searchParams;
    pictures.push({hold:query.get('hold'),number:query.get('number'),name:query.get('name'),bytes:new Uint8Array(options.body)});
-   if(query.get('name')==='a.bmp') return new Response('Forbidden',{status:403});
+   if(query.get('name')==='a.bmp' && pictures.filter(row=>row.name==='a.bmp').length===1) return new Response('Forbidden',{status:403});
    return Response.json({result:'stored'});
   }
   return uploadFetch(url,options);
@@ -195,13 +195,13 @@ Image: __PATH__
  words.form.requestSubmit();
  await finish();
  check(sends.length===3 && sends[2].words==='Look at this.' && sends[2].count==='2' &&
-       pictures.length===4 && pictures.slice(2).every(row=>row.hold===sends[2].id) &&
-       pictures.slice(2).map(row=>row.number).sort().join()==='1,2' && failuresReported.length===1,
-       'A refused picture reports once and keeps the words.');
+       pictures.length===5 && pictures.slice(2).every(row=>row.hold===sends[2].id) &&
+       pictures.slice(2).map(row=>row.number).sort().join()==='1,2,2' && pictures[4].name==='a.bmp' && !failuresReported.length,
+       'A refused picture goes again without a report.');
  words.form.hidden=false;
  words.form.requestSubmit();
  await finish();
- check(sends[3].count===null && pictures.length===4,'A second message has no old pictures.');
+ check(sends[3].count===null && pictures.length===5,'A second message has no old pictures.');
  words.form.hidden=false;
  upload();
  const revoked=[],revoke=URL.revokeObjectURL;
@@ -243,6 +243,10 @@ Image: __PATH__
        'The draft gets the saved path before Send: ' + JSON.stringify(draft));
  words.value = draft;
  check(previews.querySelector('img')?.src.includes('b'.repeat(20)), 'A restored draft shows the picture.');
+ words.setRangeText('\n\n', words.textLength, words.textLength, 'end');
+ words.value = draft;
+ check(words.textLength === 'Keep this.'.length + 2 && words.selectionStart === words.textLength && words.value === draft,
+       'A restored draft keeps the line breaks that the user typed at the end.');
  words.value = 'Keep this.';
  upload();
  const early = words.value, choiceBeforeSave = selectPastedPictures(words);

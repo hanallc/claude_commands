@@ -1325,7 +1325,9 @@ document.body.append(result);
                     _ = seen.write_bytes(original)
                     waits.stop()
                 _ = self.studio_evaluate("window.dispatchEvent(new Event('online'))")
-                self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
+                # The next case blocks the record again. This save must end first.
+                self.studio_wait("![...window.saveOutbox.active.values()].some(entry=>entry.path.includes('delivered-seen=1'))"
+                                 + f" && !{mark} && {notice}.hidden && !{notice}.textContent")
 
             def refresh_after_late_save(entry: list_records.ListItem) -> None:
                 deliver_on_open_page(entry, 7)
@@ -3614,7 +3616,7 @@ window.scheduleChecks=(async function*(){
  await flush();
  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
  await finishRowMotion();
- check(current().elements.words.value==='Keep this result.','Reopening keeps the words.');
+ check(current().elements.words.value==='','The saved words leave the box.');
  current().elements.words.value='Keep these newer words.';
  current().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  const retry=current().querySelector('[data-action-words-retries] button');

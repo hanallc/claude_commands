@@ -3899,7 +3899,11 @@ def restore_review_ask_save(delivery: MessageDelivery, status: DeliveryStatus, i
 
 
 def scoped_reply_message(key: str, proof: reply_tokens.ReplyTokenProof, prefix: str = "") -> OutboundReviewMessage:
-    """Build the reply command from a native proof."""
+    """Build the answer command. A question on the List needs no reply code (List 5816)."""
+    from scripts.review_links import review_submissions
+
+    if (question := review_submissions.list_question_reply(key)) is not None:
+        return OutboundReviewMessage(prefix + question.command)
     token = reply_tokens.derive(proof)
     return OutboundReviewMessage(prefix + reply_command(key, token), token)
 
@@ -4992,9 +4996,35 @@ class ReplyCommandPending:
     item: str
 
 
+@dataclass(frozen=True)
+class WaitingReply:
+    """The reply command of a waiting item and the owner that can use it."""
+
+    owner: staff.StaffId
+    shown: str
+    command: OutboundReviewMessage
+
+
+@contextmanager
+def waiting_submission_reply(key: str) -> Generator[WaitingReply]:
+    """Build the reply command of a waiting item and hold its owner locks until the send ends."""
+    from scripts.review_links import review_submissions
+
+    with review_submissions.scoped_submission(new_item_dialog.read_submission_key(key)) as located:
+        saved = review_submissions.renew_legacy_reply(located)
+        if not saved.awaiting_reply:
+            raise question_record.AnswerRefused("The item is not waiting for a reply.")
+        if isinstance(saved.record, investigation.Investigation):
+            _ = require_report_list_item(saved.record)
+        shown = saved.record.value(proposal_issue.NUMBER_FIELD) if isinstance(saved.record, Issue) else saved.id
+        question = review_submissions.list_question_reply(saved.key)
+        yield WaitingReply(question.receiver if question is not None else saved.owner, shown,
+                           scoped_reply_message(saved.key, review_submissions.current_reply_proof(saved.key)))
+
+
 def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
     """Send the reply command to the current owner of a waiting item."""
-    from scripts.review_links import review_items, review_submissions
+    from scripts.review_links import review_items
 
     key = reference
     if not reference.startswith(new_item_dialog.KEY_PREFIX):
@@ -5018,19 +5048,11 @@ def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
         if len(matches) > 1:
             raise question_record.AnswerRefused("More than one sent item has that ID. Use its full key.")
         key, = matches
-    scoped = new_item_dialog.read_submission_key(key)
-    with review_submissions.scoped_submission(scoped) as located:
-        saved = review_submissions.renew_legacy_reply(located)
-        if not saved.awaiting_reply:
-            raise question_record.AnswerRefused("The item is not waiting for a reply.")
-        if isinstance(saved.record, investigation.Investigation):
-            _ = require_report_list_item(saved.record)
-        proof = review_submissions.current_reply_proof(saved.key)
-        command = scoped_reply_message(saved.key, proof)
-        shown = saved.record.value(proposal_issue.NUMBER_FIELD) if isinstance(saved.record, Issue) else saved.id
+    with waiting_submission_reply(key) as reply:
+        shown, command = reply.shown, reply.command
         key = "console:resend-reply:" + secrets.token_hex(16)
         try:
-            outcome = send_to_staff(saved.owner, SENDER, f"Reply command for {shown}.\n\n{command.text}", action_key=key)
+            outcome = send_to_staff(reply.owner, SENDER, f"Reply command for {shown}.\n\n{command.text}", action_key=key)
             if isinstance(outcome, DeliveryUnconfirmed):
                 return ReplyCommandPending(shown)
         except SEND_ERRORS as error:

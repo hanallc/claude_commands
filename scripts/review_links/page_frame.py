@@ -1773,6 +1773,7 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 })();'''
 
 UNREADABLE_SAVE = "The server response is unreadable."
+UNCONFIRMED_SAVE = "The server did not confirm the save."
 
 # A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.
 SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.
@@ -2074,7 +2075,9 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  try{
   onStored?.(entry.stored);
-  const signal=init.signal ? AbortSignal.any([closing.signal,init.signal]) : closing.signal;
+  // A keepalive request must continue after the page closes.
+  const ends=[!keepalive && closing.signal,init.signal].filter(Boolean);
+  const signal=ends.length ? AbortSignal.any(ends) : undefined;
   const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
    if(!await onPending(await pending.json())) return false;
    if(typeof undo==='function') await undo(pending,true);

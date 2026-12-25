@@ -14,6 +14,7 @@ from unittest import mock
 
 from scripts.direct import closed_copy
 from scripts.herdr import pane_reader
+from scripts.lib import session_folder
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -37,7 +38,9 @@ from unittest import mock
 from scripts.direct import phase_reservation
 from scripts.lib import conf
 with mock.patch.object(conf, "repository_root", return_value=Path(sys.argv[1])):
-    print(phase_reservation.enroll(phase_reservation.phase_directory(Path(sys.argv[2]), "34h"), "34h", "board_ready"))
+    directory = phase_reservation.phase_directory(Path(sys.argv[2]), "34h")
+    print(directory)
+    _ = phase_reservation.enroll(directory, "34h", "board_ready")
 """
 
 
@@ -74,23 +77,26 @@ class ClosedCopyTests(unittest.TestCase):
         _ = (root / "config/build_folders.conf").write_text(f"roots.session={root / 'sessions'}\n")
         program = [sys.executable, "-c", ENROLL, str(root), str(session)]
         code = Path(closed_copy.__file__).resolve().parents[2]
-        with mock.patch.dict(os.environ, HOME=str(root)), contextlib.chdir(code):
+        environment = {"HOME": str(root), session_folder.ROOT_ENV: str(root / "sessions")}
+        with mock.patch.dict(os.environ, environment), contextlib.chdir(code):
             for command, code in ((program, 1), (closed_copy.command(session, repository, program), 0)):
                 result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual("is a live run folder" in result.stderr, code == 1, result.stderr)
-                self.assertEqual(list(session.iterdir()), [])
+                # The phase folder is beside the run folder, in the program and in its refusal.
+                self.assertEqual(result.stdout.strip(), str(session.parent / "task-34h"))
+                self.assertEqual(list((root / "sessions").rglob("*")), [session.parent, session])
 
     def test_a_program_reaches_no_live_socket(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        repository, session = root / "repo", root / "run"
+        repository, session = root / "repo", root / "one" / session_folder.UNIT
         _ = subprocess.run(["git", "init", "-q", str(repository)], check=True, env=fixture_git_environment(root),
                            timeout=TEST_HANG_GUARD_SECS)
-        session.mkdir()
+        session.mkdir(parents=True)
         (root / closed_copy.STATE).mkdir(parents=True)
         with mock.patch.dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / ".config")):
             folders = [pane_reader.session_socket("default").parent, pane_reader.session_socket("one").parent,
-                       *(root / place for place in closed_copy.APP_SOCKETS)]
+                       *(root / place for place in closed_copy.APP_SOCKETS), session.parent / "task-34h"]
             for folder in folders:
                 folder.mkdir(parents=True)
                 opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)

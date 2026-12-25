@@ -258,6 +258,7 @@ class DirectSave:
     repeats_failure: bool = True
     follow_hold: bool = False
     reply_started: bool = False
+    token_checked: bool = False
 
     def defer_reply(self, response: HeldResponse) -> bool:
         self.result = response
@@ -623,7 +624,7 @@ class Holds:
         if not claimed:
             yield held
             return
-        action = DirectSave(key)
+        action = DirectSave(key, token_checked=token_checked)
         with self._lock:
             self._direct[key] = action
         try:
@@ -1322,7 +1323,7 @@ class Holds:
             self._lock.notify_all()
 
     def expire(self) -> None:
-        """Keep incomplete requests and files that the server cannot read."""
+        """Keep incomplete requests and files that the server cannot read. They can hold the only copy of the words."""
         oldest = time.time() - result_keep_seconds()
         # A refusal stays as long as an applied result and its confirmation mark together.
         oldest_refusal = oldest - result_keep_seconds()
@@ -1348,8 +1349,8 @@ class Holds:
                                 path.unlink(missing_ok=True)
                         elif saved["released_at"] < oldest:
                             self.confirm(path.stem)
-                    elif (saved is BadFile.UNREADABLE
-                            or saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
+                    elif saved is not BadFile.UNREADABLE and (
+                            saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
                             or saved["state"] == "undone" and saved["undone_at"] < oldest
                             or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])
                             or saved["state"] == "closing" and saved["closed_at"] < oldest):

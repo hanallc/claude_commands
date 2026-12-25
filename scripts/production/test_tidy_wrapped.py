@@ -437,6 +437,15 @@ class TidyWrappedTests(unittest.TestCase):
         the_list.allocate_saved_question(record, members)
         self.assertEqual(list(update_registration.list_question_paths(parent.id)), [public])
 
+    def test_a_question_with_no_list_producer_keeps_its_reply_code(self) -> None:
+        _, child, _ = self.review_wrap_fixture()
+        saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id))
+        self.assertEqual(saved.path.parent.name, "unallocated-list")
+        self.assertIsNone(review_submissions.list_question_reply(saved.key))
+        message = change_page.scoped_reply_message(saved.key, review_submissions.current_reply_proof(saved.key))
+        self.assertEqual(message.text, change_page.reply_command(saved.key, saved.reply_token))
+        self.assertTrue(review_submissions.answer(saved.key, "The step failed.", saved.reply_token))
+
     def test_reply_before_wrap_retry_removes_the_staged_link(self) -> None:
         from scripts.production import list_records
 

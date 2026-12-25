@@ -40,12 +40,13 @@ from uuid import uuid4
 
 from scripts.review_links.browser_test_support import (
     UNDO_ACTION_SCRIPT, source_retry_results, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    outage_view_script,
 )
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urgency
-from scripts.message import review_hold, roster, send, send_result, sessions
+from scripts.message import review_hold, roster, send, send_result, session_send, sessions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
@@ -2068,8 +2069,7 @@ class ChangePageTests(unittest.TestCase):
     def test_bare_command_prints_the_console_link_and_old_changes_address_redirects(self) -> None:
         configuration = self.temporary / "config"
         _ = write_config_fixture(configuration / "console.conf",
-            "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
-            + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
+            "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
         _ = (configuration / "memory_feed.conf").write_text(f"output_folder={self.root / 'builds'}\n")
         result = self.command(change_page, change_page.main, [])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2078,7 +2078,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(self.command(change_page, change_page.main, []).stdout, result.stdout)
         console = self.request(url.path, {})
         self.assertEqual(console.status, 200)
-        self.assertIn('data-url="/console/review.html" data-title="Review"', console.body)
+        self.assertNotIn('data-page="review"', console.body)
         self.assertIn('data-url="/console/rebuilds.html" data-title="Rebuilds needed"', console.body)
         manifest = self.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST
         token = manifest.read_bytes()
@@ -5667,7 +5667,7 @@ class ChangePageTests(unittest.TestCase):
                 wire = Mock(side_effect=[first_result, stopped, sent])
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(change_page, "alert_delivery_failures") as alert,
-                      patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+                      patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
                     change_page.deliver(delivery, status)
                     self.assertTrue(change_page.has_unsent_questions(status))
                     if case in ("answered", "closed"):
@@ -5740,7 +5740,7 @@ class ChangePageTests(unittest.TestCase):
         assert isinstance(delivery, change_page.MessageDelivery)
         wire = Mock(side_effect=[subprocess.CompletedProcess([], 2, "", "The recipient is offline."), subprocess.TimeoutExpired("send.py", 55)])
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE), redirect_stderr(StringIO()),
-              patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+              patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
             change_page.deliver(delivery, status)
         self.assertEqual([cast(float, call.kwargs["timeout"]) for call in wire.call_args_list], [55, 55])
         self.assertTrue(change_page.has_unsent_questions(status))
@@ -6439,6 +6439,81 @@ class ChangePageTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
                 self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_answer_stays_in_view_until_the_reply_when_the_browser_cannot_store_it(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ try{
+  const row=current,form=row.querySelector('form'),field=form.elements.feedback;
+  field.value='Keep my words.';
+  let reply;
+  window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
+   new Promise(resolve=>{reply=resolve;});
+  const saving=save(row,form,'feedback');
+  await motion.settled();
+  const open=()=>!field.readOnly && [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled);
+  if(current!==row || form.hidden || field.value!=='Keep my words.') failures.push('The words left before the reply.');
+  if(!field.readOnly || open() || [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled))
+   failures.push('The answer can change before the reply.');
+  reply(Response.json({reason:'The server refused it.'},{status:409}));
+  await saving;
+  if(current!==row || form.hidden || field.value!=='Keep my words.' || !open()) failures.push('The refusal did not open the box again.');
+  const again=save(row,form,'feedback');
+  await motion.settled();
+  reply(Response.json({answer:''}));
+  await again;
+  if(current===row || waiting().includes(row)) failures.push('The answer did not advance after the reply.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = self.browser("changes")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
+        probe = "<script>" + outage_view_script() + r"""
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ const until=async(ready,reason)=>{
+  for(const end=performance.now()+8000;!ready();await new Promise(resolve=>setTimeout(resolve,10)))
+   if(performance.now()>end) throw new Error(reason);
+ };
+ Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ try{
+  const row=current,form=row.querySelector('form'),field=form.elements.feedback,sent=[];
+  const buttons=()=>[...form.querySelectorAll('button[name=outcome]')];
+  field.value='Keep my words.';
+  let reply;
+  window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+   sent.push(new Headers(options.headers).get('X-Undo-Request'));
+   return consoleDown ? Promise.reject(new TypeError('The connection broke.')) : new Promise(resolve=>{reply=resolve;});
+  };
+  const saving=save(row,form,'feedback');
+  await until(shownPress,'The outage page does not name the press.');
+  if(!/^Send feedback on “.+”, with your words, at \d\d:\d\d \+07\.\s+This browser keeps it and sends it when the console is back\.$/.test(shownPress()))
+   failures.push(shownPress());
+  const waits=()=>current===row && !form.hidden && field.readOnly && field.value==='Keep my words.' && buttons().every(button=>button.disabled);
+  if(!waits()) failures.push('The box does not wait with its words.');
+  consoleDown=false;
+  await until(()=>reply && !document.getElementById('console-down').open,'The page did not send the answer again.');
+  if(!waits()) failures.push('The box does not wait for the reply.');
+  if(!sent[0] || new Set(sent).size!==1) failures.push('A repeat has a different request number.');
+  reply(Response.json({reason:'The server refused it.'},{status:409}));
+  await saving;
+  if(current!==row || form.hidden || field.readOnly || field.value!=='Keep my words.' || buttons().every(button=>button.disabled))
+   failures.push('The box did not open again with the same words.');
+  if(saveOutbox.lastPress()) failures.push('A press with a reply is still the last press.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = self.browser("changes")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:

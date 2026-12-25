@@ -29,6 +29,14 @@ import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
+from scripts.lib import code_pin
+
+# A push and its check wait for a test machine. All their imports must come from one commit (List 6098).
+PINS_CODE = __name__ == "__main__" and not {"--pending", "--mark-reviewed", "--close-restore"} & set(sys.argv)
+if PINS_CODE:
+    # Exit 1 means a pushed commit, and the start pushes nothing.
+    code_pin.record_run_start("fast-track", failed_status=2)
+
 from scripts.lib import build_folders, cancellation, conf, process_supervisor
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
@@ -1016,8 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # A push and its check wait for a test machine. Their late imports must keep the code that they started with (List 6098).
-    if not {"--pending", "--mark-reviewed", "--close-restore"} & set(sys.argv):
+    if PINS_CODE:
         from scripts.production.gate import pin_checkout_code
 
         pin_checkout_code()

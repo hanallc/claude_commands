@@ -1693,7 +1693,10 @@ def session_socket_request(session: str, method: str, **params: object) -> dict[
     response = decode_object(reply.partition(b"\n")[0].decode(), f"herdr {method}")
     if "error" in response:
         error = json_object(response["error"], f"herdr {method} error")
-        raise HerdrFailure(json_text(error.get("message"), "socket error"))
+        code, message = error.get("code"), json_text(error.get("message"), "socket error")
+        if code == "agent_blocked":
+            raise AgentBlocked(message, "agent_blocked")
+        raise HerdrFailure(message, code if isinstance(code, str) else "")
     return json_object(response.get("result"), f"herdr {method} result")
 
 

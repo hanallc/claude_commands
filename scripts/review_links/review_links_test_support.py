@@ -218,9 +218,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "undo_seconds.remove=5\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
-        "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
-        + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-        + "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
+        "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
     _ = write_config_fixture(configuration / "scratch.conf", "record_lock_attempts=3\n")
     _ = write_config_fixture(configuration / "the_list.conf", "# whole: 1..\nmax_tags=3\n")
@@ -277,7 +275,7 @@ from pathlib import Path
 
 options = sys.argv[1:]
 rows = sorted(path.stem for path in Path({str(list_records.folder(keeper))!r}).glob("L*.md"))
-notice = dict(address=options[options.index("--to") + 1], words=options[options.index("--text") + 1], rows=rows,
+notice = dict(address=options[options.index("--to") + 1], words=sys.stdin.read(), rows=rows,
               urgent="--urgent" in options)
 with Path({str(log)!r}).open("a") as stream:
     print(json.dumps(notice), file=stream)
@@ -1635,6 +1633,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 source.unlink()
             return read_note(path)
 
+        # Without the fact, the server moves the proofs before it binds its socket.
+        review_submissions.proof_move_fact_path().unlink(missing_ok=True)
         with (patch.object(record_store, "_review_scan_entries", side_effect=scan),
               patch.object(review_submissions, "_proof_move_header", side_effect=read_header),
               patch.object(record_store, "read_note_for_proof_move", side_effect=read_under_lock),
@@ -3641,10 +3641,7 @@ class ReviewPageFixture(unittest.TestCase):
         _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
-            "page.review.url=python:scripts.review_links.review_page:page_url\n"
-            + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-            + "page.review.icon=inbox\npage.review.title=Review\n"
-            + "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
+            "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
             + "status.reading_delay_seconds=1\nstatus.review.age_limit_seconds=45\n")
         _ = write_config_fixture(config / "review_links.conf",
             "review_words_rows=4\nlater_soon_minutes=60\nlater_morning=09:00\n"
@@ -3675,7 +3672,8 @@ class ReviewPageFixture(unittest.TestCase):
     def check_response_delivery_failure(self, *, lost: bool) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
         receipt = serve.SavedReviewAttempt(
@@ -3795,7 +3793,8 @@ class ReviewPageFixture(unittest.TestCase):
     def long_review_with_response(self) -> str:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         # Exercise the Review response before a List migration.
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
@@ -4690,7 +4689,8 @@ STEPS
 
     def file_response(self, owner: staff.StaffId) -> str:
         request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner)
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         return f'question/{owner}/{saved.path.name}'

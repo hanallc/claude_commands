@@ -53,7 +53,7 @@
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
    Use `CONF_DIR` as the only config path variable in tests.
    The gate uses the confsweep audit hook in `scripts/test_times/module_run.py` on main.
-   This hook alone fails tests that write to the live config folder.
+   This hook alone fails tests that write to the live config folder or read a file through its path.
 10. **Data files.** Keep the formats of lists, tables, and documents that people do not tune.
     Examples include `config/names.toml`, `config/cargo-fmt-allowlist.json`, `config/aws-build-tailscale.json`, and the `.md` prompts.
     Keep runtime state outside `config/`.
@@ -158,7 +158,6 @@ Only the safety reminder can name more than one account.
 `job.interval_seconds` records the job interval. The systemd timer sets the schedule.
 `job.timeout_seconds` limits each job pass.
 The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
-The `mac_usage` keys set the Mac usage intervals.
 The `vault` and `watchdog` keys control the work inside those parts.
 The job reads the current settings on each pass.
 
@@ -835,7 +834,6 @@ The configured platform selects the mirror layout.
 ## build_targets.conf
 
 `repositories` lists the repositories we build or test ourselves. Separate the repository names with spaces.
-The Build limits table shows one row for each repository in this list.
 
 `enabled.<target>` controls new work on one target.
 `lanes.<target>.<repository>` sets the concurrent run limit.

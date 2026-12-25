@@ -680,7 +680,6 @@ The AWS upload currently supplies times for test modules only.
 If the AWS box cannot install the checker, natedev runs the type check after the tests pass.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
-The AWS limit of the Builds page counts these slots.
 The route checks the cloud gate switch and lane before it reads deployment state.
 The worker checks both values again before it sends a launch request.
 
@@ -1044,8 +1043,16 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
+`ended_booking_summary` in the history file saves the number of ended bookings, the highest booking number and the longest box time.
+A close writes the booking and this summary in one SQLite transaction.
+SQLite triggers remove the summary after any other change of a booking row.
+A cost check uses the summary to make sure that no ended booking is missing.
+If the summary is absent, damaged or does not match the start record, the check counts all ended bookings.
+The check also counts them if one of these triggers is absent.
+A saved bill read, a refused reservation and a refused recheck read the account and the open bookings, and use the same check.
 The reader selects the ended bookings since the first day without a complete bill.
 A cost floor above its bill adds only the bookings of its own period.
+The longest box time limits how far after that period the reader searches.
 The reader fetches ended bookings in groups.
 The pricing code selects launch terms in groups and applies bill corrections after the last group.
 It adds charges in the version 2 order to preserve the same Decimal rounding.
@@ -1937,7 +1944,13 @@ Settled bills supply the charges for counted gates that have no reserve or recon
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
 The regular publish, Read now, and quota Save use these reads.
-The AWS page can update the existing launch index. Other reports read it without writing to the state directory.
+The AWS page can update the existing launch index.
+The cost report of the Builds page can create or update the index.
+Other reports read it without writing to the state directory.
+The `report_rows` table in the index stores the fields of each journal row that the cost report uses.
+The cost report reads only missing or damaged rows from the journal and saves them in this table.
+It skips the save if the index lock is busy or the journal changed during the read.
+It reads the full journal if the index cannot supply the rows.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
@@ -2623,7 +2636,7 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   A lane count of zero stops new work. A positive whole number limits concurrent runs.
   Each target switch writes `enabled.<target>` in `build_targets.conf` and keeps the placement order.
   The page dims the lane controls when the target is off.
-  Builds and Machines check the displayed switch or lane value before each save.
+  The console checks the displayed switch or lane value before each save.
   The journal stores lane counts without leading zeros.
 - **machines** and **test_machines** show the ordered lists in `cloud_gate.conf`, including types that are off.
   Each row shows the lowest current Spot price and its zone in the configured regions.
@@ -2651,5 +2664,4 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   If the Task closes before deployment, select **File task** to request another Task.
 - The page shows each edit immediately. It saves changes in order.
   If a save fails, the page restores the saved value and shows the reason beside the item.
-- Known limit: the server can retry an old add, remove, on or off after a restart and a failed first retry.
-  That retry can undo a newer opposite action on the same machine.
+  The server also keeps this order after a restart: a newer change waits for the retry of an older one.

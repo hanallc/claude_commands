@@ -17,6 +17,7 @@ import json
 import gzip
 import os
 import secrets
+import shlex
 import shutil
 import socket
 import struct
@@ -326,9 +327,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual({entry["id"] for entry in cast(list[dict[str, str]], fields["assignees"])},
                                  {owner.id, unit.id})
 
-    def test_each_new_item_asks_its_producer_for_a_summary_title(self) -> None:
+    def test_each_new_item_asks_one_agent_for_a_summary_title(self) -> None:
         case = self.review_fixture()
         owner = case.ready_submission_recipient()
+        unit = case.fixture.unit
         producer = fixture_member("producer", name="dwight")
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\npage.review.owner={owner.id}\n")
@@ -336,30 +338,94 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.addCleanup(cache.close)
         words = "The console page server uses 647 MB after 20 days of run time and it must use much less than that now."
         kinds: tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, ...] = (
-            new_item_dialog.SubmissionKind.BUG, "enhancement", new_item_dialog.SubmissionKind.INVESTIGATION, "task",
+            new_item_dialog.SubmissionKind.BUG, "enhancement", "feature", new_item_dialog.SubmissionKind.INVESTIGATION, "task",
             new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL)
-        for kind, from_command in product(kinds, (False, True)):
-            with (self.subTest(kind=kind, from_command=from_command), patch.object(self.server, "review_cache", cache),
+        other = fixture_member("producer", name="other")
+        assignments = (new_item_dialog.ProducerAssigns(), new_item_dialog.ChosenAssignee(unit.id))
+        command_filing = new_item_dialog.CommandFiling(new_item_dialog.SessionFiler("fixture-session"),
+                                                       new_item_dialog.FilingWords.NATE)
+        cases = (*product(kinds, (None, new_item_dialog.NoCommandFiling.RECORDED), (True,), assignments),
+                 *product(kinds[:1], (command_filing,), (True, False), assignments),
+                 (kinds[0], None, True, new_item_dialog.ChosenAssignee(other.id)))
+        for kind, filing, nate_filed, assignment in cases:
+            assignee = assignment.id if isinstance(assignment, new_item_dialog.ChosenAssignee) else None
+            source = nullcontext() if nate_filed else patch.object(the_list, "nate_filed_with_new_item", return_value=False)
+            with (self.subTest(kind=kind, filing=filing, nate_filed=nate_filed, assignee=assignee), source,
+                  patch.object(self.server, "review_cache", cache),
                   patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
                 request = new_item_dialog.NewItemRequest(
                     "r6-" + uuid4().hex, kind, producer.id, words, new_item_dialog.NoEvidence(), page="list",
-                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ProducerAssigns())
+                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=assignment)
                 body = cast(dict[str, object], json.loads(self.new_item_body(request)))
-                if from_command:
+                if filing is not None:
                     # /new_item sends the List window fields with a command notice.
-                    body["notice"] = new_item_dialog.SubmissionNotice(kind, from_command=True).fields()
+                    body["notice"] = new_item_dialog.SubmissionNotice(kind, from_command=True, filing=filing).fields()
                 reply = self.new_item_http(json.dumps(body).encode(), finished=True)
                 self.assertEqual(reply.status, 200, reply.body)
                 saved = cast(dict[str, str], json.loads(reply.body))
                 row = list_records.load(morty.id, f"L{saved['list_number']}")
                 self.assertEqual(row.producer, producer.id)
-                send.assert_called_once_with(f"staff:{producer.id}", change_page.SENDER, ANY)
-                message = cast(str, send.call_args.args[2])
-                self.assertIn(f"List item {row.number}", message.splitlines()[0])
-                self.assertNotIn(saved["id"], message.splitlines()[0])
-                self.assertIn(the_list.summary_title_request(row.id, row.item_type), message)
-                fix = row.item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT)
-                self.assertEqual('Start with "Fix:"' in message, fix)
+                messages = [cast(str, sent.args[2]) for sent in send.call_args_list]
+                self.assertEqual([cast(str, sent.args[0]) for sent in send.call_args_list],
+                                 [f"staff:{producer.id}", *([f"staff:{assignee}"] if assignee else [])])
+                for message in messages:
+                    self.assertIn(f"List item {row.number}", message.splitlines()[0])
+                    self.assertNotIn(saved["id"], message.splitlines()[0])
+                command = f'the_list.py update --id {row.id} --title "<title>"'
+                # The producer writes the title if the List refuses the owner update of the assignee.
+                owner_writes = nate_filed and assignee == unit.id
+                asked = [not owner_writes, owner_writes] if assignee else [True]
+                self.assertEqual([command in message for message in messages], asked)
+                fix = kind in (new_item_dialog.SubmissionKind.BUG, "enhancement")
+                self.assertEqual(['Start with "Fix:"' in message for message in messages], [fix and ask for ask in asked])
+
+    def test_the_asked_agent_sets_the_title_of_a_bug_with_the_command_from_the_message(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        unit = case.fixture.unit
+        producer = fixture_member("producer", name="dwight")
+        other = fixture_member("producer", name="other")
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\npage.review.owner={owner.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        request = new_item_dialog.NewItemRequest(
+            "r6-" + uuid4().hex, new_item_dialog.SubmissionKind.BUG, producer.id,
+            "The page shows two Save buttons and only one of them saves the words.", new_item_dialog.NoEvidence(),
+            page="review", page_recipient=new_item_dialog.PageRecipient.PRODUCER,
+            assignment=new_item_dialog.ChosenAssignee(unit.id))
+        title = "Fix: Show one Save button"
+        for recipient, assignee, writer in ((producer, unit, unit), (producer, other, producer),
+                                            (producer, keeper, producer), (keeper, None, keeper), (keeper, unit, unit)):
+            with self.subTest(recipient=recipient.name, assignee=assignee.name if assignee else ""):
+                filed = replace(request, request_id="r6-" + uuid4().hex, recipient_id=recipient.id,
+                                assignment=(new_item_dialog.ChosenAssignee(assignee.id) if assignee
+                                            else new_item_dialog.ProducerAssigns()))
+                with (patch.object(self.server, "review_cache", cache),
+                      patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
+                    reply = self.new_item_http(self.new_item_body(filed), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                row = list_records.load(keeper.id, f"L{cast(dict[str, str], json.loads(reply.body))['list_number']}")
+                lines = [(cast(str, sent.args[0]), line) for sent in send.call_args_list
+                         for line in cast(str, sent.args[2]).splitlines() if "the_list.py update" in line]
+                (address, line), = lines
+                self.assertEqual(address, f"staff:{writer.id}")
+                self.assertEqual("--source" in line, writer == keeper)
+                if writer == unit:
+                    message = cast(str, send.call_args.args[2])
+                    self.assertTrue(message.startswith(
+                        f"New bug List item {row.number}. You are the assignee.\n\n"
+                        + the_list.summary_title_request(row.id, list_records.ItemType.BUG)
+                        + "\n\nNate's words:\n" + request.words), message)
+                _, script, *options = shlex.split(line.strip("`").replace("<title>", title))
+                self.assertTrue(script.endswith("/scripts/production/the_list.py"))
+                errors = StringIO()
+                with (patch.dict(os.environ, {"CODEX_THREAD_ID": writer.current_session, "CLAUDE_CODE_SESSION_ID": ""}),
+                      redirect_stderr(errors)):
+                    self.assertEqual(the_list.main(options), 0, errors.getvalue())
+                saved = list_records.load(keeper.id, row.id)
+                self.assertEqual((saved.title, saved.log[-1].source), (title, writer.name))
+                self.assertIn(title.encode(), self.studio_detail(keeper.id, saved).body)
 
     def test_new_item_route_files_for_the_producer_and_tracks_its_assignee(self) -> None:
         case = self.review_fixture()
@@ -2862,7 +2928,7 @@ addEventListener('DOMContentLoaded', async () => {
         _, _, request = self.page_bug_fixture()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nnew_item.max_images=0\n")
         picture = new_item_dialog.PastedImage("image/png", PNG)
-        large = self.new_item_body(replace(request, images=(picture,))) + b" " * the_list.LIST_POST_MAX_BYTES
+        large = self.new_item_body(replace(request, images=(picture,))) + b" " * serve.FALLBACK_SAVE_BYTES
         code, marker, result = self.held_http("POST", review_page.NEW_ITEM_PATH, large,
                                                headers={send_hold.HOLD_HEADER: "1"})
         self.assertEqual((code, marker), (202, "held"), result)
@@ -3609,12 +3675,15 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(filed.status, 200, filed.body)
             self.assertEqual(tuple(review_submissions.pending_initial_deliveries(case.root)), ())
             send.assert_called_once_with(f"staff:{producer.id}", change_page.SENDER, ANY)
+            self.assertNotIn("the_list.py update", cast(str, send.call_args.args[2]))
             send.reset_mock()
             restarted = change_page.DeliveryStatus(case.root)
             change_page.recover_pending(restarted)
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
             send.assert_called_once_with(f"staff:{assignee.id}", change_page.SENDER, ANY)
-            self.assertTrue(cast(str, send.call_args.args[2]).endswith("Nate's words:\n" + request.words))
+            message = cast(str, send.call_args.args[2])
+            self.assertEqual(message.count("the_list.py update"), 1)
+            self.assertTrue(message.endswith("Nate's words:\n" + request.words))
             send.reset_mock()
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
             send.assert_not_called()
@@ -4206,7 +4275,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, item.id))
 
     def test_f023_remote_owner_replies_to_question_in_sender_store(self) -> None:
-        self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
+        """An old message has the command with a reply code. The command still saves the answer."""
+        with patch.object(review_submissions, "list_question_reply", return_value=None):
+            self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
 
     def test_f026_remote_owner_replies_to_bug_in_sender_store(self) -> None:
         self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.BUG)
@@ -4217,6 +4288,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_f024_question_retry_after_lost_response_reuses_one_sender_record(self) -> None:
         case = self.review_fixture()
         _ = self.enterContext(patch.object(change_page, "send_to_staff"))
+        # A question that is not on the List keeps the reply code, as each other item type does.
+        _ = self.enterContext(patch.object(review_submissions, "list_question_reply", return_value=None))
         owner = fixture_member("producer", name="item-producer")
         remote_owner = replace(owner, doc=staff.LiveDoc("natedev", case.fixture.temporary / "remote.md"))
         members = replace(staff.local_snapshot(), rows=(remote_owner,))
@@ -4416,6 +4489,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             self.assertEqual(cache.get().records[saved["key"]].owner, parent.id)
+            # Each send reads the staff one time. With no active List producer the question keeps its reply code,
+            # so its delivery does not read the staff.
             self.assertEqual(staff_call.call_args_list, [call(["show", "--snapshot", "--gzip"])] * 2)
             self.assertEqual(update_registration.question_records_for_owner(child.id, strict=True), [])
             record, = update_registration.question_records_for_owner(parent.id, strict=True)
@@ -6576,7 +6651,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
-        question = self.review_fixture(changes=1).question()
+        _ = self.review_fixture(changes=1)
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
@@ -6609,7 +6684,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(the_list, "now", return_value=datetime(2026, 12, 22, 8, tzinfo=timezone.utc)),
               patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
-            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=images")
             evaluate(r"""
 (async () => {
  const until = async (test, message) => {
@@ -6621,14 +6696,10 @@ addEventListener('DOMContentLoaded', async () => {
   throw new Error(message);
  };
  const frame = name => document.querySelector('iframe[data-console-page="' + name + '"]');
- const reviewToggle = await until(() => frame('review')?.contentDocument?.querySelector(
-  '[data-key="' + CSS.escape(__QUESTION__) + '"] .list-toggle'), 'The console did not load the Review card.');
- reviewToggle.click();
- const draft = await until(() => reviewToggle.ownerDocument.querySelector('[name="feedback"]'),
-                           'The Review card did not show its draft field.');
- draft.value = 'Keep this unsent Review draft.';
- draft.dispatchEvent(new InputEvent('input', {bubbles:true}));
- const reviewDocument = draft.ownerDocument;
+ const images = await until(() => {
+  const doc = frame('images')?.contentDocument;
+  return doc?.readyState === 'complete' && doc.location.href !== 'about:blank' && doc;
+ }, 'The console did not load the Images page.');
  const nav = document.querySelector('[data-page="studio"]');
  nav.click();
  const dialog = await until(() => {
@@ -6684,10 +6755,9 @@ addEventListener('DOMContentLoaded', async () => {
   await closed;
  };
  const savedRule=()=>JSON.parse(sessionStorage.getItem('console.new-item.edit.page:studio')).schedule.repeat;
- window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,reviewDocument,draft,savedRule};
+ window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,images,savedRule};
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__QUESTION__", json.dumps(question)).replace(
-                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
             picture("scheduled")
             width(390)
             evaluate("""{
@@ -6761,7 +6831,7 @@ addEventListener('DOMContentLoaded', async () => {
             picture("months")
             evaluate(r"""
 (async()=>{
- const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,images}=scheduleProof;
  find('[data-custom-repeat] [value=count]').click();
  await done();
  check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
@@ -6796,9 +6866,7 @@ addEventListener('DOMContentLoaded', async () => {
  if (toast.querySelector('a')) throw new Error('The Scheduled receipt must use plain text.');
  await until(() => frame('studio').contentDocument?.querySelector(
   '[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]'), 'Studio did not show the saved item.');
- if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
-     draft.value !== 'Keep this unsent Review draft.')
-  throw new Error('The receipt lost the Review draft.');
+ if (frame('images').contentDocument !== images) throw new Error('The receipt loaded the other page again.');
 })();
 """.replace("__ITEM__", json.dumps(f"{keeper.id}/L1")))
             evaluate("""

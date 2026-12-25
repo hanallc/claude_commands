@@ -2584,6 +2584,27 @@ def text_approvals(value: object) -> dict[str, dict[str, TextApproval]]:
     return approvals
 
 
+def saved_text_approvals() -> dict[str, dict[str, TextApproval]]:
+    if not push_texts.REVIEWED_FILE.exists():
+        return {}
+    return text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
+
+
+def save_text_approvals(entries: list[push_texts.PushText], granted: dict[str, dict[str, TextApproval]]) -> None:
+    """Change only the records of these entries, so that approvals from another run stay."""
+    state_path().mkdir(parents=True, exist_ok=True)
+    with exclusive(state_path() / "text-approvals.lock"):
+        approvals = saved_text_approvals()
+        for entry in entries:
+            if entry.id in approvals:
+                current_examples = {example.name for example in entry.examples}
+                approvals[entry.id] = {name: approval for name, approval in approvals[entry.id].items()
+                                       if name in current_examples}
+            if entry.id in granted:
+                approvals.setdefault(entry.id, {}).update(granted[entry.id])
+        write_text_atomic(push_texts.REVIEWED_FILE, json.dumps(approvals, indent=2, sort_keys=True) + "\n")
+
+
 def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_process,
           authority: TextApprovalAuthority = REVIEWER_APPROVAL_REQUIRED) -> int:
     from scripts.notify import push_texts
@@ -2593,18 +2614,13 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
     unknown = set(ids) - {entry.id for entry in entries}
     if unknown:
         raise ValueError("unknown push text ids: " + ", ".join(sorted(unknown)))
-    approvals: dict[str, dict[str, TextApproval]] = {}
-    if approve and push_texts.REVIEWED_FILE.exists():
-        approvals = text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
+    if approve:
+        _ = saved_text_approvals()  # An unreadable file stops the run before the reviews.
+    selected = [entry for entry in entries if not ids or entry.id in ids]
+    granted: dict[str, dict[str, TextApproval]] = {}
     failed = False
     timeout_seconds: float | None = None
-    for entry in entries:
-        if ids and entry.id not in ids:
-            continue
-        if approve and entry.id in approvals:
-            current_examples = {example.name for example in entry.examples}
-            approvals[entry.id] = {name: approval for name, approval in approvals[entry.id].items()
-                                   if name in current_examples}
+    for entry in selected:
         digest = push_texts.fingerprint(entry)
         if approve and isinstance(authority, ReviewerApprovalRequired):
             response = text_asks.approval_for(entry.id, digest)
@@ -2612,7 +2628,7 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                 approval = TextApproval(
                     sha256=digest, time=response.time, objections=[],
                     reviewer=f"user-prompt: {response.words} ({response.session}, {response.time})")
-                approvals[entry.id] = {example.name: approval for example in entry.examples}
+                granted[entry.id] = {example.name: approval for example in entry.examples}
                 print(f"{entry.id} approved with the words {response.words!r}.")
                 continue
         for example in entry.examples:
@@ -2634,11 +2650,9 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                     approval["objections"] = ([RuleFailureRecord(rule=failure.rule, quote=failure.quote)
                                                for failure in outcome.failures]
                                               if not isinstance(outcome, Approved) else [])
-                approvals.setdefault(entry.id, {})[example.name] = approval
+                granted.setdefault(entry.id, {})[example.name] = approval
     if approve:
-        scratch = push_texts.REVIEWED_FILE.with_suffix(".tmp")
-        _ = scratch.write_text(json.dumps(approvals, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        _ = scratch.replace(push_texts.REVIEWED_FILE)
+        save_text_approvals(selected, granted)
     return int(failed)
 
 
