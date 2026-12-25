@@ -90,7 +90,7 @@ Rules for the five runs, in this row and in row 1B:
    If not, wait and tell workqueue.
 4. Read `free -g` every 5 minutes during the runs. If less than 8 GiB is `available`, stop the run that started last:
    `scripts/lib/py scripts/agents/detached_runs.py stop --reason "Less than 8 GiB of memory is available" <run id>`.
-   Start it again when rule 3 permits it.
+   Start it again when rule 3 permits it. Before a second start of a part, move its old report folder away, as in step 3.
 5. Look for a waiting notice two times for each part: directly before its start and about 3 minutes after it.
 
 Set the two values of this row:
@@ -142,11 +142,15 @@ done
 
 Expect `rc=0`. With `rc=2`, the copy is not there yet: look again after one minute.
 With `rc=1`, the copy took a waiting notice, and the compare of this part would show a false difference.
-Stop only that part and give the reason. Then do steps 1 to 4 for it again:
+Stop only that part and give the reason. Then move its report folder away, and do steps 1 to 4 for it again:
 
 ```sh
 scripts/lib/py scripts/agents/detached_runs.py stop --reason "The copy took a waiting assignment notice" <run id of the part>
+mv "$OUT/$PART" "$OUT/$PART-stopped-$(date +%H%M%S)"
 ```
+
+Use the `mv` command before each second start of a part, for any reason. `validate` accepts a folder that exists, and the files of two runs would mix.
+The time at the end keeps each old folder separate. If `mv` prints "No such file or directory", the stopped run wrote no report: continue.
 
 Step 4. Write two values of this part in the report now. Each part has its own values, and the copies can be gone after the run.
 
