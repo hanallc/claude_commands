@@ -4609,6 +4609,11 @@ PLACEMENT_EPISODE=""
 PLACEMENT_OWNER_PID=$$
 PLACEMENT_ADOPTED_ASSIGNMENT=0
 PLACEMENT_EVIDENCE_EPISODE=""
+PLACEMENT_EPISODE_FILE=""
+PLACEMENT_SEEN_LINE=""
+PLACEMENT_WAIT_SHORT=0
+# The recorded group signal that route_test sent again last.
+PLACEMENT_SIGNAL_SENT=""
 PLACEMENT_COMMAND=()
 PLACEMENT_ASSIGNMENT_FILE=""
 PLACEMENT_GRANT_FILE=""
@@ -4644,6 +4649,7 @@ placement_failed() {
     case "$1" in
         78|"$LINT_LEFT_QUEUE_STATUS") return 0 ;;
         2)
+            LAST_TARGET_OUTCOME=refused
             if [[ -n "${VERIFY_REPLACE_ARGS[0]:-}" ]]; then
                 build_check_record_failure 'The queue refused the replacement.'
             fi ;;
@@ -4913,6 +4919,8 @@ placement_once() {
                             verify_helper "$BUILD_TARGETS_SCRIPT" probe-backoff --target mac || BUILDLOG_MAC_REASON=unreachable
                         fi
                         step_state waiting_mac
+                        # Only this step asks the Mac again, so no episode line reports a free Mac.
+                        PLACEMENT_WAIT_SHORT=1
                         return 78
                     fi
                     if [[ -n "${PINNED_TARGET:-}" ]]; then
@@ -4924,6 +4932,9 @@ placement_once() {
                         continue
                     fi
                     if [[ "${MAC_ONLY:-0}" == 0 && "${STEP_FORCE_MAC:-0}" != 0 ]]; then
+                        printf 'verify.sh: this lint step did not go to the Mac (%s).\n' "$refusal" >&2
+                        # This is no refusal of the replacement. Empty the option only here: the next step sends it again.
+                        local -a VERIFY_REPLACE_ARGS=()
                         status=2
                         continue
                     fi
@@ -5073,6 +5084,19 @@ placement_once() {
     placement_args+=(--no-retry)
     [[ -z "${PLACEMENT_OUTAGE_SINCE:-}" ]] \
         || placement_args+=(--outage-since "$PLACEMENT_OUTAGE_SINCE" --outage-noticed "$PLACEMENT_OUTAGE_NOTICED")
+    # The service keeps one line for this episode, in the folder that scripts/buildlog/store.py names.
+    # Read it before the ask: each change after this point, also one before the wait starts, wakes the wait.
+    PLACEMENT_EPISODE_FILE="${BUILDLOG_DIR:-$HOME/.local/state/buildlog}/admission/episodes/$PLACEMENT_EPISODE"
+    case "$PLACEMENT_EPISODE" in
+        [!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) PLACEMENT_EPISODE_FILE="" ;;
+    esac
+    PLACEMENT_SEEN_LINE=""
+    { IFS= read -r PLACEMENT_SEEN_LINE < "$PLACEMENT_EPISODE_FILE"; } 2>/dev/null || true
+    # A leave hook runs at each ask. The first ask of a token step does not report the token, so the next ask must.
+    PLACEMENT_WAIT_SHORT=0
+    if [[ -n "$queue_leave_hook" || ( "$token" != none && ! -e "$PLACEMENT_ASSIGNMENT_FILE.queued" ) ]]; then
+        PLACEMENT_WAIT_SHORT=1
+    fi
     PLACEMENT_CALL_NUMBER=$((${PLACEMENT_CALL_NUMBER:-0} + 1))
     local pending_wait="${VERIFY_WAIT_DIR:-$HOLD_WAIT_DIR}/placement-call-${BASHPID:-$$}.pending"
     local wait_result="$pending_wait/sample-$PLACEMENT_CALL_NUMBER"
@@ -5152,16 +5176,41 @@ wait_for_placement() {
             return $?
         fi
     fi
-    # No program stays open in the wait: one short check per change, and a shell loop between checks.
-    local poll=${BUILD_TARGETS_POLL_S:-15} fraction=000000 deadline output line stamp status
+    # No program stays open in the wait: one short check at the start and per hold change, and a shell loop between.
+    # The loop compares the episode line itself, so a change of the queue that is not for this run starts no program.
+    local poll=${BUILD_TARGETS_POLL_S:-15} fraction=000000 began deadline output line stamp="" status check=1
     local check_file=${HOLD_WAIT_DIR:-${TMPDIR:-/tmp}}/placement-check-$$
-    local -a watch request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "$BUILDLOG_CALL_ID" "$PLACEMENT_EPISODE"
+    local -a watch=() request=("$PY" "$LOCAL_RELEASE_WAIT_SCRIPT" "$BUILDLOG_CALL_ID" "$PLACEMENT_EPISODE"
                             "$wait_kind" "$wait_target")
     [[ "$poll" != *.* ]] || { fraction=${poll#*.}000000; fraction=${fraction:0:6}; }
     placement_wait_clock
     poll=${poll%%.*}
-    deadline=$((PLACEMENT_WAIT_NOW + 10#${poll:-0} * 1000000 + 10#$fraction))
+    began=$PLACEMENT_WAIT_NOW
+    deadline=$((began + 10#${poll:-0} * 1000000 + 10#$fraction))
     while true; do
+        line=""
+        if [[ -n "${PLACEMENT_EPISODE_FILE:-}" ]]; then
+            { IFS= read -r line < "$PLACEMENT_EPISODE_FILE"; } 2>/dev/null || true
+        fi
+        [[ "$line" == "${PLACEMENT_SEEN_LINE:-}" ]] || return 0
+        # The caller ends the run for a changed tree, and sends a signal that the helper recorded again.
+        # A signal that it sent already wakes nobody: this run ignores it.
+        if [[ -n "${TREE_WATCH_DIR:-}" && -s "$TREE_WATCH_DIR/state.tree_changed" ]]; then return 0; fi
+        if [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] \
+                && read -r line < "$VERIFY_HELPER_LOCK.signal" && [[ "$line" != "${PLACEMENT_SIGNAL_SENT:-}" ]]; then
+            return 0
+        fi
+        if (( ! check )); then
+            if [[ "$(placement_wait_stamp "${watch[@]}")" == "$stamp" ]]; then
+                placement_wait_clock
+                (( PLACEMENT_WAIT_NOW < deadline )) || return 0
+                wait_placement_step $((deadline - PLACEMENT_WAIT_NOW)) || return $?
+                continue
+            fi
+            # Only the first change wakes an evidence wait, so the next pass can supply the evidence.
+            [[ "$wait_kind" != evidence ]] || return 0
+        fi
+        check=0
         # A background check keeps a signal prompt: the trap stops HOLD_WAITER_PID.
         if [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]]; then
             "${request[@]}" > "$check_file" &
@@ -5183,15 +5232,15 @@ wait_for_placement() {
             case $line in
                 "watch "*) watch+=("${line#watch }") ;;
                 "stamp "*) stamp+=${stamp:+$'\n'}$line ;;
+                "refresh "*)
+                    # Only "waiting <kind>" promises that the service changes the line when the kind changes, or when
+                    # the run must ask. The next ask then only renews the estimate. With each other line, only an ask
+                    # moves the run.
+                    case "${PLACEMENT_WAIT_SHORT:-0} ${PLACEMENT_SEEN_LINE:-}" in
+                        "0 waiting "?*) deadline=$((began + 10#${line#refresh } * 1000000)) ;;
+                    esac ;;
             esac
         done <<< "$output"
-        while [[ "$(placement_wait_stamp "${watch[@]}")" == "$stamp" ]]; do
-            placement_wait_clock
-            (( PLACEMENT_WAIT_NOW < deadline )) || return 0
-            wait_placement_step $((deadline - PLACEMENT_WAIT_NOW)) || return $?
-        done
-        # Only the first change wakes an evidence wait, so the next pass can supply the evidence.
-        [[ "$wait_kind" != evidence ]] || return 0
     done
 }
 
@@ -5262,6 +5311,10 @@ wait_for_verify_placement_release() {
         "$HOLD_WAIT_DIR" "$PY" "$LOCAL_RELEASE_WAIT_SCRIPT")
     release+=$'\n'$(printf 'BUILDLOG_CALL_ID=%q PLACEMENT_EPISODE=%q BUILD_TARGETS_POLL_S=%q\n' \
         "$BUILDLOG_CALL_ID" "$PLACEMENT_EPISODE" "${BUILD_TARGETS_POLL_S:-15}")
+    release+=$'\n'$(printf 'PLACEMENT_EPISODE_FILE=%q PLACEMENT_SEEN_LINE=%q PLACEMENT_WAIT_SHORT=%q\n' \
+        "${PLACEMENT_EPISODE_FILE:-}" "${PLACEMENT_SEEN_LINE:-}" "${PLACEMENT_WAIT_SHORT:-0}")
+    release+=$'\n'$(printf 'TREE_WATCH_DIR=%q VERIFY_HELPER_LOCK=%q PLACEMENT_SIGNAL_SENT=%q\n' \
+        "${TREE_WATCH_DIR:-}" "${VERIFY_HELPER_LOCK:-}" "${PLACEMENT_SIGNAL_SENT:-}")
     release+=$'\n''VERIFY_EXIT_STDERR_FD=""'
     release+=$'\n''IFS= read -r -u "$3" _ || exit 2'
     release+=$'\n''eval "exec $3<&-"'
@@ -5369,6 +5422,7 @@ route_test() {
                 # signal (6 of 55 group TERMs in a placement wait), so each pass sends the signal again.
                 if [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] \
                         && read -r group_signal < "$VERIFY_HELPER_LOCK.signal"; then
+                    PLACEMENT_SIGNAL_SENT=$group_signal
                     kill -n "$group_signal" "${BASHPID:-$$}"
                 fi
                 check_routing_hold || admission=$?
@@ -7439,6 +7493,7 @@ run_lint_held_sequence() {
     run_held_lint_clippy() {
         if lint_config_enabled clippy; then
             local status=0
+            LAST_TARGET_OUTCOME=""
             start_tree_watch
             VERIFY_STEP_CONTINUATION=finish_held_lint_clippy \
                 invoke_judging_clippy --workspace --all-targets --all-features || status=$?
@@ -7450,8 +7505,11 @@ run_lint_held_sequence() {
 
     finish_held_lint_clippy() {
         if (( $1 != 0 )); then
-            if (( LINT_HELD_STATUS == 0 )); then LINT_HELD_CLIPPY_FAILED=1; fi
-            [[ -n "$LINT_HELD_CLIPPY_TARGET" ]] || LINT_HELD_CLIPPY_TARGET=${BUILDLOG_TARGET:-unknown}
+            # A refused clippy did not run, so the usual lint judges the tree.
+            if [[ "${LAST_TARGET_OUTCOME:-}" != refused ]]; then
+                if (( LINT_HELD_STATUS == 0 )); then LINT_HELD_CLIPPY_FAILED=1; fi
+                [[ -n "$LINT_HELD_CLIPPY_TARGET" ]] || LINT_HELD_CLIPPY_TARGET=${BUILDLOG_TARGET:-unknown}
+            fi
             LINT_HELD_STATUS=1
         fi
         finish_tree_watch

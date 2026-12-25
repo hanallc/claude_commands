@@ -2625,15 +2625,26 @@ print("placement image", flush=True)
                     "build queue unreachable for 5 s; step stopped; cargo token given back"), 1)
                 self.doCleanups()
 
-    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str) -> tuple[int, str, str]:
+    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str, read_history: bool = False,
+                            queued: bool = False) -> tuple[int, str, str]:
         request = fixture.request()
+        if queued:
+            _ = (fixture.root / "assignment.json.queued").write_text(
+                wire.encode_record(client.QueuedPlacementEpisode(request.episode)))
+
+        def estimate(*_args: object, **_options: object) -> step_estimator.StepEstimate:
+            if read_history:
+                _ = client.build_history_generation()
+            return step_estimator.StepEstimate(request.profile, step_estimator.ReusableEstimate())
+
         arguments = ["place-step", "--once", "--wait-events", "--no-retry", *outage,
             "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
             "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
             "--", "cargo", "check"]
         transport = self.use_transport(fixture, *(Exchange(connect_error=FileNotFoundError()) for _ in range(3)))
-        with mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
-                 request.profile, step_estimator.ReusableEstimate())), \
+        # The program sets _no_retry for its whole life. The patch puts it back for the next test.
+        with mock.patch.object(step_estimator, "step_estimate", side_effect=estimate), \
+             mock.patch.object(client, "_no_retry", None), \
              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
             code = client.main(arguments)
         self.assertEqual(transport.attempts, [0])
@@ -2664,6 +2675,23 @@ print("placement image", flush=True)
             self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
             self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
             self.assertGreater(float(output.strip().split("\t")[3]), float(late))
+
+    def test_a_no_retry_placement_gives_an_outage_of_the_build_history_call_to_the_shell(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            code, output, errors = self.no_retry_place_step(fixture, read_history=True)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.split("\t")[0], "outage")
+            self.assertEqual(fixture.clock.monotonic(), 0)
+
+    def test_a_no_retry_placement_gives_an_outage_of_the_token_report_to_the_shell(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            # A queued step reports its token before it asks for a placement.
+            code, output, errors = self.no_retry_place_step(fixture, queued=True)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.split("\t")[0], "outage")
+            self.assertEqual(fixture.clock.monotonic(), 0)
 
     def test_a_no_retry_placement_past_the_unreachable_limit_stops(self) -> None:
         with AdmissionFixture() as fixture:

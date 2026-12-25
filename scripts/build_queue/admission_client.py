@@ -159,7 +159,9 @@ def _outage_last_line() -> float | None:
 
 @contextmanager
 def outage_hand_off(since: float | None, noticed: float | None) -> Generator[None]:
-    """A placement call in this scope raises OutageHandOff in an outage, so no Python process waits it out (List 2710).
+    """A placement, build history or token report call in this scope raises OutageHandOff in an outage.
+
+    So no Python process waits out the outage (List 2710).
 
     since and noticed continue an outage that an earlier call handed off; None starts a new one.
     """
@@ -602,9 +604,13 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
 
 def acquire_placement(request: wire.PlacementRequest
                       ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | LeftQueue:
+    return or_left_queue(lambda: request_placement(request))
+
+
+def or_left_queue[Answer](ask: Callable[[], Answer]) -> Answer | LeftQueue:
     """Return cancellation as an outcome for callers outside the command parser."""
     try:
-        return request_placement(request)
+        return ask()
     except _QueueLeft:
         return LeftQueue()
 
@@ -1334,7 +1340,8 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
             if restarted:
                 continue
             outage: _NoRetry | None = _no_retry
-            if (outage is not None and bound_outage and isinstance(request, wire.PlacementRequest)
+            if (outage is not None
+                    and isinstance(request, (wire.BuildHistoryRequest, wire.PlacementRequest, wire.PrerequisiteReport))
                     and not isinstance(configuration, wire.CleanupTiming)):
                 since: float = outage.since if outage.since is not None else time.time()
                 if time.time() - since >= configuration.unreachable_limit_seconds:
@@ -3101,6 +3108,9 @@ def main(argv: list[str] | None = None) -> int:
             reason = error.reason
             if isinstance(error, PlacementRefused) and not args.pinned_refusals:
                 # The refusal handler already printed this line.
+                if isinstance(error, NamedMachinesRefused) and target_config.StepFact.MACOS in args.needs:
+                    # The caller must know a refusal of the Mac from a refusal of its replacement.
+                    return _print_placement_refusal(reason)
                 return 2
         elif isinstance(error, wire.AdmissionUnavailable):
             reason = f"admission service unavailable: {error.reason}"
