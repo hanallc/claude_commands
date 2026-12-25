@@ -297,8 +297,7 @@ class QueuePlaceFixture(ExitStack):
         self.lifeline_read, self.lifeline_write = os.pipe()
         _ = self.callback(os.close, self.lifeline_read)
         _ = self.callback(os.close, self.lifeline_write)
-        self.root: Path = Path(self.enter_context(tempfile.TemporaryDirectory(
-            prefix="queue-place-test-", dir=os.environ.get("TMPDIR"))))
+        self.root: Path = Path(self.enter_context(tempfile.TemporaryDirectory(prefix="queue-place-test-")))
         self.log: Path = self.root / "log"
         self.proc: Path = self.root / "proc"
         self.proc.mkdir()

@@ -198,14 +198,11 @@ def record_path(folder: Path) -> Path | None:
     return None
 
 
-def _private_folder(path: Path) -> bool:
-    """Whether a real folder belongs to this user and no one else can write in it."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
-    try:
-        status = os.fstat(descriptor)
-    finally:
-        os.close(descriptor)
-    return status.st_uid == os.getuid() and not status.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+def is_private_folder(path: Path) -> bool:
+    """Whether a real folder, not a link, belongs to this user and no one else can write in it."""
+    status = path.lstat()
+    return (stat.S_ISDIR(status.st_mode) and status.st_uid == os.getuid()
+            and not status.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
 
 
 def _read_regular_json(path: Path) -> object:
@@ -286,7 +283,7 @@ def snapshot_source(folder: Path) -> RecordedCopySource | NoRecordedCopySource:
     It names its own checkout and a full commit id, so it proves only that folder and commit.
     """
     try:
-        if not _private_folder(folder.parent):
+        if not is_private_folder(folder.parent):
             return NoRecordedCopySource()
         raw = _read_regular_json(folder.parent / SNAPSHOT_ORIGIN)
     except (OSError, UnicodeError, ValueError):

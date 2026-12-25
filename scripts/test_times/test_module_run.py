@@ -1088,7 +1088,7 @@ class ModuleRunnerFolderTests(unittest.TestCase):
             self.assertFalse(folder.exists())
 
     def test_gate_runner_holds_the_folder_and_stage_during_setup_and_cleanup(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         parent = root / "build" / "module"
         parent.mkdir(parents=True)
         folder = parent / "case"

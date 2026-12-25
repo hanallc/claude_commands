@@ -135,7 +135,7 @@ class MacLinuxRouteFixture(MacLinuxRouteBase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.guest_home = self.root / 'guest'
         self.guest_home.mkdir()
         (self.root / 'target-state').mkdir()

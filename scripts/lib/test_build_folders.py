@@ -37,6 +37,7 @@ from scripts.lib import process_supervisor
 from scripts.worktree import worktrees
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_fixture, conf_reads, copy_record, folder_publication, git_files,
                          process_group, removal_guard, scratch, testing_folders, testing_marker, unit_runs)
@@ -500,8 +501,11 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             lookup.assert_not_called()
 
     def test_marked_fixtures_cannot_lock_the_same_outside_root(self) -> None:
-        other = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        other = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # The outside root must not share the private tree of the test run, which can hold the whole TMPDIR.
+        with mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            root = Path(self.enterContext(shared_socket_directory())).resolve()
         names = (folders.PublicationName(root, root / "repo"),)
         for fixture in (self.root, other):
             config = fixture / "configuration"

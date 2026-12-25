@@ -120,7 +120,8 @@ class HostRevisionTests(unittest.TestCase):
 class GuestTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
+        # The guest settings use this root for sockets, so the path must be short.
+        root = Path(self.enterContext(short_socket_directory()))
         install_aws_fixture_settings(root)
         write_guest_config(root)
         _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\nwhole_machine_jobs_per_cpu=1.0\n')

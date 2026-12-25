@@ -13363,7 +13363,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), contents)
 
     def test_socket_fixture_works_with_a_long_tmpdir(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="admit-long-", dir="/tmp") as root:
+        with tempfile.TemporaryDirectory(prefix="admit-long-") as root:
             long_tmpdir = Path(root) / ("nested-" * 24)
             long_tmpdir.mkdir()
             with mock.patch.dict(os.environ, {"TMPDIR": str(long_tmpdir)}), \

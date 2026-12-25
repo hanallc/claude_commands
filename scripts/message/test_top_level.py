@@ -312,7 +312,7 @@ class TopLevelRunningRecordTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="tl-", dir="/tmp")))
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="tl-")))
         self.directory = self.folder / "sessions"
         self.directory.mkdir()
         binaries = self.folder / "bin"
