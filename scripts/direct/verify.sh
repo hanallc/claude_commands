@@ -118,6 +118,7 @@
 # No package formats all members.
 # --check reports findings without applying fixes.
 # With no change in a tracked file at the start, lint fails if it changes one.
+# In a list of commands, the start is before the first command.
 # The last lines name each changed file. Commit the repaired files.
 # With a change in a tracked file, lint judges the repaired files.
 # Tree writes stay on natedev under every routing flag.
@@ -1425,7 +1426,7 @@ verify_step_count() {
 }
 
 run_verify_verbs() {
-    local verb length offset=0 status step_list=0 plan_offset=0 plan_remaining=0 plan_total index=0
+    local verb length offset=0 status step_list=0 plan_offset=0 plan_remaining=0 plan_total index=0 has_lint=0
     local -a session_args=() words=() counts=()
     if (( VERIFY_SESSION_TEMP_REQUESTED )); then session_args=(--session-dir "$UNIT_SESSION_DIR"); fi
     if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
@@ -1442,6 +1443,7 @@ run_verify_verbs() {
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
         local count
         count=$(verify_step_count "${VERIFY_STEP_WORDS[offset]}")
+        if [[ "${VERIFY_STEP_WORDS[offset]}" == lint ]]; then has_lint=1; fi
         counts+=("$count")
         plan_remaining=$((plan_remaining + count))
         offset=$((offset + length))
@@ -1450,12 +1452,14 @@ run_verify_verbs() {
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
     VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
+    if (( has_lint )); then start_lint_commit; fi
     plan_total=$plan_remaining
     # Keep the parent helper for plan cleanup. Each child opens its own helper.
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
         plan_remaining=$((plan_remaining - counts[index]))
         env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" VERIFY_PLAN_TOTAL="$plan_total" \
             VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
+            VERIFY_LINT_START="$$:$LINT_START_COMMIT" \
             bash "$VERIFY_START_DIR/verify.sh" \
             ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} <&0 70>&- 71<&- &
         status=0
@@ -1671,6 +1675,95 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" ||
     BUILDLOG_SYNC=1
 fi
 FINAL_PASS_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/final_pass.py"
+# The commit that lint judges, the files that an earlier step of the call changed
+# in it, and the files that lint changed. LINT_ALSO_FAILED means a second reason to fail.
+LINT_START_COMMIT=""
+LINT_START_FILES=""
+LINT_CHANGED_FILES=""
+LINT_ALSO_FAILED=0
+
+# Print the content hash and the name of each tracked file that differs from commit $1.
+changed_commit_files() {
+    local name
+    git --no-optional-locks -C "$VERIFY_REPO_ROOT" diff -z --name-only --no-renames --no-relative "$1" -- |
+        while IFS= read -r -d '' name; do
+            printf '%s %s\n' "$(git -C "$VERIFY_REPO_ROOT" hash-object -- "$name" 2>/dev/null || echo unreadable)" "$name"
+        done
+}
+
+# Record the commit that lint judges when no tracked file has a change. Then a repair
+# of a tracked file proves a fault of the commit, also when an untracked file exists.
+# With a change in a tracked file, the writer commits the repaired files.
+# A verb list calls this before its first step and gives the commit to each step in
+# VERIFY_LINT_START, so an earlier step cannot hide the commit from lint.
+# The value counts only with the process id of the list and the commit of the worktree.
+start_lint_commit() {
+    local state commit
+    LINT_START_COMMIT=""
+    LINT_START_FILES=""
+    state="$(git --no-optional-locks -C "$VERIFY_REPO_ROOT" status --porcelain=v2 --branch --untracked-files=no)" || {
+        echo 'verify.sh: Git cannot read the state of the worktree; lint did not start.' >&2
+        exit 2
+    }
+    # A branch with no commit has "(initial)" as its id.
+    [[ "$state" == '# branch.oid '[0-9a-f]* ]] || return 0
+    commit=${state%%$'\n'*}
+    commit=${commit#'# branch.oid '}
+    # Each line that is not a header names a change.
+    if [[ "$state" == *$'\n'[!#]* ]]; then
+        [[ "${VERIFY_LINT_START:-}" == "$PPID:$commit" ]] || return 0
+        LINT_START_FILES="$(changed_commit_files "$commit")" || {
+            echo 'verify.sh: Git cannot compare the files with the commit; lint did not start.' >&2
+            exit 2
+        }
+    fi
+    LINT_START_COMMIT=$commit
+}
+
+# A commit whose files lint changed has a lint fault, so its lint cannot pass.
+# Each way out of lint calls this before it records a pass or a failure.
+judge_lint_commit() {
+    local files file
+    if (( EXIT_STATUS != 0 )); then LINT_ALSO_FAILED=1; fi
+    if ! files="$(changed_commit_files "$LINT_START_COMMIT")"; then
+        echo 'verify.sh: Git cannot compare the files with the commit; lint gives no result.' >&2
+        if (( EXIT_STATUS == 0 )); then EXIT_STATUS=2; fi
+        return 0
+    fi
+    LINT_CHANGED_FILES=""
+    while IFS= read -r file; do
+        if [[ -n "$file" && $'\n'"$LINT_START_FILES"$'\n' != *$'\n'"$file"$'\n'* ]]; then
+            LINT_CHANGED_FILES+="  ${file#* }"$'\n'
+        fi
+    done <<< "$files"
+    if [[ -n "$LINT_CHANGED_FILES" ]] && (( EXIT_STATUS == 0 )); then EXIT_STATUS=1; fi
+}
+
+report_lint_commit() {
+    local kind=repaired
+    # Another writer can also change a file before a stop.
+    if (( EXIT_STATUS == TREE_CHANGED_STATUS || EXIT_STATUS >= 128 )); then
+        kind=changed
+        echo 'verify.sh: lint did not finish. These files changed during lint:'
+    else
+        echo 'verify.sh: FAIL: the tested files have a lint fault. Lint changed these files:'
+    fi
+    printf '%s' "$LINT_CHANGED_FILES"
+    if [[ "$kind" == changed ]]; then
+        echo 'verify.sh: a repair by lint in these files shows a lint fault of the tested files.'
+    elif [[ "$LINT_ALSO_FAILED" == 1 ]]; then
+        echo 'verify.sh: lint also failed for another reason. Repair that error first.'
+    fi
+    if [[ "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" || "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]]; then
+        printf 'verify.sh: the %s files are only in the numbered copy %s, and the next run in that copy removes them.\n' "$kind" "$VERIFY_REPO_ROOT"
+        echo 'verify.sh: run lint in the source worktree, then commit the repaired files.'
+    elif [[ "$kind" == changed ]]; then
+        echo 'verify.sh: the changed files are in the worktree. Read them, then commit the repairs.'
+    else
+        echo 'verify.sh: the repaired files are in the worktree. Commit them.'
+    fi
+}
+
 FINAL_PASS_START=""
 finish_verify_run() {
     if [[ -n "$FINAL_PASS_START" ]]; then
@@ -1688,6 +1781,7 @@ finish_verify_run() {
         stop_verify_helper
         rm -f -- "$VERIFY_HELPER_LOCK" "$VERIFY_HELPER_LOCK.signal"
     fi
+    if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
 }
 STEP_RECORD_ACTIVE=0
 STEP_RECORD_PATH=""
@@ -3277,9 +3371,6 @@ VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
 LINT_FIX_INCOMPLETE=0
-# The commit that lint judges, and the tracked files that lint changed in it.
-LINT_START_COMMIT=""
-LINT_CHANGED_FILES=""
 # The machine where a held clippy failed; only a pass there clears the failure.
 LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
@@ -7051,13 +7142,15 @@ verify_exit() {
     local outcome=error
     if (( EXIT_STATUS == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then
         EXIT_STATUS=128
+        outcome=interrupted
+    fi
+    if [[ -n "${LINT_START_COMMIT:-}" ]]; then judge_lint_commit; fi
+    if [[ "$outcome" == interrupted ]]; then
         interrupt_hold_wait >&2
         verify_cleanup interrupted >&2
         finish_verify_run "$EXIT_STATUS" >&2
         printf 'verify.sh: interrupted before %s completed (status %s).\n' "$CMD" "$EXIT_STATUS" >&2
     else
-        # A changed tree already ended this call without a result.
-        if [[ -n "${LINT_START_COMMIT:-}" && "$EXIT_STATUS" != "$TREE_CHANGED_STATUS" ]]; then judge_lint_commit; fi
         if (( EXIT_STATUS == 0 )); then outcome=completed; else report_stop "$2" "${FUNCNAME[1]:-main}"; fi
         local exit_output=""
         # Keep result messages on stdout and release resources before writing to the pipe.
@@ -7065,12 +7158,10 @@ verify_exit() {
         [[ -n "$exit_output" ]] && {
             verify_cleanup "$outcome"
             finish_verify_run "$EXIT_STATUS"
-            if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
             :
         } >>"$exit_output" || {
             verify_cleanup "$outcome"
             finish_verify_run "$EXIT_STATUS"
-            if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
         }
         # Cleanup is complete. Keep its status if a signal arrives during replay.
         trap ':' INT TERM HUP
@@ -7092,47 +7183,6 @@ verify_exit() {
 # The hold folder is removed during cleanup. Keep diagnostics in the run's temp folder.
 exit_diagnostics="$(mktemp "${TMPDIR:-/tmp}/verify-exit.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
 trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
-# Record the commit that lint judges when no tracked file has a change. Then a repair
-# of a tracked file proves a fault of the commit, also when an untracked file exists.
-# With a change in a tracked file, the writer commits the repaired files.
-start_lint_commit() {
-    local state
-    LINT_START_COMMIT=""
-    state="$(git --no-optional-locks -C "$VERIFY_REPO_ROOT" status --porcelain=v2 --branch --untracked-files=no)" || {
-        echo 'verify.sh: Git cannot read the state of the worktree; lint did not start.' >&2
-        exit 2
-    }
-    # Each line that is not a header names a change. A branch with no commit has "(initial)" as its id.
-    if [[ "$state" == '# branch.oid '[0-9a-f]* && "$state" != *$'\n'[!#]* ]]; then
-        state=${state%%$'\n'*}
-        LINT_START_COMMIT=${state#'# branch.oid '}
-    fi
-}
-
-# A commit whose files lint changed has a lint fault, so its lint cannot pass.
-# Each way through the lint sequence ends here, before the result is recorded.
-judge_lint_commit() {
-    if ! LINT_CHANGED_FILES="$(git --no-optional-locks -C "$VERIFY_REPO_ROOT" -c core.quotePath=false \
-            diff --name-only --no-renames --no-relative "$LINT_START_COMMIT" --)"; then
-        LINT_CHANGED_FILES=""
-        echo 'verify.sh: Git cannot compare the files with the commit; lint gives no result.' >&2
-        if (( EXIT_STATUS == 0 )); then EXIT_STATUS=2; fi
-    elif [[ -n "$LINT_CHANGED_FILES" ]] && (( EXIT_STATUS == 0 )); then
-        EXIT_STATUS=1
-    fi
-}
-
-report_lint_commit() {
-    echo 'verify.sh: FAIL: the commit has a lint fault. Lint changed these files:'
-    printf '  %s\n' "${LINT_CHANGED_FILES//$'\n'/$'\n  '}"
-    if [[ "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" || "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]]; then
-        printf 'verify.sh: the repaired files are only in the numbered copy %s, and the next run in that copy removes them.\n' "$VERIFY_REPO_ROOT"
-        echo 'verify.sh: run lint in a worktree of this commit, then commit the repaired files.'
-    else
-        echo 'verify.sh: the repaired files are in the worktree. Put them in a new commit.'
-    fi
-}
-
 stop_verify_step() {
     local latest_job=${!:-} step_pid=$RUN_STEP_PID
     if [[ -z "$step_pid" && -n "${step_ready_fd:-}" ]]; then
@@ -7164,6 +7214,7 @@ verify_interrupted() {
     interrupt_hold_wait >&2
     stop_verify_step "$1"
     verify_cleanup interrupted >&2
+    if [[ -n "${LINT_START_COMMIT:-}" ]]; then judge_lint_commit; fi
     finish_verify_run "$EXIT_STATUS" >&2
     finish_exit_diagnostics
     stop_interrupted_run_log

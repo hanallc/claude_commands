@@ -43,11 +43,11 @@ The repair loop reads `clippy_fix_pass_limit` from `${CONF_DIR:-$HOME/.claude/co
 
 A pass with no changes ends the loop. The fix command uses `cargo clippy --fix --allow-dirty --allow-staged --allow-no-vcs` through `run`. It preserves the judgment scope, lint levels, configuration checks, and sandbox failure checks.
 
-After the loop, lint recomputes `VERDICT_KEY` when it records a run. Then it runs the judgment, `cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings`. The judgment's status is lint's status. Rustdoc runs separately through `verify.sh doc` at the checkpoint. The `style-lint: clippy start` and `passed` lines stay.
+After the loop, lint recomputes `VERDICT_KEY` when it records a run. Then it runs the judgment, `cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings`. The judgment's status is lint's status, except when lint changed the commit that it judges. Then a passing judgment gives status 1. See [CI-scope lint](nextest-width-and-lint-scope.md#ci-scope-lint-scriptsdirectverifysh-lint-arm). Rustdoc runs separately through `verify.sh doc` at the checkpoint. The `style-lint: clippy start` and `passed` lines stay.
 
-The fix pass never sets lint's status. lint ignores its exit code and uses the final judgment's status, including errors introduced or exposed during repair.
+Lint ignores the exit code of the fix pass. It uses the final judgment's status, including errors introduced or exposed during repair. A repair of a tracked file fails lint when no tracked file had a change at the start.
 
-The loop repeats because one fix can expose a new fix. For example, a `mul_add` rewrite can make a function eligible for `const`. A failed judgment is cached under the fixed tree. With one pass only, every later call would hit that cache and never apply the second fix. If the last allowed pass still changes the tree, lint sets `CLIPPY_FIX_LIMIT_REACHED`. Then `lint_failure_is_the_tree` does not cache a failed judgment, so the next call can fix more. A passing judgment at the limit is cached as usual. An empty `tree_key` never ends the loop early, because it cannot prove that the tree stopped changing.
+The loop repeats because one fix can expose a new fix. For example, a `mul_add` rewrite can make a function eligible for `const`. A failed judgment is cached under the fixed tree. With one pass only, every later call would hit that cache and never apply the second fix. If the last allowed pass still changes the tree, lint sets `CLIPPY_FIX_LIMIT_REACHED`. Then `lint_failure_is_the_tree` does not cache a failed judgment, so the next call can fix more. A passing judgment at the limit is cached, except when lint changed the commit that it judges. An empty `tree_key` never ends the loop early, because it cannot prove that the tree stopped changing.
 
 `lint [<package>] --check` never runs a fix pass.
 Neither do `example`, `check`, `test`, `final`, or the release check.
@@ -60,7 +60,7 @@ A fix enters the calling worktree as an uncommitted edit. Buildlog records each 
 
 - Keep `clippy::suboptimal_flops` enabled in Cargo.
 - The fix pass uses the judgment's scope and lint levels. Source `#[allow]` attributes hold: the fix pass does not change code under them.
-- The fix pass never sets lint's status. The judgment is unchanged and its status stands.
+- The exit code of the fix pass never sets lint's status. A failed judgment stands. A passing judgment stands only when lint did not change the commit that it judges.
 - Stop repairs at `clippy_fix_pass_limit`. Do not cache a failure when the last allowed pass changes the tree.
 - `--check` and the other verbs never rewrite.
 - Measurement uses the last judging step per call as its verdict. A judging step has no `--fix` in its argv.
