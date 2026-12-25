@@ -80,8 +80,21 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
 
 
 @dataclass(frozen=True)
+class OpenPhase:
+    """An open phase whose folder names no checkout. It is also the reason that a worktree stays."""
+
+    unit: str
+    phase: str
+
+    @property
+    def value(self) -> str:
+        return removal_guard.single_line(f"open phase {self.phase}")
+
+
+@dataclass(frozen=True)
 class OpenWork:
     folders: frozenset[Path]
+    phases: tuple[OpenPhase, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,7 +111,8 @@ UnfinishedWorkCheck = OpenWork | WorkRecordsUnreadable | SkipOpenWorkCheck
 SKIP_OPEN_WORK = SkipOpenWorkCheck()
 
 
-def run_work_folders(run: Path) -> set[Path]:
+def run_work(run: Path) -> tuple[set[Path], set[str]]:
+    """Return the folders that the open work of the run names, and each open phase that names no checkout."""
     from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
     from scripts.lib import session_folder
 
@@ -110,7 +124,7 @@ def run_work_folders(run: Path) -> set[Path]:
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
-        return set()
+        return set(), set()
     if not stat.S_ISREG(mode):
         raise ValueError("Invalid recorder file")
     state = recorder_state.read_state(path)
@@ -122,6 +136,7 @@ def run_work_folders(run: Path) -> set[Path]:
     records = state.get(recorder_state.OPEN_PHASES_KEY, [])
     if not isinstance(records, list) or len(cast(list[object], records)) != len(phases):
         raise ValueError("Invalid open phases")
+    unnamed: set[str] = set()
     for phase in phases:
         if not phase_paths.phase_directory_name(phase):
             raise ValueError("Invalid phase name")
@@ -129,12 +144,14 @@ def run_work_folders(run: Path) -> set[Path]:
         try:
             mode = directory.lstat().st_mode
         except FileNotFoundError:
+            unnamed.add(phase)
             continue
         if not stat.S_ISDIR(mode) or not os.access(directory, os.R_OK | os.X_OK):
             raise ValueError(f"Unreadable phase folder {directory}")
         try:
             mode = (directory / phase_paths.WORKTREE_FILE).lstat().st_mode
         except FileNotFoundError:
+            unnamed.add(phase)
             continue
         if not stat.S_ISREG(mode):
             raise ValueError(f"Invalid phase checkout file in {directory}")
@@ -142,7 +159,13 @@ def run_work_folders(run: Path) -> set[Path]:
         if checkout is None or not checkout.is_absolute():
             raise ValueError(f"Invalid phase checkout in {directory}")
         folders.add(checkout)
-    return folders
+    return folders, unnamed
+
+
+def run_unit(row: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
+    """Name the unit that owns the run of the row. The run of a showrunner or a producer has no unit."""
+    owner = snapshot.owner_of(row.id)
+    return owner.name if owner is not None and owner.kind == "unit" else ""
 
 
 def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable:
@@ -151,24 +174,54 @@ def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable
         print("cannot check open work because the staff record is incomplete")
         return WorkRecordsUnreadable()
     folders: set[Path] = set()
-    runs = {row.run.path for row in snapshot.all_rows if isinstance(row.run, staff.OpenRun)}
-    for run in runs:
+    phases: set[tuple[str, str]] = set()
+    runs: dict[Path, set[str]] = {}
+    for row in snapshot.all_rows:
+        if isinstance(row.run, staff.OpenRun):
+            runs.setdefault(row.run.path, set()).add(run_unit(row, snapshot))
+    for run, units in runs.items():
         try:
-            for folder in run_work_folders(run.resolve()):
+            named, unnamed = run_work(run.resolve())
+            phases.update((unit, phase) for unit in units if unit for phase in unnamed)
+            for folder in named:
                 for saved in {folder, folder.resolve()}:
                     folders.add(worktree_records.resolve_saved_path(saved).resolve())
         except (OSError, RuntimeError, ValueError) as error:
             print(removal_guard.single_line(f"cannot read the phase and worker task records of {run}: {error}"))
             return WorkRecordsUnreadable()
-    return OpenWork(frozenset(folders))
+    return OpenWork(frozenset(folders), tuple(OpenPhase(unit, phase) for unit, phase in sorted(phases)))
 
 
-def open_work_keep_reason(path: Path, work: UnfinishedWorkCheck) -> WorktreeKeepReason | None:
+def phase_of_worktree(path: Path, unit: str, phases: tuple[OpenPhase, ...]) -> OpenPhase | None:
+    """Return the open phase of the unit that the short name or the branch of the worktree gives."""
+    from scripts.direct import phase_paths
+
+    phases = tuple(phase for phase in phases if phase.unit == unit)
+    if not phases:
+        return None
+    short_name, branch = path.name, ""
+    record = worktree_records.checkout_record(path)
+    if record is not None:
+        branch = record.branch
+        if isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
+            short_name = record.layout.short_name
+    elif isinstance(head := git_files.head(git_files.at(path)), git_files.OnBranch):
+        branch = head.name
+    for phase in phases:
+        name = phase_paths.phase_directory_name(phase.phase)
+        if (short_name.casefold() == name.casefold()
+                or branch.casefold() == worktrees.extra_unit_branch(unit, name).casefold()):
+            return phase
+    return None
+
+
+def open_work_keep_reason(path: Path, unit: str, work: UnfinishedWorkCheck) -> WorktreeKeepReason | OpenPhase | None:
+    """Return the open work that keeps a worktree of the unit."""
     if isinstance(work, WorkRecordsUnreadable):
         return WorktreeKeepReason.WORK_UNREADABLE
     if isinstance(work, OpenWork) and any(folder.is_relative_to(path) for folder in work.folders):
         return WorktreeKeepReason.OPEN_WORK
-    return None
+    return phase_of_worktree(path, unit, work.phases) if isinstance(work, OpenWork) else None
 
 
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
@@ -184,7 +237,7 @@ def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot
 @dataclass(frozen=True)
 class KeptWorktree:
     path: Path
-    reason: WorktreeKeepReason
+    reason: WorktreeKeepReason | OpenPhase
 
 
 @dataclass(frozen=True)
@@ -225,7 +278,7 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if (in_use := gate_or_lock_keep(path)) is not None:
             rows.append(KeptWorktree(path, in_use))
             continue
-        if (reason := open_work_keep_reason(path, keep_unfinished_work)) is not None:
+        if (reason := open_work_keep_reason(path, unit, keep_unfinished_work)) is not None:
             rows.append(KeptWorktree(path, reason))
             continue
         if isinstance(keep_unfinished_work, OpenWork) and unstarted(path):

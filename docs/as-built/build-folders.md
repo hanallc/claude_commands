@@ -728,6 +728,10 @@ A worktree is finished when all of these are true:
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 5. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
+   An open phase can have no phase folder, or no `worktree` file in it. Then the sweep compares the phase name with each worktree of the unit that owns the run.
+   It keeps a worktree if its short name is the phase name, or if its branch is `<unit>-<phase>`. Upper and lower case are equal. The unit home always stays (point 1).
+   The branch comes from the worktree record. A worktree without a record gives its HEAD branch. The printed reason is `open phase <phase>`.
+   The run of a worker counts for its unit. For the run of a showrunner or a producer, only the `worktree` file and the worker tasks count.
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.

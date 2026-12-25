@@ -1941,6 +1941,97 @@ class FinishedWorktreeTests(unittest.TestCase):
                 if case.endswith("session root"):
                     self.assertIn("Cannot identify the session root for the unit folder", printed)
 
+    def unit_run(self) -> Path:
+        """Give the unit a run with no phase folder, and return its recorder file."""
+        run = self.base / "unit-run"
+        run.mkdir()
+        self.move_run(run, "unit")
+        return run / "progress_history_state.json"
+
+    def move_run(self, run: Path, owner: str) -> None:
+        """Give the run to one staff member. A second unit and a worker of the unit are in the record too."""
+        record = Path(os.environ["STAFF_FILE"])
+        rows = cast(dict[str, list[dict[str, object]]], json.loads(record.read_text()))["rows"][:2]
+        rows.append({"id": str(uuid4()), "parent": rows[0]["id"], "kind": "unit", "name": "other", "unit_type": "direct"})
+        rows.append({"id": str(uuid4()), "parent": rows[1]["id"], "kind": "worker", "name": "impl"})
+        for row in rows:
+            _ = row.pop("run", None)
+            if row["name"] == owner:
+                row["run"] = str(run)
+        _ = record.write_text(json.dumps({"schema": 2, "rows": rows}))
+
+    def test_an_open_phase_without_a_checkout_file_keeps_the_worktree_with_its_name(self) -> None:
+        state = self.unit_run()
+        run = state.parent
+        landed = self.workspace / "proof/unit/landed"
+        listed = f"kept for a manual removal list: {landed} (sweep, finished worktree)"
+
+        def check(phase: str, *, kept: bool) -> None:
+            _ = state.write_text(json.dumps({"open_phases": [{"id": phase}] if phase else []}))
+            printed = self.sweep("report")
+            self.assertEqual(f"kept {landed}: open phase {phase}\n" in printed, kept, printed)
+            self.assertEqual(listed in printed, not kept, printed)
+            self.assertIn(f"kept {landed.with_name('home')}: the worktree is a unit home\n", printed)
+
+        for case, phase, kept in (("no phase folder", "landed", True), ("upper case", "LANDED", True),
+                                  ("another phase", "l6307", False), ("closed phase", "", False)):
+            with self.subTest(case=case):
+                check(phase, kept=kept)
+        for owner, kept in (("other", False), ("proof", False), ("impl", True)):
+            with self.subTest(owner=owner):
+                self.move_run(run, owner)
+                check("landed", kept=kept)
+        self.move_run(run, "unit")
+        (run / "phases/landed").mkdir(parents=True)
+        with self.subTest(case="phase folder without the file"):
+            check("landed", kept=True)
+        _ = (run / "phases/landed/worktree").write_text(str(landed.with_name("home")))
+        with self.subTest(case="checkout file of another worktree"):
+            check("landed", kept=False)
+
+        record = worktree_records.record_file(landed)
+        fields = cast(dict[str, object], json.loads(record.read_text()))
+        _ = record.write_text(json.dumps({**fields, "branch": "Unit-L6307"}))
+        with self.subTest(case="recorded branch"):
+            check("l6307", kept=True)
+        record.unlink()
+        with self.subTest(case="no record and another HEAD branch"):
+            check("l6307", kept=False)
+        self.git(landed, "switch", "-q", "-c", "unit-l6307")
+        with self.subTest(case="no record and the HEAD branch"):
+            check("l6307", kept=True)
+
+    def test_a_phase_that_opens_after_the_list_keeps_the_worktree_with_its_name(self) -> None:
+        state = self.unit_run()
+        landed = self.workspace / "proof/unit/landed"
+        listed = sweep.finished_worktree_rows
+        hold = finished_worktrees.hold_checkout_lock
+
+        def open_phase() -> None:
+            _ = state.write_text('{"open_phases":[{"id":"landed"}]}')
+
+        def list_then_open(
+                plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+                scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[sweep.FinishedWorktree]:
+            rows = listed(plan, scope=scope)
+            open_phase()
+            return rows
+
+        def open_then_hold(path: Path) -> AbstractContextManager[None]:
+            open_phase()
+            return hold(path)
+
+        for target, name, replacement, reason in (
+            (sweep, "finished_worktree_rows", list_then_open,
+             "it is no longer a finished worktree (open phase landed)"),
+            (finished_worktrees, "hold_checkout_lock", open_then_hold, "open phase landed"),
+        ):
+            _ = state.write_text("{}")
+            with self.subTest(name=name), mock.patch.object(target, name, replacement):
+                printed = self.sweep("remove")
+                self.assertIn(f"kept {str(landed)!r}: {reason}\n", printed)
+                self.assertTrue((landed / ".git").exists())
+
     def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
         record = sweep.FINISHED_WORKTREE_RULE.path()
         record.unlink()
