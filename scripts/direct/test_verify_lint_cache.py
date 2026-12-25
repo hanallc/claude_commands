@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
 import subprocess
+from pathlib import Path
 import unittest
+from typing import cast
 from unittest import mock
 
 from scripts.build_queue import admission_state
@@ -14,9 +17,12 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.test_verify_lint_judgment import VerifyLintJudgmentFixture
 from scripts.direct.test_verify_lint_scope import assert_clippy_calls
-from scripts.direct.verify_lint_scope_test_support import GIT_STUB
+from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, CargoWorkspaceMetadata, GIT_STUB
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+
+UNFORMATTED = "pub fn other()->u8{1}\n"
+FORMATTED = "pub fn other() -> u8 {\n    1\n}\n"
 
 
 class VerifyLintScopeTests(VerifyLintJudgmentFixture):
@@ -95,6 +101,74 @@ esac
         result = self.verify("lint", "sample")
         self.assertIn("PASS (recorded)", result.stdout)
         self.assertFalse(self.clippy_ran())
+
+    def two_package_cache(self) -> tuple[Path, Path]:
+        """Add the package other with a format fault. Only a format of other repairs it."""
+        cache = self.dirty_cache()
+        source = self.root / "other/src/lib.rs"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(UNFORMATTED, encoding="utf-8")
+        metadata = cast(CargoWorkspaceMetadata, json.loads(self.environment["TEST_METADATA"]))
+        sample = metadata["packages"][0]
+        metadata["workspace_members"].append("other-id")
+        metadata["packages"].append({
+            **sample, "name": "other", "id": "other-id", "manifest_path": str(self.root / "other/Cargo.toml"),
+            "targets": [{**sample["targets"][0], "name": "other", "src_path": str(source)}],
+        })
+        self.environment["TEST_METADATA"] = json.dumps(metadata)
+        self.write_executable(self.root / "bin/cargo", CARGO_STUB + f'''
+if arguments[:2] == ["+nightly", "fmt"] and ("--all" in arguments or "other" in arguments):
+    Path({str(source)!r}).write_text({FORMATTED!r}, encoding="utf-8")
+''')
+        return cache, source
+
+    def assert_recorded(self, result: subprocess.CompletedProcess[str], recorded: bool) -> None:
+        self.assertEqual("(recorded)" in result.stdout, recorded, result.stdout + result.stderr)
+        self.assertEqual(self.clippy_ran(), not recorded)
+
+    def test_a_package_pass_answers_only_the_same_package(self) -> None:
+        _, source = self.two_package_cache()
+        self.assert_recorded(self.verify("lint", "sample"), False)
+        self.assertEqual(source.read_text(encoding="utf-8"), UNFORMATTED)
+        repeated = self.verify("lint", "sample")
+        self.assert_recorded(repeated, True)
+        self.assertNotIn("lint covers the workspace", repeated.stdout)
+        for arguments in (("lint", "other"), ("lint",)):
+            with self.subTest(arguments=arguments):
+                _ = source.write_text(UNFORMATTED, encoding="utf-8")
+                self.assert_recorded(self.verify(*arguments), False)
+                self.assertEqual(source.read_text(encoding="utf-8"), FORMATTED)
+
+    def test_a_workspace_pass_answers_each_package(self) -> None:
+        _ = self.two_package_cache()
+        self.assert_recorded(self.verify("lint"), False)
+        self.assert_recorded(self.verify("lint"), True)
+        for package in ("sample", "other"):
+            with self.subTest(package=package):
+                result = self.verify("lint", package)
+                self.assert_recorded(result, True)
+                self.assertIn("lint covers the workspace", result.stdout)
+
+    def test_an_old_pass_without_a_scope_does_not_answer_the_workspace(self) -> None:
+        cache, source = self.two_package_cache()
+        self.assert_recorded(self.verify("lint", "sample"), False)
+        record, = cache.glob("*.pass")
+        _ = record.rename(cache / f"{record.name.partition('.')[0]}.pass")
+        self.assert_recorded(self.verify("lint"), False)
+        self.assertEqual(source.read_text(encoding="utf-8"), FORMATTED)
+
+    def test_a_failure_answers_only_the_same_call(self) -> None:
+        cache, _ = self.two_package_cache()
+        self.environment["TEST_CLIPPY_STATUS"] = "43"
+        for arguments in (("lint", "sample"), ("lint",), ("lint", "other")):
+            for recorded in (False, True):
+                with self.subTest(arguments=arguments, recorded=recorded):
+                    result = self.invoke_verify(*arguments, cwd=self.root)
+                    self.assertEqual(result.returncode, 43, result.stdout + result.stderr)
+                    self.assert_recorded(result, recorded)
+        self.environment["TEST_CLIPPY_STATUS"] = "0"
+        self.assert_recorded(self.verify("lint", "sample", "--no-cache"), False)
+        self.assertEqual(list(cache.glob("*.fail")), [])
 
 
 if __name__ == "__main__":

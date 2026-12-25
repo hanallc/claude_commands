@@ -2046,7 +2046,7 @@ If Verify dies before cleanup, the board can reclaim its token at the next poll.
 
 Each waiter records its slot, key, start stamp, and PID in `token_waiters/<slot>.<key>.<start>.<pid>`.
 A newer call in the same worktree marks older first-time waiters from the same worker that have the same verb and arguments.
-The lint key omits its package.
+The key includes the package of a lint, so a package lint does not supersede a workspace lint.
 A superseded waiter returns any token it took, prints the reason, and records `superseded` with status 76.
 `detached_runs.py` reports `SUPERSEDED` even when the call has a done message.
 A call that already took the token keeps its queue position on later waits.

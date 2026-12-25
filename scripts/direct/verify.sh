@@ -127,7 +127,6 @@
 # A manual run without a worker session always runs lint.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
 # In that session, reuse a pass or failure when the tree and inputs match.
-# A plain package lint result can answer another package in the workspace.
 # Do not save a result if edits change the tree after judgment.
 # Do not save a result from a run that a signal or a hold stop ends.
 # --no-cache ignores saved results.
@@ -230,6 +229,8 @@
 # Test and lint keys exclude session files because the call writes there.
 # Test keys cover package inputs. Lint keys include tool and policy versions.
 # Keys include arguments, rustc -vV, lint.conf, verify.sh and invoke.sh.
+# Plain lint has one key. Its record name adds the package, or --all for the workspace.
+# A workspace pass answers each package. Each other lint record answers only the same call.
 # Keys also include the RUST*, CARGO_* and NEXTEST_* environment variables.
 # Test keys also include the result environment selected in direct.conf.
 # Fixed terminal values replace caller values locally and on remote targets.
@@ -3389,6 +3390,9 @@ CALL_NOTED=0
 TOKEN_WAIT_S=0
 TOKEN_WAIT_FILE=""
 LOOKUP_KEY=""
+# What a plain lint record covers. No package name starts with a hyphen.
+LINT_RECORD_SCOPE=""
+if [[ "$CMD" == lint && ${#ARGS[@]} -eq 1 ]]; then LINT_RECORD_SCOPE=".${ARGS[0]:---all}"; fi
 LOOKUP_STATUS=0
 EXIT_STATUS=0
 FILTER_RUN=0
@@ -5890,19 +5894,25 @@ cache_lookup() {
     if [[ "$CMD" == lint && ( "$MAC_ONLY" == 1 || "${PINNED_TARGET:-natedev}" != natedev ) ]]; then
         return 1
     fi
-    local record kind record_text first_line host status_line saved_s line outcome="" word recheck_mend=0
+    local record records kind record_text first_line host status_line saved_s line outcome="" word recheck_mend=0
     [[ -n "${CACHE_DIR}" ]] || return 1
     LOOKUP_KEY="$(tree_key)"
     [[ -n "${LOOKUP_KEY}" && "${NO_CACHE}" -eq 0 ]] || return 1
-    record="${CACHE_DIR}/${LOOKUP_KEY}"
+    record="${CACHE_DIR}/${LOOKUP_KEY}${LINT_RECORD_SCOPE:-}"
+    records=("${record}.pass" "${record}.fail")
+    # A workspace lint formats every package. A package lint does not format each other package.
+    if [[ -n "${LINT_RECORD_SCOPE:-}" && "$LINT_RECORD_SCOPE" != .--all ]]; then
+        records+=("${CACHE_DIR}/${LOOKUP_KEY}.--all.pass")
+    fi
     if [[ "$CMD" == lint && "${1:-}" == --after-wait ]]; then recheck_mend=1; fi
-    for kind in pass fail; do
-        [[ -f "${record}.${kind}" ]] || continue
+    for record in "${records[@]}"; do
+        [[ -f "$record" ]] || continue
+        kind="${record##*.}"
         if (( recheck_mend )); then
             verify_helper "$TREE_WATCH_SCRIPT" --recheck-mend </dev/null 2>/dev/null || return 1
             recheck_mend=0
         fi
-        record_text="$(cat -- "${record}.${kind}" 2>/dev/null)" || return 1
+        record_text="$(cat -- "$record" 2>/dev/null)" || return 1
         [[ -n "$record_text" ]] || return 1
         host="" status_line="" saved_s=""
         while IFS= read -r line; do
@@ -5927,7 +5937,7 @@ cache_lookup() {
     # Old pass records have no status line.
     if [[ -z "$status_line" && "$kind" == pass ]]; then status_line=status=0; fi
     [[ -n "${status_line#status=}" ]] || return 1
-    # Plain lint shares one cache key across packages.
+    # The plain lint key and a workspace pass do not show that the package exists.
     if [[ "$CMD" == lint && -n "$VERIFY_PACKAGE" ]]; then
         require_member "$VERIFY_PACKAGE"
     fi
@@ -5939,18 +5949,18 @@ cache_lookup() {
         return 0
     fi
     echo "verify.sh: ${word} (recorded) — ${first_line}"
-    if [[ "$first_line" != *"\`verify.sh $CMD${VERIFY_PACKAGE:+ $VERIFY_PACKAGE}${COMMAND_ARGS[*]:+ ${COMMAND_ARGS[*]}}\`"* ]]; then
+    if [[ "$CMD" == lint && -n "$VERIFY_PACKAGE" && "$record" == *.--all.pass ]]; then
         echo "verify.sh: lint covers the workspace and every changed member, so that result answers this package too."
     fi
     if [[ "${outcome}" == reused ]]; then
         echo "verify.sh: the tree and every input are unchanged since, so nothing was rebuilt or re-run."
-        echo "verify.sh: that run's output is ${CACHE_DIR}/${LOOKUP_KEY}.log; its last lines:"
-        tail -n 5 "${CACHE_DIR}/${LOOKUP_KEY}.log" 2>/dev/null || true
+        echo "verify.sh: that run's output is ${record%.*}.log; its last lines:"
+        tail -n 5 "${record%.*}.log" 2>/dev/null || true
         echo "verify.sh: add --no-cache to run it anyway (a flake hunt)."
         return 0
     fi
     echo "verify.sh: the tree and every input are unchanged since, so lint would fail the same way; nothing was re-run. Its output:"
-    cat "${CACHE_DIR}/${LOOKUP_KEY}.log" 2>/dev/null || true
+    cat "${record%.*}.log" 2>/dev/null || true
     echo "verify.sh: FAIL (recorded), status ${LOOKUP_STATUS}: fix the error above, wherever it is in the workspace, then lint again. --no-cache runs it anyway."
 }
 
@@ -5966,11 +5976,11 @@ build_seconds() {
 
 # Records a pass, or a lint failure, under the tree its verdict was judged on
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
-# so a peer queued on the same call finds it. A record replaces the other kind
-# on the same tree. The third word names the remote target of a test pass, or of
-# the clippy judgment of a lint pass (`host=<target>`). A natedev-pinned call
-# reuses no remote pass. A Mac test call reuses only a Mac pass; a Mac lint call
-# reuses no record. Fails when there is nothing to record, or when the tree has
+# so a peer queued on the same call finds it. A record replaces each record of
+# the other kind on the same tree, also for another lint package. The third word
+# names the remote target of a test pass, or of the clippy judgment of a lint
+# pass (`host=<target>`). A natedev-pinned call reuses no remote pass. A Mac
+# test call reuses only a Mac pass; a Mac lint call reuses no record. Fails when there is nothing to record, or when the tree has
 # changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
@@ -5978,7 +5988,7 @@ user_clock() {
 }
 
 cache_record() {
-    local kind=$1 repeat=$2 host=${3:-} key verb=passed other=fail key_options=()
+    local kind=$1 repeat=$2 host=${3:-} key record verb=passed other=fail key_options=()
     (( ${CLAIM_GIVE_BACK_FAILED:-0} == 0 )) || return 1
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # A lost token gives no verdict about the tree.
@@ -6009,7 +6019,8 @@ cache_record() {
     elif [[ -n "${host}" ]]; then
         verb="passed on ${host}"
     fi
-    mv -f "${RUN_LOG}" "${CACHE_DIR}/${key}.log"
+    record="${CACHE_DIR}/${key}${LINT_RECORD_SCOPE:-}"
+    mv -f "${RUN_LOG}" "${record}.log"
     {
         printf '`verify.sh %s` %s %s, run by %s\nsaved_s=%d\nstatus=%d\n' \
             "$CMD${VERIFY_PACKAGE:+ $VERIFY_PACKAGE}${COMMAND_ARGS[*]:+ ${COMMAND_ARGS[*]}}" "${verb}" "$(user_clock)" \
@@ -6017,9 +6028,9 @@ cache_record() {
         if [[ -n "${host}" ]]; then
             printf 'host=%s\n' "${host}"
         fi
-    } > "${CACHE_DIR}/${key}.${kind}.tmp"
-    mv -f "${CACHE_DIR}/${key}.${kind}.tmp" "${CACHE_DIR}/${key}.${kind}"
-    rm -f "${CACHE_DIR}/${key}.${other}"
+    } > "${record}.${kind}.tmp"
+    mv -f "${record}.${kind}.tmp" "${record}.${kind}"
+    rm -f "${CACHE_DIR}/${key}"*".${other}"
 }
 
 # Records a pass on the remote target $3, whose output is in the file $1, as this
@@ -6258,10 +6269,11 @@ token_wait_interrupted() {
 # same worktree, ends this one while it still waits for its first token: the
 # newer call checks a newer tree, so this verdict is no longer wanted (one
 # worker queued 27 such calls on 2026-10-21, and peers waited 20 h behind
-# them). A lint key leaves out its package, since every lint covers the
-# workspace. A waiting call keeps a file named <slot>.<key>.<start>.<pid> in
-# the board's token_waiters folder. A newer call creates a .superseded file
-# next to each older wait record. The older call reads it during the wait.
+# them). The key includes the package, since a lint of one package does not
+# format each other package. A waiting call keeps a file named
+# <slot>.<key>.<start>.<pid> in the board's
+# token_waiters folder. A newer call creates a .superseded file next to each
+# older wait record. The older call reads it during the wait.
 # A call that holds the token runs to the end.
 #
 # The same files make one queue: a call tries for the token only while no
@@ -6284,9 +6296,6 @@ TOKEN_WAIT_NOTE_MIN=5
 token_waiters_key() {
     local key_args=(${ARGS[@]+"${ARGS[@]}"})
     if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then key_args+=("$VERIFY_PACKAGE"); fi
-    if [[ "$CMD" == lint && ${#key_args[@]} -gt 0 && "${key_args[0]}" != --* ]]; then
-        key_args=("${key_args[@]:1}")
-    fi
     local hash
     hash="$( { printf '%s' "$(pwd -P)"; printf '\0%s' "$CMD" ${key_args[@]+"${key_args[@]}"}; } | hash_stream)"
     printf '%s\n' "${hash:0:16}"
@@ -7778,8 +7787,7 @@ run_lint_sequence() {
     format_lint_tree() {
         # fmt compiles nothing, so it stays on the phase's own work: this
         # package and every member that differs from HEAD once mend has run.
-        # Covering them all is what lets one lint record answer for each
-        # package (tree_key).
+        # So a package lint record cannot answer the workspace (cache_lookup).
         if [[ -z "$PKG" ]]; then
             FMT_SCOPE=(--all)
         else
