@@ -136,6 +136,8 @@ class MailboxTransferTests(StaffTestCase):
         reader = staff.require_duty_holder(staff.snapshot(), staff.Duty.MESSAGE_OWNER_NOTICES)
         self.write_row("queue/reader.jsonl", to=f"staff:{reader.id}")
         self.write_row("queue/user.jsonl", to="user")
+        # The outbox of a transferred member waits for cargo-courier.
+        self.write_row("queue/outbox.jsonl", to=f"staff:{send.COURIER_OUTBOX}{reader.id}")
         old = self.fields()
         code, output = self.transfer("start")
         self.assertEqual((code, output), (0, f"courier ({self.member.id}): cargo-courier owns the mailbox\n"))
@@ -209,16 +211,17 @@ class MailboxTransferTests(StaffTestCase):
         with self.subTest(refusal="worker"):
             self.assert_refused(f"impl ({worker.id})", "the row is a worker", member=worker.id)
 
-    def test_one_reader_of_failed_messages_stays_with_send_py(self) -> None:
+    def test_another_member_reads_the_failed_messages(self) -> None:
         reader = staff.require_duty_holder(staff.snapshot(), staff.Duty.MESSAGE_OWNER_NOTICES)
         _ = self.change(reader.id, self.make_transferable)
         _ = self.change(self.member.id, lambda row: replace(row, duties=(staff.Duty.UNROUTED_ALERTS,)))
-        cause = "Give the duty message-owner-notices or unrouted-alerts to a member whose mailbox stays with send.py"
-        self.assertEqual(self.transfer("start")[0], 0)
-        self.assert_refused(f"reader ({reader.id})", cause, member="reader")
-        self.assertEqual(self.transfer("rollback")[0], 0)
-        self.assertEqual(self.transfer("start", "reader")[0], 0)
-        self.assertEqual(self.transfer("rollback", "reader")[0], 0)
+        cause = ("no other member can read the notices of failed messages. "
+                 + "Give the duty message-owner-notices or unrouted-alerts to another member")
+        # Each of the two readers can move, because a transferred reader gets its notices through cargo-courier.
+        for name in ("courier", "reader"):
+            self.assertEqual(self.transfer("start", name)[0], 0)
+        for name in ("courier", "reader"):
+            self.assertEqual(self.transfer("rollback", name)[0], 0)
         _ = self.change(reader.id, lambda row: replace(row, duties=()))
         _ = self.change(self.member.id, lambda row: replace(
             row, duties=(staff.Duty.MESSAGE_OWNER_NOTICES, staff.Duty.UNROUTED_ALERTS)))
