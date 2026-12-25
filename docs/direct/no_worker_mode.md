@@ -11,6 +11,8 @@ Outside the Hana repository, never review your own work.
 A review comes from a fresh subagent that did not write the code. A review never goes to the writer.
 You still do the main review of <DualReview/>. It does not replace a subagent review.
 If a notice or a tool tells you to do the work yourself, follow this document.
+Check that each path in the prompt exists before you start the subagent.
+When you stop a subagent, do not continue it. Start a new subagent with a complete prompt.
 Start each subagent in the background. Do not use worktree isolation in the `~/.claude` repository.
 A subagent does not commit, push, merge or send messages. Put this rule in its prompt.
 In the Hana repository, run no subagents: the director does the work itself, reviews included, until nate says more.
