@@ -3,16 +3,22 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum, auto
+from datetime import UTC, datetime
+from enum import Enum, StrEnum, auto
 from hashlib import sha256
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+import time
+from typing import TYPE_CHECKING
 
 from scripts.lib import conf
 from scripts.lib.conf import UseConfiguredValue
+
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 
 SEND_SCRIPT: Path = Path(__file__).resolve().with_name("send.py")
@@ -20,7 +26,13 @@ PYTHON_LAUNCHER: Path = Path(__file__).resolve().parents[1] / "lib/py"
 # The options that `cargo-courier send` accepts. It refuses each other option of send.py.
 COURIER_VALUE_OPTIONS = frozenset({"--file", "--from", "--machine", "--summary", "--text", "--timeout", "--to"})
 COURIER_FLAGS = frozenset({"--here", "--human", "--urgent"})
-REFUSE = "--refuse"
+
+
+class Refusal(StrEnum):
+    """The cause of a refused send. The value is the option that makes this program refuse the send."""
+
+    UNKNOWN_MAILBOX = "--refuse-unknown-mailbox"
+    MISSING_PROGRAM = "--refuse-missing-program"
 
 
 def _test_environment(environment: Mapping[str, str]) -> bool:
@@ -104,6 +116,11 @@ def _courier_form(arguments: Sequence[str]) -> CourierForm | PythonSenderOnly:
     return CourierForm(recipients[0], tuple(others)) if len(recipients) == 1 else PythonSenderOnly.REQUIRED
 
 
+def _refusal_command(python: list[str], refusal: Refusal, member: staff.StaffRow, fault: str) -> list[str]:
+    """Build the command that refuses the send, so each caller sees the refusal as the result of its sender."""
+    return [python[0], str(Path(__file__).resolve()), refusal, member.id, f"{member.name} ({member.id}): {fault}"]
+
+
 def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
     """Select the program that owns the mailbox of the recipient.
 
@@ -125,11 +142,16 @@ def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
         case staff.MailboxOwner.SEND_PY:
             return [*python, *arguments]
         case staff.MailboxOwner.CARGO_COURIER:
-            program = conf.read("send").value("courier.program", str, default="cargo-courier")
+            from scripts.production import courier_index
+
+            try:
+                program = courier_index.find_courier()
+            except courier_index.CourierAbsent as error:
+                return _refusal_command(python, Refusal.MISSING_PROGRAM, member, str(error))
             return [program, "send", "--to", f"staff:{member.id}", *form.others]
         case staff.UnknownMailboxOwner(value):
-            return [python[0], str(Path(__file__).resolve()), REFUSE, member.id,
-                    f"{member.name} ({member.id}): the staff row names an unknown mailbox owner: {value!r}"]
+            return _refusal_command(python, Refusal.UNKNOWN_MAILBOX, member,
+                                    f"the staff row names an unknown mailbox owner: {value!r}")
 
 
 def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -174,26 +196,39 @@ def session_send_argv(to: str, *options: str,
                      "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", *options, *key, urgent=urgent)
 
 
-def _report_unknown_mailbox(member: str, reason: str) -> None:
-    """Tell the holder of the message notices one time about each wrong value. The sender cannot correct the row."""
-    from scripts.message import send
-    from scripts.production import staff
+def _report_refusal(refusal: Refusal, member: str, reason: str) -> None:
+    """Tell the holder of the message notices about a refused send. The sender cannot correct the fault.
 
-    key = f"missing-recipient:owner:mailbox:{sha256(reason.encode()).hexdigest()}"
+    Each wrong mailbox value gives one notice. A missing program gives one notice for each machine, program name and
+    day (UTC), for all members together. Thus a later loss of the same program gives a new notice.
+    """
+    from scripts.lib import machines
+    from scripts.message import send
+    from scripts.production import courier_index, staff
+
+    match refusal:
+        case Refusal.UNKNOWN_MAILBOX:
+            key = f"missing-recipient:owner:mailbox:{sha256(reason.encode()).hexdigest()}"
+            advice = "Each send to this member is refused. Correct the mailbox field of its staff row."
+        case Refusal.MISSING_PROGRAM:
+            machine, program = machines.this_machine(), courier_index.courier_program()
+            day = datetime.fromtimestamp(time.time(), UTC).date().isoformat()
+            key = f"missing-recipient:owner:courier-program:{machine}:{sha256(program.encode()).hexdigest()}:{day}"
+            advice = (f"Sends from {machine} to members whose mailbox belongs to cargo-courier are refused. "
+                      + f"Install cargo-courier on {machine}, or correct courier.program in send.conf.")
     target = f"staff:{member}"
     if send.once_accepted(key):
         return
     record = staff.snapshot()
     reader, _role = send.notice_reader(record, target)
-    _ = send.queue_reader_notice(reader, record, key, target, "session_send.py", f"REFUSED: {reason}.",
-                                 "Each send to this member is refused. Correct the mailbox field of its staff row.")
+    _ = send.queue_reader_notice(reader, record, key, target, "session_send.py", f"REFUSED: {reason}.", advice)
 
 
-def _refuse(member: str, reason: str) -> None:
-    """Refuse the send, and report the wrong staff row. No fault in the notice changes the exit code of a refusal."""
+def _refuse(refusal: Refusal, member: str, reason: str) -> None:
+    """Refuse the send, and report the fault. No fault in the notice changes the exit code of a refusal."""
     print(f"REFUSED: {reason}", flush=True)
     try:
-        _report_unknown_mailbox(member, reason)
+        _report_refusal(refusal, member, reason)
     except Exception as error:
         print(f"session_send: no notice about {member}: {error}", file=sys.stderr)
     raise SystemExit(2)
@@ -202,8 +237,8 @@ def _refuse(member: str, reason: str) -> None:
 def main() -> None:
     """Run the sender with the urgency selected by a shell caller."""
     arguments = sys.argv[1:]
-    if len(arguments) == 3 and arguments[0] == REFUSE:
-        _refuse(arguments[1], arguments[2])
+    if len(arguments) == 3 and arguments[0] in Refusal:
+        _refuse(Refusal(arguments[0]), arguments[1], arguments[2])
     if not arguments or arguments[0] not in {"--routine", "--urgent"}:
         raise SystemExit("usage: session_send {--routine|--urgent} SENDER_ARGUMENTS...")
     command = send_argv(*arguments[1:], urgent=arguments[0] == "--urgent", python_interpreter=PYTHON_LAUNCHER)

@@ -14,8 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from scripts.production import delivery_store, list_records, staff, the_list
-from scripts.review_links import serve
-from scripts.review_links.start_steps import EXEC_NS, StartSteps
+from scripts.review_links import review_page, serve
+from scripts.review_links.start_steps import EXEC_NS, StartSteps, end_build_step, review_build_steps
+from scripts.review_links.test_full_cleanup import timed_build
 
 SECOND = 1_000_000_000
 STARTED = 1_800_000_000 * SECOND
@@ -90,6 +91,33 @@ class StartStepsTests(unittest.TestCase):
                 self.assertNotIn(EXEC_NS, os.environ)
                 self.assertEqual(line_after_two_steps(steps), "start: 2.75 s: imports 2.50, socket 0.25")
                 self.assertIn("start time of the restart", errors.getvalue())
+
+
+class BuildStepsTests(unittest.TestCase):
+    def test_only_the_first_complete_build_has_steps_and_a_failure_leaves_none(self) -> None:
+        lines: list[str] = []
+        measured: list[bool] = []
+        cache = MagicMock(_builds=0, _idle_build=False, report=lines.append)
+        run = timed_build(vars(review_page.ReviewSnapshotCache))
+
+        def build() -> None:
+            measured.append(review_build_steps.get() is not None)
+            end_build_step("actions")
+
+        def fail() -> None:
+            build()
+            raise OSError("The build stops here.")
+
+        with self.assertRaisesRegex(OSError, "stops here"):
+            _ = run(cache, "asked", fail)
+        self.assertIsNone(review_build_steps.get())
+        self.assertEqual(lines, [])
+        for _ in range(2):
+            _ = run(cache, "asked", build)
+            self.assertIsNone(review_build_steps.get())
+        self.assertEqual(measured, [True, True, False])
+        self.assertRegex(lines[0], r"^Review build 1: .* \(asked\): actions \d+\.\d\d, clean-up \d+\.\d\d$")
+        self.assertRegex(lines[1], r"^Review build 2: .* \(asked\)$")
 
 
 if __name__ == "__main__":

@@ -113,7 +113,7 @@ Partial buckets show thin. Today's bucket never includes future hours.
 The reader reuses the outcome, previous-run, passed-tree, cold-build, candidate, and machine rules.
 No chart runs a separate daily SQL query.
 
-The reader selects the window through `moments.window_bounds()` and the existing `steps_started` index.
+The reader selects the window through `moments.window_bounds()` and the covering index `steps_cost_window`.
 An indexed lookup seeds each machine/session with its last nextest before the first edge.
 Expression indexes select earlier executions and later waits that cross the window edges.
 The calls lookup uses recorded ids and the `calls_copy` index.
