@@ -101,9 +101,13 @@ class Item:
     def key(self) -> str:
         return f"{self.keeper}/{self.identity}"
 
+    @property
+    def path(self) -> Path:
+        return list_records.item_store(self.keeper).path(self.identity)
+
     def feedback_states(self, words: str) -> list[str]:
         """Give the state of each saved page message with these words."""
-        text = list_records.item_store(self.keeper).path(self.identity).read_text(encoding="utf-8")
+        text = self.path.read_text(encoding="utf-8")
         return [line for line in text.splitlines() if words in line]
 
 

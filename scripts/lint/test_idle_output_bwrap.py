@@ -20,6 +20,7 @@ from scripts.lib import build_folders, copy_record, removal_approval
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
 from scripts.lint import sweep
 from scripts.lint.test_removal_bwrap import CANARY
+from scripts.lint.test_sweep_finished import VERIFY_ALLOCATE
 
 UNIT = Path("/build/proof/unit")
 # These names have the form of a target triple.
@@ -636,6 +637,33 @@ class IdleOutputProofTests(unittest.TestCase):
         for name in ("cargo", "during", "queue", "verify"):
             with self.subTest(name=name):
                 self.assertEqual((folders[name] / "debug/built").read_text(), "built\n")
+
+    def test_the_next_sweep_completes_a_stopped_removal_of_a_verify_output(self) -> None:
+        made = self.sandbox.python("-c", VERIFY_ALLOCATE, str(LINUX_CHECKOUT), "rust/proof/free")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        path = Path(made.stdout.strip())
+        folder = old_output(self.build, path.name, parent="proof/.verify")
+        os.utime(folder, (0, 0))
+        stopped = self.sandbox.python("-c", AT_REMOVAL, str(LINUX_CHECKOUT), path.name, "stop")
+        self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(folder.exists(), stopped.stdout + stopped.stderr)
+        [stage] = [item for item in folder.parent.glob(".removing-*") if item.is_dir()]
+        # A Verify output never allows test repositories of cargo-berth.
+        git = stage / TEMPLATES / "suite-0123/.git"
+        git.mkdir(parents=True)
+        before = inventory(stage)
+        printed = self.sweep()
+        self.assertIn("the stage contains Git data", printed)
+        self.assertEqual(inventory(stage), before, printed)
+        git.rmdir()
+
+        printed = self.sweep()
+
+        self.assertIn(f"removed {str(path.with_name(stage.name))!r}: a removal of this folder started and did not end", printed)
+        self.assertEqual(list(folder.parent.glob(".removing-*")), [], printed)
+        # The next Verify call for this checkout uses the lock and the lease again.
+        self.assertEqual({item.name for item in folder.parent.iterdir()},
+                         {f"{path.name}.lock", build_folders.lease_path(path).name}, printed)
 
     def test_a_scoped_build_during_the_assessment_keeps_the_output(self) -> None:
         used = ("used", "late")

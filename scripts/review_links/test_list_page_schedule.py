@@ -5031,7 +5031,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
         tomorrow = (NOW + timedelta(days=1)).isoformat()
         for action, changes in (("tell", {"words": "Keep this result."}), ("question", {"words": "Which check passed?"}),
                                 ("park", {"until": tomorrow}), ("top", {}), ("remove", {}),
-                                (list_page.ListTagAction.ADD, {"words": "build"})):
+                                (list_page.ListTagAction.ADD, {"words": "build", "change_read": ""})):
             with self.subTest(action=action):
                 item = self.add(f"Read the answer with {action}")
                 item = the_list.update(MORTY.id, item.id, {"latest_status": "The answer arrived."}, source="morty")
@@ -5855,7 +5855,8 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  check(!item.hidden && item.querySelector('[data-new-answer]') && chip('answered').dataset.filterCount==='1',
   'Answered shows the delivered item and the mark.');
  (await openRow(item)).querySelector('[value="read"]').click();
- await until(()=>chip('answered').dataset.filterCount==='0');
+ // The count changes at the press. The mark goes when the save ends.
+ await until(()=>chip('answered').dataset.filterCount==='0' && item.dataset.unreadAnswer==='false');
  check(item.hidden && !item.querySelector('[data-new-answer]'),'Mark read removes the row and the mark.');
  check(chip('delivered').dataset.filterCount==='1' && !chip('delivered').hidden,'Delivered counts the read item.');
 """)
@@ -5919,7 +5920,8 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  chip('answered').click();await paint();
  const detail=await openRow(item);
  detail.querySelector('[value="read"]').click();
- await until(()=>item.hidden && chip('needs-me').dataset.filterCount==='1');
+ // The row leaves at the press. The mark goes when the save ends.
+ await until(()=>item.hidden && chip('needs-me').dataset.filterCount==='1' && item.dataset.unreadAnswer==='false');
  check(!answer() && item.dataset.replyPill==='needs-me','Mark read clears the mark and keeps the open approval.');
 """)
 
