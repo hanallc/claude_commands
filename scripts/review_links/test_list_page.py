@@ -445,6 +445,205 @@ class ListPageTests(ListPageFixture):
  }
 """, add_item=False, open_number=item.number)
 
+    def test_browser_each_action_leaves_the_list_at_the_press(self) -> None:
+        states, types, marks = list_records.ItemState, list_records.ItemType, list_records.ItemMark
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        other = self.add("Read the other item")
+        question = self.answered_list_question()
+        report = self.add("Check the menu", states.DELIVERED, item_type=types.BUG)
+        paused = self.add("Resume the work", marks=frozenset({marks.PAUSED}))
+        request = self.add("Choose the width", marks=frozenset({marks.NEEDS_ME}))
+        start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Check the time.")
+        later = the_list.add(MORTY.id, "Check the time", owner=OWNER.id, source="nate",
+                             changes={"state": states.SCHEDULED, "schedule": start})
+        bug = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate",
+                           changes={"item_type": types.BUG, "state": states.NEW}, mockup=list_design.MockupChoice.FIRST)
+        actions = [
+            ("tell", "", request, "needs-me", "Use the wide layout."),
+            ("turn-into", "Task", question, "answered", ""),
+            ("turn-into", "Bug", question, "answered", ""),
+            ("work-on-now", "", bug, "new", ""),
+            ("add-to-queue", "", bug, "new", ""),
+            ("unpause", "", paused, "paused", ""),
+            ("schedule", "", later, "scheduled", ""),
+            ("unschedule", "", later, "scheduled", ""),
+            ("start-now", "", later, "scheduled", ""),
+            ("works", "", report, "delivered", ""),
+        ]
+        cases = json.dumps([(action, target, item.number, chip, words) for action, target, item, chip, words in actions])
+        self.browser_action_sequence("const cases=" + cases + r""";
+ const numbered=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+ const count=chip=>Number(document.querySelector('#filter-show-'+chip).dataset.filterCount);
+ const status=()=>document.querySelector('[data-hidden-action-status]').textContent;
+ const open=async item=>{
+  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(item).querySelector('[data-feedback-form]'));
+  return recordDetails(item).querySelector('[data-feedback-form]');
+ };
+ // Without Undo, a schedule change and Works also wait for the save.
+ row.closest('[data-list]').dataset.undoEnabled='false';
+ for(const [action,target,number,chip,words] of cases){
+  const item=numbered(number),name=action+' '+target;
+  show(chip);
+  const box=await open(item),before=count(chip),posts=requests.length;
+  if(words){
+   box.elements.words.value=words;
+   box.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  const value={schedule:'park',unschedule:'unpark'}[action] ?? action;
+  const button=box.querySelector(target ? '[data-target="'+target+'"]' : '[value="'+value+'"]');
+  box.requestSubmit(button);
+  check(requests.length===posts+1 && requests.at(-1).get('action')===action,name+' starts one save.');
+  check(item.hidden,name+' leaves the list at the press.');
+  check(count(chip)===before-1,name+' changes the count at the press.');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  show('all');
+  await open(row);
+  check(item.hidden && count(chip)===before-1,name+' stays away during the save.');
+  const reason='Cannot save '+name;
+  finishPost({reason});
+  await waitForAction(()=>!item.hidden && !box.dataset.sending);
+  check(status().includes('Item '+number+': '+reason),name+' shows the reason with a different item open: '+status());
+  check(count(chip)===before,name+' returns the count.');
+  show(chip);
+  const back=await open(item);
+  check(!item.hidden && back.textContent.includes(reason),name+' returns the item with the reason.');
+  check(back.elements.words.value===words,name+' keeps the words.');
+ }
+ const [,,number]=cases.find(([action])=>action==='unpause'),item=numbered(number);
+ show('paused');
+ submit('unpause',await open(item));
+ show('all');
+ await open(row);
+ finishPost({status:200,applied:false,reason:'The item is not paused.'});
+ await waitForAction(()=>!item.hidden);
+ check(status().includes('Item '+number+': The item is not paused.'),'An action that did not apply shows its reason: '+status());
+""", add_item=False, open_number=other.number, reduced_motion=True)
+
+    def test_browser_action_keeps_the_item_for_its_other_work(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        paused = self.add("Resume the work", marks=frozenset({list_records.ItemMark.PAUSED}))
+        _ = the_list.ask_question(MORTY.id, paused.id, OWNER, "Which width?", waits=True, request="width")
+        self.browser_action_sequence(r"""
+ check(row.dataset.workQuestion==='true','The item has an open question.');
+ const count=chip=>document.querySelector('#filter-show-'+chip).dataset.filterCount;
+ const words=form.elements.words;
+ const fail=async()=>{
+  finishPost({reason:'Disk full.'});
+  await waitForAction(()=>!form.dataset.sending);
+ };
+ for(const [filter,stays] of [['question',true],['paused',false]]){
+  show(filter);
+  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+  submit('unpause');
+  check(row.hidden!==stays,'Unpause in '+filter+': the question '+(stays ? 'keeps' : 'does not keep')+' the item.');
+  await fail();
+  check(!row.hidden && count(filter)==='1','The failed Unpause returns the item in '+filter+'.');
+ }
+ show('question');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ row.dataset.needsMe='true';row.dataset.replyChip='needs-me';
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell');
+ check(!row.hidden && count('question')==='1' && row.dataset.replyChip==='answering' && !words.getClientRects().length,
+  'A Tell keeps the item for its question and shows Answering.');
+ await fail();
+ check(row.dataset.replyChip!=='answering' && words.value==='Use the wide layout.' && words.getClientRects().length,
+  'The failed Tell returns the words.');
+""", add_item=False, open_number=paused.number, reduced_motion=True)
+        bug = self.add("Fix the view", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        self.browser_action_sequence(r"""
+ form.elements.words.value='Keep this draft';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ show('new');
+ submit('work-on-now');
+ check(!row.hidden && row.getClientRects().length && form.elements.words.value==='Keep this draft',
+  'The item stays for the words that are not sent.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+""", add_item=False, open_number=bug.number, reduced_motion=True)
+
+    def test_browser_mockup_choice_keeps_the_item_in_new(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        bug = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate", mockup=list_design.MockupChoice.FIRST,
+                           changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW})
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-new').dataset.filterCount;
+ show('new');
+ const chip=form.querySelector('[value="choose-mockup"]:not([aria-pressed="true"])');
+ form.requestSubmit(chip);
+ check(requests.at(-1).get('action')==='choose-mockup' && chip.getAttribute('aria-pressed')==='true','The press shows the choice.');
+ check(!row.hidden && row.getClientRects().length && count()==='1','The item and its count stay in New.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+ check(chip.getAttribute('aria-pressed')==='false' && row.textContent.includes('Disk full.'),'A failure returns the earlier choice.');
+""", add_item=False, open_number=bug.number, reduced_motion=True)
+
+    def test_browser_task_shows_working_when_the_item_stays(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        question = self.answered_list_question()
+        self.browser_action_sequence(r"""
+ const pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+ const before=[row.dataset.state,pill()];
+ form.elements.words.value='Keep this draft';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.requestSubmit(form.querySelector('[data-target="Task"]'));
+ check(!row.hidden && row.dataset.state==='Working' && pill()!==before[1],'The item stays and shows Working: '+pill());
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+ check(row.dataset.state===before[0] && pill()===before[1],'A failure returns the earlier state: '+pill());
+""", add_item=False, open_number=question.number, reduced_motion=True)
+
+    def test_browser_tell_undo_during_the_save_returns_the_item(self) -> None:
+        item = self.add("Choose the width", marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const listFetch=window.fetch;
+ let hold,undos=0;
+ window.fetch=async(path,options={})=>{
+  if(String(path).endsWith('/undo')){undos++;return Response.json({outcome:'undone'});}
+  if(options.method==='POST' && !hold) return new Promise(resolve=>{hold=()=>resolve(
+   Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));});
+  return listFetch(path,options);
+ };
+ const words=form.elements.words;
+ words.value='Use the wide layout.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ show('needs-me');
+ form.requestSubmit(form.querySelector('[value="tell"]'));
+ check(row.hidden && count()==='0','Tell leaves the list before the server holds it.');
+ hold();
+ const undo=()=>top.document.querySelector('[data-send-undo] button');
+ await waitForAction(undo);
+ check(row.hidden && count()==='0','Tell stays away during Undo.');
+ undo().click();
+ await waitForAction(()=>!row.hidden && !form.dataset.sending);
+ check(undos===1 && count()==='1' && words.value==='Use the wide layout.','Undo returns the item, its count and its words.');
+""", add_item=False, open_number=item.number, reduced_motion=True)
+
+    def test_browser_refused_answer_does_not_hold_the_next_answer(self) -> None:
+        self.browser_two_question_sequence(r"""
+ show('question');
+ answer('W1')({status:200,applied:false,words_saved:true,reason:'The question was withdrawn.',item_state:'Working',unread:'false',work_question:'true'});
+ await waitForAction(()=>reply('W1')?.textContent.includes('The question was withdrawn.'));
+ answer('W2');
+ check(row.hidden,'The item leaves after the answer to its last open question.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!row.hidden);
+ // All keeps the item, so the refused box takes a second answer while the other answer waits.
+ const count=()=>document.querySelector('#filter-show-question').dataset.filterCount;
+ show('all');
+ const failLast=answer('W2');
+ answer('W1')({status:200,applied:false,words_saved:true,reason:'The answer came late.',item_state:'Working',unread:'false',work_question:'true'});
+ await waitForAction(()=>reply('W1')?.textContent.includes('The answer came late.'));
+ const failAgain=answer('W1');
+ check(count()==='0','The second answer in the refused box takes the item out of the count.');
+ failAgain({reason:'Disk full.'});
+ await waitForAction(()=>reply('W1').textContent.includes('Disk full.'));
+ check(count()==='1','The failed second answer returns the question to the count: '+count());
+ failLast({reason:'Disk full.'});
+""")
+
     def test_queued_task_shows_the_wait_without_a_blocked_mark(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         first = self.add("Read the page")
@@ -1173,6 +1372,29 @@ class ListPageTests(ListPageFixture):
  check(replyOf(first).querySelector('[role=alert]').textContent==='W1 is no longer open.','An answer that did not apply shows a reason.');
  await waitForAction(()=>pageReads>reads).catch(()=>check(false,'A refused answer must request a refresh.'));
 """)
+
+    def test_browser_failed_answer_returns_an_answered_row_with_its_words(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.answered_item("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(r"""
+ const reply=()=>recordDetails(row).querySelector('[data-agent-reply]');
+ show('answered');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(row.getClientRects().length && row.dataset.replyChip==='answered','The row with the question starts in Answered.');
+ reply().elements.words.value='Use blue.';
+ reply().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply());
+ check(!row.getClientRects().length,'The answer takes the row out at the press.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>row.getClientRects().length);
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(reply().elements.words.value==='Use blue.' && !reply().elements.words.readOnly,'The words return.');
+ const alert=reply().querySelector('[role=alert]');
+ check(!alert.hidden && alert.textContent==='Disk full.','The row shows the reason: '+alert.textContent);
+""", add_item=False, open_number=item.number)
 
     def test_browser_refused_answer_with_saved_words_shows_its_reason(self) -> None:
         self.browser_answer_sequence(r"""
@@ -4710,17 +4932,18 @@ addEventListener('load',async()=>{
 """)
             self.studio_wait("window.scheduleIsSaved")
             self.studio_review_check(r"""
- if(recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
- await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
+ await until(()=>row(1).hidden,limit(()=>'The row does not leave at the press.'));
+ check(!uploadSignal.aborted,'The upload stopped when the row left.');
  answerSchedule();
+ await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
 """)
             self.studio_wait("!document.sendActive()")
-            self.studio_review_check("await savePicture();")
+            self.studio_review_check("await savePicture();window.earlierRow=row(1);")
             _ = the_list.update(MORTY.id, item.id, {"title": "Check the new window"}, source="morty")
             self.studio_review_check(r"""
- const left=row(1),title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
+ const title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
  window.postMessage('console-shown',location.origin);
- await until(()=>title()==='Check the new window' && row(1)!==left,limit(()=>'The row does not change. Its title is '+title()+'.'));
+ await until(()=>title()==='Check the new window' && row(1)!==earlierRow,limit(()=>'The row does not change. Its title is '+title()+'.'));
 """ + NEXT_CARD_OPENS + r"""
  check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
   'The card lost the picture after Schedule. It has '+JSON.stringify(box().value)+'.');
@@ -5684,8 +5907,10 @@ addEventListener('load',async()=>{
 """), ["list-tag-notices", "fixed", True, "0"])
                     saved = list_records.load(MORTY.id, item.id)
                     self.assertEqual(saved.title, revised)
-                    self.assertEqual(saved.log[-1].source, "nate")
-                    self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
+                    edited = [change for change in saved.log
+                              if not isinstance(change.what, list_records.MarkedRead)][-1]
+                    self.assertEqual(edited.source, "nate")
+                    self.assertEqual(edited.what, list_records.FieldChange("Updated", {"title": revised}))
                     if submit == "Enter":
                         self.assertEqual(self.title_eval(browser, f"""
 (async () => {{

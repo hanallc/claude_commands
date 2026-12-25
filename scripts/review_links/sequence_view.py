@@ -305,17 +305,18 @@ function sequenceError(section,message){
  const error=section.querySelector('[data-unlink-error]');
  error.textContent=message;error.hidden=!message;
 }
-function signedSequence(section){
- return {request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken};
+function signedSequence(section,key){
+ return editRequest(key,{request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken});
 }
 async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  if(linkedItemSaves.has(key)) return false;
  const view=activeListCard()?.item?.dataset.key===key ? activeListCard().view : tableView;
  const reading=view.openItem?.dataset.key===key ? view.startItemRequest(key) : null;
  const [keeper,id]=key.split('/');
- const body=new URLSearchParams({keeper,id,request,token:signed.token,action,words,until:''});
+ const body=new URLSearchParams({...signed,keeper,id,request,action,words,until:''});
  linkedItemSaves.add(key);
  startListSave();
+ const answer=readEditedAnswer(key);
  let saved=false,applied=true;
  try{
   const result=await (submit ? submit(body) : postListEdit(body,'The link could not be saved.'));
@@ -345,6 +346,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  }catch(error){if(!(error instanceof SendUndone)) showError?.(error.message,error.sequenceRestoreFailed);}
  finally{
   linkedItemSaves.delete(key);
+  answer.end(saved && applied);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -651,7 +653,7 @@ async function followSequenceHold(group,hold,number,until){
 async function unlinkListItem(button){
  const key=recordFromDetail(button)?.dataset.key,section=button.closest('[data-sequence]');
  if(!key || sequenceIsSaving(section,key)) return;
- const number=button.dataset.unlinkItem,group=sequenceKey(section),signed=signedSequence(section);
+ const number=button.dataset.unlinkItem,group=sequenceKey(section),signed=signedSequence(section,key);
  const words=JSON.stringify([Number(number),JSON.parse(section.dataset.sequenceLinks)]);
  const request=freshListRequest(signed.request),id=heldFetch.newId();
  sequenceError(section,'');
@@ -761,7 +763,7 @@ async function linkListItem(add,picked=null){
  const key=recordFromDetail(add)?.dataset.key;
  const button=section.querySelector('[data-sequence-add][aria-expanded="true"]');
  if(!key || !button || sequenceIsSaving(section,key)) return;
- const signed=signedSequence(section),order=button.dataset.sequenceAdd;
+ const signed=signedSequence(section,key),order=button.dataset.sequenceAdd;
  const column=[...add.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
   .map(card=>Number(card.dataset.sequenceNumber));
  sequenceError(section,'');hideLinkMatches(add);
@@ -802,7 +804,7 @@ async function saveStartDelay(line,hours){
  };
  if(!key || hours===shown){reset();return;}
  if(sequenceIsSaving(section,key)){reset();return;}
- const signed=signedSequence(section);
+ const signed=signedSequence(section,key);
  const unit=custom.querySelector('[data-start-delay-unit]');
  const label=choice.value==='custom' ? custom.querySelector('input').value+' '+unit.selectedOptions[0].textContent+' later'
   : choice.selectedOptions[0].textContent;

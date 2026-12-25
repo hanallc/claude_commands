@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import cast
 
@@ -23,6 +24,16 @@ CARGO_TAG_LINE = "# This file is a cache directory tag created by cargo."
 STYLE_TARGET_NAME = "style-sync-target"
 FINGERPRINT_DIR = ".fingerprint"
 RUSTC_INFO = ".rustc_info.json"
+# The names that Cargo and the build tools here write at the top of a target folder.
+CARGO_TARGET_FILES = frozenset((
+    CACHE_TAG, RUSTC_INFO, ".rustdoc_fingerprint.json", ".claude-busy", ".lint-sweep-used",
+))
+CARGO_TARGET_DIRS = frozenset((
+    "doc", "package", "tmp", "mend-analyzing", "mend-wrapper", "external-client", "rust-analyzer",
+))
+CARGO_PROFILES = frozenset(("debug", "release"))
+CARGO_TARGET_TRIPLE = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+){2,}")
+NEXTEST_HANG_WRAPPER = "nextest-hang-wrapper"
 SWEEP_STATE_ENV = "LINT_SWEEP_STATE_DIR"
 
 

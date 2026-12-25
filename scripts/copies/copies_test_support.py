@@ -36,12 +36,20 @@ def copy_fixture_snapshot(source: Path, destination: Path, *, symlinks: bool = T
     _ = shutil.copytree(source, destination, symlinks=symlinks, ignore=ignore)
 
 
+def snapshot_folder(copy_root: Path) -> Path:
+    """Name the first admission snapshot folder below a private build root."""
+    return copy_root / "claude/main/copies-source"
+
+
 def copy_folders(copy_root: Path) -> list[Path]:
-    """List build root entries other than the admission snapshot and its claim locks."""
+    """List build root entries other than the admission snapshot, its parents and its claim locks."""
     if not copy_root.exists():
         return []
-    return sorted(path for path in copy_root.iterdir()
-                  if path.name != ".build-claim-locks" and not path.name.startswith("copies-source"))
+    snapshot = snapshot_folder(copy_root)
+    parents = snapshot.parents[:2]
+    entries = [path for folder in (copy_root, *reversed(parents)) if folder.is_dir() for path in folder.iterdir()]
+    return sorted(path for path in entries if path not in parents and path.name != ".build-claim-locks"
+                  and not (path.parent == snapshot.parent and path.name.startswith(snapshot.name)))
 
 
 class AdmissionWaitReached(RuntimeError):

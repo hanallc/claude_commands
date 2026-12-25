@@ -405,15 +405,17 @@ class OrgChartTests(ListPageFixture):
 
         _ = the_list.update(MORTY.id, working.id, {"marks": frozenset({list_records.ItemMark.PAUSED})},
                             source=MORTY.name)
-        reply = self.add("Check the layout", owner=ALPHA.id, item_type=list_records.ItemType.TASK)
-        key = "submission/question/layout"
-        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
-            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, ALPHA.id,
-            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
-        with the_list.lock_exchange_source(key) as source:
-            _ = the_list.file_exchanges(source, (exchange,), exchange.question,
-                                        linked=list_destination.ListDestination(MORTY.id, reply.number),
-                                        owner=ALPHA.id, members=staff.snapshot())
+        for item in (queued, new):
+            key = f"submission/question/{item.id}"
+            exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+                list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, ALPHA.id,
+                list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
+            with the_list.lock_exchange_source(key) as source:
+                _ = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                            linked=list_destination.ListDestination(MORTY.id, item.number),
+                                            owner=ALPHA.id, members=staff.snapshot())
+        _ = the_list.update(MORTY.id, new.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                                               "needs_me_sentence": "Read the answer."}, source=MORTY.name)
         text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
         text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
         text = text.replace("states.queued.shown=Queued", "states.queued.shown=In line")
@@ -430,8 +432,10 @@ class OrgChartTests(ListPageFixture):
         bug = changed.split(f'data-org-row="{working.id}"', 1)[1].split("</li>", 1)[0]
         self.assertIn('aria-label="Defect" title="Defect" data-item-type="bug"', bug)
         self.assertIn(">On hold</span>", bug)
-        answer = changed.split(f'data-org-row="{reply.id}"', 1)[1].split("</li>", 1)[0]
-        self.assertIn('<span class="list-state state-working">New reply</span>', answer)
+        for item, marks in ((queued, [("state-answered", "New reply")]),
+                            (new, [("state-needs-me", "Needs me"), ("state-answered", "New reply")])):
+            row = changed.split(f'data-org-row="{item.id}"', 1)[1].split("</li>", 1)[0]
+            self.assertEqual(re.findall(r'<span class="list-state ([^"]+)">([^<]+)</span>', row), marks)
 
     def test_plan_counts_work_of_another_owner_only_in_the_new_model(self) -> None:
         folder = list_records.folder(MORTY.id)

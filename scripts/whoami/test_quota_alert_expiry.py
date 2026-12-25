@@ -310,15 +310,67 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual(self.noted, [])
 
-    def test_the_expiry_reminder_names_the_target_and_the_missing_fable_quota(self) -> None:
+    def test_a_blocked_producer_move_sends_one_move_fault_with_the_missing_fable_quota(self) -> None:
         producer = self.producer_move_at_0603_pst()
         self.save_reminder_target("claude6", 80, self.now, fable=0)
+        self.move_fault.side_effect = (False, True)
 
-        _ = self.alert([producer])
+        for minute in (0, 2, 4):
+            _ = self.alert([producer], self.now + timedelta(minutes=minute))
 
-        expiry, = self.noted
-        self.assertEqual(expiry.id, "quota.claude_expiry")
-        self.assertIn("claude6: no Fable weekly quota left", expiry.title)
+        self.assertEqual(self.noted, [])
+        # The low quota pass and the expiry pass share one message. A failed send is due in the next pass.
+        failed, sent = self.move_fault_sends()
+        self.assertEqual(failed, sent)
+        fault, _key = sent
+        self.assertEqual((fault.group, fault.accounts_to_leave, fault.next_account), ("producers", ("claude3",), "claude6"))
+        self.assertIn("claude6: no Fable weekly quota left", fault.cause)
+
+    def test_a_blocked_move_at_ten_percent_goes_to_the_duty_holder_and_not_to_the_phone(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude6", 0, self.now)
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        for minute in (0, 2):
+            self.check(self.now + timedelta(minutes=minute))
+        self.assertEqual(self.noted, [])
+        (fault, _key), = self.move_fault_sends()
+        self.assertIn("units → claude6: 0% left", fault.cause)
+
+    def test_a_blocked_move_with_the_present_account_next_goes_to_the_duty_holder_and_not_to_the_phone(self) -> None:
+        self.configure_reminder_models()
+        _ = next_moves.add_next_move("units", 1, "claude6", fallback_targets=("claude2",))
+        for minute, left in ((0, 1), (2, 0)):
+            now = self.now + timedelta(minutes=minute)
+            self.save_reminder_target("claude6", left, now)
+            self.check(now)
+        self.assertEqual(self.noted, [])
+        (fault, _key), = self.move_fault_sends()
+        self.assertIn("units → claude6: 1% left", fault.cause)
+        self.assertIn("units → claude2: already the current account", fault.cause)
+
+    def test_a_move_to_the_present_account_keeps_the_expiry_push_when_the_refusals_are_unreadable(self) -> None:
+        self.configure_reminder_models()
+        _ = next_moves.add_next_move("units", 1, "claude2")
+        refusals.store_file().parent.mkdir(parents=True, exist_ok=True)
+        _ = refusals.store_file().write_text("unreadable")
+        self.check(self.now)
+        push, = self.noted
+        self.assertEqual((push.id, push.values["roles"]), ("quota.claude_expiry", "units"))
+
+    def test_the_phone_names_only_the_groups_with_no_queued_move(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude6", 0, self.now)
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        note = self.note("claude2.md", "active", "10", login="claude2@example.invalid")
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
+        note = note_file.read_note(note.path)
+        assert isinstance(note, note_file.Note)
+        self.save_rates(self.now, {"claude2": 1})
+        _ = self.alert([note])
+        push, = self.noted
+        self.assertEqual((push.id, push.values["roles"]), ("quota.claude_expiry", "showrunners"))
+        (fault, _key), = self.move_fault_sends()
+        self.assertEqual(fault.group, "units")
 
     def test_saved_valid_login_covers_a_move_without_a_local_token(self) -> None:
         producer = self.producer_move_at_0603_pst()
@@ -330,15 +382,15 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual(self.noted, [])
 
-    def test_expiry_reminder_names_the_expired_saved_login(self) -> None:
+    def test_a_blocked_producer_move_names_the_expired_saved_login(self) -> None:
         producer = self.producer_move_at_0603_pst()
         self.save_reminder_target("claude6", 80, self.now, fable=40, login_ends_at=self.now)
 
         _ = self.alert([producer])
 
-        expiry, = self.noted
-        self.assertEqual(expiry.id, "quota.claude_expiry")
-        self.assertIn("claude6: the login expired", expiry.title)
+        self.assertEqual(self.noted, [])
+        (fault, _key), = self.move_fault_sends()
+        self.assertIn("claude6: the login expired", fault.cause)
 
     def test_a_passed_target_reset_covers_the_move_without_a_live_quota_read(self) -> None:
         producer = self.producer_move_at_0603_pst()
@@ -354,7 +406,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(next_moves.read_next_moves(), queue)
         self.assertEqual(usage_store.store_file().read_bytes(), saved)
 
-    def test_mixed_family_group_keeps_both_reminders_for_an_unresolved_fable_refusal(self) -> None:
+    def test_an_unresolved_fable_refusal_blocks_the_move_of_a_mixed_family_group(self) -> None:
         self.configure_reminder_models()
         _ = write_registry(conf.path("models"), {
             "claude.families": {"sonnet": "sonnet"},
@@ -371,9 +423,9 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.check(self.now, left=1)
 
-        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
-        for push in self.noted:
-            self.assertIn("claude6: an unresolved quota refusal", push.title)
+        self.assertEqual(self.noted, [])
+        (fault, _key), = self.move_fault_sends()
+        self.assertIn("claude6: an unresolved quota refusal", fault.cause)
 
     def test_a_move_at_zero_percent_silences_the_run_out_reminder(self) -> None:
         self.configure_reminder_models()
@@ -385,7 +437,51 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual(self.noted, [])
 
-    def test_pending_role_history_recovery_keeps_both_reminders_and_leaves_files_untouched(self) -> None:
+    def test_an_unreadable_move_history_before_the_run_out_goes_to_the_duty_holder_and_not_to_the_phone(self) -> None:
+        self.configure_reminder_models()
+        entry = next_moves.add_next_move("units", 1, "claude3")
+        journal = role_map.groups_file().with_name("roles.jsonl")
+        _ = journal.write_text(json.dumps({"cause": "auto", "group": "units", "why": f"auto: {entry.id}"}) + "\n")
+        recovery = journal.with_name(".roles.jsonl.workers")
+        _ = recovery.write_bytes(b"")
+        for minute in (0, 2):
+            self.check(self.now + timedelta(minutes=minute))
+        self.assertEqual(self.noted, [])
+        (fault, _key), = self.move_fault_sends()
+        self.assertEqual((fault.group, fault.accounts_to_leave), ("units", ("claude2",)))
+        self.assertIn("the move history is unavailable", fault.cause)
+        self.assertIn("claude2 has 10% left", fault.cause)
+
+        recovery.unlink()
+        self.check(self.now + timedelta(minutes=4))
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+
+    def test_an_unreadable_move_history_keeps_the_expiry_push_for_a_group_with_no_entry(self) -> None:
+        self.configure_reminder_models()
+        _ = next_moves.add_next_move("units", 1, "claude3")
+        _ = role_map.groups_file().with_name("roles.jsonl").write_text("unreadable\n")
+        note = self.note("claude2.md", "active", "10", login="claude2@example.invalid")
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
+        note = note_file.read_note(note.path)
+        assert isinstance(note, note_file.Note)
+        self.save_rates(self.now, {"claude2": 1})
+        _ = self.alert([note])
+        push, = self.noted
+        self.assertEqual((push.id, push.values["roles"]), ("quota.claude_expiry", "showrunners"))
+        (fault, _key), = self.move_fault_sends()
+        self.assertEqual(fault.group, "units")
+
+    def test_an_unreadable_move_history_with_no_entry_keeps_both_pushes_and_sends_no_move_fault(self) -> None:
+        self.configure_reminder_models()
+        _ = role_map.groups_file().with_name("roles.jsonl").write_text("unreadable\n")
+
+        self.check(self.now, left=1)
+
+        self.assertCountEqual([(push.id, push.values["roles"]) for push in self.noted],
+                              [("quota.claude_expiry", "units"), ("quota.claude_next_move", "units")])
+        self.assertEqual(self.move_fault_sends(), [])
+
+    def test_pending_role_history_recovery_sends_no_push_and_leaves_files_untouched(self) -> None:
         self.configure_reminder_models()
         self.save_reminder_target("claude6", 80, self.now)
         _ = next_moves.add_next_move("units", 1, "claude6")
@@ -400,7 +496,9 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual(journal.read_bytes(), journal_bytes)
         self.assertEqual(recovery.read_bytes(), recovery_bytes)
-        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
+        self.assertEqual(self.noted, [])
+        # The low quota pass and the expiry pass share one message.
+        self.assertEqual(len(self.move_fault_sends()), 1)
 
     def stale_reminder_target(self) -> None:
         self.configure_reminder_models()
@@ -436,15 +534,15 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(usage["weekly"]["at"], (self.now + timedelta(seconds=2)).isoformat())
         self.assertEqual(self.noted, [])
 
-    def test_failed_renewal_keeps_both_reminders_and_names_the_expired_login(self) -> None:
+    def test_failed_renewal_sends_a_move_fault_that_names_the_expired_login(self) -> None:
         self.stale_reminder_target()
         with mock.patch.object(accounts, "renew_login", return_value=accounts.LoginRenewalFailed("fixture")) as probe:
             self.check(self.now, left=1)
         probe.assert_called_once_with("claude6", account_config=mock.ANY)
 
-        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
-        for push in self.noted:
-            self.assertIn("claude6: the last quota read found an expired login", push.title)
+        self.assertEqual(self.noted, [])
+        (fault, _key), = self.move_fault_sends()
+        self.assertIn("claude6: the last quota read found an expired login", fault.cause)
 
     def test_an_unreadable_move_queue_silences_both_reminders(self) -> None:
         _ = next_moves.add_next_move("units", 1, "claude6")
