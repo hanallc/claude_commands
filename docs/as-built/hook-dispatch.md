@@ -11,9 +11,30 @@ import cost again.
 
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
 Claude registers `pre_tool_use`, `post_tool_use`, and `stop`.
-Private Codex accounts also register `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, and `codex_stop`.
-The private Codex shell dispatcher checks Bash calls.
-The private Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
+Codex registers `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, `codex_stop`, and `codex_session_end`.
+The Codex shell dispatcher checks Bash calls.
+The Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
+A live Codex home adds the argument `directors` to each of these commands.
+With it, the dispatcher acts only when the staff row of the session is a live unit or a live showrunner.
+A worker, a test member and a session with no staff row get no output and no state change.
+The shell command starts Python only when `HERDR_AGENT_PANE` is `1` and `UNIT_TEAM_ROLE` is empty.
+Each pane that our tools open has `HERDR_AGENT_PANE`, and each start of a producer, a showrunner or a unit on Codex sets it for the process.
+A worker start also sets `UNIT_TEAM_ROLE`.
+Only the first session after `agents cast --attach` has no mark, if the user started it in their own tab. The next start of the member sets it.
+The shell command does not test `STAFF_ID`, because a director has no `STAFF_ID` in its first process.
+A private Codex home registers the commands without the argument. There the dispatcher does not check the staff row first.
+`/new` or `/clear` gives a Codex pane a new thread. Before the staff row check, `codex_role_start` gives the row of the director that thread.
+`staff_session_identity.follow_codex_thread` makes the change only for the source `startup` or `clear`, and only with this proof:
+
+- The launch record of the pane names the staff row, the process and the start time of the process.
+- The nearest Codex process above the hook is that process. A `codex exec` that the director starts does not match.
+- `STAFF_ID` names the same row when the launch set it. If it names another row, the hook writes the reason to stderr and changes nothing.
+
+A program change fences the row before the new process starts, and it writes the new conversation itself.
+The hook changes nothing and writes no error while the row is fenced or when the program of the row is not Codex.
+
+The change is only for a unit or a showrunner. `/resume` to another thread in the pane does not change the row.
+The other `SessionStart` handlers run at the same time and can read the row before the change.
 Document jobs use `codex_hooks.py job-tool <claude|codex>` for the PreToolUse check of their client family.
 The dispatcher reads stdin once and starts the matching hooks in table order.
 Each hook runs in a child process.
@@ -47,6 +68,16 @@ follow a `cd` or `pushd` that the text fixes; for the Python proof, a folder cha
 does not fix counts as a move into a projects folder. It also denies a move or removal of a folder that
 holds a conversation file. Reads and memory files stay allowed. The check reads command
 text, so a script that builds the path at run time gets past it.
+A `>` inside a quoted word before a conversation file also counts as a redirection, because a program can run that word
+as code. Only a known reader is excepted (`is_reader`): `grep`, `rg`, `jq`, and `python -c` code that only reads, also behind
+`env -C`. Such code imports only `READER_MODULES` and opens files only in a literal read mode (`python_only_reads`).
+If its text also holds a word of a run or a write, as code or as data, it passes only when each attribute, from-import
+and built-in is a known reading name (`READER_NAMES`, `READER_BUILTINS`). An unknown program, module or name keeps the refusal.
+The check finds the known forms of a write from Python. It does not find every form.
+Known limits: the full text of `eval`, `ssh` and a shell behind `timeout`, `xargs` or `env -C` is not read as shell code,
+and `echo x >| <conversation file>` passes.
+The refusal names `send.py received NAME HH:MM` to print a read message again. It names no `cp`: Claude Code
+shows a permission prompt for a copy from a projects folder.
 The same hook also denies a write to a memory file (`~/.claude*/projects/*/memory`) by a unit director,
 a worker (List 3192) or a showrunner (List 5689). It reads the staff row of the session only when the payload names a memory folder.
 The memory check runs the same Write, Edit, Bash and `apply_patch` checks with a memory path counted as a

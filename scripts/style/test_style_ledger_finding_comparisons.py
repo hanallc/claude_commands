@@ -9,7 +9,8 @@ from unittest import mock
 from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_config, style_next_adapter, style_plan, style_reader
 
 from scripts.style import style_ledger as ledger
-from scripts.style.ledger_test_support import LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, ticket_owner_id
+from scripts.style.ledger_test_support import (LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, has_ticket_extension,
+                                               ticket_owner_id)
 
 
 class FindingComparisons(LedgerTestCase):
@@ -23,7 +24,7 @@ class FindingComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
             "decide-finding-paths", "decide-finding-proposal", "decide-finding-builds", "decide-finding-build",
-            "decide-finding-list/structure"))
+            "decide-finding-list/structure"), other_writer=True)
 
     def test_replace(self) -> None:
         rule = self.rule("replace")
@@ -109,7 +110,7 @@ class FindingComparisons(LedgerTestCase):
             return tuple(copy.decline_findings(ids, "Keep both", ledger.WaiveByPerson("ana")) for _ in range(2))
 
         self.compare_ticket_writers(seed, ("waive-held", "waive-held"), exercise, proves=(
-            "decide-finding-actor", "decide-finding-decline", "decide-finding-list/reservation", "decide-finding-decline-cells"))
+            "decide-finding-actor", "decide-finding-decline", "decide-finding-list/reservation", "decide-finding-decline-cells"), other_writer=True)
 
     def test_fold(self) -> None:
         rule = self.rule("fold", "tier: D\nfamily: modules\ninput_scope: file\n")
@@ -308,7 +309,7 @@ class FindingComparisons(LedgerTestCase):
                 return before, after, copy.superseded_findings({rule: definition}), copy.superseded_findings({})
 
         self.compare_ticket_writers(seed, (), exercise, proves=(
-            "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"))
+            "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"), other_writer=True)
 
     def test_saved_cells(self) -> None:
         def exercise(copy: ledger.Ledger) -> object:
@@ -421,6 +422,31 @@ class FindingComparisons(LedgerTestCase):
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
             "decide-search-follow",))
 
+    def test_site_after_an_owner_change(self) -> None:
+        if not has_ticket_extension():
+            self.skipTest("requires the ticket extension beside the reader")
+        seed, _, finding = self.site_fixture()
+        body = "    let old = 791;\n"
+        for number, source in enumerate((
+                "fn renamed() {\n" + body + "}\n",
+                "fn work() {\n" + body + body + "}\n",
+                "fn work() {\n    let old =\n        791;\n}\n",
+                "fn work() {}\nfn moved() {\n" + body + "}\n")):
+            tip = self.commit_tip(seed, {PARENT_FILE: source})
+            answers: list[ledger.SiteEvidence] = []
+            for reader in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                database = self.root / f"site-{number}-{reader.value}.sqlite"
+                with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+                    original.backup(copy)
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON),
+                      mock.patch.object(style_config, "finding_source", return_value=reader),
+                      closing(ledger.Ledger(self.repo, database)) as read):
+                    answers.append(read.finding_site(finding, tip))
+            with self.subTest(source=source):
+                self.assertEqual(answers[0], answers[1])
+                if number == 0:
+                    self.assertIsInstance(answers[0], ledger.UnchangedSite)
+
     def test_correction(self) -> None:
         rule = self.rule("correction")
         path = self.sources[0]
@@ -468,7 +494,7 @@ class FindingComparisons(LedgerTestCase):
                 finding = copy.named_held(ids)[0]
                 return copy.applied_check(finding, self.initial_tip), copy.applied_check(finding, tip)
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-proof-rows/rename_proofs",))
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-proof-rows/rename_proofs",), other_writer=True)
 
     def test_share(self) -> None:
         rule = self.rule("share")
@@ -485,7 +511,7 @@ class FindingComparisons(LedgerTestCase):
             copy.bulk_share_checkpoint(("2", "1"))
             return denied
 
-        self.compare_ticket_writers(seed, ("share-checkpoint",), exercise, proves=("decide-proof-share",))
+        self.compare_ticket_writers(seed, ("share-checkpoint",), exercise, proves=("decide-proof-share",), other_writer=True)
 
     def test_yield(self) -> None:
         _ = self.yield_proposal((self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"))
@@ -494,7 +520,7 @@ class FindingComparisons(LedgerTestCase):
             return copy.ticket_yield("7001", self.sources[2]), copy.ticket_yield("7001", self.sources[2])
 
         self.compare_ticket_writers(self.ledger(), ("yield-path", "reservation"), exercise, proves=(
-            "decide-proof-rows/yield_path",))
+            "decide-proof-rows/yield_path",), other_writer=True)
 
     def test_private_build(self) -> None:
         seed, _, _, ids, tip = self.checkpointed_decision_ticket()
@@ -676,6 +702,8 @@ class FindingComparisons(LedgerTestCase):
             with copy.follow_outcomes():
                 first = copy.declaration_reading([identity], lambda _: True)
                 second = copy.declaration_reading([identity], lambda _: True)
+                with copy.selection_write():
+                    self.assertEqual(copy.declaration_reading([identity], lambda _: True), second)
                 return first, second, copy.follow_declarations([identity], tip, lambda _: True, reading=second)
 
         self.compare_ticket_writers(seed, ("follow",), exercise, proves=(
@@ -703,7 +731,7 @@ class FindingComparisons(LedgerTestCase):
                 merged = copy.ticket_merge("1")
                 return merged, copy.named_held(ids)
 
-        self.compare_ticket_writers(seed, ("merge",), exercise, proves=("decide-proof-rows/build/checkpoint",))
+        self.compare_ticket_writers(seed, ("merge",), exercise, proves=("decide-proof-rows/build/checkpoint",), other_writer=True)
 
     def test_release(self) -> None:
         seed, issue = self.widen_ticket()
@@ -722,4 +750,4 @@ class FindingComparisons(LedgerTestCase):
                 return refused, released
 
         self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise, proves=(
-            "decide-proof-rows/ticket_refuse", "decide-proof-rows/bulk_release"))
+            "decide-proof-rows/ticket_refuse", "decide-proof-rows/bulk_release"), other_writer=True)

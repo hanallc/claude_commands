@@ -11,11 +11,12 @@ import http.client
 import json
 import math
 import secrets
+import stat
 import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -31,12 +32,16 @@ HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
 REQUEST_HEADER = "X-Undo-Request"
 REPLAY_HEADER = "X-Undo-Replay"
+# A tool that sends for an agent sets this header to "1". A POST without it is a save of nate.
+AGENT_HEADER = "X-Console-Agent"
 REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
 LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
-# Keep the body type, origin checks, and receipt request for replay.
+# Keep the body type, origin checks, agent mark, and receipt request for replay.
 REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
-REPLAY_HEADERS = frozenset(("x-review-save-attempt", "content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
+PICTURES_HEADER = "X-Save-Pictures"
+REPLAY_HEADERS = frozenset((PICTURES_HEADER.lower(), "x-review-save-attempt", "content-type", "origin", "host", "accept",
+                            AGENT_HEADER.lower(), REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 RESULT_WAIT_SECONDS = 25.0
@@ -77,6 +82,10 @@ class IncompleteHold(StoreError):
     """Keep a request whose saved fields do not permit replay."""
 
 
+class MessagePending(OSError):
+    """The server handled the save. Only its message to the producer waits."""
+
+
 class AlertRoute(TypedDict):
     """Keep one recipient and key for all attempts to send an alert."""
 
@@ -97,22 +106,77 @@ class PendingFile(TypedDict):
     approval_since: NotRequired[float]
     approval_alert: NotRequired[str]
     approval_route: NotRequired[AlertRoute]
+    # The first of the tries in a row that the server could not apply.
+    failed_since: NotRequired[float]
     accepted_list: NotRequired[Literal[True]]
     # The console token was valid when the server saved the send. A later server has another token.
     token_checked: NotRequired[Literal[True]]
 
 
+class FiledSubmission(TypedDict):
+    kind: Literal["submission"]
+    submission: str
+
+
+class ListPicture(TypedDict):
+    kind: Literal["list"]
+    keeper: str
+    item: str
+
+
+class ReviewPicture(TypedDict):
+    kind: Literal["review"]
+    row: str
+
+
+class AnswerPicture(TypedDict):
+    kind: Literal["answer"]
+    image: str
+    answer: str
+
+
+class QuestionPicture(TypedDict):
+    kind: Literal["question"]
+    image: str
+    question: str
+
+
+class KillPicture(TypedDict):
+    kind: Literal["kill"]
+    reference: str
+    recipient: str
+
+
+class UnknownDestination(TypedDict):
+    kind: Literal["unknown"]
+    path: str
+
+
+type PictureDestination = FiledSubmission | ListPicture | ReviewPicture | AnswerPicture | QuestionPicture | KillPicture | UnknownDestination
+
+
+class PictureBatch(TypedDict):
+    count: int
+    target: PictureDestination
+    results: dict[str, dict[str, str]]
+
+
 class ReleasedFile(TypedDict):
+    log_offset: NotRequired[int]
+    pictures: NotRequired[PictureBatch]
     state: Literal["released"]
     status: int
     content_type: str
     body: str
     digest: NotRequired[str]
     released_at: float
+    item: NotRequired[str]
+    action: NotRequired[str]
     location: NotRequired[str]
 
 
 class ConfirmedFile(TypedDict):
+    pictures: NotRequired[PictureBatch]
     state: Literal["confirmed"]
     digest: str
     confirmed_at: float
@@ -164,16 +228,25 @@ class HeldResponse:
     kept: bool = False
 
     def needs_retry(self) -> bool:
-        if self.status not in (202, 503):
+        if self.status != 202:
             return self.status >= 500
         try:
-            answer = cast(object, json.loads(self.body))
+            reply = cast(object, json.loads(self.body))
+            if not isinstance(reply, dict):
+                return False
+            fields = cast(dict[str, object], reply)
+            return fields.get("outcome") in ("pending", "unknown") or fields.get("pending") is True
         except ValueError:
-            return self.status == 503
-        if self.status == 202:
-            return answer == {"outcome": "pending"}
-        # Mockups keeps the saved words while its delivery waits.
-        return not (isinstance(answer, dict) and cast(dict[str, object], answer).get("saved") is True)
+            return False
+
+
+@dataclass(frozen=True)
+class FirstSave:
+    """The oldest open save of an order group."""
+    start: float
+    saved: PendingFile
+    failed_since: float | None
+    waiting: int
 
 
 @dataclass
@@ -223,6 +296,7 @@ def replay_response(_hold_id: str, outcome: RecordedHoldReplay) -> HeldResponse:
 
 
 class HoldState(Enum):
+    CONFIRMED = "confirmed"
     PENDING = "pending"
     UNDONE = "undone"
     MISSING = "missing"
@@ -280,12 +354,29 @@ def _digest(path: str, body: bytes) -> str:
     return hashlib.sha256(path.encode() + b"\0" + body).hexdigest()
 
 
+def draft_identity(body: bytes) -> bytes:
+    """Ignore a renewed token when the server compares New item drafts."""
+    try:
+        draft = cast(dict[str, object], json.loads(body))
+        del draft["token"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return body
+    return json.dumps(draft, sort_keys=True).encode()
+
+
+def _refused(saved: ReleasedFile) -> bool:
+    return 400 <= saved["status"] < 500
+
+
 def released_file(response: HeldResponse) -> ReleasedFile:
     saved: ReleasedFile = {"state": "released", "status": response.status, "content_type": response.content_type,
                            "body": base64.b64encode(response.body).decode("ascii"), "released_at": time.time()}
     if response.location:
         saved["location"] = response.location
     return saved
+
+
+type PictureReceipt = Callable[[str, PendingFile, HeldResponse], PictureBatch]
 
 
 class Holds:
@@ -297,13 +388,14 @@ class Holds:
     """
 
     def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
-                 check: Check | None = None,
+                 check: Check | None = None, picture_receipt: PictureReceipt | None = None,
                  other_paths: frozenset[str] = NO_TRACKED_PATHS,
                  tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
         self._replay: Replay = replay
         self._check: Check | None = check
+        self._picture_receipt: PictureReceipt | None = picture_receipt
         self._recovering: set[str] = set()
         self._read_retries: set[str] = set()
         self._retrying: set[str] = set()
@@ -314,6 +406,8 @@ class Holds:
         # A save that waited behind another save starts its alert time when it comes first.
         self._behind: set[str] = set()
         self._first_since: dict[str, float] = {}
+        # The alert check copies these times to the hold files, so a restart keeps them.
+        self._failed_since: dict[str, float] = {}
         self.list_stopped: bool = False
         self._unwritten: dict[str, ReleasedFile] = {}
         self._confirmed_during_release: set[str] = set()
@@ -355,7 +449,9 @@ class Holds:
                 if saved["state"] == "applying" and active is not None and active["state"] == "pending":
                     # Preserve approval changes that arrived while the replay waited for the fixture.
                     kept = {**active, "state": "applying", "request_id": hold_id}
-                elif ("approval_since" in saved or "approval_route" in saved) and saved is not active:
+                elif saved is not active and (
+                        any(name in saved for name in ("approval_since", "approval_route", "failed_since"))
+                        or (active is not None and "failed_since" in active)):
                     if active is None or not self._unfinished(hold_id):
                         return
                     current = self._read_hold(self._file(hold_id))
@@ -455,6 +551,24 @@ class Holds:
             self._write(request_id, {"state": "joined", "hold": hold_id, "joined_at": time.time()})
         return self._held_fields(hold_id)
 
+    new_item_paths: frozenset[str] = NO_TRACKED_PATHS
+
+    def _matches_request(self, existing: HoldFile, path: str, body: bytes, digest: str) -> bool:
+        previous = existing.get("digest")
+        if previous == digest:
+            return True
+        # Main hashed the complete body. Only an unfinished hold still has its original token.
+        if path in self.new_item_paths and previous == _digest(path, body):
+            return True
+        if existing["state"] == "pending" or existing["state"] == "applying":
+            original = base64.b64decode(existing["body"])
+            if existing["path"] == path and path in self.new_item_paths:
+                if _digest(path, draft_identity(original)) == digest:
+                    return True
+            if not previous:
+                previous = _digest(existing["path"], original)
+        return not previous or previous == digest
+
     def last_other_send(self, path: str, body: bytes, items: frozenset[str]) -> str:
         """Name the latest save of these items that is not this same form. An unread log makes the form a new send."""
         digest = _digest(path, body)
@@ -473,7 +587,7 @@ class Holds:
             return new_hold_id()
         return ""
 
-    def request_key(self, request: str, path: str, body: bytes) -> str:
+    def request_key(self, request: str, path: str, body: bytes, *, identity: bytes = b"") -> str:
         """Choose the hold before the server reserves an action receipt."""
         if not request:
             return new_hold_id()
@@ -481,11 +595,8 @@ class Holds:
             existing = self._active.get(request) or self._existing(request)
             if existing is BadFile.UNREADABLE or existing["state"] in ("closing", "joined"):
                 return request
-            previous = existing.get("digest")
-            if not previous and (existing["state"] == "pending" or existing["state"] == "applying"):
-                previous = _digest(existing["path"], base64.b64decode(existing["body"]))
-            digest = _digest(path, body)
-            if previous and previous != digest:
+            digest = _digest(path, identity or body)
+            if not self._matches_request(existing, path, body, digest):
                 return hashlib.sha256((request + digest).encode()).hexdigest()[:24]
             return request
 
@@ -522,11 +633,7 @@ class Holds:
                 if isinstance(action.result, HeldResponse) and action.finished():
                     self._record_replay(key, action.result)
                 else:
-                    with self._lock:
-                        if isinstance(action.result, HeldResponse) and action.result.status == 202:
-                            self.pending_retry(key)
-                        else:
-                            self._retrying.add(key)
+                    self._retry_reply(key, action.result if isinstance(action.result, HeldResponse) else None)
             finally:
                 with self._lock:
                     del self._direct[key]
@@ -567,10 +674,7 @@ class Holds:
                     saved["due"] = time.time()
                     seconds = 0
                     break
-                previous = existing.get("digest")
-                if not previous and (existing["state"] == "pending" or existing["state"] == "applying"):
-                    previous = _digest(existing["path"], base64.b64decode(existing["body"]))
-                if not previous or previous == digest:
+                if self._matches_request(existing, path, body, digest):
                     if hold_id not in self._active and existing["state"] == "pending":
                         try:
                             sync_folder(self._folder)
@@ -598,18 +702,44 @@ class Holds:
             return {key: saved.copy() for key, saved in self._active.items()
                     if self._unfinished(key)}
 
-    def first_saves(self) -> dict[str, tuple[float, PendingFile]]:
+    def _retry_later(self, hold_id: str, *, failed: bool = True) -> None:
+        """Repeat the save. A reply that waits for a delivery proves that the server applied the save."""
+        with self._lock:
+            self._retrying.add(hold_id)
+            if failed:
+                _ = self._failed_since.setdefault(hold_id, time.time())
+            else:
+                _ = self._failed_since.pop(hold_id, None)
+
+    def _retry_reply(self, hold_id: str, reply: HeldResponse | None) -> None:
+        """Repeat the save. Only a pending reply keeps its place in the order and ends the failed time."""
+        with self._lock:
+            pending = reply is not None and reply.status == 202
+            if pending:
+                self.pending_retry(hold_id)
+            self._retry_later(hold_id, failed=not pending)
+
+    def first_saves(self) -> dict[str, FirstSave]:
         """Return the oldest open save of each order group and the start of its alert time."""
         with self._lock:
-            keys = sorted((key for key in self._active if self._unfinished(key)), key=lambda key: self._active[key]["due"])
-            first = [key for number, key in enumerate(keys)
-                     if not any(self._shares_order(key, earlier) for earlier in keys[:number])]
+            # As in `_ready`, a save that yields waits for each other save of its group.
+            keys = sorted((key for key in self._active if self._unfinished(key)),
+                          key=lambda key: (key in self._yielding, self._active[key]["due"]))
+            groups: dict[str, list[str]] = {}
+            for key in keys:
+                before = [group for group in groups.values() if any(self._shares_order(key, earlier) for earlier in group)]
+                for group in before:
+                    group.append(key)
+                if not before:
+                    groups[key] = [key]
+            first = list(groups)
             now = time.time()
             self._first_since = {key: self._first_since.get(key, now if key in self._behind else self.received(key))
                                  for key in first}
             self._behind = set(keys) - set(first)
-            return {key: (max(self._first_since[key], self._active[key].get("approval_since", 0.0)), self._active[key].copy())
-                    for key in first}
+            return {key: FirstSave(max(self._first_since[key], self._active[key].get("approval_since", 0.0)),
+                                   self._active[key].copy(), self._failed_since.get(key), len(group) - 1)
+                    for key, group in groups.items()}
 
     def _shares_order(self, key: str, other: str) -> bool:
         """An order value that ends with `*` stands for each value with its prefix until its owner can be read."""
@@ -705,7 +835,8 @@ class Holds:
 
     def order_values(self, hold_id: str, saved: PendingFile) -> frozenset[str]:
         """Return the values that put this request behind each earlier request with one of them."""
-        item = self._targets[hold_id].item
+        # A status request can read the saved words while the owner message waits.
+        item = "" if urlsplit(saved["path"]).path == "/console/review-save-failure" else self._targets[hold_id].item
         shared = self.shared_values(saved)
         return shared | {item} if item else shared
 
@@ -714,6 +845,8 @@ class Holds:
         if hold_id not in self._targets:
             self._targets[hold_id] = save_log.target(saved["path"], base64.b64decode(saved["body"]))
         self._order[hold_id] = self.order_values(hold_id, saved)
+        if "failed_since" in saved:
+            _ = self._failed_since.setdefault(hold_id, saved["failed_since"])
         if saved["state"] == "applying":
             self._recovering.add(hold_id)
         self._start_timer(hold_id, 0 if saved["state"] == "applying" else max(0.0, saved["due"] - time.time()))
@@ -744,6 +877,7 @@ class Holds:
                 self._lock.notify_all()
                 del self._timers[hold_id]
                 _ = self._retry_delays.pop(hold_id, None)
+                _ = self._failed_since.pop(hold_id, None)
                 del self._active[hold_id]
                 del self._order[hold_id]
                 timer.cancel()
@@ -836,7 +970,7 @@ class Holds:
                 if self._stopping or hold_id not in self._timers or hold_id in self._waiting_for_list:
                     return
                 self._recovering.discard(hold_id)
-                self._retrying.add(hold_id)
+                self._retry_later(hold_id)
                 self._finish_release(hold_id)
                 self._lock.notify_all()
 
@@ -940,8 +1074,7 @@ class Holds:
                 answered = self._send(hold_id)
         except Exception as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-            with self._lock:
-                self._retrying.add(hold_id)
+            self._retry_later(hold_id)
         finally:
             with self._lock:
                 if answered:
@@ -969,6 +1102,7 @@ class Holds:
             self._start_timer(hold_id, delay)
             return
         _ = self._retry_delays.pop(hold_id, None)
+        _ = self._failed_since.pop(hold_id, None)
         del self._active[hold_id]
         del self._targets[hold_id]
         del self._order[hold_id]
@@ -1001,8 +1135,7 @@ class Holds:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-            with self._lock:
-                self._retrying.add(hold_id)
+            self._retry_later(hold_id, failed=not isinstance(error, MessagePending))
             return False
         try:
             if self._check is not None:
@@ -1022,18 +1155,14 @@ class Holds:
         except (OSError, http.client.HTTPException, ValueError) as error:
             outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
         if not isinstance(outcome, HeldResponse):
-            with self._lock:
-                if self._check is not None:
-                    self._retrying.add(hold_id)
-                else:
+            if self._check is not None:
+                self._retry_later(hold_id)
+            else:
+                with self._lock:
                     self._failed[hold_id] = replay_response(hold_id, outcome)
             return False
         if self._check is not None and outcome.needs_retry():
-            with self._lock:
-                if outcome.status == 202:
-                    self.pending_retry(hold_id)
-                else:
-                    self._retrying.add(hold_id)
+            self._retry_reply(hold_id, outcome)
             return True
         self._record_replay(hold_id, outcome)
         return True
@@ -1051,8 +1180,18 @@ class Holds:
     def _record_replay(self, hold_id: str, outcome: HeldResponse) -> None:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
+        target = self._targets[hold_id]
+        released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
         saved = self._active[hold_id]
-        released["digest"] = saved.get("digest") or _digest(saved["path"], base64.b64decode(saved["body"]))
+        count = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
+        if count and self._picture_receipt and 200 <= response.status < 300:
+            released["pictures"] = self._picture_receipt(count, saved, response)
+        digest = saved.get("digest")
+        if saved["path"] in self.new_item_paths:
+            original = base64.b64decode(saved["body"])
+            if not digest or digest == _digest(saved["path"], original):
+                digest = _digest(saved["path"], draft_identity(original))
+        released["digest"] = digest or _digest(saved["path"], base64.b64decode(saved["body"]))
         try:
             self._write(hold_id, released)
         except OSError as error:
@@ -1065,14 +1204,43 @@ class Holds:
                                  "refused" if response.status >= 400 else "applied")
         save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"])
 
-    def confirm(self, hold_id: str) -> None:
-        """Keep only the request digest after the page receives the result."""
+    def pictures(self, hold_id: str) -> PictureBatch:
+        with self._lock:
+            saved = self._existing(hold_id)
+            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+                if "pictures" in saved:
+                    return saved["pictures"]
+            raise StoreError("The words have no picture receipt yet.")
+
+    def record_picture(self, hold_id: str, identity: str, result: dict[str, str]) -> None:
+        with self._lock:
+            saved = self._existing(hold_id)
+            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+                if "pictures" in saved:
+                    saved["pictures"]["results"][identity] = result
+                    self._write(hold_id, saved)
+                    return
+            raise StoreError("The picture receipt is unavailable.")
+
+    def confirm(self, hold_id: str, browser: save_log.BrowserDelay | save_log.NoBrowserDelay = save_log.NoBrowserDelay.ABSENT) -> None:
+        """Keep the digest and picture receipts after the page receives the result.
+
+        A refusal keeps its response, because another tab can still hold the words.
+        """
         with self._lock:
             saved = self._unwritten.get(hold_id) or self._existing(hold_id)
             if saved is BadFile.UNREADABLE or saved["state"] != "released":
                 return
-            self._write(hold_id, {"state": "confirmed", "digest": saved.get("digest", ""),
-                                  "confirmed_at": time.time()})
+            confirmed: ReleasedFile | ConfirmedFile = saved
+            if not _refused(saved):
+                confirmed = {"state": "confirmed", "digest": saved.get("digest", ""), "confirmed_at": time.time()}
+                if "pictures" in saved:
+                    confirmed["pictures"] = saved["pictures"]
+            if isinstance(browser, save_log.BrowserDelay):
+                target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
+                save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser,
+                                offset=saved.get("log_offset", 0))
+            self._write(hold_id, confirmed)
             if hold_id in self._unwritten:
                 del self._unwritten[hold_id]
                 del self._failed[hold_id]
@@ -1112,7 +1280,9 @@ class Holds:
                 return HoldState.PENDING
             case "undone":
                 return HoldState.UNDONE
-            case "closing" | "joined" | "confirmed":
+            case "confirmed":
+                return HoldState.CONFIRMED
+            case "closing" | "joined":
                 return HoldState.MISSING
             case "released":
                 return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]),
@@ -1152,24 +1322,34 @@ class Holds:
             self._lock.notify_all()
 
     def expire(self) -> None:
-        """Keep incomplete requests and files that the server cannot read."""
+        """Keep incomplete requests and files that the server cannot read. They can hold the only copy of the words."""
         oldest = time.time() - result_keep_seconds()
-        self._expire_refusals(oldest)
+        # A refusal stays as long as an applied result and its confirmation mark together.
+        oldest_refusal = oldest - result_keep_seconds()
+        self._expire_refusals(oldest_refusal)
         if not self._folder.is_dir():
             return
         for path in self._folder.iterdir():
             if path.suffix != ".json" or not valid_hold_id(path.stem):
-                if path.is_file() and path.stat().st_mtime < oldest:
-                    path.unlink(missing_ok=True)
+                # A write can rename its temporary file at any time.
+                with suppress(FileNotFoundError):
+                    details = path.stat()
+                    if stat.S_ISREG(details.st_mode) and details.st_mtime < oldest:
+                        path.unlink()
                 continue
             with self._lock:
                 if path.stem in self._active:
                     continue
                 try:
                     saved = self._read_hold(path)
-                    if (saved is BadFile.UNREADABLE
-                            or saved["state"] == "released" and saved["released_at"] < oldest
-                            or saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
+                    if saved is not BadFile.UNREADABLE and saved["state"] == "released":
+                        if _refused(saved):
+                            if saved["released_at"] < oldest_refusal:
+                                path.unlink(missing_ok=True)
+                        elif saved["released_at"] < oldest:
+                            self.confirm(path.stem)
+                    elif saved is not BadFile.UNREADABLE and (
+                            saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
                             or saved["state"] == "undone" and saved["undone_at"] < oldest
                             or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])
                             or saved["state"] == "closing" and saved["closed_at"] < oldest):

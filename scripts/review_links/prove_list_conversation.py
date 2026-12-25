@@ -18,7 +18,7 @@ from scripts.list_stop.admission import admitted
 from scripts.production import list_records, list_settings
 from scripts.production import list_destination, issues, list_exchange, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, list_page, staff_names
-from scripts.review_links.browser_test_support import PageChrome
+from scripts.review_links.page_chrome import PageChrome
 
 
 def linked_questions(state: Path, keys: set[str]) -> dict[str, Path]:
@@ -73,7 +73,7 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
             assert marks[list_exchange.exchange_message_id(row)] == row.answer.read, item.id
     entry = list_page.ListRecord(keeper, item)
     waiting = item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
-    agent = the_list.has_open_question_to_nate(item)
+    agent = the_list.question_needs_nate(item)
     approval = bool(the_list.needs_me_asks(item, members))
     needs_me = the_list.needs_nate(item, members, parked=False, asked_after_park=False)
     names = staff_names.StaffNames(members, read_colors=False)

@@ -417,7 +417,7 @@ def _claim_direct_test() -> int:
     os.makedirs(root, mode=0o700, exist_ok=True)
     if not _private_directory(root, os.getuid()):
         raise ValueError(f"{root} is not a private directory")
-    caller = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or str(os.getuid())
+    caller = _calling_agent() or str(os.getuid())
     path = os.path.join(root, hashlib.sha256(os.fsencode(caller)).hexdigest() + ".lock")
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
@@ -626,8 +626,9 @@ def _message_guard() -> _MessageGuard:
         if TYPE_CHECKING:
             from typing import cast
 
-            return cast("_MessageGuard", module)
-        return module
+            return cast("_MessageGuard", cast(object, module))
+        else:
+            return module
     finally:
         sys.dont_write_bytecode = previous
 
@@ -825,6 +826,15 @@ def _start_transient_unit(unit: str, properties: Sequence[Sequence[str]], descri
         raise ValueError(f"systemd could not start {unit}")
 
 
+def _calling_agent() -> str:
+    """Address the agent session that started this process."""
+    if thread := os.environ.get("CODEX_THREAD_ID"):
+        return f"codex:{thread}"
+    if session := os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return f"session:{session}"
+    return ""
+
+
 def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
     """Move this process into a deadline scope at the first unittest call.
 
@@ -835,8 +845,9 @@ def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
     from secrets import token_hex
 
     pid = os.getpid()
-    arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds), str(memory_max_bytes)]
-    unit = f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}"
+    token = token_hex(16)
+    unit = runtime_test_proof.direct_test_scope(token, _calling_agent())
+    arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds), str(memory_max_bytes), unit]
     reader, writer = os.pipe()
     with os.fdopen(reader, encoding="utf-8") as ready, ExitStack() as close:
         _ = close.callback(os.close, writer)
@@ -844,7 +855,7 @@ def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
         _ = close.callback(os.close, descriptor)
         errors = os.dup(2)
         _ = close.callback(os.close, errors)
-        _start_transient_unit(unit + ".service", (
+        _start_transient_unit(f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token}.service", (
             ("Type", "s", "exec"),
             ("CollectMode", "s", "inactive-or-failed"),
             ("ExecStartEx", "a(sasas)", "1", sys.executable, str(len(arguments)), *arguments, "1", "no-env-expand"),
@@ -859,17 +870,19 @@ def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
 
 
 def _settle_direct_test_scope(unit: str) -> bool:
-    """Stop any descendants and read the result before systemd removes the scope."""
+    """Stop any descendants, read the result and clear a failed scope.
+
+    The stop comes first: a scope that systemd still kills at its limit becomes failed only at the end of that stop.
+    """
     import subprocess
 
+    _ = subprocess.run(["systemctl", "--user", "stop", "--", unit],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     show = subprocess.run(["systemctl", "--user", "show", "--property=Result,ActiveState", "--", unit],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
     state = show.stdout.splitlines()
     if "ActiveState=failed" in state:
         _ = subprocess.run(["systemctl", "--user", "reset-failed", "--", unit],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    elif "ActiveState=active" in state or "ActiveState=deactivating" in state:
-        _ = subprocess.run(["systemctl", "--user", "stop", "--", unit],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     return "Result=timeout" in state
 
@@ -895,14 +908,12 @@ def _scope_memory_limits(cgroup: str, memory_max_bytes: int) -> list[tuple[str, 
     return [(prop, "t", str(lowest[name])) for name, prop in _MEMORY_LIMITS if name in lowest]
 
 
-def _observe_direct_test(pid: int, seconds: int, memory_max_bytes: int) -> None:
+def _observe_direct_test(pid: int, seconds: int, memory_max_bytes: int, unit: str) -> None:
     """Set the scope limit and report an expired limit after the test exits."""
     import select
     import signal
     import subprocess
-    from secrets import token_hex
 
-    unit = f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}.scope"
     cgroup = runtime_test_proof.process_cgroup(pid)
     slice_name = next((part for part in reversed(cgroup.split("/")) if part.endswith(".slice")), "app.slice")
     # The manager passes the main process pidfd as the observer's standard input.
@@ -1020,4 +1031,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "watchdog":
         _watch_direct_test(int(sys.argv[2]))
     else:
-        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))
+        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])

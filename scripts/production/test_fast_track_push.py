@@ -3,18 +3,23 @@ from __future__ import annotations
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import cast, final
 from unittest.mock import patch
 import hashlib
 import io
 import json
+import sys
 import unittest
 
-from scripts.lib import conf
+from scripts.lib.checkout_test_support import copy_runtime, moving_checkout
+from scripts.lib.process_supervisor import run as managed_run
+from scripts.lib import conf, main_push_lock
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import checkpoint_gate, fast_track, merge_checkpoint
+from scripts.production import checkpoint_gate, fast_track, merge_checkpoint, merge_records, production_doc, promotion, staff
 from scripts.production.checkpoint_run_test_support import FastTrackFixture
 from scripts.production.cli_fixture import process_boundary
 
@@ -46,6 +51,83 @@ class FastTrackTests(FastTrackFixture):
         self.assertEqual(len(checks), 2, checks)
         self.assertFalse(any(row["lock_held"] for row in checks))
         self.assertEqual(len(self.records()), 1)
+
+    def test_a_checked_fix_reaches_main_when_main_and_the_installed_code_change_during_the_wait(self) -> None:
+        installed = self.root / "installed-code"
+        installed.mkdir()
+        copy_runtime(installed)
+        _ = self.git("init", "-q", "-b", "main", cwd=installed)
+        _ = self.git("add", "--all", "--force", cwd=installed)
+        _ = self.git("commit", "-q", "-m", "installed code", cwd=installed, fixture_trailer=False)
+        old = self.git("rev-parse", "HEAD", cwd=installed)
+        # The push loads both modules only after the check. Their new versions need a name that the running code has not.
+        late = ("the_list", "merge_checkpoint")
+        for name in late:
+            self.write(installed, f"scripts/production/{name}.py", "from scripts.production.change_review import NewName\n")
+        _ = self.git("commit", "-q", "-a", "-m", "new code", cwd=installed, fixture_trailer=False)
+        new = self.git("rev-parse", "HEAD", cwd=installed)
+        _ = self.git("reset", "-q", "--hard", old, cwd=installed)
+        concurrent = self.move_main_during_check()
+        self.change_module()
+        command = installed / "scripts/production/fast_track.py"
+        launcher = f"""import runpy
+import subprocess
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(installed)!r})
+from scripts.copies import copies
+
+def wait(start):
+    move = Path({str(self.control / "move-origin")!r})
+    if move.exists():
+        assert not [name for name in {late!r} if "scripts.production." + name in sys.modules]
+        move.unlink()
+        subprocess.run(["git", "-C", {str(self.control / "writer")!r}, "push", "-q", "origin", "HEAD:main"], check=True)
+        subprocess.run(["git", "-C", {str(installed)!r}, "reset", "-q", "--hard", {new!r}], check=True)
+    print("fixture check passed", flush=True)
+    return 0
+
+copies.wait_command_child = wait
+sys.argv[0] = {str(command)!r}
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        result = managed_run([sys.executable, "-IB", "-c", launcher, "--unit", "alpha", "--production", self.production_name,
+                              "--why", "List 1: repair the sample", "scripts/sample/item.py"],
+                             cwd=self.unit, env=self.env, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("fixture check passed"), 2, result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=installed), new)
+        tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{tip}^", cwd=self.origin), concurrent)
+        self.assertEqual(len(self.records()), 1)
+
+    def test_a_checkout_that_moves_during_the_start_starts_the_command_again(self) -> None:
+        installed = moving_checkout(self.root, "scripts/production/fast_track.py",
+                                    "--production, a one-line --why", "new code: --production, a one-line --why")
+        old, new = installed.old, installed.new
+        file_lock = installed.program.parents[1] / "lib/file_lock.py"
+        _ = file_lock.write_text(file_lock.read_text().replace("def recorded(", "def recorded_lock("))
+        renamed = commit_repository(installed.program.parents[2], "new name in the lock module")
+        for steps, starts, text in (
+            ((), 1, "fast-track: --production, a one-line"),
+            # The move is between two first imports, so staff.py needs a name that the old atomic_file.py has not.
+            ((f"scripts.production.staff {new}",), 2, "fast-track: new code: --production, a one-line"),
+            (tuple(f"lock {commit}" for commit in (new, old, new, old)), 4, "moved during each of 4 starts"),
+            (("lock fail",), 1, "fast-track: fixture lock failure"),
+            (("scripts.production.gate fail",), 1, "fast-track: fixture import failure"),
+            ((f"scripts.lib.file_lock {renamed}",), 1, "fast-track: module 'scripts.lib.file_lock' has no attribute 'recorded'"),
+        ):
+            with self.subTest(steps=steps):
+                installed.arrange(*steps)
+                result = managed_run([sys.executable, "-I", *installed.arguments("--unit", "alpha", "two words")],
+                                     cwd=self.unit, env=self.env, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(text, result.stderr)
+                self.assertEqual("Traceback" in result.stderr, text.endswith(("import failure", "'recorded'")), result.stderr)
+                rows = installed.starts.read_text().splitlines()
+                self.assertEqual(len(rows), starts, rows)
+                self.assertEqual(len(set(rows)), 1, "a new start keeps the process id and the arguments")
+        self.assertEqual(self.records(), [])
 
     def test_push_attempt_limit_stops_after_the_configured_number_of_checks(self) -> None:
         self.change_module()
@@ -151,6 +233,54 @@ class FastTrackTakeBackTests(unittest.TestCase):
                 else:
                     discard.assert_called_once_with(commit, commit)
                     self.assertIn("taken off: keeper/C1", output.getvalue())
+
+    def test_mac_records_go_to_natedev_and_a_failure_stops_the_push(self) -> None:
+        runner, commit, base = fast_track.GitRunner(), "a" * 40, "b" * 40
+        repo, copy = Path.home() / "sample/unit", Path("/build/copy")
+        steps = [lambda: fast_track.save_delivery(runner, repo, copy, commit, base, "message"),
+                 lambda: fast_track.add_changes(repo, copy, "fixture", commit)]
+        words = [["_records", "delivery", commit, base, "~/sample/main", f"mac:{copy}"],
+                 ["_records", "changes", commit, "fixture", "~/sample/main"]]
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(main_push_lock, "common_directory", return_value=Path.home() / "sample/main/.git"),
+              patch.object(staff, "record_command", side_effect=[0, 2, 0, 2, 2]) as command):
+            for step in steps:
+                step()
+                with self.assertRaisesRegex(fast_track.Refused, "natedev did not complete"):
+                    step()
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                fast_track.take_back(commit, "fixture")
+        self.assertIn("its record stays", errors.getvalue())
+        self.assertEqual([found.args[1] for found in command.call_args_list],
+                         [words[0], words[0], words[1], words[1], ["_records", "take-back", commit, "fixture"]])
+
+    def test_natedev_reads_the_commit_from_the_mac_copy(self) -> None:
+        with TemporaryDirectory() as folder:
+            source, checkout = Path(folder) / "source", Path(folder) / "checkout"
+            runner = fast_track.GitRunner()
+            source.mkdir()
+            _ = runner.git(source, "init", "-qb", "main")
+            identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+            _ = runner.git(source, *identity, "commit", "-q", "--allow-empty", "-m", "Base")
+            base = runner.git(source, "rev-parse", "HEAD").strip()
+            _ = runner.git(source, "clone", "-q", str(source), str(checkout))
+            _ = runner.git(source, *identity, "commit", "-q", "--allow-empty", "-m", "Repair the page")
+            commit = runner.git(source, "rev-parse", "HEAD").strip()
+            with (patch.object(fast_track, "fetch_main"),
+                  patch.object(merge_records, "record_delivery", return_value=()) as record):
+                self.assertEqual(fast_track.main(["_records", "delivery", commit, base, str(checkout), str(source)]), 0)
+            record.assert_called_once_with(checkout, merge_records.DeliveryKind.FAST_TRACK, commit, base, commit, "main",
+                                           subject="Repair the page")
+            document = Path(folder) / "production.md"
+            with (patch.object(production_doc, "read_production", return_value=SimpleNamespace(doc=document)),
+                  patch.object(promotion, "add_changes") as changes):
+                self.assertEqual(fast_track.main(["_records", "changes", commit, "fixture", str(checkout)]), 0)
+            changes.assert_called_once_with(checkout, document, "main", commit)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertEqual(fast_track.main(["_records", "other"]), 2)
+        self.assertIn("invalid record step", errors.getvalue())
 
     def test_a_push_that_never_reached_main_is_taken_back_once_main_moves(self) -> None:
         """List 2607 tip 4: after a failed main read kept the entries, the next reconcile takes them back once."""

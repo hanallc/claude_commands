@@ -57,7 +57,7 @@ class CodexQueueDrainTests(StaffTestCase):
                     self.assertEqual(send.read_queue(queue), [])
 
     def test_complete_darwin_scan_reports_missing_command_timeout(self) -> None:
-        def ps(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        def ps(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             if argv[-2:] == ["-p", "42"]:
                 raise subprocess.TimeoutExpired(argv, 1)
             listing = f"42 1 {os.getuid()} codex\n" if "comm=" in argv[-1] else ""
@@ -71,7 +71,7 @@ class CodexQueueDrainTests(StaffTestCase):
         for command in ("/bin/sh -c true", "", "/Users/One User/bin/codex resume " + THREAD, "(codex)"):
             starts = bool(command)
 
-            def ps(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            def ps(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
                 if argv[-2:] == ["-p", "42"]:
                     return subprocess.CompletedProcess(argv, 1, "", "")
                 listing = ""
@@ -186,14 +186,14 @@ class CodexQueueDrainTests(StaffTestCase):
                 waiting, = send.read_queue(transport)
                 self.assertIn(body, waiting["text"])
                 pending, = send.read_queue(source)
-                self.assertFalse(pending["result_director_accepted"])
-                self.assertTrue(pending["duty_due"])
+                self.assertFalse(send.result_director_accepted(pending))
+                self.assertIs(pending.get("duty_due"), True)
                 retried = self.invoke("PostToolUse")
                 self.assertEqual(retried.count(body), 1)
                 with self.subTest(check="source"):
                     accepted, = send.read_queue(source)
-                    self.assertTrue(accepted["result_director_accepted"])
-                    self.assertFalse(accepted["duty_due"])
+                    self.assertTrue(send.result_director_accepted(accepted))
+                    self.assertIs(accepted.get("duty_due"), False)
                 self.assertEqual(retried.count("First review."), 1)
                 self.assertEqual(retried.count("Second review."), 1)
                 self.assertEqual(self.invoke("PostToolUse"), "")

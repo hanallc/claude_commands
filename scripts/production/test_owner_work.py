@@ -6,13 +6,14 @@ import re
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC
 from pathlib import Path
 from threading import Barrier
 from typing import cast, override
 from unittest.mock import call, patch
 
 from scripts.production import list_records as r
-from scripts.production import list_settings, owner_work, queue_order, record_store, staff, test_the_list, the_list
+from scripts.production import list_settings, owner_work, queue_order, readiness, record_store, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_the_list import MORTY, START
 from scripts.production.work_read import WorkAction, WorkRow
@@ -101,7 +102,7 @@ class OwnerWorkTests(unittest.TestCase):
 
     def test_unreadable_order_keeps_rows_and_open_owners(self) -> None:
         item = self.queued("Check the chart")
-        _ = self.fixture.add("Ask the owner", changes={"item_type": r.ItemType.QUESTION, "owner": OTHER.id})
+        question = self.fixture.add("Ask the owner", changes={"item_type": r.ItemType.QUESTION, "owner": OTHER.id})
         _ = queue_order.path(RUNNER.id).write_text("{}")
         work = owner_work.read_many((RUNNER.id,))
         self.assertEqual(work.open_owners, frozenset({str(RUNNER.id), str(OTHER.id)}))
@@ -109,8 +110,51 @@ class OwnerWorkTests(unittest.TestCase):
         if not isinstance(result, owner_work.UnreadableOrder):
             self.fail("The order must report a read error.")
         self.assertEqual([row.item.id for row in result.rows], [item.id])
+        summaries = [the_list.list_summary(KEEPER, record) for record in (item, question)]
+        with patch.object(queue_order, "read", wraps=queue_order.read) as read:
+            queued = owner_work.queued_work(summaries, START, UTC)
+        read.assert_called_once_with(RUNNER.id)
+        self.assertEqual(list(queued), [summaries[0].key])
+        row = queued[summaries[0].key]
+        self.assertNotIsInstance(row.place, int)
+        self.assertEqual(row.text(), "Ready")
         with self.assertRaises(ValueError):
             _ = owner_work.read(RUNNER.id)
+
+        _ = queue_order.path(RUNNER.id).write_text("[" * 10000 + "]" * 10000)
+        nested = owner_work.queued_work(summaries, START, UTC)
+        self.assertEqual(nested, queued)
+
+    def test_queued_reasons_without_a_place_or_a_visible_dependency(self) -> None:
+        item = the_list.list_summary(KEEPER, self.queued("Review the change"))
+        before = replace(item, number=20, state=r.ItemState.WORKING)
+        review = replace(before, number=21)
+        task = replace(item, kind=r.ItemType.TASK, start_delay_hours=2,
+                       blocked_by=(r.ItemDependency(before.number, r.AFTER_CONDITION),
+                                   r.ItemDependency(review.number, "Review")))
+        question = replace(item, number=22, kind=r.ItemType.QUESTION, is_question=True)
+        unowned = replace(item, number=23, owner=r.UnassignedOwner.NOT_RECORDED)
+        imported = replace(item, number=24, blocked_by=(r.ItemDependency(25, r.AFTER_CONDITION),))
+        rows = owner_work.queued_work([task, before, review, question, unowned, imported], START, UTC,
+                                      closed_imports=(25, before.number))
+        self.assertEqual(rows[task.key].text(), "After items 20 and 21")
+        self.assertEqual(rows[task.key].text(delay_items=(before.number,)), "After item 21")
+        self.assertEqual(rows[imported.key].text(), "Ready")
+        for row, expected in ((question, "Ready"), (unowned, "No owner")):
+            self.assertNotIsInstance(rows[row.key].place, int)
+            self.assertEqual(rows[row.key].text(), expected)
+
+    def test_queued_result_has_no_reason_for_a_ready_item_or_a_style_item(self) -> None:
+        item = the_list.list_summary(KEEPER, self.queued("Review the change"))
+        paused = replace(item, number=20, marks=frozenset({r.ItemMark.PAUSED}))
+        style = replace(item, number=21)
+        with patch.object(owner_work, "style_item_numbers", return_value={item.owner: frozenset({style.number})}):
+            rows = owner_work.queued_work([item, paused, style], START, UTC)
+        for row, result in ((item, readiness.Ready()),
+                            (paused, readiness.NotReady((readiness.HoldingMark(r.ItemMark.PAUSED),))),
+                            (style, owner_work.NoResult.STYLE_ITEM)):
+            self.assertEqual(rows[row.key].result, result)
+        self.assertEqual([rows[row.key].text() for row in (item, paused, style)], ["Ready", "", ""])
 
     def test_take_rechecks_the_full_item_before_start(self) -> None:
         item = self.queued("First title")

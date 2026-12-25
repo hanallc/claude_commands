@@ -318,14 +318,18 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
   }
   if(typeof result.sequence_html!=='string') throw new Error('The saved Sequence could not be displayed.');
   saved=true;
-  if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
-   rememberSequence(detail);
-   const current=detail.querySelector('[data-sequence]');
-   const template=document.createElement('template');template.innerHTML=result.sequence_html;
-   if(current) current.replaceWith(...template.content.childNodes);
-   else detail.querySelector('.list-item-fields')?.after(template.content);
-   installSequence(detail,view);
-  });
+  if(reading && view.currentItemRequest(reading)){
+   const field=document.activeElement,cursor=[field?.selectionStart,field?.selectionEnd,field?.selectionDirection];
+   view.updateItemDetail(view.openItem,detail=>{
+    rememberSequence(detail);
+    const current=detail.querySelector('[data-sequence]');
+    const template=document.createElement('template');template.innerHTML=result.sequence_html;
+    if(current) current.replaceWith(...template.content.childNodes);
+    else detail.querySelector('.list-item-fields')?.after(template.content);
+    installSequence(detail,view);
+   });
+   keepSequenceState(view.openItem,view,{field,cursor});
+  }
  }catch(error){if(!(error instanceof SendUndone)) showError?.(error.message,error.sequenceRestoreFailed);}
  finally{
   linkedItemSaves.delete(key);
@@ -494,6 +498,56 @@ function installSequence(detail,view){
   save();
  };
 }
+const shownSequences=new WeakMap();
+/** A new Sequence section takes the refusal text and the open add box, with its words, from the section it replaces. */
+function keepSequenceState(item,view,typing={}){
+ if(item!==view.openItem) return;
+ const section=recordDetails(item).querySelector('[data-sequence]'),session=view.openSession;
+ if(!section) return;
+ const previous=shownSequences.get(view);
+ shownSequences.set(view,{section,session});
+ if(!previous || previous.session!==session || previous.section===section) return;
+ const error=previous.section.querySelector('[data-unlink-error]');
+ if(!error.hidden) sequenceError(section,error.textContent);
+ const add=previous.section.querySelector('[data-link-add]');
+ if(add.hidden) return;
+ const button=previous.section.querySelector('[data-sequence-add][aria-expanded="true"]');
+ const numbers=control=>[...control.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
+  .map(card=>card.dataset.sequenceNumber);
+ const shown=numbers(button),places=[...section.querySelectorAll(
+  '.sequence-step:not([hidden]) [data-sequence-add="'+button.dataset.sequenceAdd+'"]')];
+ const place=places.find(next=>numbers(next).some(number=>shown.includes(number))) ?? places.at(-1);
+ if(!place) return;
+ const words=add.querySelector('[data-link-add-input]'),input=openSequencePicker(place,words.value);
+ if(typing.field!==words) return;
+ input.focus({preventScroll:true});
+ input.setSelectionRange(...typing.cursor);
+ // The new list keeps the match that nate selected.
+ const matches=box=>box.querySelector('[data-link-add-matches]');
+ matches(section).replaceChildren(...matches(add).childNodes);
+ showLinkMatches(input,true);
+}
+// The "Starts" menu can keep the focus after it closes, so only an open menu is in use.
+const startMenuInUse='[data-start-delay-choice]'+(CSS.supports('selector(:open)') ? ':open' : ':focus');
+function sequenceFieldInUse(item){
+ const sequence=item && recordDetails(item)?.querySelector('[data-sequence]');
+ if(!sequence) return false;
+ return sequence.contains(document.activeElement?.closest('[data-link-add],[data-start-delay-custom]') ?? null) ||
+  Boolean(sequence.querySelector(startMenuInUse));
+}
+const heldSequenceViews=new WeakSet();
+function sequenceFieldHoldsRefresh(view){
+ if(!sequenceFieldInUse(view.openItem)) return false;
+ if(!heldSequenceViews.has(view)) void refreshAfterSequenceField(view);
+ return true;
+}
+async function refreshAfterSequenceField(view){
+ heldSequenceViews.add(view);
+ do await new Promise(resolve=>setTimeout(resolve,200));
+ while(saving || sequenceFieldInUse(view.openItem));
+ heldSequenceViews.delete(view);
+ void pageRefresh.refresh(true);
+}
 function projectSequenceRemoval(group,number,hidden){
  for(const section of document.querySelectorAll('[data-sequence][data-linked-items]'))
   if(sequenceKey(section)===group) showSequenceRemoval(section,number,hidden);
@@ -565,7 +619,7 @@ async function unlinkListItem(button){
   showSequenceHoldFailure(group,pendingSequenceRemovals.get(group)?.id,message,failed);
  },async body=>{
   const response=await heldFetch(actionPath,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
-   joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
+   itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
    hold=>pendingSequenceRemovals.set(group,{number,id:hold}),id);
   return readSequenceHold(response);
  });
@@ -581,17 +635,30 @@ async function previewSequenceEdit(editor,label,save){
  try{await save();}
  finally{preview.remove();editor.hidden=false;}
 }
-function toggleSequencePicker(button){
- const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
- if(sequenceIsSaving(section,recordFromDetail(button).dataset.key)) return;
- const previous=section.querySelector('[data-sequence-add][aria-expanded="true"]');
- previous?.setAttribute('aria-expanded','false');
- add.hidden=previous===button;
- if(add.hidden){hideLinkMatches(add);return;}
+function openSequencePicker(button,words=''){
+ const add=button.closest('[data-sequence]').querySelector('[data-link-add]'),input=add.querySelector('[data-link-add-input]');
+ add.hidden=false;
  button.setAttribute('aria-expanded','true');
  button.closest('.sequence-step').querySelector('ol').before(add);
- const input=add.querySelector('[data-link-add-input]');
- input.value='';input.focus({preventScroll:true});
+ input.value=words;
+ return input;
+}
+/** Close the open add box and give its button. */
+function closeSequencePicker(detail){
+ const button=detail.querySelector('[data-sequence-add][aria-expanded="true"]');
+ if(!button) return null;
+ const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
+ button.setAttribute('aria-expanded','false');
+ add.hidden=true;add.querySelector('[data-link-add-input]').value='';
+ hideLinkMatches(add);sequenceError(section,'');
+ return button;
+}
+function toggleSequencePicker(button){
+ const section=button.closest('[data-sequence]');
+ if(sequenceIsSaving(section,recordFromDetail(button).dataset.key)) return;
+ if(closeSequencePicker(section)===button) return;
+ const input=openSequencePicker(button);
+ input.focus({preventScroll:true});
  showLinkMatches(input);
 }
 /** Item 1089: show the page rows that match the typed number or words, without the item and its links. */
@@ -654,8 +721,13 @@ async function linkListItem(add,picked=null){
  const column=[...add.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
   .map(card=>Number(card.dataset.sequenceNumber));
  sequenceError(section,'');hideLinkMatches(add);
- await previewSequenceEdit(add,'#'+number,()=>saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
-  freshListRequest(signed.request),message=>sequenceError(section,message)));
+ let saved=false;
+ await previewSequenceEdit(add,'#'+number,async()=>{
+  saved=await saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
+   freshListRequest(signed.request),message=>sequenceError(section,message));
+ });
+ // This section can stay until the next refresh, which must not find an open box or the saved words.
+ if(saved) closeSequencePicker(section);
 }
 document.addEventListener('input',event=>{
  const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');

@@ -89,6 +89,7 @@ class ImageRecord(ImageReference, ImageHeading):
     # Set after all recipients accept the answer.
     feedback_at: NotRequired[str]
     questions: NotRequired[list[question_record.StoredQuestion]]
+    question_pictures: NotRequired[dict[str, dict[str, str]]]
 
 
 class AnswerDeliveryProgress(TypedDict):
@@ -101,6 +102,8 @@ class AnswerDeliveryProgress(TypedDict):
 
 class ImageAnswer(AnswerDeliveryProgress):
     message: str
+    # The recipients that got the message before the picture line joined it.
+    picture_recipients: NotRequired[dict[str, list[str]]]
     words: NotRequired[str]
     pending: NotRequired[bool]
     redirected: NotRequired[dict[str, str]]
@@ -287,6 +290,8 @@ def _answer_fields(fields: dict[str, object], identity: str) -> ImageAnswers:
         if not isinstance(message := attempt.get("message"), str):
             raise ValueError(f"{identity}: missing image answer message")
         saved: ImageAnswer = {**_delivery_progress(attempt, identity), "message": message}
+        if "picture_recipients" in attempt:
+            saved["picture_recipients"] = cast(dict[str, list[str]], attempt["picture_recipients"])
         if "words" in attempt:
             if not isinstance(words := attempt["words"], str):
                 raise ValueError(f"{identity}: invalid image answer words")
@@ -719,6 +724,7 @@ class AnswerInspection:
 class AnswerRetryScan:
     saved_ids: frozenset[str]
     retry_keys: dict[str, tuple[str, ...]]
+    complete: bool
 
 
 @lru_cache(maxsize=2048)
@@ -738,11 +744,13 @@ class AnswerMaintenance:
         for identity in self.inspected.keys() - identities:
             del self.inspected[identity]
         retry_keys: dict[str, tuple[str, ...]] = {}
+        complete = True
         for identity in sorted(identities):
             if stopping():
+                complete = False
                 break
             try:
-                self._inspect(directory, identity)
+                complete = self._inspect(directory, identity) and complete
                 inspection = self.inspected[identity]
                 if isinstance(inspection.retry_keys, tuple):
                     retry_keys[identity] = inspection.retry_keys
@@ -750,9 +758,11 @@ class AnswerMaintenance:
                 continue
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups answer for {identity}: {error}", file=sys.stderr)
-        return AnswerRetryScan(identities, retry_keys)
+                complete = False
+        return AnswerRetryScan(identities, retry_keys, complete)
 
-    def _inspect(self, directory: Path, identity: str) -> None:
+    def _inspect(self, directory: Path, identity: str) -> bool:
+        """Return False when the page files still need a repair."""
         source = _answers_path(directory, identity)
         revision = _answer_file_revision(source)
         previous = self.inspected.get(identity)
@@ -760,12 +770,12 @@ class AnswerMaintenance:
             del self.inspected[identity]
             previous = None
         if previous is not None and previous.retry_keys is InvalidAnswerRevision.INVALID:
-            return
+            return True
 
         repair_index = not _feedback_index_valid(directory, identity)
         repair_replacement = not _replacement_data_valid(directory, identity, revision)
         if previous is not None and not repair_index and not repair_replacement:
-            return
+            return True
         try:
             saved = read_answers(directory, identity)
         except (ValueError, RecursionError) as error:
@@ -782,6 +792,8 @@ class AnswerMaintenance:
                 self._repair(directory, saved, revision, repair_index, repair_replacement)
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups index for {identity}: {error}", file=sys.stderr)
+                return False
+        return True
 
     @staticmethod
     def _repair(directory: Path, saved: ImageAnswers, revision: AnswerFileRevision,
@@ -854,6 +866,8 @@ def read_record(folder: Path) -> ImageRecord:
         record["sequence"] = _sequence(fields["sequence"], record)
     if isinstance(feedback_at := fields.get("feedback_at"), str):
         record["feedback_at"] = feedback_at
+    if "question_pictures" in fields:
+        record["question_pictures"] = cast(dict[str, dict[str, str]], fields["question_pictures"])
     if "questions" in fields:
         questions = fields["questions"]
         if not isinstance(questions, list):
@@ -950,7 +964,7 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
     if not IDENTITY.fullmatch(identity):
         raise ValueError("Invalid image ID.")
     folder.mkdir(mode=0o700 if private else 0o777, parents=True, exist_ok=True)
-    draft = folder / (DRAFT_PREFIX + identity)
+    draft = folder / (DRAFT_PREFIX + identity + "-" + secrets.token_hex(8))
     draft.mkdir(mode=0o700 if private else 0o755)
     try:
         files = {stem: stem + source.suffix.casefold() for stem, source in sources}

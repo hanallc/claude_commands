@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.lib import ssh_command
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.list_stop.admission import StopRecord, StopState
@@ -121,6 +122,7 @@ class CutoverTests(unittest.TestCase):
         self.assertIn(WorkStep.WRITING.value, str(log["new"][-1]).lower())
         report = (self.report / "report.md").read_text()
         self.assertIn(report.strip(), output)
+        self.assertIn("## Items that lose Blocked\nNone.\n", report)
         for fact in (REVISION, STARTED, "editor 123", "mac", "natedev"):
             self.assertIn(fact, report)
         self.assertIn("did not end", self.command(expected=1))
@@ -130,6 +132,26 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(list_settings.read_model(self.path.parent), Model.NEW)
         self.assertEqual(self.programs.restarts, [Model.NEW])
         self.assertEqual(self.fixture.notices, [])
+
+    def test_report_lists_items_that_lose_blocked(self) -> None:
+        first = int(self.path.stem[1:])
+        for number, title, after, step in (
+            (374, "Publish both changes", (first,), ""),
+            (422, "Check memory use", (first, 374), "Read the report.\nCheck the limit."),
+        ):
+            links = tuple(list_records.ItemDependency(before, list_records.AFTER_CONDITION) for before in after)
+            _ = self.fixture.add(title, number=number, changes={
+                "state": ItemState.QUEUED, "item_type": ItemType.BUG, "blocked_by": links,
+                "marks": frozenset({list_records.ItemMark.BLOCKED}), "next_step": step,
+            })
+        _ = self.command()
+        report = (self.report / "report.md").read_text()
+        section = report.split("## Items that lose Blocked\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(section.splitlines(), [
+            f"- Item 374 | Publish both changes | After: {first} | Next step: None.",
+            f"- Item 422 | Check memory use | After: {first}, 374 | Next step: Read the report. Check the limit.",
+        ])
+        _ = self.command("release")
 
     def test_restore_after_switch(self) -> None:
         old = b'{"model":"old","extra":[1,2]}\n'
@@ -159,6 +181,22 @@ class CutoverTests(unittest.TestCase):
             cutover.LivePrograms().restart()
         self.assertIn("Local restart failed. Service missing", str(failed.exception))
         self.assertIn("Mac restart failed. No connection", str(failed.exception))
+
+    def test_a_failed_mac_restart_behind_an_ssh_exit_of_zero_is_a_failure(self) -> None:
+        for output, reason in (("\nrc=113\n", "Mac command failed with exit code 113. No such service"),
+                               ("", "The Mac gave no exit code. No such service"),
+                               ("\nrc=x\n", "The Mac gave no exit code. No such service")):
+            reply = subprocess.CompletedProcess(["ssh"], 0, output, "No such service\n")
+            with (self.subTest(output=output), patch.object(cutover, "_command", return_value=""),
+                  patch.object(ssh_command, "run_command", return_value=reply) as run,
+                  self.assertRaises(RuntimeError) as failed):
+                cutover.LivePrograms().restart()
+            self.assertEqual(str(failed.exception), "Mac restart failed. " + reason)
+            run.assert_called_once()
+        reply = subprocess.CompletedProcess(["ssh"], 0, "\nrc=0\n", "")
+        with (patch.object(cutover, "_command", return_value=""),
+              patch.object(ssh_command, "run_command", return_value=reply)):
+            cutover.LivePrograms().restart()
 
     def test_list_page_notice(self) -> None:
         notice = list_page.list_read_notice(["List rows", "A & B"]).encode()

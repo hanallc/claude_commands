@@ -14,7 +14,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 import errno
 import fcntl
 import hashlib
@@ -35,7 +35,7 @@ from functools import cached_property, partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from scripts.buildlog.repository import checkout_git_environment
@@ -81,6 +81,7 @@ from scripts.worktree.worktree_records import (
 if TYPE_CHECKING:
     from scripts.lib import git_merge_tree, land_main, removal_guard, scratch
     from scripts.lint import tmp_sweep
+    from scripts.mac_test import mac_transport
     from scripts.production import staff
 
 
@@ -102,6 +103,7 @@ class Ended:
     path: Path
     branch: str
     origin_kept: bool = False
+    saved: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -994,6 +996,7 @@ def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = Fal
 def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
     """Read the saved branches from the machine that holds the worktrees."""
     from scripts.agents import remote
+    from scripts.lib import peer_reach
 
     if machine != remote.other_machine():
         raise OSError(f"machine {machine} has no configured connection")
@@ -1003,10 +1006,10 @@ def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
         "print(json.dumps([record.branch if (record := checkout_record(Path(path))) else '' "
         "for path in json.load(sys.stdin)]))"
     )
-    result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(code)],
-        input=json.dumps([str(path) for path in paths]), capture_output=True, text=True, check=False, timeout=30,
-    )
+    result = peer_reach.confirmed_process(
+        machine, ("ssh", "-o", "BatchMode=yes", machine), "~/.claude/scripts/lib/py -B -c " + shlex.quote(code),
+        lambda argv: subprocess.run(argv, input=json.dumps([str(path) for path in paths]), capture_output=True,
+                                    text=True, check=False, timeout=30))
     if result.returncode:
         raise OSError(failure_detail(result))
     branches = cast(object, json.loads(result.stdout))
@@ -1187,6 +1190,24 @@ def discard_line(branch: str, local: str, origin: str) -> str:
     return f"{stamp} {discard_tips(branch, local, origin)}"
 
 
+def save_discard(record: WorktreeRecord, evidence: merged_branch.CleanupTips) -> str:
+    """Save the local tip and the origin tip under hidden refs, then return their line for the discard log."""
+    local, origin = discard_commits(evidence)
+    save_discard_tips(Path(record.repo), record.branch, distinct_tips(local, origin), evidence.push_url)
+    return discard_line(record.branch, local, origin)
+
+
+def discard_commits(evidence: merged_branch.CleanupTips) -> tuple[str, str]:
+    """The commits of the local branch and of the origin branch that a deletion removes; empty for no branch."""
+    local, origin = evidence.branches.local, evidence.push_tip
+    return (local.commit if isinstance(local, merged_branch.PresentTip) else "",
+            origin.commit if isinstance(origin, merged_branch.PresentTip) else "")
+
+
+def distinct_tips(*commits: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(commit for commit in commits if commit))
+
+
 def record_discard(branch: str, local: str, origin: str) -> None:
     write_discard_line(discard_line(branch, local, origin))
 
@@ -1225,7 +1246,6 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     if isinstance(found, Kept):
         return found
     run, evidence = found
-    tips = evidence.branches
 
     def protection(snapshot: staff.StaffSnapshot, *, local_only: bool = False) -> str:
         if reason := pending.record_change():
@@ -1239,17 +1259,17 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     snapshot = staff_record()
     if reason := protection(snapshot):
         return Kept(path, reason)
-    local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
+    local, origin = discard_commits(evidence)
     origin_kept = False
+    saved: tuple[str, ...] = ()
     if discard:
-        origin = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
-        if pending.discard_line:
-            if pending.discard_line.partition(" ")[2] != discard_tips(branch, local, origin):
-                return Kept(path, "the branch tips changed after the discard check")
-            write_discard_line(pending.discard_line)
-        else:
-            record_discard(branch, local, origin)
+        if pending.discard_line.partition(" ")[2] != discard_tips(branch, local, origin):
+            return Kept(path, "the branch tips changed after the discard check")
+        saved = distinct_tips(local, origin)
+        write_discard_line(pending.discard_line)
         origin_kept = bool(origin) and (not local or not merged_branch.is_ancestor(run, origin, local))
+        if origin_kept:
+            saved = distinct_tips(local)
     if not origin_kept and isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
             return Kept(path, "the local branch changed after the cleanup check")
@@ -1270,7 +1290,7 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
         _remove_branch_config(repo, branch)
         release_worktree_pair(path)
         pending.record_path.unlink()
-    return Ended(path, branch, origin_kept)
+    return Ended(path, branch, origin_kept, saved)
 
 
 def _remove_branch_config(repo: Path, branch: str) -> None:
@@ -1776,6 +1796,7 @@ class UnitFolderRename:
                     raise ValueError(f"{entry}: cannot verify the output for the unit rename")
                 names.add(name)
         fields, identities = self._output_move_evidence(journal)
+        former = self._former_folders(journal, fields)
         names.update(identities)
         old_leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
         destinations: dict[str, build_folders.HeldFolderRemovalLease] = {}
@@ -1815,8 +1836,34 @@ class UnitFolderRename:
                     _check_moved_output(destinations[name], identities[name])
                     if name in observed:
                         lease.release_moved_sidecars(sidecars)
-            if old.is_dir():
-                report_retained_folder(old, "the unit name changed")
+        for folder in (old, self.source):
+            self._remove_former_folder(folder, former.get(str(folder)))
+
+    def _former_folders(self, journal: Path | None, fields: dict[str, object]) -> dict[str, FolderIdentity]:
+        """Return the identity of each old unit folder at the first try of this rename."""
+        saved = fields.get("folders")
+        if saved is None:
+            found = {str(folder): FolderIdentity.read(folder)
+                     for folder in (self.old_build, self.source) if os.path.lexists(folder)}
+            if journal is not None:
+                fields["folders"] = {name: [identity.device, identity.inode] for name, identity in found.items()}
+                write_text_atomic(journal, json.dumps(fields, indent=2, sort_keys=True) + "\n")
+            return found
+        if not isinstance(saved, dict):
+            raise ValueError(f"{journal}: invalid unit rename journal")
+        return {str(name): _journal_identity(value, f"{journal}: invalid former unit folder")
+                for name, value in cast(dict[object, object], saved).items()}
+
+    @staticmethod
+    def _remove_former_folder(folder: Path, moved: FolderIdentity | None) -> None:
+        """Remove the empty folder that this rename moved. Keep and report every other folder."""
+        if not folder.is_dir():
+            return
+        if moved is not None and moved.matches(folder):
+            with suppress(OSError):
+                os.rmdir(folder)
+                return
+        report_retained_folder(folder, "the unit name changed")
 
     def _output_move_evidence(self, journal: Path | None) -> tuple[dict[str, object], dict[str, FolderIdentity]]:
         if journal is None:
@@ -1833,14 +1880,12 @@ class UnitFolderRename:
             raise ValueError(f"{journal}: invalid unit rename journal")
         identities: dict[str, FolderIdentity] = {}
         for name, value in cast(dict[object, object], outputs).items():
-            if not isinstance(name, str) or not isinstance(value, list):
+            if not isinstance(name, str):
                 raise ValueError(f"{journal}: invalid moved output")
-            pair = cast(list[object], value)
             path = self.new_build / name
-            if (path.parent != self.new_build or path.name != name or name in (".", "..")
-                    or len(pair) != 2 or type(pair[0]) is not int or type(pair[1]) is not int):
+            if path.parent != self.new_build or path.name != name or name in (".", ".."):
                 raise ValueError(f"{journal}: invalid moved output")
-            identities[name] = FolderIdentity(pair[0], pair[1])
+            identities[name] = _journal_identity(value, f"{journal}: invalid moved output")
         return record, identities
 
     def _checkout_names(self, sources: tuple[Path, ...]) -> set[str]:
@@ -1933,8 +1978,6 @@ class UnitFolderRename:
                     old.unlink()
                 elif os.path.lexists(old):
                     raise ValueError(f"{old}: the legacy worktree link changed")
-            if self.source.is_dir():
-                report_retained_folder(self.source, "the unit name changed")
 
     def _move_build_folder(self) -> None:
         from scripts.lib.session_move import rename_exclusive
@@ -2001,6 +2044,13 @@ class UnitFolderRename:
             if os.path.lexists(old) or not journal.destination.matches(new):
                 raise ValueError(f"{old}: cannot verify the unit rename to {new}")
             _ = _advance_move(journal, MoveStage.FINISHED)
+
+
+def _journal_identity(value: object, problem: str) -> FolderIdentity:
+    pair = cast(list[object], value) if isinstance(value, list) else []
+    if len(pair) != 2 or type(pair[0]) is not int or type(pair[1]) is not int:
+        raise ValueError(problem)
+    return FolderIdentity(pair[0], pair[1])
 
 
 def _check_moved_output(lease: build_folders.HeldFolderRemovalLease, identity: FolderIdentity) -> None:
@@ -2099,9 +2149,28 @@ def _expected_branch(path: Path, snapshot: staff.StaffSnapshot) -> str:
     return extra_unit_branch(layout.unit, layout.short_name)
 
 
-def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
-    from scripts.production import land_queue
+class _QueuedCommit(Protocol):
+    @property
+    def commit(self) -> str: ...
 
+
+class _LandQueue(Protocol):
+    HASH: re.Pattern[str]
+
+    def line_path(self) -> Path: ...
+
+    def edited(self, *, skip_unchanged: bool = False) -> AbstractContextManager[object]: ...
+
+    def batch_commits(self, batch: str, *, require_all: bool = False) -> Sequence[_QueuedCommit]: ...
+
+
+def _land_queue() -> _LandQueue:
+    """Load land_queue at the time of use: its merge step imports this module."""
+    return cast(_LandQueue, cast(object, import_module("scripts.production.land_queue")))
+
+
+def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
+    land_queue = _land_queue()
     if not isinstance(items, list):
         raise ValueError("invalid land queue")
     if not items:
@@ -2111,6 +2180,8 @@ def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
         if not isinstance(item, dict):
             raise ValueError("invalid land queue row")
         row = cast(dict[str, object], item)
+        if row.get("kept_for"):
+            continue
         label, commits, batch = row.get("label"), row.get("commits"), row.get("batch", "")
         if (not isinstance(label, str) or not label or not isinstance(commits, list)
                 or not isinstance(batch, str) or not (commits or batch)):
@@ -2217,8 +2288,7 @@ class _OriginRename:
 
 
 def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
-    from scripts.production import land_queue
-
+    land_queue = _land_queue()
     names = checkout_publication_names(path, UnassignedOutput())
     busy = BlockingIOError(f"{path}: checkout lock is held")
     lock = build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=not check,
@@ -4909,18 +4979,42 @@ def migrate_on_mac(repo: str, *, dry_run: bool) -> int:
 def _run_on_mac(command: str) -> int:
     """Run the command on the Mac with the configured SSH keepalive."""
     from scripts.build_targets import gate_targets, target_config
-    from scripts.mac_test import eligibility
+    from scripts.mac_test import eligibility, mac_transport
 
     connection = eligibility.read_connection_settings(target_config.configured_ssh_target("mac").settings)
-    return _run_ssh(("ssh", *gate_targets.SSH_OPTIONS, "-o", f"ConnectTimeout={gate_targets.SSH_CONNECT_TIMEOUT_SECONDS}",
-                     *eligibility.server_alive_options(connection.unreachable_wait_s), connection.host, command))
+    ssh = ("ssh", *gate_targets.SSH_OPTIONS, "-o", f"ConnectTimeout={gate_targets.SSH_CONNECT_TIMEOUT_SECONDS}",
+           *eligibility.server_alive_options(connection.unreachable_wait_s), connection.host)
+    result = mac_transport.run_mac_command(ssh, command, _run_ssh)
+    if isinstance(result, mac_transport.MacCommandExited):
+        return result.status
+    print(f"migrate on {connection.host}: {mac_transport.failure_line(result)}", file=sys.stderr)
+    return result.ssh_status or 1
 
 
-def _run_ssh(command: tuple[str, ...]) -> int:
-    """Run ssh with stops deferred until it ends, so the claim lasts while the Mac command runs."""
+def _run_ssh(command: Sequence[str]) -> mac_transport.CommandOutput:
+    """Run ssh with stops deferred until it ends, so the claim lasts while the Mac command runs.
+
+    Print each line at once, but not the exit code and the empty line before it.
+    """
+    from scripts.mac_test import mac_transport
+
+    lines: list[str] = []
+    empty = ""
     # ssh runs in its own session, so a terminal or pane signal reaches only this process, which waits.
-    with cancellation.defer_cleanup_signals():
-        return subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True, check=False).returncode
+    with (cancellation.defer_cleanup_signals(),
+          subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+                           text=True, errors="replace") as process):
+        assert process.stdout is not None
+        for line in cast(IO[str], process.stdout):
+            lines.append(line)
+            if line == "\n" and not empty:
+                empty = line
+                continue
+            if not line.startswith(mac_transport.MacStatusMarker.RC.value):
+                print(empty + line, end="", flush=True)
+            empty = ""
+        status = process.wait()
+    return mac_transport.CommandOutput(status, "".join(lines), "")
 
 
 def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool,
@@ -5613,6 +5707,12 @@ def discarded_ref(branch: str, tip: str) -> str:
     return f"refs/rescue/discarded/{branch}/{tip[:12]}"
 
 
+def restore_line(branch: str, tip: str, *, origin_kept: bool = False) -> str:
+    """Name the hidden copy of a tip and the command that makes its branch again: on origin, or here if origin stays."""
+    command = ["git", "branch", branch, tip] if origin_kept else ["git", "push", "origin", f"{tip}:refs/heads/{branch}"]
+    return f"{discarded_ref(branch, tip)}: " + shlex.join(command)
+
+
 def rescue_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Keep rescue refs and object checks in the selected repository."""
     environment = checkout_git_environment()
@@ -5630,8 +5730,18 @@ def check_discard_ref(repo: Path, branch: str, tip: str) -> None:
     _ = rescue_git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--")
 
 
+def restore_lines(branch: str, tips: tuple[str, ...], *, origin_kept: bool = False) -> str:
+    """The restore line of each saved tip, to add after the line of the removal."""
+    return "".join(f"\n{restore_line(branch, tip, origin_kept=origin_kept)}" for tip in tips)
+
+
 def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> None:
+    """Keep each tip and its history under a hidden ref, and read each one back. Refuse if a tip is not saved."""
     from scripts.lib import origin_deletion
+
+    if not tips:
+        return
+    require_complete_store(repo)
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
         return rescue_git(repo, *args)
@@ -5646,6 +5756,15 @@ def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) 
         if not ref_exists(repo, ref):
             _ = rescue_git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
         check_discard_ref(repo, branch, tip)
+
+
+def save_tips_off_main(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> str:
+    """Save each tip that origin main, as this repository last read it, does not contain; return the restore lines."""
+    off_main = tuple(tip for tip in distinct_tips(*tips)
+                     if rescue_git(repo, "merge-base", "--is-ancestor", tip, "refs/remotes/origin/main",
+                                   check=False).returncode)
+    save_discard_tips(repo, branch, off_main, url)
+    return restore_lines(branch, off_main)
 
 
 def ref_exists(repo: Path, ref: str) -> bool:
@@ -5680,7 +5799,7 @@ def discard_branch(word: str, branch: str, approved: set[str]) -> None:
         for place, commit in (("local", local), ("origin", origin.tip)):
             if commit and commit not in approved:
                 raise Refused(1, f"{branch}: the {place} tip {commit} is not approved")
-        tips = tuple(dict.fromkeys(tip for tip in (local, origin.tip) if tip))
+        tips = distinct_tips(local, origin.tip)
         require_unused_branch(repo, branch, tips)
         require_complete_store(repo)
         saved: list[str] = []
@@ -5713,7 +5832,7 @@ def discard_branch(word: str, branch: str, approved: set[str]) -> None:
         if not ref_exists(repo, ref):
             _remove_branch_config(repo, branch)
         for tip in (*tips, *saved):
-            print(f"{discarded_ref(branch, tip)}: " + shlex.join(["git", "push", "origin", f"{tip}:{ref}"]))
+            print(restore_line(branch, tip))
 
 
 def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo: Path, ref: str) -> None:
@@ -5730,9 +5849,13 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
     repo = Path(identity["repository"])
     with move_lock() if path is None else nullcontext():
         branch = ref.removeprefix("refs/heads/")
-        tips = tuple(tip for tip in (identity.get("local_commit"), preview["origin_commit"]) if tip)
+        tips = distinct_tips(identity.get("local_commit", ""), preview["origin_commit"])
         require_unused_branch(repo, branch, tips)
-        if path is None:
+        saved = f"Saved the commits of {branch}." + restore_lines(branch, tips)
+        if path is not None:
+            save_discard_tips(repo, branch, tips, preview["push_url"])
+            print(saved)
+        else:
             from scripts.lib import origin_deletion
 
             origin = branch_only_origin(repo, ref, all_heads="local_status" in identity)
@@ -5742,6 +5865,8 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
                 _ = origin.require_holder(repo, ref)
             if branch_only_identity(None, repo, ref) != identity:
                 raise Refused(1, "the local branch identity changed after preview")
+            save_discard_tips(repo, branch, tips, origin.push_url)
+            print(saved)
             # A dash in discarded.log means that the local branch was absent.
             record_discard(branch, identity.get("local_commit", "-"), origin.tip)
             if origin.tip:

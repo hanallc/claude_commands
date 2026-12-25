@@ -10,9 +10,10 @@ from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message.send import delivery_copy_limit
 from scripts.production import list_destination, list_exchange, update_registration
 from scripts.production import followers, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production import list_records as r
@@ -22,7 +23,7 @@ from scripts.production.test_list_workflows import KEEPER, PROOF
 from scripts.production.test_not_before import turn
 from scripts.production.test_the_list import START
 from scripts.production.test_work_read import TASK
-from scripts.review_links import answer_sources, list_page, staff_names, test_answer_sources
+from scripts.review_links import answer_sources, change_page, list_page, notice_alerts, staff_names, test_answer_sources
 
 LATER = START + timedelta(hours=1)
 LAST = LATER + timedelta(hours=1)
@@ -39,6 +40,24 @@ def notices(item: r.ListItem) -> list[r.PageFeedback]:
 
 
 class WaitTests(unittest.TestCase):
+    def test_blocked_by_links_only(self) -> None:
+        marked = r.ItemChange(START, r.FieldChange("Updated", {"marks": BLOCKED}), "runner")
+        words = r.ItemChange(LATER, r.FieldChange("Updated", {"marks": BLOCKED, "next_step": "Wait for approval."}), "runner")
+        clear = r.ItemChange(LATER, r.FieldChange("Updated", {"marks": r.NO_ITEM_MARKS}), "runner")
+        item = replace(TASK, blocked_by=(link(2),), marks=BLOCKED, log=(marked,))
+        for case, row, expected in (
+            ("link", item, True),
+            ("words", replace(item, log=(words,)), False),
+            ("later words", replace(item, log=(marked, words)), False),
+            ("previous mark", replace(item, log=(words, clear, replace(marked, time=LAST))), True),
+            ("other condition", replace(item, blocked_by=(link(2), r.ItemDependency(3, "Review"))), False),
+            ("no link", replace(item, blocked_by=()), False),
+            ("no mark", replace(item, marks=r.NO_ITEM_MARKS), False),
+            ("no history", replace(item, log=()), True),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(followers.blocked_by_links_only(row), expected)
+
     def test_last_unbroken_completion(self) -> None:
         delivered = r.ItemChange(START, r.FieldChange("Updated", {"state": ItemState.DELIVERED}), "runner")
         closed = r.ItemChange(LAST, r.FieldChange("Closed", {"state": ItemState.CLOSED}), "nate")
@@ -180,7 +199,7 @@ class SavedFollowerTests(unittest.TestCase):
         task = the_list.update(KEEPER, f"L{destination.number}", {
             "blocked_by": (r.ItemDependency(self.leader.number, "Review"),)}, source="morty")
         self.assertEqual(task.state, ItemState.QUEUED)
-        bug = self.follower("Correct the scale", ItemState.QUEUED)
+        bug = self.follower("Correct the scale", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
         key = f"question/{RUNNER.id}/chart.md"
         exchange = list_exchange.FiledExchange(
             list_exchange.Source.STAFF_QUESTION, key, "initial", list_exchange.Direction.QUESTION_TO_NATE,
@@ -201,29 +220,37 @@ class SavedFollowerTests(unittest.TestCase):
             notice, = notices(r.load(KEEPER, item.id))
             self.assertEqual(self.fixture.notices.count((RUNNER.id, notice.words)), 1)
 
-    def test_timed_out_notice_stays_pending_and_next_item_runs(self) -> None:
-        first = self.follower("Check the title", ItemState.QUEUED)
-        second = self.follower("Check the units", ItemState.QUEUED)
+    def test_stopped_notice_counts_and_alerts_and_next_item_runs(self) -> None:
+        first = self.follower("Check the title", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
+        second = self.follower("Check the units", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
         with patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit):
             _ = the_list.close(KEEPER, self.leader.id, "Done.", source="nate")
         limit = test_the_list.scheduled_send_seconds()
         self.fixture.send_patch.stop()
 
-        def send(command: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+        def send(command: list[str], *, timeout: float, input: str, **options: object) -> subprocess.CompletedProcess[str]:
             del options
             self.assertGreater(timeout, 0)
             self.assertLessEqual(timeout, limit)
-            if first.title in command[command.index("--text") + 1]:
+            if first.title in input:
                 raise subprocess.TimeoutExpired(command, timeout)
             return subprocess.CompletedProcess(command, 0, "SENT: delivered", "")
 
-        errors = io.StringIO()
-        with patch.object(subprocess, "run", new=send), redirect_stderr(errors):
-            turn(LATER)
-        self.assertIn(first.id, errors.getvalue())
-        pending, = notices(r.load(KEEPER, first.id))
-        sent, = notices(r.load(KEEPER, second.id))
-        self.assertEqual((pending.state, sent.state), ("pending", "sent"))
+        copies = delivery_copy_limit()
+        run = Mock(side_effect=send)
+        with (patch.object(subprocess, "run", new=run),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            for count in range(1, copies + 2):
+                turn(LATER + timedelta(minutes=count))
+                pending, = notices(r.load(KEEPER, first.id))
+                sent, = notices(r.load(KEEPER, second.id))
+                self.assertEqual((pending.state, sent.state), ("pending", "sent"))
+                path = self.fixture.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(pending.request, RUNNER.id)
+                self.assertEqual(notice_alerts.read(path).stops, count)
+                self.assertEqual(alert.call_count, int(count >= copies))
+        failure, = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
+        self.assertEqual(failure.recipient, RUNNER.id)
+        self.assertEqual(run.call_count, copies + 2)
 
     def test_no_repair_without_a_later_end(self) -> None:
         task = self.fixture.add("Send the chart", changes={
@@ -303,7 +330,7 @@ class SavedFollowerTests(unittest.TestCase):
             turn(LATER)
         self.assertEqual(r.load(KEEPER, extra.id).part_of, base.number)
         self.assertEqual(r.load(KEEPER, task.id).state, ItemState.QUEUED)
-        bug = self.fixture.add("Fix the scale", changes={"item_type": ItemType.BUG})
+        bug = self.fixture.add("Fix the scale", changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
         request = r.PageRequest("wait-for-plan", "link-item", json.dumps([base.number, "after"]))
         path = store.path(extra.id)
         original = path.read_bytes()
@@ -313,7 +340,9 @@ class SavedFollowerTests(unittest.TestCase):
                 turn(LATER)
                 linked = the_list.save_link_item(KEEPER, bug.id, request)
             self.assertEqual(linked.blocked_by, (link(base.number),))
-            self.assertIn(ItemMark.BLOCKED, linked.marks)
+            self.assertNotIn(ItemMark.BLOCKED, linked.marks)
+            self.assertEqual(linked.state, ItemState.QUEUED)
+            self.assertEqual(queue_order.read(RUNNER.id)[:1], (bug.id,))
             self.assertEqual(r.load(KEEPER, task.id).state, ItemState.QUEUED)
         finally:
             _ = path.write_bytes(original)
@@ -324,10 +353,133 @@ class SavedFollowerTests(unittest.TestCase):
         turn(LAST)
         self.fixture.check_working(task.id, 1, r.WorkStep.TASK_WORKING)
         notice, = notices(r.load(KEEPER, task.id))
-        self.assertEqual(self.fixture.notices, [(RUNNER.id, notice.words)])
+        bug_notice, = notices(r.load(KEEPER, bug.id))
+        self.assertCountEqual(self.fixture.notices, [(RUNNER.id, notice.words), (RUNNER.id, bug_notice.words)])
+
+    def test_link_places_work_first_in_the_queue(self) -> None:
+        working, queued = ItemState.WORKING, ItemState.QUEUED
+        bug, empty = ItemType.BUG, r.NO_ITEM_MARKS
+        done = self.fixture.add("Completed check", changes={"item_type": bug})
+        _ = the_list.close(KEEPER, done.id, "Checked.", source="nate")
+        first = self.fixture.add("First check", changes={"item_type": bug})
+        _ = the_list.queue_item(KEEPER, first.id, top=False, source="runner")
+        for route, kind, initial, marks, target, expected in (
+            ("page", bug, ItemState.NEW, empty, self.leader, ItemState.NEW),
+            ("page", bug, queued, empty, self.leader, queued),
+            ("page", bug, working, empty, self.leader, queued),
+            ("page", bug, working, BLOCKED, self.leader, queued),
+            ("page", bug, working, empty, done, working),
+            ("page", ItemType.QUESTION, working, empty, self.leader, working),
+            ("page", ItemType.TASK, working, empty, self.leader, queued),
+            ("update", bug, working, empty, self.leader, queued),
+            ("update", ItemType.QUESTION, working, empty, self.leader, working),
+            ("explicit", bug, working, empty, self.leader, working),
+        ):
+            with self.subTest(route=route, kind=kind, initial=initial, marks=marks, target=target.id):
+                item = self.fixture.add("Check the page", changes={"item_type": kind, "state": initial, "marks": marks,
+                                                                  "work_group": "chart" if initial is working else ""})
+                if initial is queued:
+                    _ = the_list.queue_item(KEEPER, item.id, top=True, source="runner")
+                order = queue_order.read(RUNNER.id)
+                if route == "page":
+                    request = r.PageRequest("link-" + item.id, "link-item", json.dumps([target.number, "after"]))
+                    _ = the_list.save_link_item(KEEPER, item.id, request)
+                else:
+                    changes: the_list.ItemChanges = {"blocked_by": (link(target.number),)}
+                    if route == "explicit":
+                        changes["state"] = working
+                    with patch.object(the_list, "now", return_value=LATER):
+                        _ = the_list.update(KEEPER, item.id, changes, source="runner")
+                saved = r.load(KEEPER, item.id)
+                self.assertEqual((saved.state, saved.marks, saved.blocked_by), (expected, marks, (link(target.number),)))
+                if initial is working and expected is queued:
+                    self.assertEqual(saved.work_group, "")
+                    if route == "update":
+                        self.assertEqual(saved.state_entered, LATER)
+                    order = (item.id, *order)
+                elif initial is working:
+                    self.assertEqual(saved.work_group, item.work_group)
+                self.assertEqual(queue_order.read(RUNNER.id), order)
+
+    def test_end_of_wait_with_and_without_words(self) -> None:
+        working, queued, new = ItemState.WORKING, ItemState.QUEUED, ItemState.NEW
+        empty = r.NO_ITEM_MARKS
+        for initial, words, expected, marks, count in (
+            (queued, False, queued, empty, 1),
+            (queued, True, queued, BLOCKED, 0),
+            (working, False, queued, empty, 1),
+            (working, True, queued, BLOCKED, 0),
+            (new, False, new, empty, 0),
+            (new, True, new, BLOCKED, 0),
+        ):
+            with self.subTest(initial=initial, words=words):
+                before = self.fixture.add("Prepare the chart", changes={"item_type": ItemType.TASK})
+                item = self.fixture.add("Review the chart", changes={
+                    "item_type": ItemType.BUG, "state": initial, "blocked_by": (link(before.number),),
+                    "marks": empty if words else BLOCKED})
+                if words:
+                    _ = the_list.wait_after(KEEPER, item.id, (), "Wait for approval.", source="runner")
+                order = queue_order.read(RUNNER.id)
+                self.fixture.notices.clear()
+                _ = the_list.close(KEEPER, before.id, "Done.", source="nate")
+                saved = r.load(KEEPER, item.id)
+                self.assertEqual((saved.state, saved.marks), (expected, marks))
+                self.assertEqual(queue_order.read(RUNNER.id), (*order, item.id) if initial is working else order)
+                self.assertEqual(len(notices(saved)), count)
+                self.assertEqual(len(self.fixture.notices), count)
+
+        tasks: list[r.ListItem] = []
+        for hours in (1, 3):
+            task = self.fixture.add("Send the chart", changes={"item_type": ItemType.TASK,
+                                    "blocked_by": (link(self.leader.number),), "start_delay_hours": hours})
+            tasks.append(the_list.wait_after(KEEPER, task.id, (), "Wait for approval.", source="runner"))
+        self.fixture.notices.clear()
+        _ = the_list.close(KEEPER, self.leader.id, "Done.", source="nate")
+        turn(LATER)
+        for task in tasks:
+            due = START + timedelta(hours=task.start_delay_hours)
+            held = r.load(KEEPER, task.id)
+            self.assertEqual((held.state, held.marks, held.start_delay_hours, held.not_before), (queued, BLOCKED, 0, due))
+            self.assertEqual(notices(held), [])
+            with patch.object(the_list, "now", return_value=LAST):
+                _ = the_list.update(KEEPER, task.id, {"marks": empty}, source="runner")
+            self.assertEqual(r.load(KEEPER, task.id).state, queued)
+        turn(LAST)
+        for task in tasks:
+            with self.subTest(delay=task.start_delay_hours):
+                saved = r.load(KEEPER, task.id)
+                self.assertIs(saved.not_before, r.NoTimestamp.UNSET)
+                self.assertEqual(len(notices(saved)), 1)
+                if task.start_delay_hours == 1:
+                    self.fixture.check_working(task.id, 1, r.WorkStep.TASK_WORKING)
+                else:
+                    self.assertIs(saved.state, ItemState.SCHEDULED)
+                    assert isinstance(saved.schedule, r.ScheduledRun)
+                    self.assertEqual(saved.schedule.start, START + timedelta(hours=3))
+
+    def test_a_task_starts_at_the_later_of_its_time_and_its_delay(self) -> None:
+        for words in (False, True):
+            for due, start in ((START - timedelta(hours=1), START + timedelta(hours=3)),
+                               (START + timedelta(hours=5), START + timedelta(hours=5))):
+                with self.subTest(words=words, due=due):
+                    before = self.fixture.add("Prepare the chart", changes={"item_type": ItemType.TASK})
+                    task = self.fixture.add("Send the chart", changes={
+                        "item_type": ItemType.TASK, "blocked_by": (link(before.number),), "start_delay_hours": 3,
+                        "not_before": due})
+                    if words:
+                        _ = the_list.wait_after(KEEPER, task.id, (), "Wait for approval.", source="runner")
+                    _ = the_list.close(KEEPER, before.id, "Done.", source="nate")
+                    saved = r.load(KEEPER, task.id)
+                    self.assertEqual(saved.start_delay_hours, 0)
+                    if words:
+                        self.assertEqual((saved.state, saved.not_before), (ItemState.QUEUED, start))
+                    else:
+                        self.assertEqual((saved.state, saved.not_before), (ItemState.SCHEDULED, r.NoTimestamp.UNSET))
+                        assert isinstance(saved.schedule, r.ScheduledRun)
+                        self.assertEqual(saved.schedule.start, start)
 
     def test_delivery_and_repeat(self) -> None:
-        queued = self.follower("Review the chart", ItemState.QUEUED, delay=2)
+        queued = self.follower("Review the chart", ItemState.QUEUED, marks=r.NO_ITEM_MARKS, delay=2)
         active = self.follower("Fix the labels", ItemState.WORKING)
         fresh = self.follower("Choose the colors", ItemState.NEW)
         task = self.fixture.add("Send the chart", changes={
@@ -387,8 +539,8 @@ class SavedFollowerTests(unittest.TestCase):
                               if text.startswith(f"Item {item.number} can start")], [RUNNER.id])
 
     def test_one_failed_save_does_not_stop_other_followers(self) -> None:
-        items = (self.follower("Check the title", ItemState.QUEUED),
-                 self.follower("Check the units", ItemState.QUEUED))
+        items = (self.follower("Check the title", ItemState.QUEUED, marks=r.NO_ITEM_MARKS),
+                 self.follower("Check the units", ItemState.QUEUED, marks=r.NO_ITEM_MARKS))
         save = the_list.save_item
         failed: list[str] = []
 
@@ -417,7 +569,7 @@ class SavedFollowerTests(unittest.TestCase):
             with self.subTest(remove=remove):
                 before = self.fixture.add("Prepare the chart", changes={"item_type": ItemType.TASK})
                 item = self.fixture.add("Check the units", changes={
-                    "item_type": ItemType.BUG, "state": ItemState.QUEUED, "marks": BLOCKED,
+                    "item_type": ItemType.BUG, "state": ItemState.QUEUED,
                     "blocked_by": (link(before.number),)})
                 with patch.object(the_list, "_send_assignment_notice", side_effect=SystemExit), self.assertRaises(SystemExit):
                     _ = the_list.close(KEEPER, before.id, "Done.", source="nate")
@@ -437,7 +589,7 @@ class SavedFollowerTests(unittest.TestCase):
                 self.assertEqual(settled, replace(pending, state="sent"))
 
     def test_unlink_saves_the_notice_before_send(self) -> None:
-        item = self.follower("Check the labels", ItemState.QUEUED)
+        item = self.follower("Check the labels", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
         words = json.dumps([self.leader.number, [], "after"])
         request = r.PageRequest("unlink", "unlink-item", words)
         with patch.object(the_list, "_send_assignment_notice", side_effect=SystemExit), self.assertRaises(SystemExit):

@@ -186,18 +186,12 @@ def capture(arguments, deadline=command_capture.NO_COMMAND_TIME_LIMIT):
     actions.append("probe")
     if mode == "probe-leftovers":
         return offload.CommandOutput(255, "", "host unavailable")
-    if mode == "probe-refusal":
-        (root / (request.target + ".marker")).touch()
-        return offload.CommandOutput(75, "linux_startup=unresolved\n", "")
     wire = "free_gib=1000\nhost=linux-build\nnextest=nextest fixture\n"
     wire += "mend=mend fixture\nscripts_commit=fixture-commit\nrc=0\n"
     if mode == "disk":
         wire = wire.replace("free_gib=1000", "free_gib=0")
     if mode == "version-mismatch":
         wire = wire.replace("nextest=nextest fixture", "nextest=nextest other")
-    if mode == "after-probe":
-        wire += "mac_cleanup=unconfirmed\n"
-        (root / (request.target + ".marker")).touch()
     return offload.CommandOutput(0, wire, "")
 
 def copy_scripts(*arguments):
@@ -246,10 +240,7 @@ def stream(arguments, *limits):
             return real_popen([sys.executable, "-I", "-S", "-c", program], **options)
         with mock.patch.object(subprocess, "Popen", side_effect=start):
             return offload.ProcessController.stream_mac_run(controller, arguments, *limits)
-    if mode in ("run-refusal", "after-probe"):
-        wire, status = "linux_startup=unresolved\n", 75
-        (root / (request.target + ".marker")).touch()
-    elif mode == "runtime-version-mismatch":
+    if mode == "runtime-version-mismatch":
         wire = (request.target + " version mismatch: rustc box=rustc other natedev=rustc fixture; "
                 + "nextest box=nextest other natedev=nextest fixture; move the box pins in nixos hosts/linux-build.nix\n"
                 + "mac_cleanup=kept\n")
@@ -290,13 +281,11 @@ def commands(arguments, **options):
             (root / "mac-loss-ready").touch()
             assert 0 < options["timeout"] <= 1, options
             raise subprocess.TimeoutExpired(arguments, options["timeout"])
-        unresolved = mode in ("probe-refusal", "run-refusal", "after-probe")
         count = 2 if mode in ("probe-leftovers", "retained-leftovers") else 0
         fence = ""
-        if not unresolved and count == 0 and isinstance(controller.claim_identity, claim_state.ClaimIdentity):
+        if count == 0 and isinstance(controller.claim_identity, claim_state.ClaimIdentity):
             fence = "dispatch_start_settled=" + offload.pending_start_key(controller.claim_identity) + "\n"
-        return subprocess.CompletedProcess(arguments, 3 if unresolved else 0,
-            "" if unresolved else fence + "leftovers=" + str(count) + "\nrc=0\n", "")
+        return subprocess.CompletedProcess(arguments, 0, fence + "leftovers=" + str(count) + "\nrc=0\n", "")
     return real_run(arguments, **options)
 
 real_consume = admission_client.consume_permission
@@ -332,7 +321,7 @@ if not configured_mode.endswith("-once"):
     else:
         outcome.unlink(missing_ok=True)
 
-event = dict(target=request.target, owner=args.claim_owner_pid, slot=controller.attempt_evidence.slot,
+event = dict(target=request.target, owner=args.claim_owner_pid,
              token_held=(Path(os.environ["TEST_TOKEN_RECORD"]).exists()
                          and Path(os.environ["TEST_TOKEN_RECORD"]).read_text().strip() == os.environ.get("BUILDLOG_HOLD_PID", "")),
              pinned=os.environ.get("BUILDLOG_PINNED_TARGET", ""),

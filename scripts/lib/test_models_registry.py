@@ -153,6 +153,13 @@ def write_registry(path: Path, overrides: RegistryOverrides = NO_OVERRIDES, *,
     return path
 
 
+def use_default_code_mode() -> None:
+    """Remove `[code_mode]` from the selected fixture registry. A missing value gives Code Mode."""
+    from scripts.lib import models_registry
+
+    _ = write_registry(models_registry.registry_path(), replace_sections=("code_mode",), update=True)
+
+
 @contextmanager
 def unchanged_profile(test: unittest.TestCase, registry: Path, *, rename: bool = False,
                       locked_member: str = "", demotion: bool = False) -> Generator[None]:
@@ -634,7 +641,7 @@ mac.hosts=mac-fixture.local
                 _ = models_registry.apply_profile_edit(retire, enrolled_owner)
             self.assertEqual((path.read_bytes(), self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout), before)
 
-    def test_role_store_refuses_missing_owners_and_live_family_changes(self) -> None:
+    def test_role_store_changes_the_program_of_a_live_member_but_not_of_a_worker(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {
             "unit": "claude:opus:high", "producer": "claude:opus:high",
             "showrunner": "claude:opus:high", "worker": "codex:gpt-test:high, claude:opus:high"}})
@@ -644,11 +651,13 @@ mac.hosts=mac-fixture.local
         producer_id = staff.StaffId("i1716-registry-5-producer")
         showrunner_id = staff.StaffId("i1716-registry-5-showrunner")
         worker_id = staff.StaffId("i1716-registry-5-worker")
+        unit_id = staff.StaffId("i1716-registry-5-unit")
         record = staff.StaffSnapshot((
             staff.StaffRow(producer_id, "producer", "i1716-live-producer", staff.StaffRoot(),
                            current_session=producer_id),
             staff.StaffRow(showrunner_id, "showrunner", "fixture-i1716-showrunner", staff.StaffRoot(),
                            current_session=showrunner_id),
+            staff.StaffRow(unit_id, "unit", "live-registry-unit", staff.ReportsTo(showrunner_id), current_session=unit_id),
             staff.StaffRow(worker_id, "worker", "fixture-i1716-worker", staff.ReportsTo(showrunner_id),
                            current_session=worker_id, role=staff.KnownWorkerRole("impl"),
                            home=staff.SessionHome(self.root / ".claude2")),
@@ -660,6 +669,7 @@ mac.hosts=mac-fixture.local
                 self.assertEqual(models_registry.member_family(member), family)
         for key, role in (("unit.fixture-i1716-unit.model", "unit"),
                           ("unit.i1716-test-parent/fixture-i1716-unit.model", "unit"),
+                          ("unit.fixture-i1716-showrunner/live-registry-unit.model", "live unit"),
                           ("producer.i1716-live-producer.model", "producer"),
                           ("showrunner.fixture-i1716-showrunner.model", "showrunner"),
                           (f"worker.{worker_id}.model", "worker")):
@@ -667,6 +677,11 @@ mac.hosts=mac-fixture.local
                 result = invoke_cli(models_registry, models_registry.main,
                                     ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
                                     environment, self.repo)
+                if role in ("producer", "showrunner", "live unit"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"\n{key.removesuffix('.model')}=codex:gpt-test:high", path.read_text())
+                    _ = path.write_bytes(before)
+                    continue
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("no unique unit" if role == "unit" else "must stay in the claude family", result.stderr)
                 self.assertEqual(path.read_bytes(), before)

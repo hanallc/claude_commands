@@ -4,8 +4,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import redirect_stderr
 from dataclasses import replace
 from functools import partial
@@ -179,6 +180,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
     def test_change_failure_and_question_keep_the_held_recipient(self) -> None:
         cases: tuple[tuple[Literal["verdict", "validation", "question"], bool], ...] = (
             ("verdict", True), ("verdict", False), ("validation", True), ("question", True),
+            ("question", False),
         )
         for kind, kept in cases:
             with self.subTest(kind=kind, kept=kept):
@@ -206,7 +208,9 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                     change_page.deliver(delivery, status)
                     if kind == "question":
                         failed.assert_not_called()
-                        self.assertFalse(status.slots(page, delivery.row).intents())
+                        # Only words that the sender keeps end the send. Other words go again.
+                        self.assertEqual(bool(status.slots(page, delivery.row).intents()), not kept)
+                        self.assertEqual(change_page.has_unsent_questions(status), not kept)
                     else:
                         failed.assert_called_once()
                         self.assertEqual(failed.call_args.args[0], [change_page.DeliveryFailure(case.fixture.unit.id, "Offline.")])
@@ -353,6 +357,83 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 self.assertEqual(alert.call_args.args[0], recipient)
                 self.assertIn(words + "\n", cast(str, alert.call_args.args[2]))
 
+    def test_a_failed_save_gives_one_alert_after_five_minutes(self) -> None:
+        set_alert_hour()
+        _ = write_config_fixture(conf.path("review_links"), "save.failed_alert_minutes=5\nsave.retry_seconds=86400\n")
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "The Plan", owner=keeper.id, source="nate", changes={})
+        source = list_records.folder(keeper.id) / f"{item.id}.md"
+        body = urlencode({"action": "park", "keeper": keeper.id, "id": item.id}).encode()
+        failed = send_hold.HeldResponse(503, "application/json", b'{"reason":"The disk is full."}')
+        waits = send_hold.HeldResponse(202, "application/json", b'{"pending":true}')
+        failed_text = (f"The server could not apply a save\nPage: {page_frame.LIST_PAGE_PATH}\nItem: {item.id} The Plan\n"
+                       + "Button: Park\nLater saves that wait behind it: 1\nThe save is stored. The server repeats it.")
+        waiting_text = (f"A save needs attention\nPage: {page_frame.LIST_PAGE_PATH}\nAction: park\nItem: {item.id}\n"
+                        + "Last error: The save has not finished.\nThe save is stored. The server repeats it.")
+
+        def not_done(_path: str, _headers: Mapping[str, str], _body: bytes, _request: str) -> send_hold.Receipt:
+            return send_hold.NotDone()
+
+        for case, first, second, limit, text in (
+                ("failed", failed, failed, 300, failed_text), ("restart", failed, failed, 300, failed_text),
+                ("stop", failed, failed, 1300, failed_text), ("waits", waits, waits, 3600, waiting_text),
+                ("failed, then waits", failed, waits, 3600, waiting_text)):
+            with (self.subTest(case=case), patch.object(time, "time", return_value=START) as clock,
+                  patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+                folder = self.root / case
+                replayed = threading.Event()
+
+                def replay(_path: str, _headers: Mapping[str, str], _body: bytes,
+                           reply: send_hold.HeldResponse = second, done: threading.Event = replayed) -> send_hold.HeldResponse:
+                    done.set()
+                    return reply
+
+                def open_holds(path: Path = folder, send: send_hold.Replay = replay) -> send_hold.Holds:
+                    holds = send_hold.Holds(path, send, check=not_done)
+                    self.addCleanup(holds.stop_when_idle, TEST_HANG_GUARD_SECS)
+                    return holds
+
+                holds = open_holds()
+                key = send_hold.new_hold_id()
+                with holds.direct(page_frame.LIST_PAGE_PATH, {}, body, key) as action:
+                    assert isinstance(action, send_hold.DirectSave)
+                    _ = action.defer_reply(first)
+                _ = holds.hold(page_frame.LIST_PAGE_PATH, {}, body, 86400)
+                receipt_alert.check_saves(holds, stopped=False)
+                file = folder / f"{key}.json"
+                self.assertEqual("failed_since" in cast(send_hold.PendingFile, json.loads(file.read_text())), first is failed)
+                if case == "restart":
+                    self.assertTrue(holds.stop_if_idle())
+                    clock.return_value = START + 200
+                    holds = open_holds()
+                    holds.recover()
+                    self.assertTrue(replayed.wait(TEST_HANG_GUARD_SECS))
+                if case == "stop":
+                    receipt_alert.check_saves(holds, stopped=True)
+                    clock.return_value = START + 1000
+                    receipt_alert.check_saves(holds, stopped=False)
+                if case == "failed, then waits":
+                    self.assertTrue(holds.send_now(key))
+                    self.assertTrue(replayed.wait(TEST_HANG_GUARD_SECS))
+                    self.assertTrue(holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                    receipt_alert.check_saves(holds, stopped=False)
+                    self.assertNotIn("failed_since", cast(dict[str, object], json.loads(file.read_text())))
+                clock.return_value = START + limit - 1
+                receipt_alert.check_saves(holds, stopped=False)
+                alert.assert_not_called()
+                clock.return_value = START + limit
+                receipt_alert.check_saves(holds, stopped=False)
+                alert.assert_called_once_with(keeper.id, change_page.SENDER, text, purpose="alert",
+                                              key=change_page.review_delivery_key(source, item.id, key, purpose="save"))
+                clock.return_value = START + 8000
+                receipt_alert.check_saves(holds, stopped=False)
+                self.assertTrue(holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                holds = open_holds()
+                holds.recover()
+                receipt_alert.check_saves(holds, stopped=False)
+                alert.assert_called_once()
+
     def open_alerts(self, keeper: staff.StaffRow) -> tuple[Callable[[], None], ...]:
         """Start one open save, one held change message and one held Review message."""
         holds = send_hold.Holds(self.root / "holds", Replays())
@@ -436,6 +517,43 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
             self.assertEqual(alerted(7604), [keys[0], keys[3]])
             self.assertEqual(alerted(7605), [keys[0], keys[1], keys[3]])
             self.assertEqual(alert.call_count, 3)
+
+    def test_the_save_that_an_open_approval_waits_for_gives_the_alert(self) -> None:
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "The Plan", owner=keeper.id, source="nate", changes={})
+        source = list_records.folder(keeper.id) / f"{item.id}.md"
+
+        def body(action: str) -> bytes:
+            return urlencode({"action": action, "keeper": keeper.id, "id": item.id}).encode()
+
+        def key_of(save: str, purpose: Literal["save", "approval"]) -> str:
+            return change_page.review_delivery_key(source, item.id, save, purpose=purpose)
+
+        for case in ("before", "after"):
+            with (self.subTest(alert_of_the_approval=case), patch.object(time, "time", return_value=START) as clock,
+                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+                holds = serve.StudioSendHolds(self.root / f"holds-{case}", Replays())
+                self.addCleanup(holds.stop_if_idle)
+                approval = holds.hold(page_frame.LIST_PAGE_PATH, {}, body("approve-plan"), 86400)["hold"]
+                holds.pending_retry(approval)
+                receipt_alert.check_saves(holds, stopped=False)
+                start, expected = START + 10, list[str]()
+                if case == "before":
+                    start, expected = START + 3700, [key_of(approval, "approval")]
+                    clock.return_value = START + 3600
+                    receipt_alert.check_saves(holds, stopped=False)
+                clock.return_value = start
+                tell = holds.hold(page_frame.LIST_PAGE_PATH, {}, body("tell"), 86400)["hold"]
+                for seconds in (0, 3599):
+                    clock.return_value = start + seconds
+                    receipt_alert.check_saves(holds, stopped=False)
+                    self.assertEqual([call.kwargs["key"] for call in alert.call_args_list], expected)
+                clock.return_value = start + 3600
+                receipt_alert.check_saves(holds, stopped=False)
+                receipt_alert.check_saves(holds, stopped=False)
+                self.assertEqual([call.kwargs["key"] for call in alert.call_args_list], [*expected, key_of(tell, "save")])
+                self.assertIn("Action: tell\n", cast(str, alert.call_args.args[2]))
 
     def test_an_open_save_gets_no_write_before_its_alert(self) -> None:
         set_alert_hour()
@@ -650,7 +768,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
         with (patch.object(time, "time", return_value=START) as clock, redirect_stderr(StringIO()),
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
               patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
-            with patch.object(review_actions, "ensure_submission_list_item", side_effect=OSError("The item is damaged.")):
+            with patch.object(review_actions, "_ensure_list_filing", side_effect=OSError("The item is damaged.")):
                 case.status.keep_first_message(marker)
                 for seconds in (0, 3599):
                     clock.return_value = START + seconds

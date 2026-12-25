@@ -3501,7 +3501,8 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         with mock.patch.object(mac_test, "utc_now", return_value=self.now), \
              mock.patch.object(time, "sleep", side_effect=ClaimPassEnded) as sleep, redirect_stdout(output):
             try:
-                self.assertEqual(mac_test.command_watch_claim(self.paths, mac_test.read_config()), 0)
+                config = mac_test.read_config("" if self.paths.target == "mac" else self.paths.target)
+                self.assertEqual(mac_test.command_watch_claim(self.paths, config), 0)
             except ClaimPassEnded:
                 sleep.assert_called_once_with(60)
         return output.getvalue()
@@ -3520,13 +3521,14 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         path = self.paths.run.rename(self.paths.claims / saved.claim_file)
         identity = claim_state.ClaimIdentity(cast(str, record["claim_id"]), cast(str, record["episode"]),
                                              cast(str, record["attempt"]))
-        fence = offload.start_fence_relative(identity, "mac", scope_key=saved.fence_scope_key())
+        fence = offload.start_fence_relative(identity, self.paths.target, scope_key=saved.fence_scope_key())
         return path, self.root / fence.with_suffix(".lock")
 
     @contextmanager
     def watch_mirror(self, activity: mac_test.MacActivity,
                      remote: Callable[..., subprocess.CompletedProcess[str]] | None = None,
                      ) -> Generator[mock.Mock]:
+        from scripts.mac_test import offload
         from scripts.mac_test.offload_test_commands import write_shell
 
         write_shell(self.root / "pgrep", '[[ $* == *"/hana("* ]] || exit 2\nexit 1\n')
@@ -3571,7 +3573,7 @@ fi
             if "dispatch_mac_id=" in command:
                 _, _, _, fence, _, script, limit, machine, *boot = shlex.split(command)
                 self.assertTrue(Path(bytes.fromhex(fence).decode()).is_relative_to(
-                    Path(".local/state/mac-test/dispatch-fences")))
+                    offload.start_fence_directory(self.paths.target)))
                 self.assertEqual(machine, self.machine_id)
                 self.assertNotIn("kill ", bytes.fromhex(script).decode())
                 self.assertEqual(float(limit), options["timeout"])
@@ -3591,6 +3593,18 @@ fi
             send.assert_called_once()
         else:
             send.assert_not_called()
+
+    def test_a_claim_is_kept_only_after_its_owner_process_ends(self) -> None:
+        started = process_identity.process_start(os.getpid())
+        assert isinstance(started, process_identity.Started)
+        working: claim_state.RemoteJobClaim = {"claim_id": "working", "episode": "episode", "attempt": "attempt",
+            "submitting_session": "build", "pid": os.getpid(), "proc_start": started.start, "what": "test",
+            "worktree": "relative", "since": "2026-11-22T12:00:00+00:00", "remote_host": "fixture-host"}
+        kept: claim_state.RemoteJobClaim = {**working, "claim_id": "kept", "proc_start": started.start + "0"}
+        cleanup: claim_state.RemoteJobClaim = {**working, "claim_id": "cleanup", "cleanup_pending": True}
+        self.assertTrue(mac_test.run_is_kept(kept))
+        self.assertFalse(mac_test.run_is_kept(working))
+        self.assertTrue(mac_test.run_holds_work(cleanup))
 
     def test_retired_lost_claim_keeps_its_fence_until_the_mac_answers(self) -> None:
         from scripts.mac_test import eligibility, offload, offload_folder_record
@@ -3682,7 +3696,7 @@ fi
                    mac_test.ClaimReleaseRefused("the cleanup lease is busy"), mac_test.ClaimsReleased(1, ()))
         read: list[object] = []
         with (mock.patch.object(offload, "mac_cleanup_lease"),
-              mock.patch.object(memory_admit, "priority_labels",
+              mock.patch.object(memory_admit, "session_units",
                                 return_value={"holder-session": UnitLabels("director", unit="organon")}) as labels,
               mock.patch.object(mac_test, "release_exact_claims", side_effect=answers), redirect_stdout(io.StringIO())):
             for _ in answers:
@@ -4057,52 +4071,47 @@ fi
         self.assertTrue(fence.exists())
         check.assert_called_once()
 
-    def test_a_missing_fence_uses_the_mac_idle_rule(self) -> None:
+    def test_a_missing_fence_of_an_ended_owner_releases_the_claim_at_once(self) -> None:
+        # The Dec 24 22:38 +07 state: the Mac left during the copy, the owner ended, and no start fence was left.
+        # The Mac then stood idle for 20 minutes. The Dec 18 state (L3119) had other runs on the Mac.
+        _ = write_config_fixture(self.root / "build_targets.conf",
+                                 "targets=max,mac\nplatform.mac=macos\nkind.max=ssh\nplatform.max=macos\n"
+                                 + "settings.max=max_test.conf\nenabled.max=on\n")
+        config = self.root / "mac_test.conf"
+        _ = write_config_fixture(config, "host=config-mac\nclaim_idle_minutes=15\nclaim_poll_seconds=60\n"
+                                 + "kept_run_cleanup_minutes=30\n")
+        _ = (self.root / "max_test.conf").write_text(config.read_text().replace("config-mac", "config-max"))
+        for name in ("mac", "max"):
+            for number, activity in enumerate((mac_test.MacIdle(), mac_test.MacActive(2, 2))):
+                with self.subTest(target=name, activity=activity):
+                    self.paths = mac_test.StatePaths(self.root / f"state-{name}-{number}", name)
+                    self.paths.directory.mkdir()
+                    path, fence = self.saved_mirror_claim(what="nextest cargo-courier")
+                    fence.parent.mkdir(parents=True, exist_ok=True)
+                    other = fence.with_name(f"{fence.stem[:-32]}{'b' * 32}.lock")
+                    other.touch()
+                    with self.watch_mirror(activity) as check:
+                        output = self.watch_once()
+                    self.assertFalse(path.exists())
+                    self.assertTrue(other.exists())
+                    self.assertIn("its run ended and left nothing on the Mac, so tests waiting for it can run", output)
+                    check.assert_called_once()
+
+    def test_a_missing_fence_keeps_the_claim_while_its_owner_or_its_mirror_lives(self) -> None:
         path, fence = self.saved_mirror_claim()
-        fence.parent.mkdir(parents=True)
-        other = fence.with_name(f"{fence.stem[:-32]}{'b' * 32}.lock")
-        other.touch()
-        with self.watch_mirror(mac_test.MacActive(2, 2)) as check:
+        with mock.patch.dict(os.environ, {"WATCH_ACTIVE_ROOT": self.original_root}), \
+             self.watch_mirror(mac_test.MacActive(2, 2)) as check:
+            _ = self.watch_once()
+        self.assertTrue(path.exists())
+        check.assert_called_once()
+        with self.watch_mirror(mac_test.MacIdle()) as check, \
+             mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("owner-start")):
             _ = self.watch_once()
         self.assertTrue(path.exists())
         self.assertFalse(fence.exists())
-        check.assert_called_once()
-        expired = mac_test.timestamp(self.now - timedelta(minutes=15))
-        record = cast(dict[str, object], json.loads(path.read_text()))
-        _ = path.write_text(json.dumps({**record, "idle_since": expired}))
-        with self.watch_mirror(mac_test.MacIdle()) as check:
-            output = self.watch_once()
-        self.assertFalse(path.exists())
-        self.assertTrue(other.exists())
-        self.assertIn("nothing ran on the Mac for 15 minutes", output)
-        check.assert_called_once()
+        check.assert_not_called()
 
-    def test_a_missing_fence_of_an_ended_owner_releases_the_claim_while_the_mac_is_active(self) -> None:
-        # The Dec 18 state (L3119): the owner ended, its start fence was missing, and other runs kept the Mac active.
-        path, fence = self.saved_mirror_claim(claim_id="3285932d10125a23958c23c6f124f144", pid=149058,
-                                              what="clippy cargo-berth")
-        fence.parent.mkdir(parents=True)
-        _ = write_config_fixture(self.root / "mac_test.conf",
-                                  "host=config-mac\nclaim_idle_minutes=15\nclaim_poll_seconds=60\nkept_run_cleanup_minutes=30\n")
-        times = [self.now, self.now + timedelta(minutes=29), self.now + timedelta(minutes=31)]
-        kept: list[bool] = []
-
-        def next_pass(_seconds: float) -> None:
-            kept.append(path.exists())
-            if len(times) == 1:
-                raise ClaimPassEnded
-            _ = times.pop(0)
-
-        output = io.StringIO()
-        with self.watch_mirror(mac_test.MacActive(2, 2)), \
-             mock.patch.object(mac_test, "utc_now", side_effect=lambda: times[0]), \
-             mock.patch.object(time, "sleep", side_effect=next_pass), redirect_stdout(output):
-            self.assertEqual(mac_test.command_watch_claim(self.paths, mac_test.read_config()), 0)
-        self.assertEqual(kept, [True, True])
-        self.assertFalse(path.exists())
-        self.assertIn("its run ended and left nothing on the Mac for 30 minutes", output.getvalue())
-
-    def test_kept_claim_releases_only_after_confirmed_boot_change_and_exact_cleanup(self) -> None:
+    def test_kept_claim_release_names_a_restart_only_after_a_confirmed_boot_change(self) -> None:
         from scripts.mac_test import eligibility
         from scripts.mac_test.offload_test_commands import install_saved_folder_recovery
 
@@ -4111,25 +4120,27 @@ fi
         other_machine = "11111111-2222-3333-4444-aaaaaaaaaaaa"
         install_saved_folder_recovery(self.root)
         original_state = self.paths
-        for case, boot, overrides, released in (
-            ("restart", second, {}, True),
-            ("restart with a saved fence", second, {}, True),
-            ("same boot", first, {}, False),
-            ("same boot with backoff", first, {}, False),
-            ("restart with backoff", second, {}, False),
-            ("restart with live mirror work", second, {"WATCH_ACTIVE_ROOT": self.original_root}, False),
+        restarted, ended, kept = "the Mac restarted", "its run ended and left nothing on the Mac", ""
+        for case, boot, overrides, reason in (
+            ("restart", second, {}, restarted),
+            ("restart with a saved fence", second, {}, restarted),
+            ("same boot", first, {}, ended),
+            ("same boot with backoff", first, {}, ended),
+            ("restart with backoff", second, {}, kept),
+            ("restart with live mirror work", second, {"WATCH_ACTIVE_ROOT": self.original_root}, kept),
             ("restart with an open mirror file", second,
-             {"WATCH_OPEN_MIRROR_FILE": f"{self.original_root}/hana/target/active"}, False),
-            ("slow reply", second, {"WATCH_BOOT_FAILURE": "slow"}, False),
-            ("SSH failure", second, {"WATCH_BOOT_FAILURE": "ssh"}, False),
-            ("different hardware", second, {"WATCH_MACHINE_ID": other_machine}, False),
-            ("missing boot", "", {}, False),
-            ("different host", second, {}, False),
-            ("legacy", second, {}, False),
-            ("boot changed before cleanup", second, {"WATCH_CLEANUP_BOOT": first}, False),
-            ("fence held on new boot", second, {}, False),
+             {"WATCH_OPEN_MIRROR_FILE": f"{self.original_root}/hana/target/active"}, kept),
+            ("slow reply", second, {"WATCH_BOOT_FAILURE": "slow"}, ended),
+            ("SSH failure", second, {"WATCH_BOOT_FAILURE": "ssh"}, ended),
+            ("different hardware", second, {"WATCH_MACHINE_ID": other_machine}, kept),
+            ("missing boot", "", {}, ended),
+            ("different host", second, {}, ended),
+            ("legacy", second, {}, ended),
+            ("boot changed before cleanup", second, {"WATCH_CLEANUP_BOOT": first}, kept),
+            ("fence held on new boot", second, {}, kept),
         ):
             with self.subTest(case=case):
+                released = bool(reason)
                 self.paths = mac_test.StatePaths(original_state.directory / case)
                 self.paths.directory.mkdir()
                 host = "other-mac" if case == "different host" else "claim-mac"
@@ -4182,20 +4193,11 @@ fi
                     self.assertEqual(verdict.read_text(), report)
                     self.assertIn(unrelated.name, remaining)
                     if released:
-                        self.assertIn("the Mac restarted", output)
+                        self.assertIn(reason, output)
                         self.assertNotIn(fence.name, remaining)
                     calls = [cast(list[str], call.args[0])[-1] for call in check.call_args_list]
                     self.assertEqual(sum("dispatch_reconnect_end=" in command for command in calls),
                                      int(case not in ("different host", "legacy")))
-                if case in ("legacy", "same boot"):
-                    record = mac_test.read_run(path)
-                    assert not isinstance(record, mac_test.NoRun)
-                    mac_test.write_json(path, {**record,
-                        "idle_since": mac_test.timestamp(self.now - timedelta(minutes=15))})
-                    with mock.patch.dict(os.environ, {"WATCH_BOOT_ID": boot}), self.watch_mirror(mac_test.MacIdle()):
-                        output = self.watch_once()
-                    self.assertEqual(claim_state.read_claims(self.paths), ())
-                    self.assertIn("nothing ran on the Mac", output)
 
     def test_kept_mirror_claim_stays_when_the_check_gives_no_answer(self) -> None:
         expired = mac_test.timestamp(self.now - timedelta(minutes=15))
@@ -4996,9 +4998,9 @@ exec(program)
                 self.assertEqual(self.read_claim(), record)
                 self.assertTrue(pending.exists())
 
-                def end_work(repository: offload_folder_record.MirrorScope, target: str, slot: int, *,
+                def end_work(repository: offload_folder_record.MirrorScope, target: str, *,
                              fence: Path, mode: offload.LeftoverCheckMode, mirror_root: MacMirrorRoot | None) -> str:
-                    self.assertEqual((repository, target, slot), (offload_folder_record.ALL_MIRRORS, self.paths.target, 1))
+                    self.assertEqual((repository, target), (offload_folder_record.ALL_MIRRORS, self.paths.target))
                     self.assertEqual(self.root / fence, fence_directory / (pending.name + ".lock"))
                     self.assertIs(mode, offload.LeftoverCheckMode.STOP_FENCE_GROUPS)
                     self.assertIsNone(mirror_root)
@@ -5054,7 +5056,7 @@ exec(program)
                 mock.patch.object(offload, "read_leftovers", return_value=observation), \
                 mock.patch.object(offload, "leftover_check_script", return_value="count all mirrors") as check:
             result = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "", remote_work=stopped)
-        check.assert_called_once_with(offload_folder_record.ALL_MIRRORS, self.paths.target, 1,
+        check.assert_called_once_with(offload_folder_record.ALL_MIRRORS, self.paths.target,
                                       fence=None, mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS, mirror_root=None)
         self.assertEqual(result, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
         self.assertEqual(self.read_claim(), record)

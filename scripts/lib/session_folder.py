@@ -26,8 +26,10 @@ import fcntl
 import json
 import math
 import os
+import pwd
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -50,6 +52,8 @@ FORMER_ROOT_ENV = "SESSION_FORMER_ROOT"
 FORMER_ROOT = Path("/tmp/claude/session")
 # Set by a launcher to the folder name it made; read by the session-start hook.
 FOLDER_ENV = "CLAUDE_SESSION_FOLDER"
+# Marks a short helper session. Its caller makes and removes its temporary folder.
+HELPER_ENV = "CLAUDE_HELPER_SESSION"
 LEGACY_RECORD = ".session.json"
 LEGACY_RECORDS_MOVED = ".legacy-records-synced"
 INDEX = ".id"
@@ -138,8 +142,43 @@ def in_session_folder(path: Path) -> bool:
 
 
 def is_unit_folder(path: Path) -> bool:
-    """Check whether the path is the run folder of a unit that has no run level."""
-    return path.name == UNIT and path.parent.parent == session_root()
+    """Check whether the path is the run folder of a unit that has no run level.
+
+    The session root is read only in a closed copy, so this check does not require a writable root.
+    """
+    return path.name == UNIT and path.parent.parent == configured_root()
+
+
+def copy_layer(run: Path) -> Path:
+    """The folder of a run that a closed copy can change. The phase folders of a `unit` run are beside it."""
+    return run.parent if run.name == UNIT else run
+
+
+def live_root() -> Path | None:
+    """The live session root.
+
+    The repository configuration gives the root, so the private session root of a test does not change the answer.
+    """
+    settings = conf.repository_root() / "config/build_folders.conf"
+    if not settings.is_file():
+        return None
+    configured = conf.read(settings).text("roots.session")
+    if configured.startswith("~/"):
+        configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
+    return Path(configured).resolve()
+
+
+def live_run(path: Path) -> Path | None:
+    """The live run folder that holds the path. The temporary folder of a run is not a part of it."""
+    root = live_root()
+    resolved = path.resolve()
+    if root is None or not resolved.is_relative_to(root):
+        return None
+    parts = resolved.relative_to(root).parts
+    length = {UNIT: 2, RUN: 3}.get(parts[1], 0) if len(parts) > 1 else 0
+    if not length or len(parts) < length or parts[length:length + 1] == (TEMP,):
+        return None
+    return root.joinpath(*parts[:length])
 
 
 def former_root() -> Path:
@@ -856,6 +895,16 @@ def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
     finally:
         for fd in prepared.pass_fds:
             os.close(fd)
+
+
+@contextmanager
+def helper_launch(environment: Mapping[str, str]) -> Generator[dict[str, str]]:
+    """Give a short helper session its own temporary folder and remove it after the call.
+
+    The helper takes no name or lock in the session root, so a busy root cannot send its files to the shared folder."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        yield {**{key: value for key, value in environment.items() if key != FOLDER_ENV},
+               "TMPDIR": folder, HELPER_ENV: "1"}
 
 
 def session_folder(session_id: str, cwd: str = "") -> Path | None:

@@ -19,7 +19,6 @@ import tempfile
 import time
 from typing import BinaryIO, Literal, Unpack, cast, final, override
 import unittest
-from uuid import UUID
 from unittest import mock
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -313,8 +312,8 @@ class HandMadeTests(AttemptCase):
         self.assertEqual(self.line.place.programs(), [[sys.executable, "check.py"]])
         self.assertEqual(self.line.closed, [("natedev", 0, "")])
         command = self.calls[0]
-        self.assertEqual(command[:4], [str(self.root / "claude"), "--session-id", command[2], "-p"])
-        self.assertEqual(UUID(command[2]).version, 4)
+        self.assertEqual(command[:2], [str(self.root / "claude"), "-p"])
+        self.assertNotIn("--session-id", command)
         self.assertEqual(command[command.index("--model") + 1:command.index("--model") + 4],
                          ["opus", "--effort", "high"])
         self.assertEqual(command[command.index("--tools") + 1], "")
@@ -1347,7 +1346,7 @@ class BuildsPageTests(unittest.TestCase):
 
     def test_a_hand_made_run_counts_in_the_run_limit_of_its_repository(self) -> None:
         limits = admission_records.RepositoryRunLimits({"natedev.hana": 2})
-        self.assertEqual(limits.for_step("natedev", "hana", "hand-made"), admission_records.RepositoryRunLimit(2))
+        self.assertEqual(limits.for_step("natedev", "hana", "hand-made", ci_job=False), admission_records.RepositoryRunLimit(2))
         settings = conf.read(REPOSITORY / "config/build_admission.conf")
         self.assertEqual(settings.number("program_first_peak_gib.hand-made"), 12)
 

@@ -5,12 +5,14 @@ import hashlib
 import json
 import shutil
 import unittest
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from scripts.production import list_records, staff, the_list, workflow
+from scripts.production import list_records, list_settings, staff, the_list, workflow
 from scripts.review_links import list_page, sequence_unlinks, sequence_view, studio_page
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, NOW, OWNER, WAIT_FOR_LIST_CHANGE, load_tests as load_tests, sequence_numbers, sequence_section,
@@ -133,9 +135,10 @@ class SequenceViewTests(ListPageFixture):
         links = list_page.ListLinks.of_records([list_page.ListRecord(MORTY.id, item) for item in (base, linked)])[path]
         with (patch.object(links.sequence, "steps", wraps=links.sequence.steps) as steps,
               patch.object(hashlib, "sha256", wraps=hashlib.sha256) as version):
-            first = links.group(base, NOW)
-            self.assertEqual(first.version, links.group(linked, NOW).version)
-            self.assertIs(first, links.group(linked, NOW))
+            model = list_settings.Model.OLD
+            first = links.group(base, NOW, model=model)
+            self.assertEqual(first.version, links.group(linked, NOW, model=model).version)
+            self.assertIs(first, links.group(linked, NOW, model=model))
         steps.assert_called_once_with(base.number)
         version.assert_called_once()
 
@@ -164,7 +167,7 @@ class SequenceViewTests(ListPageFixture):
             section = sequence_section(self.render_sequence_detail(item))
             heading = section.find("h3")
             assert heading is not None
-            card = list_page.ListLinks.loaded(MORTY.id).sequence_version(item, NOW)
+            card = list_page.ListLinks.loaded(MORTY.id).sequence_version(item, NOW, model=list_settings.Model.OLD)
             return "".join(heading.itertext()), section.attrib["data-sequence-version"], card
 
         before = {number: shown(number) for number in (2, 4, 5)}
@@ -183,6 +186,19 @@ class SequenceViewTests(ListPageFixture):
             self.assertNotEqual(before[number][2], after[number][2])
         self.assertEqual(before[5], after[5])
         self.assertEqual(alone.part_of, list_records.NoPlan.ABSENT)
+        folder = list_records.list_folder_identity(MORTY.id)
+        records = [list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, f"L{number}")) for number in range(1, 6)]
+        page_links = list_page.ListLinks.of_records(records)[folder]
+        self.assertEqual([page_links.plan_count(entry.item) for entry in records],
+                         ["", "1 of 3 closed", "1 of 3 closed", "1 of 3 closed", ""])
+        _ = the_list.refresh_list_projections()
+        for name in ("_decoded_projections", "_after_indexes"):
+            cast(dict[object, object], getattr(the_list, name)).clear()
+        cast(dict[object, object], getattr(list_page, "_published_links")).clear()
+        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+        with patch.object(the_list, "_read_list_projection", side_effect=read) as reads:
+            self.assertEqual(shown(first.number), after[first.number])
+        self.assertEqual({cast(Path, call.args[1]).stem for call in reads.call_args_list}, {first.id, second.id})
 
     def test_sequence_version_tracks_the_local_eta_day(self) -> None:
         item = self.add("Publish the result")
@@ -467,7 +483,8 @@ window.sequenceFocus=[];
         plan = replace(self.add("Plan the checks", number=2), item_type=list_records.ItemType.PLAN)
         entries = [list_page.ListRecord(MORTY.id, item) for item in (scheduled, plan)]
         links = list_page.ListLinks.of_records(entries)[list_records.list_folder_identity(MORTY.id)]
-        markup = list_page.sequence_html(entries[0], links.group(scheduled, NOW), staff.snapshot(), "secret", definition=workflow.FIXED)
+        markup = list_page.sequence_html(entries[0], links.group(scheduled, NOW, model=list_settings.Model.OLD), staff.snapshot(), "secret",
+                                         definition=workflow.FIXED)
         self.check_open_sequence(1, markup, """
  const section=recordDetails(row).querySelector('[data-sequence]');
  const clock=section.querySelector('[data-sequence-number="1"] [aria-label="Scheduled"] svg circle');
@@ -505,7 +522,8 @@ window.sequenceFocus=[];
         ):
             links = list_page.ListLinks.of_records(records, {folder: holds})[folder]
             entry = records[-2]
-            cases[case] = list_page.sequence_html(entry, links.group(entry.item, NOW), staff.snapshot(), "secret", definition=workflow.FIXED)
+            cases[case] = list_page.sequence_html(entry, links.group(entry.item, NOW, model=list_settings.Model.OLD),
+                                                  staff.snapshot(), "secret", definition=workflow.FIXED)
         return cases
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

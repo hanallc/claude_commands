@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a proved Claude runtime handoff before ordinary launch recording."""
+"""Publish a proved change of conversation in one native process before ordinary launch recording."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -19,8 +19,10 @@ from typing import cast
 
 from scripts.agents import pane_record, remote
 from scripts.herdr import herdr_types, pane_launch, pane_reader
+from scripts.lib.agent_program import is_codex_process
 from scripts.message import sessions
 from scripts.production import staff
+from scripts.production.development_roles import base_kind, is_test_kind
 
 
 def rebind_copy(row: staff.StaffRow, *, entries: Mapping[str, pane_record.PaneLaunch] | None = None,
@@ -188,6 +190,68 @@ class ClearIdentityResult(Enum):
     STAFFED = "staff owns the current conversation"
 
 
+def _publish_thread(record: staff.StaffSnapshot, family: staff.NativeFamily, old: staff.StaffId,
+                    new: staff.StaffId) -> None:
+    """Give the member the new conversation and keep the review messages of the old one."""
+    from scripts.message import review_hold
+
+    owner = record.by_current_session(old)
+    recorded = owner is None or old == new or review_hold.remember_legacy_hold_owner(owner.id, old)
+    if owner is not None and isinstance(owner.ownership, staff.RecordedOwnership):
+        start = staff.NativeOwnerStart(family, remote.local_machine(), datetime.now(timezone.utc))
+        current_owner = staff.update_current_session(old, new, expected_owner=owner, owner_start=start)
+    else:
+        current_owner = staff.update_current_session(old, new)
+    if not recorded:
+        review_hold.release_after_unrecorded_clear(current_owner, old)
+
+
+def _codex_ancestor() -> int | None:
+    """Find the nearest Codex process above the hook. A Codex that a director starts is not the director."""
+    pid = os.getppid()
+    for _ in range(pane_record.ANCESTOR_LIMIT):
+        if pid <= 1:
+            return None
+        if is_codex_process(pane_record.process_arguments(pid)):
+            return pid
+        pid = pane_record.process_parent(pid)
+    return None
+
+
+def follow_codex_thread(payload: Mapping[str, object], environment: Mapping[str, str], *, live_only: bool) -> None:
+    """Give a director's row the new thread after /new or /clear in the pane of its Codex process.
+
+    The launch record of the pane names the member, the process and its start time. The hook must run
+    below that same process. `STAFF_ID`, when the launch set it, must name the same member.
+    A program change fences the row and then writes the new conversation itself.
+    """
+    from scripts.lib import models_registry
+
+    session, pane = payload.get("session_id"), environment.get("HERDR_PANE_ID", "")
+    if (payload.get("hook_event_name") != "SessionStart" or payload.get("source") not in ("startup", "clear")
+            or "agent_id" in payload or environment.get("HERDR_ENV") != "1" or not pane
+            or not isinstance(session, str) or not session):
+        return
+    entry = pane_record.read_strict(environment.get("HERDR_SESSION") or "default").get(pane)
+    if entry is None or entry.get("ended"):
+        return
+    pid, started = entry.get("pid"), entry.get("proc_start")
+    if not pid or not started or _codex_ancestor() != pid or sessions.process_start(pid) != started:
+        return
+    record = staff.initial_snapshot()
+    reference = pane_launch.launch_reference(entry, record)
+    row = record.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
+    if (row is None or base_kind(row.kind) not in ("unit", "showrunner") or live_only and is_test_kind(row.kind)
+            or record.by_current_session(session) is not None
+            or isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced
+            or models_registry.conversation_family(row) != "codex"):
+        return
+    mark = environment.get("STAFF_ID")
+    if mark and mark != row.id:
+        raise staff.StaffRefused(f"new Codex thread: STAFF_ID {mark} and the launch of pane {pane} name different members")
+    _publish_thread(record, "codex", row.current_session, staff.native_id(session))
+
+
 def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> ClearIdentityResult:
     if payload.get("source") != "clear" and payload.get("reason") != "clear":
         return ClearIdentityResult.NOT_CLEAR
@@ -210,25 +274,13 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
-        from scripts.message import review_hold
-
-        owner = record.by_current_session(proof.old_id)
-        recorded = (owner is None or proof.old_id == proof.new_id
-                    or review_hold.remember_legacy_hold_owner(owner.id, proof.old_id))
         try:
-            if owner is not None and isinstance(owner.ownership, staff.RecordedOwnership):
-                start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
-                current_owner = staff.update_current_session(proof.old_id, proof.new_id,
-                                                             expected_owner=owner, owner_start=start)
-            else:
-                current_owner = staff.update_current_session(proof.old_id, proof.new_id)
+            _publish_thread(record, "claude", proof.old_id, proof.new_id)
         except staff.StaffNotFound:
             current = staff.initial_snapshot()
             if current.by_current_session(proof.old_id) is None and current.by_current_session(proof.new_id) is None:
                 return ClearIdentityResult.UNSTAFFED
             raise
-        if not recorded:
-            review_hold.release_after_unrecorded_clear(current_owner, proof.old_id)
     return ClearIdentityResult.STAFFED
 
 

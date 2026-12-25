@@ -261,11 +261,11 @@ def fixed_folder_selector_script(checkout: Path, *, include_open_files: bool) ->
             return mac_mirror_selector_script(KnownRepository(checkout.parent.name), RecordedOffloadCheckout(checkout),
                                               include_open_files=include_open_files)
         case "linux":
-            from scripts.mac_test import slot_processes
+            from scripts.mac_test import checkout_processes
 
-            source = str(Path(slot_processes.__file__).resolve().parents[2])
-            program = f"import sys; sys.path.insert(0, {source!r}); " + slot_processes.slot_selector_program(
-                require_boot_identity=True, include_open_files=include_open_files)
+            source = str(Path(checkout_processes.__file__).resolve().parents[2])
+            program = f"import sys; sys.path.insert(0, {source!r}); " + checkout_processes.checkout_selector_program(
+                include_open_files=include_open_files)
             command = shlex.join([sys.executable, "-I", "-B", "-c", program, str(checkout)])
             return f"select_leftovers() {{\n    {command}\n}}\n"
         case platform:

@@ -22,7 +22,7 @@ from urllib.parse import urlencode
 
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
-from scripts.aws_target import aws_page, machines_page
+from scripts.aws_target import aws_page
 from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -87,7 +87,9 @@ class OldConsoleAddressTests(ReviewLinksServerFixture):
         selected = wrapper("review", "/console/review.html?show=all#" + urlencode({"jump": key}))
         untyped = wrapper("review", "/console/review.html#q=layout")
         list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
-        self.assertEqual(self.request(untyped, headers=headers).status, 200)
+        # With one moved family, a link without a type opens the full Review page.
+        reply = self.request(untyped, headers=headers)
+        self.assertEqual((reply.status, reply.headers.get("location")), (303, "/console/review.html#q=layout"))
         reply = self.request(selected, headers=headers)
         self.assertEqual((reply.status, reply.headers.get("location")),
                          (303, wrapper("studio", studio + "#show=all&" + urlencode({"item": row.key}))))
@@ -101,6 +103,8 @@ class OldConsoleAddressTests(ReviewLinksServerFixture):
             (wrapper("investigations", "/console/investigations.html?sort=Owner&dir=desc"),
              studio + "#type=investigation&sort=Owner&dir=desc"),
             (wrapper("changes", "/console/changes.html?state=working"), studio + "#show=working"),
+            ("/console/?page=review", studio),
+            (wrapper("review", "/console/review.html?type=for-you"), studio + "#show=needs-me"),
             (wrapper("review", "/console/review.html#" + urlencode({"filter-key": key})),
              studio + "#" + urlencode({"key": row.key})),
         ):
@@ -119,7 +123,7 @@ class ConsoleTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="console-test-")))
         self.configuration = self.root / "config"
         self.configuration.mkdir()
-        for stem in ("console", "review_links", "change_review"):
+        for stem in ("console", "review_links", "change_review", "user_zone"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
                                          self.configuration / f"{stem}.conf")
         _ = write_config_fixture(self.configuration / "user_zone.conf")
@@ -136,8 +140,6 @@ class ConsoleTests(unittest.TestCase):
             + "page.images.url=python:scripts.review_links.images:page_url\n"
             + "page.studio.label=Studio\npage.studio.icon=clapperboard\npage.studio.title=The Studio\n"
             + "page.studio.url=python:scripts.review_links.studio_page:page_url\n"
-            + "page.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
-            + "page.review.url=python:scripts.review_links.review_page:page_url\n"
             + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
         configuration = self.configuration / "console.conf"
         _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
@@ -223,11 +225,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the New mark.")
     def test_a_failed_seen_save_puts_the_new_mark_back(self) -> None:
         # List 3134: each console page action is async (docs/console_pages.md).
-        output = self.root / "snapshots/aws"
-        output.mkdir(parents=True)
         with (patch.object(memory_feed, "page_url", return_value="/builds/memory_live.html", create=True),
               patch.object(aws_page, "page_url", return_value="/aws/aws_prices.html"),
-              patch.object(machines_page, "output_folder", return_value=output),
               patch.object(disks_page, "page_url", return_value="/disks/disks.html")):
             source = console.render(console.read_pages(), console.read_rebuilds())
         setup = br"""<script>
@@ -262,17 +261,16 @@ window.fetch=(url,options)=>{
         markup = source.replace(b"</head>", setup + b"</head>").replace(b"</body>", probe + b"</body>")
         self.assertEqual(firefox_probe_results(markup, window_size=(1440, 900)), [[]])
 
-    def test_aws_machines_stays_next_to_aws_when_the_page_is_unavailable(self) -> None:
+    def test_an_unavailable_page_keeps_its_navigation_entry(self) -> None:
         self.assertIn("server", console.ICON_NAMES)
         self.assertTrue((page_frame.ICONS / "server.svg").is_file())
         self.assertIn('class="lucide lucide-server"', console.icon_svg("server"))
-        with patch.object(machines_page, "output_folder", return_value=self.root / "snapshots/aws"):
+        with patch.object(aws_page, "page_url", side_effect=FileNotFoundError("fixture page absent")):
             pages = console.read_pages()
-        aws = next(index for index, page in enumerate(pages) if page.identity == "aws")
-        self.assertEqual(pages[aws + 1].identity, "aws_machines")
-        self.assertIsInstance(pages[aws + 1].destination, console.UnavailablePage)
+        aws = next(page for page in pages if page.identity == "aws")
+        self.assertIsInstance(aws.destination, console.UnavailablePage)
         source = console.render(pages, console.UnavailablePage()).decode()
-        self.assertIn('data-page="aws_machines" data-url="" data-title="AWS Machines" aria-label="AWS Machines — Not available"', source)
+        self.assertIn('data-page="aws" data-url="" data-title="AWS" aria-label="AWS — Not available"', source)
 
     def test_new_item_tooltip_names_the_owner_in_the_dialog_route_for_each_page(self) -> None:
         production = self.root / "production.md"
@@ -332,7 +330,7 @@ window.fetch=(url,options)=>{
                 self.assertNotIn(b'data-owner-new aria-label=', markup)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the owner dialog.")
-    def test_unavailable_aws_machines_opens_new_item_for_aws(self) -> None:
+    def test_unavailable_page_opens_new_item_for_its_owner(self) -> None:
         production = self.root / "builds.md"
         _ = production.write_text("# Builds\n> **Status: PRODUCTION — running.**\n")
         builds = staff.StaffRow(staff.StaffId("builds-staff"), "showrunner", "builds", staff.STAFF_ROOT,
@@ -351,9 +349,9 @@ window.fetch=(url,options)=>{
                              current_session=staff.StaffId("aws-session"),
                              unit_type=staff.UnitDetails("direct"))
         _ = write_config_fixture(self.configuration / "console.conf",
-                                 f"page.aws_machines.owner={aws.id}\npage.studio.owner={morty.id}\n")
+                                 f"page.aws.owner={aws.id}\npage.studio.owner={morty.id}\n")
         _ = (self.configuration / f"{producer_map.STEM}.conf").write_text(f"{builds.id}={morty.id}\n")
-        pages = (console.ConsolePage("aws_machines", "AWS Machines", "server", "AWS Machines", console.UnavailablePage()),
+        pages = (console.ConsolePage("aws", "AWS", "cloud", "AWS", console.UnavailablePage()),
                  console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.UnavailablePage()))
         members = staff.StaffSnapshot((aws, builds, sdlc, morty, dwight))
         with patch.object(staff, "local_snapshot", return_value=members):
@@ -387,7 +385,7 @@ window.fetch=(url,options)=>{
  };
  try {
   const pane=document.querySelector('#page-unavailable');
-  const control=pane.querySelector('[data-page-owner="aws_machines"]');
+  const control=pane.querySelector('[data-page-owner="aws"]');
   const button=control.querySelector('[data-owner-new]');
   check(!pane.hidden && pane.textContent.includes('Not available'), 'The unavailable notice is visible.');
   check(control.getClientRects().length && control.querySelector('.page-owner-name').textContent==='aws',
@@ -402,8 +400,8 @@ window.fetch=(url,options)=>{
   button.click();
   check(dialog.open, 'The owner button opens the shared dialog.');
   await awsOptions;
-  check(requests.join()==='?page=aws_machines' && recipients.querySelector('input:checked')?.value==='morty-staff',
-        'The dialog selects the producer for AWS Machines.');
+  check(requests.join()==='?page=aws' && recipients.querySelector('input:checked')?.value==='morty-staff',
+        'The dialog selects the producer for AWS.');
   check(dialog.querySelector('[data-route-assignee]').textContent==='aws',
         'The dialog preselects the owner named in the tooltip.');
   const choices=()=>[...recipients.querySelectorAll('[data-button-face]')].map(chip=>chip.textContent).sort().join();
@@ -426,7 +424,7 @@ window.fetch=(url,options)=>{
   const listOptions=loaded();
   listButton.click();
   await listOptions;
-  check(requests.join()==='?page=aws_machines,?page=studio' &&
+  check(requests.join()==='?page=aws,?page=studio' &&
         recipients.querySelector('input:checked')?.value==='morty-staff',
         'The Studio dialog selects its producer.');
   check(dialog.querySelector('[data-route-assignee]').textContent==='morty assigns it',
@@ -458,12 +456,8 @@ window.fetch=(url,options)=>{
         workflow = "".join(line for line in registry.read_text().splitlines(keepends=True)
                            if line.startswith("page.workflow."))
         _ = write_config_fixture(self.configuration / "console.conf", workflow)
-        output = self.root / "snapshots/aws"
-        output.mkdir(parents=True)
-        _ = (output / machines_page.PAGE_NAME).write_text("<title>AWS Machines</title>", encoding="utf-8")
         with (patch.object(memory_feed, "page_url", return_value="/builds/memory_live.html", create=True),
               patch.object(aws_page, "page_url", return_value="/aws/aws_prices.html"),
-              patch.object(machines_page, "output_folder", return_value=output),
               patch.object(disks_page, "page_url", return_value="/disks/disks.html")):
             source = console.render(console.read_pages(), console.read_rebuilds()).decode()
         self.assertEqual(change_page.console_url(), f"http://127.0.0.1:{conf.read('review_links').whole('server_port')}/console/")
@@ -471,24 +465,23 @@ window.fetch=(url,options)=>{
         self.assertTrue((folder / change_page.BROWSER_MANIFEST).is_file())
         markup = ConsoleMarkup()
         markup.feed(source)
-        self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
-                                        "placement_disk", "review", "studio", "workflow", "settings"])
+        self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "builds", "disks", "images",
+                                        "placement_disk", "studio", "workflow", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
-        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 12)
-        self.assertEqual(source.count('<span class="new-mark" hidden>'), 11)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 24)
+        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 10)
+        self.assertEqual(source.count('<span class="new-mark" hidden>'), 9)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
         self.assertIn("const value = fresh.has(entry.dataset.page) && (!entry.hasAttribute('aria-current') || entry.dataset.page === unsaved);", source)
         self.assertIn("function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }", source)
         base = f"/{change_page.CONSOLE_FOLDER}"
-        changes = f"{base}/review.html"
-        self.assertIn(f'data-url="{changes}" data-title="Review"', source)
+        self.assertNotIn(f"{base}/review.html", source)
         self.assertNotIn('data-page="questions"', source)
         self.assertNotIn('data-page="investigations"', source)
         self.assertIn('data-url="/console/studio.html" data-title="The Studio"', source)
-        self.assertIn('data-page="review"', source)
+        self.assertNotIn('data-page="review"', source)
         self.assertIn(f'data-url="{base}/{change_page.REBUILDS_NAME}" data-title="Rebuilds needed" hidden>', source)
         retry = conf.read("review_links").number("frame_retry_seconds")
         self.assertIn(f'data-frame-retry-seconds="{retry}"', source)
@@ -508,12 +501,13 @@ window.fetch=(url,options)=>{
         self.assertIn("if (opened) frame.contentWindow.postMessage('console-shown', location.origin);", source)
         self.assertIn("frame.contentWindow.postMessage('console-space', location.origin);", source)
         self.assertIn("if (event.target.closest?.('input, textarea, select, button, summary, [contenteditable]')) return;", source)
-        for removed in ("<dialog", "showModal", "lucide-x"):
-            self.assertNotIn(removed, source)
+        # The outage view is the only dialog of the shell.
+        self.assertEqual(source.count("<dialog"), 1)
+        self.assertIn('<dialog id="console-down"', source)
+        self.assertNotIn("lucide-x", source)
         self.assertIn('class="lucide lucide-refresh-cw"', source)
         self.assertIn("/builds/memory_live.html", source)
         self.assertIn("/aws/aws_prices.html", source)
-        self.assertIn('data-url="/aws/machines.html" data-title="AWS Machines"', source)
         self.assertIn('class="lucide lucide-cloud"', source)
         self.assertNotIn("Workspace", source)
         self.assertNotIn("sidebar-footer", source)
@@ -535,7 +529,9 @@ window.fetch=(url,options)=>{
         path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
         settings = conf.read(path).values()
         pages = {key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")}
-        self.assertEqual(pages | {"list", "rebuilds", "settings"}, page_frame.OWNER_PAGES)
+        self.assertNotIn("review", pages)
+        # Old Review documents still send to the Review owner.
+        self.assertEqual(pages | {"list", "rebuilds", "review", "settings"}, page_frame.OWNER_PAGES)
         for page in page_frame.OWNER_PAGES:
             with self.subTest(page=page):
                 self.assertRegex(settings[f"page.{page}.owner"], r"^[a-f0-9-]{36}$")
@@ -950,7 +946,7 @@ addEventListener('load',async()=>{
 
   let finishSave;
   const view=studio.contentWindow,studioFetch=view.fetch;
-  view.fetch=(path,options)=>options?.body?.get?.('action')==='edit-description'
+  view.fetch=(path,options)=>new URLSearchParams(options?.body).get('action')==='edit-description'
    ? new Promise(resolve=>{finishSave=resolve;}) : studioFetch(path,options);
   const savingEditor=await openDialogEditor();
   savingEditor.requestSubmit();
@@ -1109,7 +1105,7 @@ window.fetch=(path,options)=>{
         _ = page.write_text("<!doctype html><title>Builds</title><h1>Builds</h1>")
         _ = (self.configuration / "memory_feed.conf").write_text(f"output_folder={folder}\n")
         pages = console.read_pages()
-        self.assertEqual(pages[4].destination, console.AvailablePage("/builds/memory_live.html"))
+        self.assertEqual(pages[3].destination, console.AvailablePage("/builds/memory_live.html"))
         self.assertIn('data-url="/builds/memory_live.html" data-title="Builds"', console.render(pages, console.UnavailablePage()).decode())
         self.assertEqual(page.read_text(), "<!doctype html><title>Builds</title><h1>Builds</h1>")
 
@@ -1177,16 +1173,16 @@ addEventListener('load',async()=>{
         _ = configuration.write_text("\n\n".join(reversed(config_text.split("\n\n"))))
         with patch.object(memory_feed, "page_url", side_effect=FileNotFoundError("fixture page absent"), create=True):
             pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "aws_machines", "builds",
-                                                             "disks", "images", "placement_disk", "review", "studio"])
-        self.assertIsInstance(pages[6].destination, console.AvailablePage)
-        self.assertIsInstance(pages[4].destination, console.UnavailablePage)
+        self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "builds",
+                                                             "disks", "images", "placement_disk", "studio"])
+        self.assertIsInstance(pages[5].destination, console.AvailablePage)
+        self.assertIsInstance(pages[3].destination, console.UnavailablePage)
         markup = ConsoleMarkup()
         source = console.render(pages, console.UnavailablePage()).decode()
         self.assertEqual(source.count(page_frame.BUTTON_STATES), 1)
         markup.feed(source)
-        self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
-                                        "placement_disk", "review", "studio", "settings"])
+        self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "builds", "disks", "images",
+                                        "placement_disk", "studio", "settings"])
         self.assertIn('data-page="rebuilds"\ndata-url="" data-title', source)
         self.assertIn('aria-label="Builds — Not available"', source)
         self.assertNotIn("fixture page absent", source)
@@ -1198,9 +1194,9 @@ addEventListener('load',async()=>{
             "python:scripts.build_queue.memory_feed:fixture_page_url_absent")
         _ = configuration.write_text(source)
         pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "aws_machines", "builds",
-                                                             "disks", "images", "placement_disk", "review", "studio"])
-        self.assertIsInstance(pages[4].destination, console.UnavailablePage)
+        self.assertEqual([page.identity for page in pages], ["accounts", "alerts", "aws", "builds",
+                                                             "disks", "images", "placement_disk", "studio"])
+        self.assertIsInstance(pages[3].destination, console.UnavailablePage)
         self.assertIsInstance(pages[-2].destination, console.AvailablePage)
         self.assertIn('aria-label="Builds — Not available"', console.render(pages, console.read_rebuilds()).decode())
 
@@ -1211,7 +1207,7 @@ addEventListener('load',async()=>{
                      "http://127.0.0.1:1/page", f"https://127.0.0.1:{port}/page"):
             with self.subTest(path=path), patch.object(memory_feed, "page_url", return_value=path, create=True):
                 pages = console.read_pages()
-                self.assertIsInstance(pages[4].destination, console.UnavailablePage)
+                self.assertIsInstance(pages[3].destination, console.UnavailablePage)
 
     def news_pages(self, changes: set[str], questions: set[str]) -> tuple[console.ConsolePage, ...]:
         return (console.ConsolePage("changes", "Changes", "list-checks", "Changes", console.AvailablePage("/console/review.html"),
@@ -1274,6 +1270,46 @@ class ConsoleMenuTests(unittest.TestCase):
         self.assertIn(f'data-menu-version="{version}"', page)
         renamed = replace(changes, label="Change list")
         self.assertNotEqual(console.menu_version((studio, renamed), console.UnavailablePage()), version)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_a_page_that_is_not_read_keeps_its_new_mark_until_an_answer_has_a_result(self) -> None:
+        setup = b"""<script>
+const nativeFetch=window.fetch.bind(window);
+let news={new:['builds'],not_read:['review']};
+window.fetch=async(url,options)=>String(url)==='/console/news' ? Response.json(news) : nativeFetch(url,options);
+</script>"""
+        # Each answer also changes the mark of another page, so the probe knows when the page used the answer.
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const marked=page=>!document.querySelector('[data-page="'+page+'"] .new-mark').hidden;
+ const until=async(test,label)=>{
+  const end=performance.now()+60000;
+  while(!test()){if(performance.now()>end) throw new Error(label);await new Promise(resolve=>setTimeout(resolve,20));}
+ };
+ const answer=value=>{news=value;dispatchEvent(new Event('focus'));};
+ try{
+  await until(()=>marked('builds'),'The first answer gave no mark.');
+  if(marked('review')) failures.push('A page that is not read got a mark.');
+  answer({new:['review']});
+  await until(()=>marked('review')&&!marked('builds'),'Review got no mark.');
+  answer({new:['builds'],not_read:['review']});
+  await until(()=>marked('builds'),'The incomplete answer had no effect.');
+  if(!marked('review')) failures.push('Review lost its mark while it was not read.');
+  answer({new:[]});
+  await until(()=>!marked('builds'),'The last answer had no effect.');
+  if(marked('review')) failures.push('Review kept its mark after an answer with no new items.');
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        pages = tuple(console.ConsolePage(identity, identity.capitalize(), icon, identity.capitalize(),
+                                          console.AvailablePage(f"/console/{identity}.html"))
+                      for identity, icon in (("studio", "clapperboard"), ("builds", "hammer"), ("review", "inbox")))
+        shell = console.render(pages, console.UnavailablePage())
+        shell = shell.replace(b"<head>", b"<head>" + setup, 1).replace(b"</body>", probe + b"</body>", 1)
+        self.assertEqual(window_probe_results({"/console/": shell, "/console/studio.html": b"<p>Studio</p>"},
+                                              "/console/?page=studio", "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
     def test_a_new_menu_loads_after_words_and_sends_end_and_keeps_the_place(self) -> None:
@@ -1507,7 +1543,8 @@ window.fetch=(url,options)=>{
   answer=value;
   const finished=nextRead();
   dispatchEvent(new Event('focus'));
-  return finished;
+  // A timer runs after all promise steps of the shell.
+  return finished.then(()=>new Promise(resolve=>setTimeout(resolve)));
  };
  const entry=document.querySelector('[data-page=studio]'),badge=entry.querySelector('[data-studio-count]');
  const hasCount=count=>badge.hidden===(count===0) && badge.textContent===String(count);
@@ -1533,7 +1570,7 @@ def assert_for_you_navigation(case: unittest.TestCase, width: int) -> None:
     'Exercise the real shell with controlled reads and timers.'
     settings = Path(__file__).resolve().parents[2] / "config"
     pages = (console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page")),
-             console.ConsolePage("review", "Review", "inbox", "Review", console.AvailablePage("/console/review.html")),
+             console.ConsolePage("images", "Images", "image", "Images", console.AvailablePage("/console/images.html")),
              console.ConsolePage("accounts", "Accounts", "users", "Accounts", console.AvailablePage("/accounts")))
     with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
         source = console.render(pages, console.UnavailablePage()).decode()
@@ -1548,7 +1585,7 @@ window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
   const payload=unavailable ? {available:false}
-   : {available:true,count:mode==='zero'?0:6};
+   : {available:true,count:mode==='zero'?0:6,...(mode==='saved' ? {saved:2} : {})};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
@@ -1575,11 +1612,14 @@ try{
  check(!badge.hidden && badge.textContent==='6','The Studio entry shows the Studio count.');
  check(!header?.hidden && header?.querySelector('b').textContent==='6','The header control shows the same count.');
  check(Boolean(header?.getBoundingClientRect().width)===(innerWidth<=680),'Only the phone displays the header control.');
- check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
  if(innerWidth<=680) document.getElementById('mobile-nav-toggle').click();
  check(badge.getBoundingClientRect().width>0,'The count is visible in the navigation.');
  mode='failed';dispatchEvent(new Event('focus'));await flush();
  check(entry.hasAttribute('data-stale') && badge.textContent==='6','A failed read keeps the last count.');
+ mode='saved';dispatchEvent(new Event('focus'));await flush();
+ check(badge.textContent==='4' && header?.querySelector('b').textContent==='4','A saved answer leaves the count.');
+ mode='failed';dispatchEvent(new Event('focus'));await flush();
+ check(entry.hasAttribute('data-stale') && badge.textContent==='4','A failed read keeps the count without the saved answers.');
  visibility='hidden';document.dispatchEvent(new Event('visibilitychange'));const before=reads;
  for(const timer of timers.values()) timer.run();await flush();
  check(reads===before && timers.size===0,'Hidden pages stop timed reads.');
@@ -1600,7 +1640,7 @@ try{
  check(badge.hidden,'A Studio row change reads the count again.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
  if(innerWidth<=680 && header){
-  document.querySelector('[data-page=review]').click();
+  document.querySelector('[data-page=images]').click();
   await flush();
   header.click();
   const url=new URL(location.href);
@@ -1623,24 +1663,6 @@ try{
   accountsQuota={level:'none',name:''};
   dispatchEvent(new Event('focus'));await flush();
   check(badge.hidden,'the next count read removes the last alert');
-  const fixture=document.createElement('iframe');
-  fixture.style.cssText='position:fixed;left:0;top:0;width:716px;height:800px;border:0';
-  const bookmark='/console/?page=investigations&at.investigations='+
-   encodeURIComponent('/console/investigations.html?show=all&sort=Age&dir=asc'+
-    '#state=open&showrunner=builds&q=shard&sort=Owner&dir=desc');
-  fixture.src=bookmark;
-  await new Promise(resolve=>{fixture.addEventListener('load',resolve,{once:true});document.body.append(fixture);});
-  const layout=fixture.contentDocument;
-  const opened=new URL(fixture.contentWindow.location.href);
-  const reviewFrame=layout.querySelector('iframe[title="Review"]');
-  const filters=new URLSearchParams(new URL(reviewFrame.src).hash.slice(1));
-  check(opened.searchParams.get('page')==='review' && filters.get('type')==='investigations' &&
-   filters.get('show')==='all' && filters.get('source-owner')==='builds' && filters.get('q')==='shard',
-   'the legacy Console bookmark opens the combined filter and preserves its filters');
-  check(filters.get('sort')==='Owner' && filters.get('dir')==='desc',
-   'The legacy tab uses the sort and direction from the fragment.');
-  fixture.remove();
-
   const listLoaded=()=>new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const loaded=listLoaded();
   frame.src='/page?filter=mine&restart=1#q=auto';
@@ -1680,8 +1702,6 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.end_headers()
             if self.path == '/complete':
                 _ = complete.wait(35)
-            elif self.path.startswith('/console/?page=investigations'):
-                _ = self.wfile.write(layout.encode())
             elif self.path.startswith('/?'):
                 _ = self.wfile.write(page)
             elif self.path.startswith('/page?'):

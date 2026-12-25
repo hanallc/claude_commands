@@ -187,6 +187,19 @@ class SessionFolderTests(unittest.TestCase):
                     if case == "root locked":
                         self.assertIn("timed out waiting for the session root lock", diagnostic.getvalue())
 
+    def test_a_helper_gets_a_private_folder_that_ends_with_its_call(self) -> None:
+        self.root.mkdir()
+        environment = {"KEEP": "yes", "TMPDIR": "/session/caller/unit/tmp", session_folder.FOLDER_ENV: "caller"}
+        with patch.object(session_folder, "hold_folder_publication") as publication:
+            with session_folder.helper_launch(environment) as first, session_folder.helper_launch(environment) as second:
+                folder = Path(first["TMPDIR"])
+                self.assertNotEqual(first["TMPDIR"], second["TMPDIR"])
+                self.assertEqual(first, {"KEEP": "yes", "TMPDIR": str(folder), session_folder.HELPER_ENV: "1"})
+                (folder / "claude-1000/started").mkdir(parents=True)
+            publication.assert_not_called()
+        self.assertFalse(folder.exists())
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_a_held_name_is_told_only_when_the_launch_fails(self) -> None:
         self.root.mkdir()
         held = folder_publication.PublicationNameHeld(folder_publication.PublicationKey(self.root, (session_folder.HOLDS,)))
@@ -651,6 +664,10 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
                 self.assertEqual(session_folder.in_session_folder(path), expected)
         self.assertTrue(session_folder.is_unit_folder(folder / "unit"))
         self.assertFalse(session_folder.is_unit_folder(temporary / "unit"))
+        # The session root is read only in a closed copy.
+        with patch.object(os, "access", return_value=False):
+            self.assertIsNone(session_folder.session_root())
+            self.assertTrue(session_folder.is_unit_folder(folder / "unit"))
 
     def test_a_link_at_the_temporary_folder_is_refused(self) -> None:
         folder = self.root / "verify"

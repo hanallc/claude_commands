@@ -23,6 +23,7 @@ from scripts.lib import conf, git_files
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes
 from scripts.production import change_review, change_routing, showrunners, staff, unrouted_alert
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.production.test_change_review import ProducerFixture, producer_rows
@@ -265,7 +266,7 @@ class StaffRoutingTests(unittest.TestCase):
               mock.patch.object(staff, "authority_snapshot", return_value=record),
               mock.patch.object(change_page, "send_message") as send):
             _ = change_page.send_to_staff(recipient, "review", "Try again")
-            send.assert_called_once_with(f"session:{current}", "review", "Try again")
+            send.assert_called_once_with(f"staff:{producer.id}", "review", "Try again")
         cast(mock.Mock, self.alert).assert_not_called()
 
     def test_a_producer_without_a_session_stays_unrouted(self) -> None:
@@ -387,6 +388,16 @@ class StaffRoutingTests(unittest.TestCase):
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment.production, change_routing.UnavailableProduction(listing))
         self.assertEqual(assignment.owner, change_routing.StaffRoutedChange(self.unit.id, self.child.id, "child"))
+
+    def test_a_document_read_that_fails_on_the_mac_stays_unverified(self) -> None:
+        document = staff.LiveDoc("mac", self.root / "child-on-mac.md")
+        for reply in (answer(1, "", "no such file\n"), subprocess.CompletedProcess(["ssh"], 0, "# Child", "")):
+            with (self.subTest(reply=reply), hidden_exit_codes(),
+                  mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+                  mock.patch.object(subprocess, "run", return_value=reply)):
+                route = change_routing._remote_document_route(  # pyright: ignore[reportPrivateUsage]
+                    document, production_record=True)
+            self.assertIs(route, change_routing.ReviewDocumentRoute.REMOTE_UNVERIFIED)
 
     def test_an_orphan_list_routes_to_the_configured_root_with_an_available_document(self) -> None:
         listing = self.root / "change-review - orphan.md"
@@ -734,7 +745,7 @@ class StaffRoutingTests(unittest.TestCase):
                         change_page.deliver(delivery, status)
                     self.assertEqual(answer, "works")
                     send.assert_called_once()
-                    self.assertEqual(send.call_args.args[0], f"session:{parent.current_session}")
+                    self.assertEqual(send.call_args.args[0], f"staff:{parent.id}")
                     self.assertIsInstance(status.slots(change_page.ReviewPage(listing, docs["builds"], (), ""), "C777").verdict,
                                           change_page.NoDelivery)
 

@@ -28,9 +28,10 @@ from scripts.herdr import herdr_types
 from scripts.production import session_staff, showrunners, staff
 from scripts.production.development_roles import base_kind
 from scripts.whoami import account
+from scripts.whoami.note_file import NumberedAccountLabel
 from scripts.agents import shutdown_failures, stop_results
 from scripts.agents.shutdown_failures import RestartFailureNotice as RestartFailureNotice
-from scripts.lib import process_supervisor
+from scripts.lib import models_registry, process_supervisor
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 RECOVERY_REASON = "unit watchdog recovery"
@@ -242,6 +243,18 @@ def _write_state(state: dict[str, DownOutage]) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _recovery_account(member: staff.StaffRow, family: staff.NativeFamily) -> str:
+    """Return the account that the unit starts on when no account move is open."""
+    from scripts.accounts import accounts
+
+    if member.kind == "test_unit":
+        return moves.test_member_account("workers" if family == "codex" else "units").label
+    if family == "codex":
+        pin = moves.member_pin(member.id, "workers", test_member=False)
+        return pin.label if isinstance(pin, NumberedAccountLabel) else role_map.read_role_map().workers
+    return accounts.role_account("unit").label
+
+
 def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
              kind: Literal["unit", "test_unit"] = "unit") -> dict[tuple[str, str], RecoverySource | NoRecovery]:
     from scripts.accounts import accounts
@@ -253,7 +266,7 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
         if not isinstance(member.worktree, staff.PresentWorktree):
             continue
         generation = 0
-        family: staff.NativeFamily = "claude"
+        family = models_registry.conversation_family(member)
         parent = record.parent_of(member)
         production = parent.name if parent is not None else ""
         ownership = staff.resolve_owner(record, member.id)
@@ -264,7 +277,7 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
             case staff.StaffOwner() as owner:
                 if staff.worktree_host(owner.host) != staff.worktree_host(local_machine()):
                     continue
-                generation, family = owner.generation, owner.family
+                generation = owner.generation
             case staff.OwnerStopped(owner=owner):
                 if staff.worktree_host(owner.host) == staff.worktree_host(local_machine()):
                     sources[(production, member.name)] = NoRecovery(member.current_session, kind)
@@ -297,20 +310,20 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
                 cwd=str(member.worktree.path), unit=member.name, production=production)
             sources[(production, member.name)] = RecoverySource(session, target, member.id, generation, family, kind)
             continue
-        if kind == "test_unit":
+        if kind == "test_unit" or family == "codex":
             try:
-                source_label = moves.test_member_account("workers" if family == "codex" else "units").label
+                source_label = _recovery_account(member, family)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 report_failure(f"watchdog: {production}/{member.name}: {error}")
                 continue
         else:
-            if family == "claude" and not label:
+            if not label:
                 try:
-                    label = accounts.role_account("unit").label
+                    label = _recovery_account(member, family)
                 except accounts.AccountsError as error:
                     report_failure(f"watchdog: {error}")
                     return {}
-            source_label = label if family == "claude" else "Codex"
+            source_label = label
         session = RecoverableUnit(session_id=member.current_session, name=member.name,
             cwd=str(member.worktree.path), unit=member.name, production=production)
         sources[(production, member.name)] = RecoverySource(
@@ -376,8 +389,8 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                         return reason
                     case unit_lookup.ProvedLiveUnit():
                         return ""
-            codex = isinstance(ownership, staff.StaffOwner) and ownership.family == "codex"
-            if codex:
+            family = models_registry.conversation_family(member)
+            if family == "codex":
                 observed = herdr.read_conversation(identity, "codex")
                 if isinstance(observed, herdr.UnknownConversation):
                     return observed.reason
@@ -414,17 +427,19 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                     return RecoveryPending()
                 # An ended launch can leave the old claim target in the queued job.
                 if not generation:
-                    label = (moves.test_member_account("units").label if member.kind == "test_unit"
-                             else accounts.role_account("unit").label)
+                    label = _recovery_account(member, family)
 
             now = datetime.now(timezone.utc)
-            family = ownership.family if isinstance(ownership, staff.StaffOwner) else "claude"
             exhausted = (accounts.quota_stop_account(family, member.home.path, now)
                          if recovery is None and isinstance(ownership, staff.StaffOwner)
                          and isinstance(member.home, staff.SessionHome) else "")
+            if recovery is None and not isinstance(ownership, staff.StaffOwner):
+                empty = accounts.exhausted_account(label, now)
+                if isinstance(empty, accounts.ExhaustedAccount):
+                    return RecoveryPending(empty.reason)
             if recovery is None and not exhausted:
                 resume = cast(ResumeUnit, native.resume)
-                result = resume(identity, why=RECOVERY_REASON, to=None if codex or generation else label)
+                result = resume(identity, why=RECOVERY_REASON, to=None if family == "codex" or generation else label)
                 if isinstance(result, stop_results.ClaudeUp):
                     return ""
                 return (result.reason if isinstance(result, stop_results.ResumeFailed) else f"{identity}: no pane launch")
@@ -592,7 +607,7 @@ def _live_recovery_session(owner: unit_lookup.UnitOwner, source: RecoverySource)
                 identity=session_staff.LiveSession(id=identity), process=session_staff.ProvedCodexPaneProcess())):
             if source.family == "codex" and source.session["session_id"] == identity:
                 return identity
-            if source.generation:
+            if source.generation or source.family == "codex":
                 raise OSError("the live session differs from the current recovery owner")
             raise OSError("the live owner is not Claude")
         case unit_lookup.ProvedLiveUnit():
@@ -668,7 +683,7 @@ def _run_pass(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = Non
 def _retain_exit(exited: ExitRecovery, outage: DownOutage, state: dict[str, DownOutage]) -> None:
     if exited.notice is not None:
         notice = shutdown_failures.prepare(exited.identity, exited.notice)
-        active = shutdown_failures.active(exited.identity, notice["account"])
+        active = shutdown_failures.active(exited.identity)
         if isinstance(active, shutdown_failures.ActiveRestartFailure) and active.id == notice.get("failure_id"):
             notices = outage.setdefault("restart_notices", {})
             if active.id not in notices:
@@ -778,8 +793,7 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None,
                                     _ = state.pop(key, None)
                                     _ = retained.pop(key, None)
                                 continue
-                            live_account = (partial(_live_account, production, unit, source) if test_role or source.generation
-                                            else partial(_live_account, production, unit))
+                            live_account = partial(_live_account, production, unit, source)
                             live_session = _live_recovery_session(owner, source)
                             if live_session:
                                 outage = state.get(live_session)

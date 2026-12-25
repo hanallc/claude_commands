@@ -23,10 +23,9 @@ import sys
 import traceback
 from typing import TypedDict, cast
 
-from scripts.aws_target import cloud_gate, gate_fork_waiter
-from scripts.lib import conf
+from scripts.aws_target import cloud_gate, gate_fork_waiter, gate_wait
+from scripts.lib import conf, file_lock
 from scripts.message import send_budget, session_send
-from scripts.production import duty_alert
 
 CONTROLLER_MODULE = 'scripts.aws_target.cloud_gate'
 RESTART_ALERT_KEY = 'fork_server_restart_to'
@@ -74,6 +73,9 @@ def alert_unclean_end(marker: Path) -> None:
         return
     if previous == os.getpid() or Path(f'/proc/{previous}').exists():
         return
+    # Each run keeps the code that this server imports. Only this alert needs the staff code.
+    from scripts.production import duty_alert
+
     try:
         recipient = duty_alert.configured(conf.read('cloud_gate'), RESTART_ALERT_KEY)
         text = recipient.message(f'The AWS gate fork server (pid {previous}) ended with no clean exit and started again. '
@@ -122,10 +124,15 @@ def run_child(request: ForkRequest, descriptors: list[int]) -> int:
     _ = os.umask(request['umask'])
     os.environ.clear()
     os.environ.update(request['environment'])
-    sys.argv = [cloud_gate.__file__ or CONTROLLER_MODULE, *request['arguments']]
     _ = os.write(status, gate_fork_waiter.STARTED)
+    return run_controller(gate_wait.Handoff(status, tuple(request['arguments'])))
+
+
+def run_controller(handoff: gate_wait.Handoff) -> int:
+    """Run the controller, report its exit status to the waiter and return it."""
+    sys.argv = [cloud_gate.__file__ or CONTROLLER_MODULE, *handoff.arguments]
     try:
-        code = cloud_gate.main()
+        code = cloud_gate.main(handoff)
     except SystemExit as stop:
         code = stop.code if isinstance(stop.code, int) else (0 if stop.code is None else 1)
         if not isinstance(stop.code, int | None):
@@ -135,8 +142,17 @@ def run_child(request: ForkRequest, descriptors: list[int]) -> int:
         code = 1
     _ = sys.stdout.flush()
     _ = sys.stderr.flush()
-    _ = os.write(status, bytes([code & 0xff]))
+    _ = os.write(handoff.status, bytes([code & 0xff]))
     return code
+
+
+def resume(status: int, arguments: list[str]) -> int:
+    """Continue a controller in the process that waited for its box as the small wait program."""
+    # The controller had the default action for each stop signal before its wait.
+    _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.set_inheritable(status, False)
+    file_lock.take_inherited_fds()
+    return run_controller(gate_wait.Handoff(status, tuple(arguments), resumed=True))
 
 
 def end_run(runs: dict[int, int], run: int) -> None:
@@ -197,6 +213,8 @@ def serve(listener: socket.socket, identity: CodeIdentity) -> None:
 
 
 def main(environment: Mapping[str, str] = os.environ) -> int:
+    if sys.argv[1:2] == [gate_wait.RESUME]:
+        return resume(int(sys.argv[2]), sys.argv[3:])
     if environment.get('LISTEN_FDS') != '1' or environment.get('LISTEN_PID') != str(os.getpid()):
         print('fork server: start it through its socket unit', file=sys.stderr)
         return 2

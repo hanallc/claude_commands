@@ -208,6 +208,11 @@ Loop/verbose only:
 
    `--commit` takes any name that resolves to the checkpoint commit. The record keeps its full ID.
    An invalid commit name exits `2`. Read the new record back.
+   If Berth refuses the release and you make another commit that does not contain the saved checkpoint, use this order:
+   1. Check out the new commit.
+   2. Run `phase_reservation.py release` from step 7. Berth then holds the reservation at the new commit.
+   3. Run `committed` again with the new commit. It exits `2` until Berth holds the reservation at that commit.
+   If `committed` says that the record names a later checkpoint, do no step.
    Never write the record by hand.
    If `committed` did not finish, use the checkpoint event for this open phase instance to recover the full ID.
    The unbound `release` writes Pending before calling Berth when the event names `HEAD` and `Active` names the requested reservation.
@@ -228,7 +233,8 @@ Loop/verbose only:
    phase_reservation.py release-checkpoint --phase <phase id> --commit <read-back checkpoint_commit>
    ```
 
-   On success, continue to step 8. On failure, apply <RetainPhaseReservation/>.
+   Exit `0` means that the reservation is released, now or before. Continue to step 8.
+   Any other exit gives the reason. Apply <RetainPhaseReservation/>.
    For a session without the binding, use the release below.
 
    ```sh
@@ -237,7 +243,8 @@ Loop/verbose only:
 
    `release` takes its snapshot at the invoking checkout's `HEAD`.
    Read back the Pending record after the call if release wrote it.
-   Require exit `0`, envelope status `outstanding`, and release payload status `checkpointed` on the first attempt.
+   Require exit `8` when `output_contract_version` is 7 or higher. An older cargo-berth gives exit `0`.
+   Require envelope status `outstanding` and release payload status `checkpointed` on the first attempt.
    Require the requested reservation ID and a `payload.data.protected_tip` equal to the saved `checkpoint_commit`.
    Require `payload.data.session_mapping_publication`. Report its `unavailable` diagnostic and keep the journalled checkpoint.
 
@@ -249,7 +256,7 @@ Loop/verbose only:
    **Recovery.** A process kill, crash, or power loss can retain the durable
    record after the `Checkpoint` operation was appended but before this workflow
    observed the reply. On a later recovery from that retained record, invoke the
-   same release once. An exit-`0` reply naming the requested reservation with
+   same release once. A reply with exit `0`, `8` or `9` naming the requested reservation with
    payload status `resnapshotted`, `evidence_revalidated`, or `released` instead
    of `checkpointed` requires the lifecycle query below. Do not gate recovery on
    envelope status: `resnapshotted` has `outstanding`, while
@@ -275,7 +282,8 @@ Loop/verbose only:
    | --- | --- |
    | `outstanding`, `protected_tip` equal to the read-back `checkpoint_commit` | The same checkpoint release is already journalled; confirm it. |
    | `released_after_checkpoint` with that same protected tip | Confirm that release, then report it as recovered and subsequently released with the reported terminal disposition. |
-   | A different protected tip | Another release; retain the record. |
+   | A different protected tip that is this phase's newer checkpoint commit | Run `committed` with that commit. Read the record again and confirm the release. |
+   | Any other protected tip | Another release; retain the record. |
    | `active`, `released_without_checkpoint`, `unknown_reservation`, a mismatched echoed id, or a busy, unreadable, malformed, or otherwise invalid response | Retain the record with that distinct reason. |
 
    Do not consult the retention ref: it proves commit reachability but not

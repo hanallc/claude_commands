@@ -15,7 +15,7 @@ import time
 import threading
 import unittest
 from collections.abc import Buffer, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler
@@ -34,7 +34,7 @@ from scripts.review_links import (
     change_browser, change_page, console, record_table, review_items, review_page, image_store,
     page_version, question_path, reply_proofs, serve, studio_cache, review_later,
 )
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, wait_for_firefox_load
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, shared_firefox
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
     unpack_index, NEXT_FRAME_SCRIPT, CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE, WAIT_FOR_BROWSER_STATE, snapshot_probe_page,
@@ -325,6 +325,37 @@ class ReviewPageTests(ReviewPageFixture):
         updated = cache.get().records
         self.assertFalse(review_items.on_list(updated['page-owner/C1']))
         self.assertTrue(review_items.on_list(updated['page-owner/C2']))
+
+    def test_failed_first_build_keeps_its_error_until_publication(self) -> None:
+        fresh = review_page.build_snapshot(self.root)
+        retry, release, published = threading.Event(), threading.Event(), threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, initialize_on_start=True, start_worker=False,
+                                                on_review_publication=published.set)
+        self.addCleanup(cache.close)
+        first = True
+
+        def build() -> review_page.ReviewSnapshot:
+            nonlocal first
+            if first:
+                first = False
+                raise OSError("First build failed.")
+            retry.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return fresh
+
+        with patch.object(cache, "_build_from_stores", side_effect=build):
+            cache.start()
+            try:
+                with suppress(ValueError):
+                    cache.await_first_build()
+                self.assertTrue(retry.wait(TEST_HANG_GUARD_SECS), "A page read must start the next build.")
+                with self.assertRaisesRegex(ValueError, "The Review snapshot is not available"):
+                    cache.await_first_build()
+            finally:
+                release.set()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+            cache.await_first_build()
+            self.assertIs(cache.get(), fresh)
 
     def test_review_retries_one_failed_build_without_a_second_request(self) -> None:
         reader = studio_cache.SourceWatcher.open()
@@ -958,7 +989,8 @@ class ReviewPageTests(ReviewPageFixture):
         words = "recordDetails(row).querySelector('[data-review-form]').elements.feedback"
         toggle = "row.querySelector('.list-toggle').click();"
         closed = "check(!recordIsOpen(row),'the item closes');"
-        opened = "!!document.querySelector('[data-review] .list-toggle[aria-expanded=\"true\"]')"
+        # The copy of a leaving row is not an item.
+        opened = "!!document.querySelector('[data-review] [data-list-item] .list-toggle[aria-expanded=\"true\"]')"
         with self.subTest(hold='the words of an open item'):
             self.assertEqual(newer_script_reload_results(
                 markup, newer=newer, place=place, placed=opened, start=f"type({words},'typed words');",
@@ -1012,6 +1044,8 @@ class ReviewPageTests(ReviewPageFixture):
  const close=()=>toggle().click();
  let finishPost;
  window.fetch=(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+  if(url===reviewSaveFailurePath) return Promise.resolve(Response.json({outcome:'pending'}));
   if(options?.method==='POST') return new Promise(resolve=>{finishPost=resolve;});
   const query=new URL(url,location.href).searchParams;
   if(query.get('version')==='1') return Promise.resolve(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));
@@ -1050,8 +1084,9 @@ class ReviewPageTests(ReviewPageFixture):
    ask(first);await returnPending();close();toggle().click();
    const reopened=await readyReviewCard(row());
    finishPost(Response.json({reason:'An earlier refusal.'},{status:400}));await settled(first);
-   check(recordIsOpen(row()) && !reopened.querySelector('[data-send-status]').textContent.includes('Not saved:'),
-    'A refusal from before Close stays out of the reopened item.');
+   check(recordIsOpen(row()) && reopened.elements.feedback.value==='Which check passed?' &&
+    reopened.querySelector('[data-send-status]').textContent==='An earlier refusal.',
+    'The reopened item shows the refused words and the reason.');
   }
   const sent=await readyReviewCard(row());
   ask(sent);await returnPending();close();
@@ -1065,12 +1100,12 @@ class ReviewPageTests(ReviewPageFixture):
   if(VALIDATING){
    ask(reopened);edit(reopened.elements.feedback,'Keep the words after Ask.');
    finishPost(new Response('Unreadable result'));await settled(reopened);
-   check(reopened.querySelector('[data-send-status]').textContent.includes('The save outcome is not known yet.') &&
+   check(reopened.querySelector('[data-send-status]').hidden && !reopened.querySelector('[data-send-status]').textContent &&
     reopened.elements.feedback.value==='Keep the words after Ask.',
-    'An unreadable response reports an unconfirmed save and keeps the draft.');
+    'An unreadable response keeps the draft without an error.');
    await until(()=>!content.querySelector('[data-record-motion]'),'The card did not finish returning.');
    ask(reopened);finishPost(Response.json({reason:'The save failed.'},{status:400}));await settled(reopened);
-   check(reopened.querySelector('[data-send-status]').textContent==='Not saved: The save failed.' &&
+   check(reopened.querySelector('[data-send-status]').textContent==='The save failed.' &&
     reopened.elements.feedback.value==='Keep the words after Ask.',
     'A failed save reports a save error and keeps the draft.');
   }
@@ -1099,13 +1134,24 @@ class ReviewPageTests(ReviewPageFixture):
  const index=JSON.parse(content.querySelector('[data-review-index]').textContent);
  const firstLoad=FIRST_LOAD;
  let version=content.dataset.version,unavailable=firstLoad,recovered=false,bodyReads=0;
+ let firstVersionSignal,checkedIndex=false;
  window.fetch=(url,options)=>{
   const query=new URL(url,location.href).searchParams;
+  if(!firstLoad && version==='unavailable'){
+   if(query.has('index')){
+    check(options.signal!==firstVersionSignal,'The index reused the first timeout.');
+    checkedIndex=true;
+   }else if(query.has('version') && !firstVersionSignal){
+    firstVersionSignal=options.signal;
+    return Promise.resolve(Response.json({code:'starting'},{status:503}));
+   }
+  }
   if(options?.method==='POST') return Promise.resolve(Response.json({
    answer:'question saved',words_saved:true,version,detail_unavailable:true,delivery_pending:false}));
   if(query.has('body')){
    const saved=query.has('saved');
    if(!saved) bodyReads++;
+   if(firstLoad && bodyReads===1) return Promise.resolve(Response.json({code:'starting'},{status:503}));
    const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')].replace(studioDetailEnd,
     (recovered ? '<p>The saved question is now available.</p>' : '')+studioDetailEnd);
    const answer=new Response(body,{headers:{'X-Review-Version':version}});
@@ -1132,6 +1178,7 @@ class ReviewPageTests(ReviewPageFixture):
   row.querySelector('.list-toggle').click();
   if(firstLoad){
    await until(()=>!error()?.hidden,'The first load did not report the unavailable body.');
+   check(bodyReads===2,'The page must retry the first build before it reports an unavailable body.');
    check(error().textContent.includes('The item body is unavailable.') &&
     !detail()?.querySelector('[data-review-card-unavailable]') && !detail()?.querySelector('form'),
     'The first load reports the error without installing the HTTP 200 error body.');
@@ -1143,6 +1190,7 @@ class ReviewPageTests(ReviewPageFixture):
    await until(()=>!form.dataset.sending && !error()?.hidden,'The confirmed save did not report the display error.');
    unavailable=true;version='unavailable';
    await refresh();
+   check(checkedIndex,'The new version needs a fresh index.');
    // The next refresh can retry once the page marks the failed read.
    await until(()=>bodyReads>=2 && content.querySelector('[data-list-item][data-body-loaded="failed"]'),
     'The refresh did not mark the unavailable body.');
@@ -1829,14 +1877,16 @@ frame.addEventListener('load',async()=>{
   const win=frame.contentWindow,doc=frame.contentDocument;
   const form=doc.querySelector('[data-review-form]'),row=form.closest('[data-list-item]');
   let reply;
-  win.fetch=()=>new Promise(resolve=>{reply=resolve;});
+  win.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(win.Response.json({})) :
+   new Promise(resolve=>{reply=resolve;});
   form.elements.feedback.value='Keep the draft.';
+  form.elements.feedback.dispatchEvent(new win.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="works"]'));
   if(!reply || row.getClientRects().length) failures.push('The card must leave before the reply.');
   reply(win.Response.json({reason:'Try again.'},{status:400}));
   await until(()=>!form.dataset.sending,'the failed save',doc.body);
   if(!row.getClientRects().length || form.elements.feedback.value!=='Keep the draft.' ||
-     doc.querySelector('[data-review-card-notice]').textContent!=='Not saved: Try again.')
+     doc.querySelector('[data-review-card-notice]').textContent!=='Try again.')
    failures.push('The card must return with its draft and the reason.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -2018,6 +2068,7 @@ frame.src=PLACE;
  check(row(1).dataset.updated===updated,'The open card has the later question revision.');
  check(content.dataset.version===snapshots.initial.version,'The index still shows the initial snapshot.');
  form.elements.feedback.value='Use the wide layout.';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  form.requestSubmit(form.querySelector('[value="answer"]'));
  await until(()=>indexRequested && !row(1),'the refresh after the question leaves');
  pendingIndex.resolve(new Response(snapshots.stale.index));
@@ -2601,8 +2652,10 @@ frame.src=PLACE;
         with patch_snapshot_records(records):
             page = self.fixture.temporary / 'tab-review.html'
             _ = page.write_bytes(review_page.build_snapshot(self.root).render())
-        with self.firefox_commands(page.as_uri()) as command:
-            wait_for_firefox_load(command, page.as_uri())
+        browser = shared_firefox()
+        with browser.page(page.as_uri(), 1600, 1100):
+            command = browser.send
+            browser.wait_for_load(page.as_uri())
             cross_window = command('WebDriver:ExecuteAsyncScript', args=[], script=r"""
 const done=arguments[0];
 const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));

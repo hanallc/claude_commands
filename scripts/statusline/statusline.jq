@@ -87,13 +87,17 @@ def user_time($fmt):
         | select(.[0] == ($off | as_z)) | .[1])
   | ($t | strflocaltime($fmt)) + " " + (first // ($t | strflocaltime("%Z")));
 
+# The stored window of this name for this session's account label, or null.
+def label_window($account; $name):
+  ($ARGS.named.labels // [])[0] // {} | .[($account | gsub(" "; ""))] // {} | .[$name] // null;
+
 # The window as agent_notes last read it for this session's account label
 # (~/.local/state/agent-notes/by-label.json), which is the number the quota
 # alerts use. The response's own figure is a different counter and lags it.
 # That reading stands only while it is under 10 minutes old and its window has
 # not reset; otherwise the response's figure does, so the line never goes blank.
 def window($account; $name; $live):
-  (($ARGS.named.labels // [])[0] // {} | .[($account | gsub(" "; ""))] // {} | .[$name] // null) as $stored
+  label_window($account; $name) as $stored
   | if ($stored | type) == "object"
        and ($stored.at | type) == "number" and (now - $stored.at) <= 600
        and (($stored.resets_at | type) != "number" or $stored.resets_at > now)
@@ -101,6 +105,18 @@ def window($account; $name; $live):
     then {used_percentage: (100 - $stored.left), resets_at: $stored.resets_at}
     else $live
     end;
+
+# " <N.N>%" for a Fable session, from the last reading of the Fable weekly window of its account (List 1250).
+# The response has no Fable figure. So the reading stands until its window resets, as on the Accounts page.
+def fable_left($config; $account):
+  select(any(.model.display_name?, .model.id?; strings | test("fable"; "i")))
+  | label_window($account; "weekly_fable")
+  | objects
+  | select((.left | type) == "number" and .left >= 0 and .left <= 100
+           and ((.resets_at | type) != "number" or .resets_at > now))
+  | .left as $left
+  | ($left * 10 | round) as $tenths
+  | " " + ("\($tenths / 10 | floor).\($tenths % 10)%" | level_color($config; "left"; $left));
 
 # "<label> <N>% left", then " until <reset time>" when the window carries one.
 def usage($config; $label; $window; $fmt):
@@ -191,7 +207,7 @@ def shared_fields:
      (if $account == "" or ($account | contains("@")) then empty
       elif ($account | test("^claude [0-9]+$")) then $account | sub(" "; "")
       else $account end | . as $label | color($colors; "account." + $label)),
-     ($m | select(. != "")),
+     (. as $payload | $m | select(. != "") | . + (first($payload | fable_left($colors; $account)) // "")),
      # Tokens show once the response carries a count.
      (.context_window as $context
       | select(($context.total_input_tokens? | type) == "number")

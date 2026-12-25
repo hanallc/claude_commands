@@ -92,6 +92,10 @@ SCENARIOS = {
         'test_worker_confirms_termination_after_the_request_times_out',
         'test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region',
     ),
+    'test_instance_catalog.InstanceCatalogTests': (
+        'test_keeps_the_last_catalog_when_a_daily_refresh_fails',),
+    'test_gate_wait.WaitProgramTests': (
+        'test_the_wait_program_reads_the_credentials_and_the_box_state',),
     'test_gate_instances.GateInstancesTests': (
         'test_reads_next_page_with_the_service_token',),
     'test_teardown.GateBucketRemovalTests': (

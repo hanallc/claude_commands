@@ -24,9 +24,28 @@ scripts/lib/py -m scripts.for_you.action add \
 ```
 
 The add refuses tab directions in the command and sentences that fail the text check.
+The three sentences get one refusal by the model in total. After it, only the fixed text rules refuse a sentence.
 The Needs me row shows the three sentences above Clear.
 When the action names a tab, the row shows its name above the command.
 Older actions without the three sentences show their reason.
+
+### Command and rebuild details
+
+`for_you_page.action_details` makes the facts and the rebuild history.
+The row shows the request time with its zone.
+A time that has no local date shows “Not recorded”.
+The reason shows its links and commands.
+**Then** explains how the row closes.
+When a tab instruction replaces the location, the facts show the machine and working directory.
+Command rows show the requester roles. **Stops** names the waiting work.
+
+**Why** lists each rebuild request with its reason, requester and local time.
+The row also shows the comparison and a notice if the running revision is unknown.
+**Rebuild details** opens the Rebuilds page.
+
+Clear uses the same saved request and receipt as before.
+The action store records “Cleared in For you.” as completion evidence.
+Clear records the rebuild occurrence and leaves the rebuild requests in place.
 
 ### Who requested the action
 
@@ -123,6 +142,7 @@ A missing marker or a pending repair makes the refusal count partial.
 Background repair retries pending work and checks for restored records and stale or missing entries.
 
 A pending answer restored while the server runs appears after the next background repair pass.
+A file change in the Review store starts this pass at the next five-second check.
 
 ### Unreadable refusal questions
 
@@ -216,8 +236,7 @@ The collapsed desktop rail keeps the icon and badge.
 The phone header link opens the Studio at `#show=needs-me`.
 A `?page=for-you` link opens Needs me and keeps the saved locations of other pages.
 Links to individual action and rebuild cards open Needs me.
-Without a card key, a Review link with `type=for-you` opens Review with Type All and the requested state.
-The default state is Open.
+Without a card key, a Review link with `type=for-you` opens Studio with the Needs me filter.
 The Needs me rows that stop work now show each open action.
 Copy writes the command to the clipboard and leaves the action open.
 Unavailable sources names each source once and shows “At least one record could not be read.”

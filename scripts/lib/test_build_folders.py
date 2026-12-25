@@ -66,7 +66,7 @@ class ChildPublicationTests(unittest.TestCase):
         # Keep this list in step with the lease P3 mover inventory.
         movers = (
             "agents/detached_runs.py", "agents/shutdown.py", "copies/copies.py", "disks/cleanup_old_folders.py",
-            "lib/build_copies.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
+            "lib/build_copies.py", "lib/build_copy_wait.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
             "lib/removal_guard.py", "lib/scratch.py", "lib/session_folder.py", "lib/session_move.py",
             "lint/folder_audit.py", "lint/sweep.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
             "mac_test/offload.py", "production/migrate_gate_words.py", "production/unit_move.py",
@@ -3206,6 +3206,18 @@ with mock.patch.object(folder_publication.pwd, "getpwuid", return_value=SimpleNa
         result = subprocess.run(command, cwd=repository, env=environment, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_parent_that_another_run_makes_during_the_wait_is_used(self) -> None:
+        parent = self.root / "output/test-runs"
+        name = folder_publication.verify_publication_name(folders.PublicationName(self.root, parent))
+
+        def lose_the_race(*_names: object, **_options: object) -> Never:
+            parent.mkdir(parents=True)
+            raise folders.PublicationNameHeld(name.key)
+
+        with mock.patch.object(folders, "hold_publication_names", side_effect=lose_the_race):
+            folders.make_test_runs_parent(parent)
+        self.assertTrue(parent.is_dir())
+
     def test_host_gate_publication_uses_one_lock_with_command_environment(self) -> None:
         gate = self.root / "gate"
         gate.mkdir()
@@ -5675,12 +5687,12 @@ assert not loaded, loaded
         cases: list[tuple[folders.BuildFolderKind, str]] = [
             ("temporary", "hana-key/unit-proof-abcdef"), ("gate", "proof-abcdef"),
             ("standing", "hana-key/unit-gate"), ("editable", "hana-key-unit/proof"),
-            ("mirror", "hana-key/unit-s3"), ("target", "proof"),
+            ("target", "proof"),
         ]
         for kind, expected in cases:
             with self.subTest(kind=kind):
                 spec = folders.BuildFolderSpec(kind=kind, parent=self.root, suffix_length=6,
-                                                repository="hana-key", owner="unit", purpose="proof", number=3,
+                                                repository="hana-key", owner="unit", purpose="proof",
                                                 suffix="abcdef" if kind in ("temporary", "gate") else "")
                 self.assertEqual(folders.build_folder_path(spec), self.root / expected)
         with mock.patch.object(folders, "build_folder_path", wraps=folders.build_folder_path) as naming:

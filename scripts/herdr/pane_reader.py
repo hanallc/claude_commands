@@ -30,6 +30,7 @@ from scripts.lib.agent_program import is_claude_process, is_codex_process
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib import legacy_identity
 from scripts.lib import process_stat
+from scripts.lib.relaunch_command import is_relaunch_wait
 from scripts.message import sessions as runtime_sessions
 from scripts.production import staff
 from scripts.lib.process_failure import failure_detail
@@ -950,8 +951,11 @@ def pane_foreground(place: HerdrPlace, info: dict[str, object]) -> ForegroundPan
         shell_programs = {"sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "csh", "tcsh", "nu", "xonsh", "elvish"}
         processes = tuple(NonAgentForegroundProcess(_foreground_pid(process), foreground_program(process, arguments))
                           for process, arguments in observed)
+        waiting = {_foreground_pid(process) for process, arguments in observed
+                   if isinstance(arguments, list) and is_relaunch_wait(arguments)}
         holders = tuple(process for process in processes
-                        if process.pid != shell or process.command.lstrip("-") not in shell_programs)
+                        if process.pid != shell or process.pid in waiting
+                        or process.command.lstrip("-") not in shell_programs)
         if group == shell and len(processes) == 1 and not holders:
             return ObservedEmpty(place, shell)
         if holders:
@@ -1689,7 +1693,10 @@ def session_socket_request(session: str, method: str, **params: object) -> dict[
     response = decode_object(reply.partition(b"\n")[0].decode(), f"herdr {method}")
     if "error" in response:
         error = json_object(response["error"], f"herdr {method} error")
-        raise HerdrFailure(json_text(error.get("message"), "socket error"))
+        code, message = error.get("code"), json_text(error.get("message"), "socket error")
+        if code == "agent_blocked":
+            raise AgentBlocked(message, "agent_blocked")
+        raise HerdrFailure(message, code if isinstance(code, str) else "")
     return json_object(response.get("result"), f"herdr {method} result")
 
 

@@ -33,7 +33,7 @@ from scripts.lib.git_test_support import commit_repository, write_fixture_git_co
 from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
-from scripts.production import session_staff, unit_config
+from scripts.production import session_pane, session_staff, unit_config
 from scripts.production import checkpoint_store, stranded_checkpoints
 from scripts.production import waits_on
 from scripts.astra import astra_work
@@ -998,7 +998,7 @@ class UnitPhasesTests(unittest.TestCase):
                         self.assertIn(f"**style** — {bucket}", rendered)
                         self.assertIn("working 1" if bucket == "working" else "waiting on other work 1", rendered.splitlines()[0])
                         state = (f"Needs build memory in use by {label}" if resource == "memory"
-                                 else f"Waits for a build slot used by {label}") if label else (
+                                 else f"Waits for the Cargo token used by {label}") if label else (
                                      "Waits for memory admission; holder not recorded" if resource == "memory"
                                      else "Waits for build queue; holder not recorded")
                         self.assertIn(("Now", "Check delivery (work)", state + "; since 17:58"), detail_rows(rendered, "style"))
@@ -1182,7 +1182,7 @@ class UnitPhasesTests(unittest.TestCase):
                  "Needs build memory in use by builder; since 17:58"),
                 ("slot", "build queue", {"state": "NamedHolder", "resource_kind": "slot", "resource": "build",
                           "holder": {"state": "UnitHolder", "unit": "builder"}},
-                 "Waits for a build slot used by builder; since 17:58"),
+                 "Waits for the Cargo token used by builder; since 17:58"),
                 ("lock", "review lock", {"state": "NamedHolder", "resource_kind": "lock", "resource": "review",
                           "holder": {"state": "UnitHolder", "unit": "builder"}},
                  "Waits for review lock, in use by builder; since 17:58"),
@@ -1586,7 +1586,7 @@ class UnitPhasesTests(unittest.TestCase):
                               worktree=staff.PresentWorktree(remote.local_machine(), idle_tree))
         with land_queue.edited() as items:
             items.clear()
-        land_queue.add("cargo-liner pending", batch="", commits=[pending], first=False, before=None)
+        land_queue.add("cargo-liner pending", batch="", commits=[pending])
         idle_units = [unit(member.name, live(member.name)) for member in (*members, idle)]
         with (land_runs.landing([carrier], ["cargo-liner carrier"]),
               patch.object(subprocess, "run", wraps=subprocess.run) as processes):
@@ -1652,7 +1652,7 @@ class UnitPhasesTests(unittest.TestCase):
                 with land_queue.edited() as items:
                     items.clear()
                 if not running:
-                    land_queue.add("cargo-liner carrier", batch="", commits=[carrier], first=False, before=None)
+                    land_queue.add("cargo-liner carrier", batch="", commits=[carrier])
                 output = io.StringIO()
                 with (land_runs.landing([carrier] if running else [], ["handler carrier"] if running else []),
                       patch.object(live_units, "read_units", return_value=listing),
@@ -1724,7 +1724,7 @@ class UnitPhasesTests(unittest.TestCase):
                     with land_runs.landing([retry_carrier], ["aws-owner retry"]):
                         rendered = table_of(retry_units, {}, repository)
                 else:
-                    land_queue.add("aws-owner retry", batch="", commits=[retry_carrier], first=False, before=None)
+                    land_queue.add("aws-owner retry", batch="", commits=[retry_carrier])
                     rendered = table_of(retry_units, {}, repository)
                 self.assertIn(("Now", "Spend tool (spendtool)", merge_state), detail_rows(rendered, remote_member.name))
                 self.assertTrue(any(row.work == "Review other (other)" and row.state.endswith(dependency_state)
@@ -2568,7 +2568,7 @@ class UnitPhasesTests(unittest.TestCase):
                     {**hold, "target_work": "delivery"}])
                 _ = self.queue(member)
                 if merge_state == "in line":
-                    land_queue.add("reasons delivery", batch="", commits=[commit], first=False, before=None)
+                    land_queue.add("reasons delivery", batch="", commits=[commit])
                 if merge_state in ("failed", "merged"):
                     land_runs.record_result(commit=commit, production="sdlc", unit="reasons", phase="delivery",
                         landed=merge_state == "merged", step="tests", state="failed", detail="release test failed")
@@ -2597,11 +2597,11 @@ class UnitPhasesTests(unittest.TestCase):
                 with land_queue.edited() as items:
                     items.clear()
                 if name in ("carried line", "direct line"):
-                    land_queue.add("other first", batch="", commits=[base], first=False, before=None)
+                    land_queue.add("other first", batch="", commits=[base])
                     land_queue.add("merge c", batch=str(batch) if name == "direct line" else "",
-                        commits=[] if name == "direct line" else [carrier], first=False, before=None)
+                        commits=[] if name == "direct line" else [carrier])
                 elif name == "single":
-                    land_queue.add("merge a", batch="", commits=[first], first=False, before=None)
+                    land_queue.add("merge a", batch="", commits=[first])
                 elif name == "unused":
                     land_queue.line_path().unlink(missing_ok=True)
                 running = [carrier] if name == "carried running" else [first, second] if name == "direct running" else []
@@ -2978,9 +2978,10 @@ class UnitPhasesTests(unittest.TestCase):
                 snapshot = staff.StaffSnapshot((owner, member, second))
                 marked: dict[str, unit_lookup.LabeledSession] = {"first": observed} if observed is not None else {}
                 listing = unit_lookup.LabeledProductions({owner.name: marked}, {owner.name: ("first", "second")})
-                with patch.object(staff, "snapshot", return_value=snapshot) as staff_read:
+                with (patch.object(staff, "snapshot", return_value=snapshot) as staff_read,
+                      patch.object(session_pane, "agent_status", return_value=herdr.AgentStatus.IDLE)):
                     units = live_units.units_in(owner.name, listing)
-                    self.assertEqual(units[0].status, expected)
+                    self.assertEqual((units[0].status, unit_phases.director_status(units[0])), (expected, expected))
                     self.assertEqual(units[0].machine, machine)
                     output = unit_phases.table(units, {}, repository=self.root, snapshot=snapshot,
                                                census_read=LOCAL)

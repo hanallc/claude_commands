@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.list_stop.admission import admitted, is_stopped
 from scripts.production import list_records, list_settings
 from scripts.agents import catch_up, staff_record
-from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
+from scripts.lib import atomic_file, conf, prompt_ledger, ssh_command, transcripts
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
@@ -402,7 +402,7 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
     origin = f"http://{address.host}:{address.port}"
     sent = False
     try:
-        headers = ({"Content-Type": "application/json"} if method == "POST"
+        headers = ({"Content-Type": "application/json", send_hold.AGENT_HEADER: "1"} if method == "POST"
                    else {"X-New-Item-Route": "producer"})
         connection.request(method, target, body=body if method == "POST" else None, headers=headers)
         sent = method == "POST"
@@ -797,15 +797,12 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
     draft = f"## {title.strip()}\n\n{body.lstrip()}" if body.strip() else f"## {title.strip()}"
     try:
         console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError,
-                             one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(title_findings))
+                             caller_findings=title_findings)
     except record_store.SubmissionError as error:
-        findings = "\n".join(filter(None, (title_findings, str(error))))
-    else:
-        findings = title_findings
-    if findings:
+        findings = str(error)
         rules = "" if console_text.FIXED_RULES in findings else console_text.FIXED_RULES
         limits = the_list.text_limit_words("title")
-        raise record_store.SubmissionError("\n".join(filter(None, (findings, " ".join(filter(None, (limits, rules)))))))
+        raise record_store.SubmissionError("\n".join(filter(None, (findings, " ".join(filter(None, (limits, rules))))))) from error
 
 
 def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:
@@ -1018,11 +1015,10 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
-def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
-                            live_words_limit: int) -> Scheduled | record_store.SubmissionError:
+def check_scheduled_request(request: new_item_dialog.ScheduledSubmission) -> Scheduled | record_store.SubmissionError:
     """Refuse invalid schedules unless a filing record can recover the original send."""
     try:
-        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        words = new_item_dialog.read_words(request.words, "Your words")
         selection = request.schedule
         if isinstance(selection, new_item_dialog.SelectedSchedule):
             try:
@@ -1049,8 +1045,7 @@ def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
         return error
 
 
-def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
-                     live_words_limit: int) -> review_submissions.ListItemDestination:
+def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
     fields: list[object] = [request.page, request.recipient_id, request.words]
     if isinstance(request.schedule, new_item_dialog.SelectedSchedule):
@@ -1058,7 +1053,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-    schedule = check_scheduled_request(request, live_words_limit=live_words_limit)
+    schedule = check_scheduled_request(request)
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
@@ -1153,7 +1148,8 @@ class ResendArguments(argparse.Namespace):
 def resend_reply(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="new_item.py resend-reply",
                                      description="Send the reply command of a waiting item to its current owner.",
-                                     epilog="The command refuses closed items and unknown IDs.")
+                                     epilog="The command refuses completed requests and unknown IDs. "
+                                     + "It sends the waiting old form of a moved proposal, also when its item is Closed.")
     _ = parser.add_argument("item", help="the native item ID or full submission key")
     args = parser.parse_args(arguments, namespace=ResendArguments())
     try:
@@ -1245,7 +1241,8 @@ def test_filing_caller(session: str) -> bool:
 
 def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
     """Carry the Mac hook identity to the natedev filing process."""
-    variables = ["env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}"]
+    variables = (["env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID="] if os.environ.get("CODEX_THREAD_ID")
+                 else ["env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}"])
     if "--for-nate" not in arguments and test_filing_caller(session):
         try:
             owner = current_filing_caller(session, staff.snapshot())
@@ -1253,20 +1250,17 @@ def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
             print(f"new_item: {error}", file=sys.stderr)
             return Outcome.REFUSED
         if isinstance(owner, staff.StaffOwner):
-            if owner.family == "codex":
-                variables[1:] = [f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID="]
             variables.append("NEW_ITEM_CALLER_PROOF=" + json.dumps(FilingCaller.from_owner(owner).fields()))
     environment = shlex.join(variables)
     command = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py" '
                + shlex.join(arguments))
-    limit = main_publish.CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
-    result = main_publish.ssh(f"{environment} {command}", ssh_program=ssh_program, host="natedev", time_limit=limit)
-    if isinstance(result, str):
-        print(f"new_item: natedev: {result}", file=sys.stderr)
+    result = ssh_command.run_owner(f"{environment} {command}", ssh_program=ssh_program)
+    failure = ssh_command.no_answer(result, "" if "--preview" in arguments else MAY_BE_FILED)
+    if failure is not None:
+        print(f"new_item: natedev: {failure}", file=sys.stderr)
         return Outcome.FAILED
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
+    assert not isinstance(result, str)
+    return ssh_command.show(result)
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -1279,7 +1273,7 @@ def main(arguments: list[str] | None = None) -> int:
     ssh_program = os.environ.get("ZONE_SSH") or "ssh"
     if argv[0] == "resend-reply":
         if on_mac:
-            return main_publish.forward("review_links/new_item.py", argv, label="new_item", ssh_program=ssh_program)
+            return ssh_command.forward("review_links/new_item.py", argv, label="new_item", ssh_program=ssh_program)
         return resend_reply(argv[1:])
     parser = argparse.ArgumentParser(prog="new_item.py", description=__doc__, epilog=(
         "The item owner receives the reply command through Review delivery. "

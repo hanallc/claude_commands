@@ -9,6 +9,7 @@ import time
 from dataclasses import replace
 from functools import cached_property, partial
 from contextlib import redirect_stdout
+from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest import mock
 
@@ -20,7 +21,7 @@ from scripts.lib.resume_message import BusyPass, NoOwnPass
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_session
-from scripts.agents import restart_support, shutdown, stop_resume, remote
+from scripts.agents import restart_support, shutdown, stop_resume, remote, unit_retirement
 from scripts.agents.stop_resume import stop as stop_session
 from scripts.agents.stop_results import ClaudeStartState, StopResult
 from scripts.whoami import quota_state
@@ -254,8 +255,10 @@ class PauseExitTests(StaffTestCase):
                             output = io.StringIO()
                             with (mock.patch.object(sys, "stdin", io.StringIO(stdin)),
                                   mock.patch.object(shutdown, "local_machine", return_value="mac"),
+                                  mock.patch.object(unit_retirement, "local_machine", return_value="mac"),
                                   mock.patch.object(remote, "local_machine", return_value="mac"),
                                   mock.patch.object(shutdown, "other_machine", return_value="natedev"),
+                                  mock.patch.object(unit_retirement, "other_machine", return_value="natedev"),
                                   redirect_stdout(output),
                                   mock.patch("sys.stderr", io.StringIO())):
                                 code = shutdown.main(args)
@@ -291,6 +294,17 @@ class PauseExitTests(StaffTestCase):
                         self.assertEqual(staff.by_id(self.child.id), self.child)
                         every = unit_lookup.LabeledProductions({}, {self.owner.name: (self.unit.name,)})
                         self.assertEqual(live_units.units_in(self.owner.name, every)[0].status, "exited")
+
+    def test_the_exit_of_a_delivery_holder_says_what_waits(self) -> None:
+        _ = staff.set_home(self.unit.id, staff.SessionHome(Path("/fixture/.claude3")))
+        _ = staff.move_duty(staff.Duty.CLAUDE_DELIVERY, self.unit.id)
+        name = self.unit.name
+        paused = self.agents("pause", name, "--why", "maintenance")
+        exited = self.agents("exit", name, "--why", "maintenance")
+        self.assertEqual((paused.returncode, exited.returncode), (0, 0), paused.stderr + exited.stderr)
+        self.assertNotIn("Urgent mail", paused.stdout)
+        self.assertIn(f"{name}: exited\nUrgent mail for Claude waits until {name} runs again or the duty moves: "
+                      + "agents duty move claude-delivery --to STAFF.\n", exited.stdout)
 
     def test_finish_step_waits_for_the_current_worker_task_before_stopping(self) -> None:
         for command in ("pause", "exit"):
@@ -367,7 +381,9 @@ class PauseExitTests(StaffTestCase):
         live = stop_resume.ClaudeUp(row.current_session, "w1:p1", "claude2",
                                    start_state=ClaudeStartState.ALREADY_RUNNING)
         with (mock.patch.object(shutdown, "local_machine", return_value=peer),
+              mock.patch.object(unit_retirement, "local_machine", return_value=peer),
               mock.patch.object(shutdown, "other_machine", return_value=remote.local_machine()),
+              mock.patch.object(unit_retirement, "other_machine", return_value=remote.local_machine()),
               mock.patch.object(stop_resume, "running_on_account", return_value=live) as probe):
             result = self.agents(*arguments)
         probe.assert_called_once_with(str(row.current_session), "", kind="claude")
@@ -402,7 +418,9 @@ class PauseExitTests(StaffTestCase):
                         return stop_resume.ClaudeUp(original.current_session, "w1:p1", to or "claude2")
                     self.start.side_effect = start
                     with (mock.patch.object(shutdown, "local_machine", return_value=remote.local_machine()),
+                          mock.patch.object(unit_retirement, "local_machine", return_value=remote.local_machine()),
                           mock.patch.object(shutdown, "other_machine", return_value=remote.other_machine()),
+                          mock.patch.object(unit_retirement, "other_machine", return_value=remote.other_machine()),
                           mock.patch.object(shutdown, "run_remote", side_effect=partial(
                               self.resume_on_peer, row=original, target=target)) as ssh,
                           mock.patch.object(quota_state, "no_worker_mode", return_value=False),

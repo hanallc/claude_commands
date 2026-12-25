@@ -271,6 +271,65 @@ class NativeClaudeUnitTests(StaffTestCase):
             self.assertNotIn("STAFF_ID", environment)
             self.assertFalse(any(key.startswith("SHOWRUNNER_") for key in environment))
 
+    def test_a_resumed_unit_keeps_claude_when_the_role_names_codex(self) -> None:
+        document = self.production("demo")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
+        runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        owner = fixture_member("unit", name="kept", parent=runner.id)
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"unit": "codex:gpt-test:high"}}, update=True)
+        saved = models_registry.LaunchSettings("claude", "saved-model", "low", "")
+        from scripts.accounts.accounts import NamedAccount
+
+        request = add_unit.UnitLaunch(
+            production=read_production(runner.name), branch="kept", worktree=self.root,
+            plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
+            session=add_unit.ResumedSession(owner.current_session, self.root), timeout=5,
+            identity=add_unit.UnitIdentity("kept", "kept"))
+        with (patch.object(herdr, "start_server"),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                  "w1:p1", herdr.PromptSubmitted(LAUNCHED_AT))) as launch):
+            director = add_unit.director_agent(request)
+            _ = add_unit.launch_session(request, director, "resume", NamedAccount("claude2", self.root / ".claude2"))
+        self.assertEqual((director.model, director.effort), ("saved-model", add_unit.Effort("low")))
+        configured = cast(member_launch.ConfiguredLaunch, launch.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
+
+    def test_a_codex_start_does_not_give_its_model_configuration_file_to_the_session(self) -> None:
+        document = self.production("demo")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
+        runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        home, account = self.root / ".codex2", accounts.numbered_account_label("codex2", "codex")
+        settings = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("codex", "gpt-test", "high"),
+                                                  "unit", "gpt-test", "revision", settings)
+        intent = member_launch.UnitLaunchIntent("intent", runner.id, "fresh", "", self.root, "", account, home, profile, "login")
+        request = add_unit.UnitLaunch(
+            production=read_production(runner.name), branch="fresh", worktree=self.root,
+            plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
+            session=add_unit.NewSession(), timeout=5, identity=add_unit.UnitIdentity("fresh", "fresh"))
+        refused = herdr.AgentNotStarted("The fixture stops here.")
+
+        def unit() -> herdr.PromptSubmitOutcome:
+            return add_unit.launch_codex_unit(request, intent, "prompt", {}, self.root / "opening.json", LAUNCHED_AT)
+
+        def showrunner() -> herdr.PromptSubmitOutcome:
+            return add_unit.launch_codex_director("demo", "demo", "demo", self.root, "prompt", home, settings, {},
+                                                  intent.launch(), 5000, lambda _transcript: None)
+
+        for start in (unit, showrunner):
+            with (self.subTest(role=start.__name__),
+                  patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.root / "private.conf")}),
+                  patch.object(herdr, "start_server"), patch.object(herdr.Herdr, "open_tab", return_value="w1:p1"),
+                  patch.object(herdr.Herdr, "command_terminal", return_value="terminal"),
+                  patch.object(herdr, "launch_prepared_agent",
+                               return_value=herdr.AgentLaunched("w1:p1", refused)) as launch):
+                self.assertEqual(start(), refused)
+                prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
+                self.assertNotIn("MODELS_CONFIG_FILE", prepared.env)
+                self.assertIn("MODELS_CONFIG_FILE", prepared.unset_environment)
+
     def test_fresh_unit_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
@@ -312,22 +371,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
         authority = staff.StaffSnapshot((*initial.rows, enrolled))
         with (patch.object(staff, "initial_snapshot", return_value=initial),
               patch.object(staff, "authority_snapshot", return_value=authority),
-              patch.object(add_unit, "_clear_retired_pilot_intent") as clear,
-              patch.object(add_unit, "_clear_unit_intent") as drop):
+              patch.object(add_unit, "_clear_retired_pilot_intent") as clear):
             refused = pilot_cli(self, pilot.name, "--account", "codex2")
-            arguments = ["--production", pilot.parent.name, pilot.name, "--drop-launch-intent"]
-            refused_drop = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
-                                      production_state=True)
         self.assertEqual(refused.returncode, 2, refused.stderr)
         self.assertIn(f"The staff record classifies {pilot.name} as a live unit.", refused.stderr)
         self.assertIn(f"--production {pilot.parent.name} {pilot.name} --account codex2.", refused.stderr)
         self.assertNotIn("--profile", refused.stderr)
         clear.assert_not_called()
-        self.assertEqual(refused_drop.returncode, 2, refused_drop.stderr)
-        self.assertIn(f"The staff record classifies {pilot.name} as a live unit.", refused_drop.stderr)
-        self.assertIn("Substitute a test unit name for TEST_UNIT", refused_drop.stderr)
-        self.assertIn(f"--production {pilot.parent.name} TEST_UNIT --drop-launch-intent.", refused_drop.stderr)
-        drop.assert_not_called()
 
     def test_live_unit_under_a_test_parent_keeps_its_flat_opening(self) -> None:
         pilot = prepare_pilot_launch(self)
@@ -347,21 +397,25 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("explicit unit_type conflicts with pending admission", result.stderr)
         self.assertEqual(opening.read_text(), saved)
 
-    def test_live_production_profile_and_drop_refusals_give_retry_commands(self) -> None:
+    def test_live_production_refuses_a_profile_and_drops_a_saved_launch(self) -> None:
         name = "i1716-live-fixture"
         launch_args = ["--production", self.production_name, name, "--profile=claude:opus:high"]
         drop_args = ["--production", self.production_name, name, "--drop-launch-intent"]
         launch = invoke_cli(add_unit, lambda: add_unit.main(launch_args), launch_args, self.env, self.checkout,
                             production_state=True)
+        with patch.dict(os.environ, self.env):
+            intent = add_unit.unit_intent_path(read_production(self.production_name), name)
+        intent.parent.mkdir(parents=True)
+        _ = intent.write_text("{}")
         drop = invoke_cli(add_unit, lambda: add_unit.main(drop_args), drop_args, self.env, self.checkout,
                           production_state=True)
 
-        for result in (launch, drop):
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn(f"The production {self.production_name} is live.", result.stderr)
+        self.assertEqual(launch.returncode, 2, launch.stdout + launch.stderr)
+        self.assertIn(f"The production {self.production_name} is live.", launch.stderr)
         self.assertIn(f"--production {self.production_name} {name}.", launch.stderr)
         self.assertNotIn("--profile", launch.stderr)
-        self.assertIn("--production TEST_PRODUCTION TEST_UNIT --drop-launch-intent.", drop.stderr)
+        self.assertEqual(drop.returncode, 0, drop.stdout + drop.stderr)
+        self.assertFalse(intent.exists())
         self.assertEqual(self.herdr_calls(), [])
 
     def test_retry_without_profile_keeps_the_other_arguments(self) -> None:
@@ -1304,7 +1358,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(UUID(arguments[1]).version, 4)
         self.assertNotIn("--resume", arguments)
         self.assertEqual(arguments,
-            ["--session-id", arguments[1], "--model", "opus", "--effort", "xhigh", "--remote-control", "alpha", "-n", "alpha", "--settings", '{"disableAgentView": true}'])
+            ["--session-id", arguments[1], "--model", "opus", "--effort", "xhigh", "-n", "alpha", "--remote-control", "alpha", "--settings", '{"disableAgentView": true}'])
         self.assertEqual(self.opening_prompt(), "/unit:direct docs/plans/given.md")
         self.assertEqual(len([row for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]]), 1)
         # Adding a unit registers nothing: the showrunner's update timer already names the doc.
@@ -1314,19 +1368,29 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
 
-    def test_code_mode_starts_without_remote_control_and_marks_the_staff_row(self) -> None:
+    def test_code_mode_starts_with_remote_control_and_marks_the_staff_row(self) -> None:
         with patch.object(add_unit, "wait_for_remote_control") as waited:
             _ = self.successful("alpha", "docs/plans/given.md", "--code-mode")
-        waited.assert_not_called()
+        waited.assert_called_once()
         arguments = self.agent_arguments()
-        self.assertNotIn("--remote-control", arguments)
-        self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--settings", '{"disableAgentView": true}'])
+        self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--remote-control", "alpha", "--settings", '{"disableAgentView": true}'])
         self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
         with patch.dict(os.environ, self.env):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         self.assertEqual(row.code_mode, staff.CodeMode())
 
-    def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
+    def test_a_missing_unit_setting_starts_a_new_session_in_code_mode(self) -> None:
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        with patch.object(add_unit, "wait_for_remote_control") as waited:
+            _ = self.successful("alpha", "docs/plans/given.md")
+        waited.assert_called_once()
+        self.assertIn("--remote-control", self.agent_arguments())
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.CodeMode())
+
+    def test_the_value_false_keeps_remote_control_and_no_code_mode(self) -> None:
         for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
             with self.subTest(named_sibling=named):
                 if named:
@@ -1629,10 +1693,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
                             patch.object(add_unit, "wait_for_remote_control", return_value=marked) as waited:
                         result = self.cli("alpha", plan, *flags)
 
-                    self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                    self.assertIn("unit alpha runs its brief in session brief-host; end that session, then run",
-                                  result.stderr)
-                    self.assertIn(shlex.join(["add_unit.py", "--production", self.production_name, "alpha", plan]), result.stderr)
+                    self.assertEqual((result.returncode, result.stderr), (
+                        2, "add_unit: alpha still runs its brief. Run agents stop alpha, then repeat this start.\n"))
                     self.assertEqual(self.repository_state(), repository)
                     self.assertEqual(self.git("log", "--format=%H:%s", "build-followups"), history)
                     self.assertEqual(self.git("status", "--porcelain", cwd=worktree), worktree_status)

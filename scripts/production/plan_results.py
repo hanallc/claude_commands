@@ -2,8 +2,19 @@
 
 from collections.abc import Callable, Mapping, Sequence
 
-from scripts.production import list_records, plan_press, staff, the_list, workflow
+from scripts.lib import conf
+from scripts.production import list_records, plan_press, staff, the_list, work_read, workflow
 from scripts.production.list_records import ItemState, ListSummary
+from scripts.review_links import review_submissions
+
+
+def _titled(numbers: Sequence[int], items: Mapping[int, ListSummary]) -> str:
+    """Name items in the form that the page uses: "#5 Draft the plan and #6 Read the proof"."""
+    settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+    limit = settings.whole("max_chars.plan_result_title")
+    names = [f"#{number} {review_submissions.submission_title(items[number].title, limit=limit)}"
+             if number in items else f"#{number}" for number in numbers]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
 
 
 def _prefix(button: plan_press.ApprovalButton) -> str:
@@ -47,7 +58,12 @@ def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSum
                 word = "Started"
             case plan_press.Moved():
                 rank = ranks.get(line.number)
-                word = f"Rank {rank}" + after(items[line.number]) if rank is not None else definition.word(ItemState.QUEUED)
+                item = items.get(line.number)
+                if rank is not None and item is not None:
+                    word = f"Rank {rank}" + after(item)
+                else:
+                    # The owner can take the item before the press completes.
+                    word = definition.word(ItemState.QUEUED if item is None else item.state)
             case plan_press.Unchanged(reason):
                 word = _unchanged(reason, items.get(line.number), button, definition)
             case plan_press.Refused():
@@ -58,21 +74,16 @@ def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSum
     return words
 
 
-def item_names(numbers: Sequence[int]) -> str:
-    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
-    return (f"item {numbers[0]}" if len(numbers) == 1
-            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
-
-
 def finish(keeper: staff.StaffId, identity: str, press: plan_press.OpenPress,
            approval: plan_press.PlanApprovalResult, members: staff.StaffSnapshot, producer: staff.StaffId) -> None:
     scan = the_list.list_folder_projections(keeper)
     items = {row.number: row.summary for row in scan.rows}
+    work = work_read.prepare(items.values())
 
     def after(item: ListSummary) -> str:
-        numbers = tuple(number for number in the_list.after_numbers(item)
-                        if (before := items.get(number)) is None or not the_list.before_done(before))
-        return ". After " + item_names(numbers) if numbers else ""
+        numbers = tuple(number for number in work.after[item.number]
+                        if work.states.get(number) not in (ItemState.DELIVERED, ItemState.CLOSED))
+        return ". After " + _titled(numbers, items) if numbers else ""
 
     texts = results(approval, items, members, after, complete=not (scan.unindexed or scan.unreadable),
                     definition=workflow.read(), button=press.button,

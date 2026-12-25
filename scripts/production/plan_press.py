@@ -77,6 +77,10 @@ class NoPress(Enum):
     ABSENT = "no press"
 
 
+class PressUnreadable(OSError):
+    """The press file is damaged. The server keeps the request and repeats it, so the producer gets the alert."""
+
+
 @dataclass(frozen=True)
 class PlanPress:
     request: str
@@ -166,10 +170,16 @@ def _line(number: int, item: SavedItem) -> LineResult:
 
 
 def read(keeper: staff.StaffId, identity: str) -> Press:
+    source = path(keeper, identity)
     try:
-        saved = cast(SavedPress, json.loads(path(keeper, identity).read_text(encoding="utf-8")))
+        return _press(cast(SavedPress, json.loads(source.read_text(encoding="utf-8"))))
     except FileNotFoundError:
         return NoPress.ABSENT
+    except (ValueError, LookupError, TypeError, AttributeError) as error:
+        raise PressUnreadable(f"{source}: the press file is damaged: {error!r}") from error
+
+
+def _press(saved: SavedPress) -> OpenPress | CompletePress:
     lines = tuple(_line(int(number), item) for number, item in saved["items"].items())
     earlier = tuple(_line(number, item) for number, item in saved["earlier"])
     problems = tuple(ProducerLine(title, reason) for title, reason in saved["for_producer"])

@@ -25,10 +25,10 @@ from typing import Literal, cast
 from pathlib import Path
 
 from scripts.lib import berth_board
-from scripts.production import record_store
-from scripts.production.issues import Issue, frontmatter
-from scripts.production.proposal_issue import Refusal, require_generated_body
+from scripts.production import record_store, staff
+from scripts.production.proposal_issue import Refusal
 from scripts.style import declarations, rules, style_config, style_ledger, style_proposals, style_stage_times
+from scripts.style.live_proposals import LiveProposals, ProposalFiles, ProposalReader, read_proposal
 from scripts.style.refill_findings import encode_proof
 from scripts.style.style_reader import TicketWriter
 from scripts.style.unit_plans import PilotCrates, PilotScope
@@ -109,6 +109,7 @@ class SelectionState:
     proposals_folder: Path | None
     production_id: str
     mechanical_rules: frozenset[str]
+    proposals: LiveProposals = ProposalFiles.LIVE
     wait_registered: bool = False
 
     def value(self) -> dict[str, object]:
@@ -134,6 +135,8 @@ class SelectionState:
             state["pending_sync"] = self.pending_sync
         if self.proposals_folder is not None:
             state["proposals_folder"] = str(self.proposals_folder)
+        if self.proposals is not ProposalFiles.LIVE:
+            state["proposals"] = self.proposals
         return state
 
 
@@ -523,23 +526,27 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
     if not mutations:
         return
 
+    def require_refreshable(issue: Path, proposals: ProposalReader) -> None:
+        if style_proposals.open_decision(issue, proposals):
+            try:
+                style_proposals.require_refreshable(proposals.read(issue))
+            except (style_ledger.LedgerError, Refusal) as error:
+                raise StaleSelection(f"stale selection: {error}") from error
+
     def validate(reading: style_ledger.DeclarationReading) -> None:
         if rust:
             anchors = {outcome.finding.finding_id: {"commit": anchor.commit, "path": anchor.path, "line": anchor.line}
                        for outcome in reading.outcomes
                        if isinstance(anchor := ledger.finding_anchor(outcome.finding), style_ledger.FindingAnchor)}
             checked = _selection_check("proof", tip, tuple(mutations.values()), encode_proof(reading), anchors)
-            for path in json_list(checked["issues"]):
-                issue = Path(json_text(path))
-                if style_proposals.open_decision(issue):
-                    try:
-                        require_generated_body(issue)
-                        _ = style_proposals.decision_parent(issue)
-                    except (style_ledger.LedgerError, Refusal) as error:
-                        raise StaleSelection(f"stale selection: {error}") from error
+            issues = tuple(Path(json_text(path)) for path in json_list(checked["issues"]))
+            proposals = ProposalReader(issues)
+            for issue in issues:
+                require_refreshable(issue, proposals)
             return
         if reading.tip != tip or tuple(outcome.finding.finding_id for outcome in reading.outcomes) != tuple(mutations):
             raise StaleSelection("stale selection: the ledger read different follow candidates or a different tip")
+        proposals = ProposalReader(style_proposals.filed_decisions(outcome.finding for outcome in reading.outcomes))
         for outcome in reading.outcomes:
             finding = outcome.finding
             identity = finding.finding_id
@@ -549,15 +556,11 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
                     or (not file_removed and ledger.finding_anchor(finding) != _follow_anchor(claim["anchor"]))):
                 raise StaleSelection(f"stale selection: the follow proof for {identity} changed")
             if isinstance(finding.state, style_ledger.Filed) and not isinstance(outcome, style_ledger.DeclarationRenamed):
-                issue = finding.state.proposal
-                if style_proposals.open_decision(issue):
-                    try:
-                        require_generated_body(issue)
-                        _ = style_proposals.decision_parent(issue)
-                    except (style_ledger.LedgerError, Refusal) as error:
-                        raise StaleSelection(f"stale selection: {error}") from error
+                require_refreshable(finding.state.proposal, proposals)
 
-    _ = ledger.follow_declarations(mutations, tip, style_proposals.approved_decision, validate=validate)
+    approved = (style_proposals.approved_decision if staff.is_owner() else
+                style_proposals.approval_check(style_proposals.filed_decisions(ledger.named_held(mutations))))
+    _ = ledger.follow_declarations(mutations, tip, approved, validate=validate)
 
 
 def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, object]) -> None:
@@ -569,14 +572,14 @@ def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, objec
     if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     findings = {finding.finding_id: finding for finding in ledger.named_held(identities)}
-    folder = next((finding.state.proposal.parent for finding in findings.values()
-                   if isinstance(finding.state, style_ledger.Filed)), None)
+    filed = tuple(style_proposals.filed_decisions(findings.values()))
+    folder = filed[0].parent if filed else None
     if folder is not None:
         writer = style_proposals.decision_writer(ledger, folder, "")
         with redirect_stdout(io.StringIO()):
             plan = style_proposals.run_follow(writer, (findings[identity] for identity in identities), dry_run=True)
         identities = tuple(outcome.finding.finding_id for outcome in plan.reading.outcomes)
-    reading = ledger.follow_declarations(identities, tip, style_proposals.approved_decision)
+    reading = ledger.follow_declarations(identities, tip, style_proposals.approval_check(filed))
     followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
     if reading.tip != tip or followed != identities:
         raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
@@ -587,7 +590,7 @@ def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[st
     issue = Path(json_text(effect["issue"]))
     # Refresh notices go to stderr, as in the Python follow step.
     with redirect_stdout(sys.stderr):
-        writer.refresh(Issue(issue, frontmatter(issue)))
+        writer.refresh(read_proposal(issue))
 
 
 def _refresh_folder(effect: Mapping[str, object]) -> Path | Literal["other_effect"]:

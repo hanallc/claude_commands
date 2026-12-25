@@ -102,7 +102,8 @@ def run_work_folders(run: Path) -> set[Path]:
     from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
     from scripts.lib import session_folder
 
-    if run.name == session_folder.UNIT and not session_folder.is_unit_folder(run):
+    # Without a usable session root, a missing recorder file does not show that the run has no open work.
+    if run.name == session_folder.UNIT and (session_folder.session_root() is None or not session_folder.is_unit_folder(run)):
         raise ValueError("Cannot identify the session root for the unit folder")
 
     path = run / recorder_state.STATE_FILENAME
@@ -382,9 +383,10 @@ def checkout_process_reason(path: Path) -> str:
 
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
                  ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
-    """Run every check before the first removal, so a refusal changes nothing.
+    """Run every check before the first removal, so a refusal removes nothing.
 
     Discard skips the checks of the work: uncommitted files and commits that are not on main.
+    It saves the commits under hidden refs as the last step.
     """
     if not discard:
         dirty = worktrees.dirty_check(path, all_untracked=True)
@@ -411,12 +413,7 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if (output := worktrees.output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
     if discard:
-        evidence = found[1]
-        local = evidence.branches.local
-        origin = evidence.push_tip
-        line = worktrees.discard_line(record.branch, local.commit if isinstance(local, merged_branch.PresentTip) else "",
-                                     origin.commit if isinstance(origin, merged_branch.PresentTip) else "")
-        return CheckedFinish(snapshot, line)
+        return CheckedFinish(snapshot, worktrees.save_discard(record, found[1]))
     return CheckedFinish(snapshot)
 
 
@@ -510,6 +507,11 @@ def finish(path: Path, *, discard: bool = False,
             print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
                   + f"the record now names {adopted.branch}, and branch {record.branch} stays")
             record = adopted
+    elif discard:
+        found = worktrees.discard_cleanup_tips(record, merged_branch.AdvertisedHeads())
+        if isinstance(found, worktrees.Kept):
+            return found
+        discard_line = worktrees.save_discard(record, found[1])
     if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
@@ -573,12 +575,14 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
         case RemovedOutput(path=output):
             print(f"finished {output}: removed the build output")
             return FinishExit.FINISHED.value
-        case worktrees.Ended(path=ended, branch=branch, origin_kept=True):
+        case worktrees.Ended(path=ended, branch=branch, origin_kept=True, saved=saved):
             print(f"finished {ended}: removed the checkout, its build output and local branch {branch}. "
-                  + f"Kept origin/{branch} because the local branch did not contain the origin tip.")
+                  + f"Kept origin/{branch} because the local branch did not contain the origin tip."
+                  + worktrees.restore_lines(branch, saved, origin_kept=True))
             return FinishExit.FINISHED.value
-        case worktrees.Ended(path=ended, branch=branch):
-            print(f"finished {ended}: removed the checkout, its build output and branch {branch} here and on origin")
+        case worktrees.Ended(path=ended, branch=branch, saved=saved):
+            print(f"finished {ended}: removed the checkout, its build output and branch {branch} here and on origin"
+                  + worktrees.restore_lines(branch, saved))
             return FinishExit.FINISHED.value
         case UncommittedWork(path=kept, reason=reason):
             print(f"{kept} kept: {reason}. The producer and the showrunner decide; "

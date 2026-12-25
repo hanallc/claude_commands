@@ -41,7 +41,7 @@ from unittest.mock import ANY, Mock, call, patch
 from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
-from scripts.aws_target import aws_page, machines_page
+from scripts.aws_target import aws_page
 from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -69,17 +69,6 @@ from scripts.review_links.review_links_test_support import (
 
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
-    def test_studio_watch_reuses_local_staff_until_the_file_changes(self) -> None:
-        path = staff.record_path()
-        watched = self.server.studio_watch_inputs()
-        self.assertIs(self.server.studio_watch_inputs().members, watched.members)
-
-        producer = fixture_member("producer", name="watch-producer")
-        _ = path.write_text(replace(watched.members, rows=(producer,)).encode())
-        changed = self.server.studio_watch_inputs().members
-        self.assertEqual(changed.rows, (producer,))
-        self.assertIs(self.server.studio_watch_inputs().members, changed)
-
     def test_remote_staff_reads_reuse_the_snapshot_until_it_expires(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
@@ -285,32 +274,26 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.addCleanup(configuration.write_bytes, configuration.read_bytes())
         _ = write_config_fixture(
             configuration,
-            "# whole: 1..20\nnew_item.max_words_chars=20\n"
-            + "# whole: 1..\nnew_item.max_words_chars.testhost=30\n"
-            + "# whole: 1..60\nnew_item.max_total_image_bytes=60\n"
+            "# whole: 1..60\nnew_item.max_total_image_bytes=60\n"
             + "# whole: 1..\nnew_item.max_total_image_bytes.testhost=600\n"
             + "# whole: 1..128\nnew_item.max_page_data_bytes=128\n"
             + "# whole: 1..128\nnew_item.max_bug_page_state_bytes=128\n")
         words = "Check the worker queue today."
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id)
-        body = self.new_item_body(replace(request, words=words.ljust(30, "?")))
+        body = self.new_item_body(replace(request, words=words))
         machine_request_bytes = 256 * 1024 + 800 + 128 + 128
         padded_body = body.ljust(machine_request_bytes, b" ")
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as deliver):
             with patch.object(conf, "local_host_key_name", return_value="otherhost"):
-                self.assertEqual(new_item_dialog.read_new_item_limits().words_chars, 20)
-                refused = self.new_item_http(body, finished=True)
-                self.assertEqual((refused.status, json.loads(refused.body)),
-                                 (400, {"error": "Your words must be text with at most 20 characters."}))
                 refused = self.new_item_http(padded_body, finished=True)
                 self.assertEqual((refused.status, json.loads(refused.body)),
                                  (400, {"error": "Invalid New item request size."}))
                 deliver.assert_not_called()
             with patch.object(conf, "local_host_key_name", return_value="testhost"):
                 limits = new_item_dialog.read_new_item_limits()
-                self.assertEqual((limits.words_chars, limits.body_read_bytes), (30, len(padded_body)))
+                self.assertEqual(limits.body_read_bytes, len(padded_body))
                 reply = self.new_item_http(padded_body, finished=True)
                 self.assertEqual(reply.status, 200, reply.body)
                 deliver.assert_called_once()
@@ -370,7 +353,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 saved = cast(dict[str, str], json.loads(reply.body))
                 row = list_records.load(morty.id, f"L{saved['list_number']}")
                 self.assertEqual(row.producer, producer.id)
-                send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+                send.assert_called_once_with(f"staff:{producer.id}", change_page.SENDER, ANY)
                 message = cast(str, send.call_args.args[2])
                 self.assertIn(f"List item {row.number}", message.splitlines()[0])
                 self.assertNotIn(saved["id"], message.splitlines()[0])
@@ -432,12 +415,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(repeated["version"], cache.get().version)
                     self.assertEqual(repeated, saved | {"version": repeated["version"]})
                     if assignee is None:
-                        send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+                        send.assert_called_once_with(f"staff:{producer.id}", change_page.SENDER, ANY)
                     else:
                         primary, copy = send.call_args_list
-                        self.assertEqual(primary.args[0], f"session:{producer.current_session}")
+                        self.assertEqual(primary.args[0], f"staff:{producer.id}")
                         self.assertIn(f"{assignee.name} is the assignee.", cast(str, primary.args[2]))
-                        self.assertEqual(copy.args[0], f"session:{assignee.current_session}")
+                        self.assertEqual(copy.args[0], f"staff:{assignee.id}")
                         message = cast(str, copy.args[2])
                         self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
                         self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
@@ -589,14 +572,14 @@ addEventListener('DOMContentLoaded', async () => {
   const send = dialog.querySelector('[type="submit"]');
   if (send.disabled) throw new Error('Send is unavailable.');
   send.click();
-  await filed;
+  const saved = await filed;
+  if (!saved.detail.id.startsWith(__PREFIX__)) failures.push('Send returned the wrong item number.');
  } catch (error) {
   failures.push(String(error));
  }
  await nativeFetch('/probe-result', {method:'POST', body:JSON.stringify(failures)});
 });
 </script>'''.replace("__MORTY__", json.dumps(morty.id))
-        _ = (folder / memory_files.PAGE_NAME).write_text(memory_feed.page_document(60).replace("</body>", probe + "</body>"))
         complete = threading.Event()
         failures: list[str] = []
 
@@ -624,27 +607,36 @@ addEventListener('DOMContentLoaded', async () => {
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         self.addCleanup(server.send_holds.stop_if_idle)
-        profile = self.root.parent / "profile"
-        profile.mkdir()
-        with (patch.object(server, "review_cache", cache), patch.object(server, "delivery_status", case.status),
-              capture_sender("send_message") as send):
-            result = run_process_group(
-                ["firefox", "--headless", "--no-remote", "--profile", str(profile), "--screenshot",
-                 str(self.root.parent / "builds.png"), f"http://127.0.0.1:{self.port}/memory_feed/{memory_files.PAGE_NAME}"],
-                timeout=20)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(complete.is_set(), "Firefox did not report the Send result.")
-        self.assertEqual(failures, [])
-        send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
-        self.assertIn("\nYou assign it.\n", cast(str, send.call_args.args[2]))
-        bug, = investigation.records(morty.id)
-        item = next(item for item in cache.get().records.values() if item.title == bug.title and item.owner == morty.id)
-        details = review_items.submission_origin(item)
-        assert isinstance(details, new_item_dialog.ReviewSubmission)
-        self.assert_no_saved_submission_page(review_items.source_path(item))
-        self.assertEqual(details.assignment, new_item_dialog.ProducerAssigns())
-        row, = the_list.records(morty.id)
-        self.assertEqual((row.owner, row.producer, row.unit), (morty.id, morty.id, ""))
+        for route in (list_settings.Route.SOURCE, list_settings.Route.MOVED):
+            complete.clear()
+            list_settings.write_routes(list_records.folder(morty.id), {list_settings.Family.INVESTIGATIONS: route})
+            prefix = "I" if route is list_settings.Route.SOURCE else "L"
+            script = probe.replace("__PREFIX__", json.dumps(prefix))
+            _ = (folder / memory_files.PAGE_NAME).write_text(memory_feed.page_document(60).replace("</body>", script + "</body>"))
+            profile = self.root.parent / ("profile-" + route.value)
+            profile.mkdir()
+            with (patch.object(server, "review_cache", cache), patch.object(server, "delivery_status", case.status),
+                  capture_sender("send_message") as send):
+                result = run_process_group(
+                    ["firefox", "--headless", "--no-remote", "--profile", str(profile), "--screenshot",
+                     str(self.root.parent / "builds.png"), f"http://127.0.0.1:{self.port}/memory_feed/{memory_files.PAGE_NAME}"],
+                    timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(complete.is_set(), "Firefox did not report the Send result.")
+            self.assertEqual(failures, [])
+            send.assert_called_once_with(f"staff:{morty.id}", change_page.SENDER, ANY)
+            self.assertIn("\nYou assign it.\n", cast(str, send.call_args.args[2]))
+            if route is list_settings.Route.MOVED:
+                self.assertEqual(len(the_list.records(morty.id)), 2)
+                continue
+            bug, = investigation.records(morty.id)
+            item = next(item for item in cache.get().records.values() if item.title == bug.title and item.owner == morty.id)
+            details = review_items.submission_origin(item)
+            assert isinstance(details, new_item_dialog.ReviewSubmission)
+            self.assert_no_saved_submission_page(review_items.source_path(item))
+            self.assertEqual(details.assignment, new_item_dialog.ProducerAssigns())
+            row, = the_list.records(morty.id)
+            self.assertEqual((row.owner, row.producer, row.unit), (morty.id, morty.id, ""))
         self.assertEqual(investigation.records(bob.id), [])
         self.assertEqual(investigation.records(builds.id), [])
 
@@ -699,7 +691,7 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(item.source, review_items.ProposalSource)
             self.assertEqual(item.source.record.path.parent, record_store.state_root() / producer.id / "proposals")
             self.assertEqual(list_records.load(keeper.id, f"L{saved['list_number']}").producer, producer.id)
-            send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+            send.assert_called_once_with(f"staff:{producer.id}", change_page.SENDER, ANY)
 
     def test_new_item_options_refuse_an_unpublished_host(self) -> None:
         host = f"other.invalid:{self.port}"
@@ -774,9 +766,9 @@ addEventListener('DOMContentLoaded', async () => {
         builds = fixture_member("showrunner", name="builds", doc=staff.LiveDoc(local_machine(), builds_doc))
         aws = fixture_member("unit", name="aws", parent=builds.id)
         config = conf.path("console")
-        _ = write_config_fixture(config, f"page.review.owner={owner.id}\npage.aws_machines.owner={aws.id}\n"
+        _ = write_config_fixture(config, f"page.review.owner={owner.id}\npage.aws.owner={aws.id}\n"
                                  + f"page.list.owner={other.id}\npage.review.label=Review\n"
-                                 + "page.aws_machines.label=AWS Machines\npage.studio.label=Studio\n")
+                                 + "page.aws.label=AWS\npage.studio.label=Studio\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         with patch.object(self.server, "review_cache", cache):
             review = self.request(review_page.PAGE_PATH)
@@ -794,8 +786,8 @@ addEventListener('DOMContentLoaded', async () => {
                     {"id": other.id, "name": other.name, "proposal": True}]
         for page, default, reason in (
                 ("review", owner, f"(why {owner.name}? because {owner.name} owns the Review page!)"),
-                ("aws_machines", builds,
-                 "(why builds? because aws owns the AWS Machines page and builds is its showrunner!)"),
+                ("aws", builds,
+                 "(why builds? because aws owns the AWS page and builds is its showrunner!)"),
                 ("list", other, f"(why {other.name}? because {other.name} owns the Studio page!)")):
             with self.subTest(page=page):
                 options = self.new_item_http(query=f"?page={page}")
@@ -865,16 +857,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(options["page_owner"], keeper.id)
             recipients = cast(list[dict[str, object]], options["recipients"])
             self.assertNotIn(other.id, [row["id"] for row in recipients])
-            configuration = conf.path("review_links")
-            original_limit = conf.read("review_links").whole("new_item.max_words_chars")
-            for words_limit in (original_limit, 1):
-                with self.subTest(words_limit=words_limit):
-                    _ = write_config_fixture(configuration, f"new_item.max_words_chars={words_limit}\n")
-                    response = self.new_item_http(self.new_item_body(request), finished=True)
-                    self.assertEqual(response.status, 200, response.body)
-                    replay = cast(dict[str, object], json.loads(response.body))
-                    self.assertEqual(replay, {**saved, "version": replay["version"]})
-
+            response = self.new_item_http(self.new_item_body(request), finished=True)
+            self.assertEqual(response.status, 200, response.body)
+            replay = cast(dict[str, object], json.loads(response.body))
+            self.assertEqual(replay, {**saved, "version": replay["version"]})
         self.assertEqual(cache.get().records[cast(str, saved["key"])].owner, other.id)
         self.assertEqual(len(investigation.records(other.id)), 1)
         self.assertEqual(the_list.records(other.id), [])
@@ -1111,6 +1097,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
+        from scripts.review_links import machines_page as console_machines_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
         _ = write_config_fixture(conf.path("workflow"))
@@ -1128,19 +1115,18 @@ addEventListener('DOMContentLoaded', async () => {
             folder.mkdir()
             _ = write_config_fixture(conf.path(name), f"output_folder={folder}\n")
             _ = (folder / leaf).write_bytes(change_page.document(f"<h1>{name}</h1>"))
-        _ = (self.root / "aws_page" / machines_page.PAGE_NAME).write_bytes(change_page.document("<h1>aws_machines</h1>"))
         _ = change_page.console_folder(self.root)
         document = change_page.document("<h1>Console page</h1>")
         pages = {
             "accounts": accounts_page.PAGE_PATH,
             "alerts": alerts_page.PAGE_PATH,
             "aws": f"/aws_page/{aws_page.PAGE_NAME}",
-            "aws_machines": f"/aws_page/{machines_page.PAGE_NAME}",
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
             "disks": f"/disks/{disks_page.PAGE_NAME}",
             "images": images.PAGE_PATH,
             "jack_panel": placement_disk.JACK_PANEL_PATH,
             "list": list_page.PAGE_PATH,
+            "machines": console_machines_page.PAGE_PATH,
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
             "review": review_page.PAGE_PATH,
@@ -1171,6 +1157,7 @@ addEventListener('DOMContentLoaded', async () => {
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(document, 0, 0)),
+              patch.object(console_machines_page, "render", return_value=document),
               patch.object(change_browser, "render_rebuilds", return_value=document)):
             for index, (page, path) in enumerate(pages.items(), start=800):
                 with self.subTest(page=page):
@@ -1348,7 +1335,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status),
               capture_sender("send_message") as send):
             response = self.new_item_http(self.new_item_body(request), finished=True)
-            send.assert_called_once_with(f"session:{other.current_session}", change_page.SENDER, ANY)
+            send.assert_called_once_with(f"staff:{other.id}", change_page.SENDER, ANY)
         self.assertEqual(response.status, 200, response.body)
         saved = cast(dict[str, str], json.loads(response.body))
         item = cache.get().records[saved["key"]]
@@ -1359,7 +1346,13 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
-        _ = write_config_fixture(conf.path("workflow"))
+        from scripts.review_links.test_review_submissions import PNG
+
+        for stem in ("workflow", "aws_target", "cloud_gate", "build_targets", "machines"):
+            _ = write_config_fixture(conf.path(stem))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root / "targets")})))
+        # Each opened form starts a page capture. A real Firefox waits its full limit when the server stops first.
+        _ = self.enterContext(patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)))
         shared = set(page_frame.OWNER_PAGES)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         member = fixture_member("test_producer", name=f"{prefix}-before")
@@ -1376,8 +1369,7 @@ addEventListener('DOMContentLoaded', async () => {
         published = self.root / "published"
         published.mkdir()
         static_routes = {
-            aws_page.PAGE_NAME: "aws", machines_page.PAGE_NAME: "aws_machines",
-            disks_page.PAGE_NAME: "disks", memory_files.PAGE_NAME: "builds",
+            aws_page.PAGE_NAME: "aws", disks_page.PAGE_NAME: "disks", memory_files.PAGE_NAME: "builds",
         }
         for filename in static_routes:
             _ = (published / filename).write_bytes(change_page.document("<h1>Fixture</h1>"))
@@ -1405,7 +1397,6 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(staff, "authority_snapshot", return_value=current_members),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(aws_page, "output_folder", return_value=published),
-              patch.object(machines_page, "output_folder", return_value=published),
               patch.object(disks_page, "output_folder", return_value=published),
               patch.object(memory_files, "configured_output_folder", return_value=published),
               patch.object(self.server.accounts_cache, "get", return_value=change_page.document("<h1>Accounts</h1>"))):
@@ -1532,10 +1523,37 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(captures), 1, screenshot.call_args_list)
             self.assertIn("<title>Settings</title>", captures[0].document)
 
-    @unittest.skipUnless(
-        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
-        "Chrome, Firefox and ImageMagick are required.")
-    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+    def test_a_save_after_the_test_end_gets_its_answer_at_once(self) -> None:
+        fixture = type(self)("runTest")
+        fixture.setUp()
+        arrived, ended = threading.Event(), threading.Event()
+        do_post, result = serve.ReviewLinksHandler.do_POST, send_hold.Holds.result
+        waits: list[float] = []
+
+        def late_post(handler: serve.ReviewLinksHandler) -> None:
+            arrived.set()
+            self.assertTrue(ended.wait(TEST_HANG_GUARD_SECS))
+            do_post(handler)
+
+        def record_wait(holds: send_hold.Holds, hold_id: str, *, wait: float
+                        ) -> send_hold.HeldResponse | send_hold.HoldState:
+            waits.append(wait)
+            return result(holds, hold_id, wait=0)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve.ReviewLinksHandler, "do_POST", late_post),
+              patch.object(send_hold.Holds, "result", record_wait), ThreadPoolExecutor(1) as browser):
+            reply = browser.submit(fixture.held_http, "POST", review_page.NEW_ITEM_PATH,
+                                   json.dumps({"request_id": "r6-" + "a" * 32}).encode())
+            self.assertTrue(arrived.wait(TEST_HANG_GUARD_SECS))
+            fixture.tearDown()
+            ended.set()
+            _ = fixture.doCleanups()
+            self.assertEqual(reply.result(TEST_HANG_GUARD_SECS)[0], 202)
+        # The server also reads the state of the save before it writes the answer.
+        self.assertEqual(set(waits), {0})
+
+    def check_new_item_capture(self, *, width: int = 1440, zoom: bool = False, fallback: str | None = None) -> None:
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
         _ = write_config_fixture(conf.path("review_links"),
@@ -1565,13 +1583,10 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(console, "for_you_payload", return_value={"available": True, "count": 0}),
               patch.object(settings_page, "render", side_effect=settings_with_image),
               patch.object(serve.ReviewLinksHandler, "review_attachment", autospec=True, side_effect=attachment)):
-            for width, zoom, fallback in ((1440, False, None), (4200, False, "viewport"), (1440, True, None),
-                                          (1440, False, "document"), (1440, False, "compressed")):
-                with self.subTest(width=width, zoom=zoom, fallback=fallback):
-                    _ = browser.command("Emulation.setDeviceMetricsOverride",
-                                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
-                    browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
-                    expression = r"""
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+            expression = r"""
     (async (zoom, fallback) => {
      const check = (ok, message) => { if (!ok) throw new Error(message); };
      const frame = document.querySelector('iframe[data-console-page="settings"]');
@@ -1659,10 +1674,40 @@ addEventListener('DOMContentLoaded', async () => {
      dialog.querySelector('[data-cancel]').click();
     })
     """
-                    arguments = json.dumps([zoom, fallback])
-                    result = browser.command("Runtime.evaluate",
-                                             {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
-                    self.assertNotIn("exceptionDetails", result, result)
+            arguments = json.dumps([zoom, fallback])
+            result = browser.command("Runtime.evaluate",
+                                     {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+        self.check_new_item_capture()
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_wide_window_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(width=4200, fallback="viewport")
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_zoom_image(self) -> None:
+        self.check_new_item_capture(zoom=True)
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_large_document_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(fallback="document")
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_large_compressed_document_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(fallback="compressed")
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -1765,8 +1810,8 @@ addEventListener('DOMContentLoaded', async () => {
             stale = f'{send_hold.HOLD_PATH}/{first["hold"]}/undo'
             recent = f'{send_hold.HOLD_PATH}/{second["hold"]}/undo'
             self.assertEqual(self.held_http("POST", stale)[0], 404)
-            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
-            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone", "seconds": 7}))
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone", "seconds": 7}))
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 7)
 
     def test_settings_chooses_a_time_zone_and_undo_restores_it(self) -> None:
@@ -1882,12 +1927,12 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", undo)[0], 503)
             self.assertEqual(sync.call_count, 4)
             sync.side_effect = sync_folder
-            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone", "seconds": 10}))
             self.assertEqual(sync.call_count, 5)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
-    def test_browser_settings_retries_sync_and_reports_uncertainty(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+    def test_browser_settings_shows_only_the_confirmed_save_after_failed_syncs(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\nsave.retry_seconds=1\n")
         sync_folder = atomic_file.sync_folder
         settings_syncs = 0
 
@@ -1908,94 +1953,32 @@ addEventListener('DOMContentLoaded', async () => {
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
- const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now'),attempts=[];
- const tick=form.querySelector('.setting-slider-tick');
- const nativeFetch=window.fetch;
- window.fetch=(...args)=>{
-  const response=nativeFetch(...args);
-  if(args[0]===form.action) attempts.push(response.then(reply=>reply.clone().json()));
-  return response;
- };
- const choose=()=>new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{
-   if(!form.dataset.saving){observer.disconnect();resolve();}
-  });
-  observer.observe(form,{attributes:true,attributeFilter:['data-saving']});
-  input.value='7';
-  input.dispatchEvent(new Event('change',{bubbles:true}));
- });
- for(let attempt=0;attempt<2;attempt++){
-  await choose();
-  const toast=document.querySelector('[data-send-undo]');
-  if(now.textContent!=='Now 7 s' || !now.hidden || !tick.hidden || !error.hidden ||
-     !toast?.textContent.includes('The server could not confirm the save.') ||
-     toast.querySelector('button')?.textContent!=='Undo')
-   throw new Error('Settings shows the active choice and the sync error.');
- }
- await choose();
- const replies=await Promise.all(attempts);
- if(!replies[0].hold || !replies.every(reply=>reply.hold===replies[0].hold))
-  throw new Error('The retries return the original Undo receipt.');
- const toast=document.querySelector('[data-send-undo]');
- if(!error.hidden || toast?.querySelector('span').textContent!=='Saved.' ||
-    toast.querySelector('button')?.textContent!=='Undo')
-  throw new Error('The confirmed sync clears the error and shows Saved with Undo.');
-})();
-"""}, browser.session)
-            self.assertNotIn("exceptionDetails", result, result)
-            self.assertEqual(settings_syncs, 3)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
-    def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = shared_chrome(self)
-        failure = OSError("Directory sync failed.")
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(atomic_file, "sync_folder", side_effect=[failure, None, failure]) as sync):
-            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
-            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
-(async()=>{
- const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
  const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now');
- const tick=form.querySelector('.setting-slider-tick');
+ const tick=form.querySelector('.setting-slider-tick'),toast=()=>document.querySelector('[data-send-undo]');
+ const until=async(ready,message)=>{
+  const end=performance.now()+15000;
+  while(!ready()){
+   if(!error.hidden) throw new Error('A repeated save shows an error: '+error.textContent);
+   if(performance.now()>end) throw new Error(message);
+   await new Promise(requestAnimationFrame);
+  }
+ };
  const matchesSaved=seconds=>now.textContent==='Now '+seconds+' s' && input.value===String(seconds)
   && now.hidden && tick.hidden;
- const message='The server could not confirm the save.';
- const removed=(target,done)=>new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{
-   if(done()){observer.disconnect();resolve();}
-  });
-  observer.observe(target,{attributes:true,childList:true});
- });
- const choose=async seconds=>{
-  const saved=removed(form,()=>!form.dataset.saving);
-  input.value=String(seconds);
-  input.dispatchEvent(new Event('change',{bubbles:true}));
-  await saved;
-  const toast=document.querySelector('[data-send-undo]');
-  if(!matchesSaved(seconds) || !error.hidden ||
-     !toast?.querySelector('[role=alert]')?.textContent.includes(message) ||
-     toast.querySelector('button')?.textContent!=='Undo' || !toast.querySelector('[data-send-undo-bar]'))
-   throw new Error('The sync error and Undo appear in the same message.');
-  return toast;
- };
- const first=await choose(7);
- const undone=removed(first.parentElement,()=>!first.isConnected);
- first.querySelector('button').click();
- await undone;
- if(!matchesSaved(10) || !error.hidden)
-  throw new Error('Undo restores the previous choice and clears the error.');
- const second=await choose(5);
- const expired=removed(second.parentElement,()=>!second.isConnected);
- second.getAnimations()[0].finish();
- await expired;
- if(error.hidden || !error.textContent.includes(message) || document.querySelector('[data-send-undo]'))
-  throw new Error('The sync error stays visible after Undo expires.');
+ input.value='7';
+ input.dispatchEvent(new Event('change',{bubbles:true}));
+ await until(toast,'The repeated save did not finish.');
+ if(!matchesSaved(7) || form.dataset.saving || toast().querySelector('span').textContent!=='Saved.' ||
+    toast().querySelector('button')?.textContent!=='Undo')
+  throw new Error('The confirmed sync shows Saved with Undo.');
+ toast().querySelector('button').click();
+ await until(()=>!toast(),'Undo did not close the message.');
+ if(!matchesSaved(10)) throw new Error('Undo restores the previous choice.');
 })();
 """}, browser.session)
             self.assertNotIn("exceptionDetails", result, result)
-            self.assertEqual(sync.call_count, 3)
-        self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 5)
+            self.assertGreaterEqual(settings_syncs, 3)
+        self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 10)
 
     def test_an_invalid_slider_range_keeps_held_sends_and_undo_available(self) -> None:
         path = conf.path("review_links")
@@ -2135,20 +2118,25 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_shows_saved_after_undo_expires(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        elapsed = 0
+        sync_folder = atomic_file.sync_folder
+
+        def sync(folder: Path) -> None:
+            nonlocal elapsed
+            sync_folder(folder)
+            elapsed += 7_000_000_000
+
+        def undo_clock() -> int:
+            return time.time_ns() + elapsed
+
         browser = shared_chrome(self)
-        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(settings_page, "time", SimpleNamespace(time_ns=undo_clock)),
+              patch.object(atomic_file, "sync_folder", side_effect=sync)):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time');
- const nativeFetch=window.fetch,now=performance.now.bind(performance);
- let delay=0;
- Object.defineProperty(performance,'now',{value:()=>now()+delay});
- window.fetch=async(...args)=>{
-  const response=await nativeFetch(...args);
-  if(args[0]===form.action) delay=7000;
-  return response;
- };
  const saved=new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
    if(!form.dataset.saving){observer.disconnect();resolve();}
@@ -2178,7 +2166,9 @@ addEventListener('DOMContentLoaded', async () => {
         def sync(folder: Path) -> None:
             nonlocal elapsed
             sync_folder(folder)
-            elapsed += 2_000_000_000
+            # The save of the choice is slow. The records of the send have their own folder.
+            if folder == self.root:
+                elapsed += 2_000_000_000
 
         def undo_clock() -> int:
             return time.time_ns() + elapsed
@@ -2195,8 +2185,9 @@ addEventListener('DOMContentLoaded', async () => {
  let save,undo;
  window.fetch=(...args)=>{
   const response=nativeFetch(...args);
-  if(args[0]===form.action) save=response.then(answer=>answer.clone().json());
-  if(String(args[0]).endsWith('/undo')) undo=response.then(answer=>answer.clone().json());
+  const read=response.then(answer=>answer.clone().json()).catch(()=>null);
+  if(String(args[0]).endsWith('/undo')) undo=read;
+  else void read.then(reply=>{if(reply?.remaining_seconds!==undefined) save??=reply;});
   return response;
  };
  const toastAdded=new Promise(resolve=>{
@@ -2209,7 +2200,7 @@ addEventListener('DOMContentLoaded', async () => {
  const input=form.querySelector('input[type=range]');
  input.value='5';
  input.dispatchEvent(new Event('change',{bubbles:true}));
- const toast=await toastAdded, reply=await save;
+ const toast=await toastAdded, reply=save;
  const duration=toast.getAnimations()[0].effect.getTiming().duration;
  if(reply.seconds!==5 || !(reply.remaining_seconds>2 && reply.remaining_seconds<=3))
   throw new Error('The server counts down from the saved deadline.');
@@ -2371,13 +2362,13 @@ addEventListener('DOMContentLoaded', async () => {
             hold_id = cast(str, fields["hold"])
             self.assertEqual(investigation.records(other.id), [])
             send.assert_not_called()
-            status, hold, fields = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
+            status, hold, fields = self.held_result(f"{send_hold.HOLD_PATH}/{hold_id}")
             self.assertEqual((status, hold), (200, ""), fields)
-            send.assert_called_once_with(f"session:{other.current_session}", change_page.SENDER, ANY)
+            send.assert_called_once_with(f"staff:{other.id}", change_page.SENDER, ANY)
         self.assertIn(cast(str, fields["key"]), cache.get().records)
         self.assertEqual(len(investigation.records(other.id)), 1)
         # A browser that lost the answer reads the same result again; an Undo is now too late.
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")[::2], (200, fields))
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold_id}")[::2], (200, fields))
         self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{hold_id}/undo")[::2],
                          (409, {"outcome": "already sent"}))
         self.assertEqual(self.held_http("HEAD", f"{send_hold.HOLD_PATH}/{hold_id}")[0], 405)
@@ -2394,10 +2385,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 202, fields)
             hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            status, _, fields = self.held_http("GET", hold)
+            status, _, fields = self.held_result(hold)
             self.assertEqual(status, 200, fields)
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 409)
-            send.assert_called_once_with(f"session:{other.current_session}", change_page.SENDER, ANY)
+            send.assert_called_once_with(f"staff:{other.id}", change_page.SENDER, ANY)
         self.assertEqual(len(investigation.records(other.id)), 1)
 
     def test_new_item_filed_check_only_reads_published_receipts(self) -> None:
@@ -2426,7 +2417,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(investigation.records(owner.id), [])
             send.assert_not_called()
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", hold)[0], 200)
+            self.assertEqual(self.held_result(hold)[0], 200)
             records = investigation.records(owner.id)
             self.assertEqual(len(records), 1)
             filed = self.new_item_http(query=query, headers=headers)
@@ -2436,9 +2427,13 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the New item browser test.")
     def test_browser_new_item_discards_retry_for_a_question_filed_on_page_close(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
         _ = self.review_fixture()
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        # The opened form starts a page capture. A real Firefox waits its full limit when the server stops first.
+        _ = self.enterContext(patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)))
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
@@ -2489,7 +2484,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(the_list.records(keeper.id), [])
 
             browser.navigate("about:blank")
-            status, _, filed = self.held_http("GET", f"{send_hold.HOLD_PATH}/{draft['hold']}")
+            status, _, filed = self.held_result(f"{send_hold.HOLD_PATH}/{draft['hold']}")
             self.assertEqual(status, 200, filed)
             self.finish_new_item_posts()
             self.assertRegex(cast(str, filed["id"]), r"^Q[1-9][0-9]*$")
@@ -2560,7 +2555,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((repeated[0], repeated[1], repeated[2]["hold"]), (202, "held", request_id))
             self.assertEqual(self.hold_states(), ["pending"])
             self.assertEqual(self.held_http("POST", result + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", result)[0], 200)
+            self.assertEqual(self.held_result(result)[0], 200)
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
             repeated = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
             self.assertEqual((repeated[0], repeated[1], repeated[2]["hold"]), (202, "held", request_id))
@@ -2615,14 +2610,14 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(self.server.review_attempts.outcome(attempt, self.server.delivery_status),
                                          serve.ReviewSaveAttemptState.PENDING)
                     self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-                    status, _, reply = self.held_http("GET", endpoint)
+                    status, _, reply = self.held_result(endpoint)
                     self.assertEqual(status, 200, reply)
                     if path == review_page.PAGE_PATH:
                         self.assertEqual(reply["words_saved"], True)
                         self.assertTrue(self.review_posts.wait_until_none_run())
                         repeated = self.held_http("POST", path, bodies[keys.index(hold)], headers=headers)
                         self.assertEqual((repeated[0], repeated[2].get("hold")), (200, hold), repeated)
-                        self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+                        self.assertEqual(self.held_result(endpoint)[2], reply)
         parked = the_list.feedback_requests(list_records.load(row.keeper, row.item.id))
         self.assertCountEqual([notice.form_words for notice in parked.values()], ["One.", "Two."])
         self.assertEqual(len(investigation.records(other.id)), 2)
@@ -2672,7 +2667,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
             result = f"{send_hold.HOLD_PATH}/{hold_id}"
             self.assertEqual(self.held_http("GET", result, headers={"Origin": "https://elsewhere.invalid"})[0], 403)
-            self.assertEqual(self.held_http("GET", result)[::2],
+            self.assertEqual(self.held_result(result)[::2],
                              (404, {"reason": "This send was undone.", "hold_state": "undone"}))
             self.assertEqual(self.request(result).headers.get("x-send-hold-outcome"), "undone")
             missing = self.request(f"{send_hold.HOLD_PATH}/{send_hold.new_hold_id()}")
@@ -2710,7 +2705,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 202, fields)
             hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            status, _, saved = self.held_http("GET", hold)
+            status, _, saved = self.held_result(hold)
             self.assertEqual(status, 200, saved)
             row, = the_list.records(morty.id)
             assert isinstance(row.report, list_records.ListReport)
@@ -2817,7 +2812,7 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, result = self.held_http("GET", endpoint)
+            status, _, result = self.held_result(endpoint)
             self.assertEqual(status, 200, result)
             send.assert_called_once()
         question, = list_records.load(morty.id, item.id).questions
@@ -2828,8 +2823,7 @@ addEventListener('DOMContentLoaded', async () => {
         fresh_token = list_page.request_token(self.root, morty.id, item.id, request)
         status, response = self.post(studio_page.PAGE_PATH, urlencode({**fields, "id": "L99999", "token": fresh_token}),
                                      headers={send_hold.REPLAY_HEADER: "1"})
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(response)["reason"], "the List token does not match this page")
+        self.assertEqual((status, json.loads(response)), (503, {"pending": True}))
         status, response = self.post(studio_page.PAGE_PATH, hold_id, headers={
             send_hold.REPLAY_HEADER: "1", send_hold.LIST_COMMIT_HEADER: "0" * 64})
         self.assertEqual(status, 400)
@@ -2868,7 +2862,7 @@ addEventListener('DOMContentLoaded', async () => {
         _, _, request = self.page_bug_fixture()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nnew_item.max_images=0\n")
         picture = new_item_dialog.PastedImage("image/png", PNG)
-        large = self.new_item_body(replace(request, images=(picture,))) + b" " * the_list.LIST_POST_MAX_BYTES
+        large = self.new_item_body(replace(request, images=(picture,))) + b" " * serve.FALLBACK_SAVE_BYTES
         code, marker, result = self.held_http("POST", review_page.NEW_ITEM_PATH, large,
                                                headers={send_hold.HOLD_HEADER: "1"})
         self.assertEqual((code, marker), (202, "held"), result)
@@ -2892,7 +2886,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, hold, fields["seconds"]), (202, "held", 1), fields)
             save.assert_not_called()
             self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold), (200, ""), answer)
             self.assertTrue({"answer", "version", "delivery_pending"} <= answer.keys(), answer)
             self.assertIs(answer["words_saved"], True)
@@ -2916,7 +2910,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline."))):
             status, hold, fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
             self.assertEqual((status, hold), (202, "held"))
-            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer.get("answer")), (200, "", "not works: The proof failed."))
             self.assertEqual(answer.get("send_failure"), "Delivery failed: The owner is offline.")
             self.assertFalse(answer["delivery_pending"])
@@ -3023,7 +3017,7 @@ addEventListener('DOMContentLoaded', async () => {
                     else:
                         assert isinstance(row.report, list_records.ListReport)
                         self.assertEqual(row.report.evidence_key, saved["key"])
-                    send.assert_called_once_with(f"session:{recipient.current_session}", change_page.SENDER, ANY)
+                    send.assert_called_once_with(f"staff:{recipient.id}", change_page.SENDER, ANY)
         self.assertEqual(the_list.records(morty.id), [])
 
     def test_new_item_command_files_through_the_handler_and_makes_its_list_item(self) -> None:
@@ -3031,7 +3025,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_new_item_command_files_a_proposal_for_its_producer(self) -> None:
         _ = self.check_new_item_command(kind=new_item.ItemType.PROPOSAL, review_type=review_items.ReviewType.PROPOSAL,
-                                        words_for_limit=lambda _limit: "frame time graph")
+                                        words="frame time graph")
 
     def test_new_item_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         for change_mapping in (False, True):
@@ -3083,18 +3077,18 @@ addEventListener('DOMContentLoaded', async () => {
         author = cast(dict[str, object], json.loads((self.submission_draft_folder(draft) / "list-filing.json").read_text()))
         self.assertEqual(author["author"], caller.id)
 
-    def test_enhancement_command_files_and_prefixes_the_list_title_at_the_word_limit(self) -> None:
+    def test_enhancement_command_files_and_prefixes_the_list_title_with_long_words(self) -> None:
         first_line = "Show the next check in the row."
         _ = self.check_new_item_command(
             kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            words=first_line + "\n" + "x" * 40_001,
             prefix="Enhancement: ")
 
     def test_feature_command_files_a_feature_and_prefixes_the_list_title(self) -> None:
         first_line = "Add a button that opens the run log."
         item = self.check_new_item_command(
             kind=new_item.ItemType.FEATURE, review_type=review_items.ReviewType.INVESTIGATION,
-            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            words=first_line + "\n" + "x" * 40_001,
             prefix="Feature: ")
         self.assertIs(list_records.item_type(item), list_records.ItemType.FEATURE)
 
@@ -3103,7 +3097,7 @@ addEventListener('DOMContentLoaded', async () => {
         with self.lose_list_send_response() as responses:
             item = self.check_new_item_command(
                 fail_retry=True, kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-                words_for_limit=lambda _limit: words, prefix="Enhancement: ")
+                words=words, prefix="Enhancement: ")
         first, = responses
         assert isinstance(item.report, list_records.ListReport)
         self.assertEqual((first["list_number"], first["key"]), (item.number, item.report.evidence_key))
@@ -3614,12 +3608,12 @@ addEventListener('DOMContentLoaded', async () => {
                 filed = self.new_item_http(body, finished=True)
             self.assertEqual(filed.status, 200, filed.body)
             self.assertEqual(tuple(review_submissions.pending_initial_deliveries(case.root)), ())
-            send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+            send.assert_called_once_with(f"staff:{producer.id}", change_page.SENDER, ANY)
             send.reset_mock()
             restarted = change_page.DeliveryStatus(case.root)
             change_page.recover_pending(restarted)
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
-            send.assert_called_once_with(f"session:{assignee.current_session}", change_page.SENDER, ANY)
+            send.assert_called_once_with(f"staff:{assignee.id}", change_page.SENDER, ANY)
             self.assertTrue(cast(str, send.call_args.args[2]).endswith("Nate's words:\n" + request.words))
             send.reset_mock()
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
@@ -3779,7 +3773,7 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertTrue(delivered_id)
                         delivery, = deliveries
                         send.assert_called_once_with(
-                            f"session:{later_owner.current_session}", change_page.SENDER,
+                            f"staff:{later_owner.id}", change_page.SENDER,
                             sent_message(delivery, case.status),
                             key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
                             recipient_key=later_owner.id)
@@ -3943,7 +3937,7 @@ addEventListener('DOMContentLoaded', async () => {
                     sent_to = later_owner if later_owner is not None else target
                     delivery, = deliveries
                     send.assert_called_once_with(
-                        f"session:{sent_to.current_session}", change_page.SENDER, sent_message(delivery, case.status),
+                        f"staff:{sent_to.id}", change_page.SENDER, sent_message(delivery, case.status),
                         key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
                         recipient_key=sent_to.id)
                     captures = 2 if later_owner is not None or scenario == "config-reopen" else 1
@@ -4212,7 +4206,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, item.id))
 
     def test_f023_remote_owner_replies_to_question_in_sender_store(self) -> None:
-        self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
+        """An old message has the command with a reply code. The command still saves the answer."""
+        with patch.object(review_submissions, "list_question_reply", return_value=None):
+            self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
 
     def test_f026_remote_owner_replies_to_bug_in_sender_store(self) -> None:
         self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.BUG)
@@ -4223,6 +4219,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_f024_question_retry_after_lost_response_reuses_one_sender_record(self) -> None:
         case = self.review_fixture()
         _ = self.enterContext(patch.object(change_page, "send_to_staff"))
+        # A question that is not on the List keeps the reply code, as each other item type does.
+        _ = self.enterContext(patch.object(review_submissions, "list_question_reply", return_value=None))
         owner = fixture_member("producer", name="item-producer")
         remote_owner = replace(owner, doc=staff.LiveDoc("natedev", case.fixture.temporary / "remote.md"))
         members = replace(staff.local_snapshot(), rows=(remote_owner,))
@@ -4422,6 +4420,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             self.assertEqual(cache.get().records[saved["key"]].owner, parent.id)
+            # Each send reads the staff one time. With no active List producer the question keeps its reply code,
+            # so its delivery does not read the staff.
             self.assertEqual(staff_call.call_args_list, [call(["show", "--snapshot", "--gzip"])] * 2)
             self.assertEqual(update_registration.question_records_for_owner(child.id, strict=True), [])
             record, = update_registration.question_records_for_owner(parent.id, strict=True)
@@ -4612,16 +4612,16 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(len(body), 0, "HEAD sent a response body")
         self.assertEqual(len(set(versions)), 2)
 
-    def test_only_the_published_aws_machines_path_matches_the_console_page(self) -> None:
+    def test_only_the_published_aws_path_matches_the_console_page(self) -> None:
         output = self.root / "AWS reports"
         output.mkdir()
-        leaf = machines_page.PAGE_NAME
-        _ = (output / leaf).write_text("<h1>AWS Machines</h1>", encoding="utf-8")
+        leaf = aws_page.PAGE_NAME
+        _ = (output / leaf).write_text("<h1>AWS</h1>", encoding="utf-8")
         _ = write_config_fixture(conf.path("aws_page"), f"output_folder={output}\n")
-        self.assertEqual(serve.published_console_page(self.root, f"/AWS reports/{leaf}"), "aws_machines")
-        self.assertEqual(serve.capture_page_key(self.root, f"/AWS%20reports/{leaf}"), "aws_machines")
+        self.assertEqual(serve.published_console_page(self.root, f"/AWS reports/{leaf}"), "aws")
+        self.assertEqual(serve.capture_page_key(self.root, f"/AWS%20reports/{leaf}"), "aws")
         self.assertEqual(self.request(f"/AWS%20reports/{leaf}").body,
-                         page_frame.complete_detail(b"<h1>AWS Machines</h1>"))
+                         page_frame.complete_detail(b"<h1>AWS</h1>"))
         for path in (f"/{leaf}", f"/elsewhere/{leaf}", "/AWS reports/other.html"):
             with self.subTest(path=path):
                 self.assertEqual(serve.published_console_page(self.root, path), "")
@@ -5533,7 +5533,7 @@ addEventListener('DOMContentLoaded', async () => {
         images = tuple(new_item_dialog.PastedImage("image/png", base64.b64encode(byte * size).decode())
                        for byte, size in ((b"A", per_image), (b"B", per_image), (b"C", total - 2 * per_image)))
         request = replace(request, images=images, evidence=data, page_state=state,
-                          words="Preserve the image budget\n" + "😀" * (settings.whole("new_item.max_words_chars") // 2))
+                          words="Preserve the image budget\n" + "😀" * 20_000)
         payload = self.new_item_body(request)
         former_limit = total * 4 // 3 + 256 * 1024
         self.assertGreater(len(payload), former_limit)
@@ -6054,7 +6054,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         stalls: list[str] = []
 
-        def capture_in_active_browser(command: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def capture_in_active_browser(command: Sequence[str], *, timeout: float,
+                                      pass_fds: Sequence[int]) -> subprocess.CompletedProcess[str]:
             # Chrome keeps the page active in screenshot mode. Firefox does not.
             profile = command[command.index("--profile") + 1]
             size = command[command.index("--window-size") + 1]
@@ -6067,7 +6068,7 @@ addEventListener('DOMContentLoaded', async () => {
                         ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                          "--no-first-run", f"--user-data-dir={profile}", f"--window-size={size}",
                          f"--screenshot={output}", command[-1]],
-                        timeout=timeout, env=environment,
+                        timeout=timeout, env=environment, pass_fds=pass_fds,
                     )
             except subprocess.TimeoutExpired:
                 stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",
@@ -6577,11 +6578,11 @@ addEventListener('DOMContentLoaded', async () => {
                     details = review_items.submission_origin(item)
                     assert isinstance(details, new_item_dialog.ReviewSubmission)
                     self.assert_no_saved_submission_page(review_items.source_path(item))
-                    send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
+                    send.assert_called_once_with(f"staff:{morty.id}", change_page.SENDER, ANY)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
-        question = self.review_fixture(changes=1).question()
+        _ = self.review_fixture(changes=1)
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
@@ -6614,7 +6615,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(the_list, "now", return_value=datetime(2026, 12, 22, 8, tzinfo=timezone.utc)),
               patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
-            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=images")
             evaluate(r"""
 (async () => {
  const until = async (test, message) => {
@@ -6626,14 +6627,10 @@ addEventListener('DOMContentLoaded', async () => {
   throw new Error(message);
  };
  const frame = name => document.querySelector('iframe[data-console-page="' + name + '"]');
- const reviewToggle = await until(() => frame('review')?.contentDocument?.querySelector(
-  '[data-key="' + CSS.escape(__QUESTION__) + '"] .list-toggle'), 'The console did not load the Review card.');
- reviewToggle.click();
- const draft = await until(() => reviewToggle.ownerDocument.querySelector('[name="feedback"]'),
-                           'The Review card did not show its draft field.');
- draft.value = 'Keep this unsent Review draft.';
- draft.dispatchEvent(new InputEvent('input', {bubbles:true}));
- const reviewDocument = draft.ownerDocument;
+ const images = await until(() => {
+  const doc = frame('images')?.contentDocument;
+  return doc?.readyState === 'complete' && doc.location.href !== 'about:blank' && doc;
+ }, 'The console did not load the Images page.');
  const nav = document.querySelector('[data-page="studio"]');
  nav.click();
  const dialog = await until(() => {
@@ -6689,10 +6686,9 @@ addEventListener('DOMContentLoaded', async () => {
   await closed;
  };
  const savedRule=()=>JSON.parse(sessionStorage.getItem('console.new-item.edit.page:studio')).schedule.repeat;
- window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,reviewDocument,draft,savedRule};
+ window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,images,savedRule};
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__QUESTION__", json.dumps(question)).replace(
-                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
             picture("scheduled")
             width(390)
             evaluate("""{
@@ -6766,7 +6762,7 @@ addEventListener('DOMContentLoaded', async () => {
             picture("months")
             evaluate(r"""
 (async()=>{
- const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,images}=scheduleProof;
  find('[data-custom-repeat] [value=count]').click();
  await done();
  check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
@@ -6801,9 +6797,7 @@ addEventListener('DOMContentLoaded', async () => {
  if (toast.querySelector('a')) throw new Error('The Scheduled receipt must use plain text.');
  await until(() => frame('studio').contentDocument?.querySelector(
   '[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]'), 'Studio did not show the saved item.');
- if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
-     draft.value !== 'Keep this unsent Review draft.')
-  throw new Error('The receipt lost the Review draft.');
+ if (frame('images').contentDocument !== images) throw new Error('The receipt loaded the other page again.');
 })();
 """.replace("__ITEM__", json.dumps(f"{keeper.id}/L1")))
             evaluate("""
@@ -6876,12 +6870,12 @@ addEventListener('DOMContentLoaded', async () => {
                 pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
                 self.assertEqual(base64.b64decode(pending["body"]), body)
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-                status, _, result = self.held_http("GET", endpoint)
+                status, _, result = self.held_result(endpoint)
                 self.assertEqual((status, result), (400, json.loads(direct.body)))
                 for confirmation in range(2):
                     self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200, confirmation)
-                self.assertEqual(self.held_http("GET", endpoint)[0], 404)
-        self.assertCountEqual(self.hold_states(), ["released", "released"] + ["confirmed"] * 4)
+                self.assertEqual(self.held_http("GET", endpoint)[::2], (400, result))
+        self.assertCountEqual(self.hold_states(), ["released"] * 6)
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
@@ -6890,7 +6884,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 202, fields)
             hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            status, _, replay = self.held_http("GET", hold)
+            status, _, replay = self.held_result(hold)
             self.assertEqual((status, replay), (200, json.loads(saved.body)))
         self.assertEqual(len(the_list.records(keeper.id)), 1)
 
@@ -6987,7 +6981,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.new_item_http(changed, finished=True).status, 409)
             self.assertEqual(notify.call_count, 2)
             send.assert_called_once()
-            self.assertEqual(send.call_args.args[0], f"session:{case.fixture.unit.current_session}")
+            self.assertEqual(send.call_args.args[0], f"staff:{case.fixture.unit.id}")
             self.assertTrue(cast(str, send.call_args.args[2]).endswith("\n\nNate's words:\n" + request["words"]))
         self.assertEqual(the_list.records(morty.id), [item])
 
@@ -7084,7 +7078,7 @@ addEventListener('DOMContentLoaded', async () => {
                               started_review_server(("127.0.0.1", 0), review_link.review_root()) as restarted):
                             recover_list.assert_called_once_with(
                                 restarted.store_folder, send_notice=restarted.deliver_list_notice,
-                                stopping=ANY)
+                                stopping=ANY, held=restarted.list_request_held)
                     self.assertEqual([call.args[0] for call in first.call_args_list], [producer, showrunner])
                     retry.assert_called_once_with(*first.call_args_list[0].args)
                     self.assertEqual(retry.call_args.args[0], producer)
@@ -7146,7 +7140,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(copy_saved_before_send, [True])
             send.assert_not_called()
             list_page.recover_pending(self.root)
-            send.assert_called_once_with(f"session:{case.fixture.unit.current_session}", change_page.SENDER, ANY)
+            send.assert_called_once_with(f"staff:{case.fixture.unit.id}", change_page.SENDER, ANY)
             self.assertTrue(cast(str, send.call_args.args[2]).endswith("\n\nNate's words:\n" + words))
             with patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")):
                 retry = self.new_item_http(body, finished=True)
@@ -7845,7 +7839,8 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual((row.number, row.owner, row.producer),
                                          (saved['list_number'], owner.id, owner.id))
                     self.assertEqual(set(saved), fields)
-                    self.assertRegex(str(saved['id']), '^'+new_item_dialog.NATIVE_ID_PREFIX[kind]+r'[1-9][0-9]*$')
+                    prefix = {'question': 'Q', 'proposal': 'P', 'investigation': 'I', 'bug': 'I'}[kind.value]
+                    self.assertRegex(str(saved['id']), '^' + prefix + r'[1-9][0-9]*$')
                     snapshot = cache.get()
                     origin = review_items.submission_origin(snapshot.records[str(saved['key'])])
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)

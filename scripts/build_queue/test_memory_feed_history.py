@@ -43,12 +43,12 @@ from scripts.aws_target.ledger_test_support import (
 )
 from scripts.build_hold import build_hold
 from scripts.build_hold.build_hold_test_support import fixture_hold_words
-from scripts.buildlog import aws_costs, charts, cost_actions, index, machine_facts, memory, parse, store
+from scripts.buildlog import aws_costs, charts, cost_actions, index, memory, parse, store
 from scripts.buildlog.mac_idle_test_support import (
     UNRECORDED_WORDS, write_idle_alert, write_idle_config, write_live_mac_state,
 )
 from scripts.build_queue import (
-    admission_client, admission_protocol as wire, approved_moves, cloud_progress, memory_feed, person_actions, step_estimator,
+    admission_client, admission_protocol as wire, approved_moves, cloud_progress, memory_feed, step_estimator,
     progress_profile, queue_lines, queue_view, queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -58,6 +58,7 @@ from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
 from scripts.build_targets import build_targets, target_config, targets
+from scripts.lib.free_memory import release_free_memory
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
 )
@@ -83,7 +84,7 @@ from scripts.lint.memory_test_support import admission_policy_fixture, write_con
 from scripts.build_queue.memory_feed_test_support import (
     AWS_COST_TIME, FIXTURE_MACHINE, FeedStopped, MemoryFeedFixture, UNIT_LABELS_FOR, captured_reading,
     fixture_published_view, gate_candidates, icons_as_names, leftover_step, queued_reading, report_fixture, reservation_reading,
-    setUpModule as setUpModule, with_queue_priority, with_wait_reason,
+    setUpModule as setUpModule, with_wait_reason,
 )
 
 
@@ -219,7 +220,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         with (mock.patch.object(queue_snapshot, "read_view_snapshot",
                                 return_value=fixture_published_view(captured_reading())),
               mock.patch.object(memory_feed, "report_reading", new=report),
-              mock.patch.object(memory_feed, "release_refresh_memory", wraps=memory_feed.release_refresh_memory) as trim,
+              mock.patch.object(memory_feed, "release_free_memory", wraps=release_free_memory) as trim,
               mock.patch.object(time, "sleep", side_effect=first_sleep),
               self.assertRaises(FeedStopped)):
             _ = memory_feed.main([])
@@ -232,7 +233,7 @@ class MemoryFeedTests(MemoryFeedFixture):
     def test_refresh_without_malloc_trim_still_collects_cycles(self) -> None:
         with (mock.patch.object(ctypes, "CDLL", return_value=object()),
               mock.patch.object(gc, "collect") as collect):
-            memory_feed.release_refresh_memory()
+            release_free_memory()
         collect.assert_called_once()
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
@@ -356,16 +357,16 @@ class MemoryFeedTests(MemoryFeedFixture):
                 with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())),
                       mock.patch.object(queue_view, "refresh_mac_builds", side_effect=refresh),
                       mock.patch.object(time, "monotonic", side_effect=(
-                          0.0, 0.0, 0.0, 0.0,
-                          29.0, 29.0, 29.0, 29.0,
+                          0.0, 0.0,
+                          29.0, 29.0,
                           # The third cycle has no token dump request.
-                          30.0, 30.0, 30.0,
+                          30.0,
                       )) as clock,
                       mock.patch.object(time, "sleep", side_effect=after_cycle)):
                     with self.assertRaises(FeedStopped):
                         _ = memory_feed.main([])
                 self.assertEqual(published, expected)
-                self.assertEqual(clock.call_count, 11)
+                self.assertEqual(clock.call_count, 5)
 
     def test_with_no_open_page_the_feed_makes_no_reading_and_the_mac_alerts_continue(self) -> None:
         _ = self.enterContext(mock.patch.object(memory_feed, "viewer_present", new=memory_files.viewer_present))
@@ -378,7 +379,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             if clock[0] > 65:
                 raise FeedStopped
 
-        def check(_reading: queue_view.MacBuildReading) -> None:
+        def check(_reading: queue_view.MacBuildReading, _notified: set[tuple[int, float]]) -> None:
             checks.append(clock[0])
 
         def wait(configuration: memory_feed.FeedConfiguration) -> None:
@@ -388,13 +389,11 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "wait_for_viewer", new=wait),
               mock.patch.object(charts, "page_data") as report,
               mock.patch.object(aws_costs, "read_saved_costs") as costs,
-              mock.patch.object(memory_feed, "notify_unplaced_mac_runs") as unplaced,
-              mock.patch.object(memory_feed, "notify_mac_script_sources", side_effect=check),
+              mock.patch.object(memory_feed, "notify_unplaced_mac_runs", side_effect=check),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
               self.assertRaises(FeedStopped)):
             _ = memory_feed.main([])
         self.assertEqual(checks, [0.0, 30.0, 60.0])
-        self.assertEqual(unplaced.call_count, 3)
         for read in (queue, report, costs):
             read.assert_not_called()
         self.assertFalse((self.output / memory_files.DATA_NAME).exists())
@@ -1012,7 +1011,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertNotIn("Errno", value.reason)
 
     def test_history_shorter_than_the_recent_window_names_the_configuration_error(self) -> None:
-        _ = (self.root / "buildlog.conf").write_text("# whole: 1..\ntop_cost_recent_days=8\n")
+        _ = write_config_fixture(self.root / "buildlog.conf", "top_cost_recent_days=8\n")
         with (mock.patch.object(charts, "page_data") as provider,
               mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reservation_reading()))):
             page = memory_feed.reading()
@@ -1553,123 +1552,50 @@ class MemoryFeedTests(MemoryFeedFixture):
                         self.assertTrue(row["name"].strip())
                         self.assertNotIn(row["name"], {"run", "Build step", "Between steps", "Unknown program"})
 
-    def test_move_progress_uses_only_the_top_level_bump_record(self) -> None:
-        fixture = self.bump_fixture()
-        expected = person_actions.bump_progress(fixture.state_dir)
+    def test_move_progress_uses_only_the_top_level_move_record(self) -> None:
+        fixture = self.move_fixture()
+        expected = approved_moves.move_progress(fixture.state_dir)
         state = fixture.state_dir / "state.json"
         data = cast(dict[str, object], json.loads(state.read_bytes()))
-        data["ledger"] = {"unrelated": "large" * 100000, "bumps": {}}
+        data["ledger"] = {"unrelated": "large" * 100000, "moves": {}}
         _ = state.write_text(json.dumps(data, separators=(",", ":")))
         self.assertTrue(expected.refusals)
-        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
+        self.assertEqual(memory_feed.approved_progress(fixture.state_dir), expected)
 
     def test_move_progress_rejects_a_null_last_duplicate_move_time(self) -> None:
-        fixture = self.bump_fixture()
+        fixture = self.move_fixture()
+        _ = fixture.server.run_pass()
         path = fixture.state_dir / "state.json"
-        data = cast(dict[str, object], json.loads(path.read_bytes()))
-        bumps = cast(dict[str, object], data["bumps"])
-        move = person_actions.AppliedBump("step", fixture.fixture_owner(200, "200"), 1.0, "user", 2, 1, 3.0)
-        bumps["moves"] = {"step": codec.snapshot_value(move)}
-        valid = json.dumps(data, separators=(",", ":"))
-        self.assertIn('"at":3.0', valid)
-        _ = path.write_text(valid.replace('"at":3.0', '"at":3,"at":null'))
-        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+        move, = memory_feed.approved_progress(fixture.state_dir).moves.values()
+        valid = json.dumps(json.loads(path.read_bytes()), separators=(",", ":"))
+        saved = f'"at":{json.dumps(move.at)}'
+        self.assertIn(saved, valid)
+        _ = path.write_text(valid.replace(saved, '"at":3,"at":null'))
+        self.assertEqual(memory_feed.approved_progress(fixture.state_dir), approved_moves.MoveProgress())
 
     def test_move_progress_rejects_a_5000_digit_ledger_integer(self) -> None:
-        fixture = self.bump_fixture()
+        fixture = self.move_fixture()
         path = fixture.state_dir / "state.json"
         valid = path.read_bytes()
         self.assertTrue(valid.startswith(b"{"))
         _ = path.write_bytes(b'{"large":' + b"9" * 5000 + b"," + valid[1:])
-        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+        self.assertEqual(memory_feed.approved_progress(fixture.state_dir), approved_moves.MoveProgress())
 
     def test_move_progress_accepts_utf16_state(self) -> None:
-        fixture = self.bump_fixture()
+        fixture = self.move_fixture()
         path = fixture.state_dir / "state.json"
-        expected = person_actions.bump_progress(fixture.state_dir)
+        expected = approved_moves.move_progress(fixture.state_dir)
         self.assertTrue(expected.refusals)
         _ = path.write_bytes(path.read_text().encode("utf-16"))
-        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
+        self.assertEqual(memory_feed.approved_progress(fixture.state_dir), expected)
 
-    def test_move_progress_rejects_corrupt_json_outside_bumps(self) -> None:
-        fixture = self.bump_fixture()
+    def test_move_progress_rejects_corrupt_json_outside_moves(self) -> None:
+        fixture = self.move_fixture()
         path = fixture.state_dir / "state.json"
         valid = path.read_bytes()
-        self.assertTrue(memory_feed.move_progress(fixture.state_dir).refusals)
+        self.assertTrue(memory_feed.approved_progress(fixture.state_dir).refusals)
         _ = path.write_bytes(valid.replace(b'"ledger":', b'"ledger":!,', 1))
-        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
-
-    def test_move_progress_discards_large_move_history(self) -> None:
-        fixture = self.bump_fixture()
-        path = fixture.state_dir / "state.json"
-        data = cast(dict[str, object], json.loads(path.read_bytes()))
-        bumps = cast(dict[str, object], data["bumps"])
-        expected = person_actions.bump_progress(fixture.state_dir)
-        move = person_actions.AppliedBump("step", fixture.fixture_owner(200, "200"), 1.0, "user", 2, 1, 3.0)
-        bumps["moves"] = dict.fromkeys(map(str, range(10000)), codec.snapshot_value(move))
-        _ = path.write_text(json.dumps(data, separators=(",", ":")))
-        self.assertEqual(len(person_actions.bump_progress(fixture.state_dir).moves), 10000)
-        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
-
-    def test_bump_notices_show_saved_time_and_refusal_until_the_pass(self) -> None:
-        fixture = self.bump_fixture()
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
-            waiting = memory_feed.reading()["bump_notices"]
-            self.assertEqual(waiting, [
-                {"unit": "queue", "detail": "not applied: the step left the queue"},
-                {"unit": "report", "detail": "saved at 08:30 PST, waiting for the queue"},
-            ])
-        _ = fixture.server.run_pass()
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
-            applied = memory_feed.reading()
-        self.assertEqual(applied["bump_notices"], waiting[:1])
-        self.assertEqual(applied["queued_priority_units"], ["report"])
-
-    def test_applied_bump_orders_the_rows_after_restart_and_the_rows_carry_no_move(self) -> None:
-        # nate, 11-30 (List 919): the Moved column is removed, so no row carries last_move.
-        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
-        fixture.free(0)
-        fixture.hold_starts()
-        fixture.clock.epoch = datetime(2026, 11, 23, 20, 22, tzinfo=UTC).timestamp()
-        plain = fixture.request(owner=fixture.fixture_owner(200, "200"))
-        request = fixture.request(owner=fixture.fixture_owner(201, "201"), since=fixture.clock.now() + 1)
-        request = replace(request, identity=replace(request.identity, unit="report"),
-                          sidecar=str(fixture.scope(request.owner)))
-        _ = fixture.server.handle_request(plain)
-        _ = fixture.server.handle_request(request)
-        _ = self.enterContext(mock.patch.object(unit_labels, "unit_labels_for", return_value={
-            plain.identity.session_id: unit_labels.UnitLabels("phases", "fixture-runner", "phases"),
-            request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report"),
-        }))
-        key = fixture.server.waiters[request.episode].row.get("move_id", "")
-        assert key
-        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        nate = fixture_member("showrunner", name="nate")
-        _ = fixture_member("unit", name="nate", parent=nate.id)
-        person_actions.save_bump(fixture.state_dir, person_actions.Bump("move-201",
-            person_actions.SetBump(key, 2), "report", str(nate.id), fixture.clock.now(), "urgent"))
-        _ = fixture.server.run_pass()
-        fixture.restart()
-        _ = fixture.server.handle_request(plain)
-        _ = fixture.server.handle_request(request)
-        _ = fixture.server.run_pass()
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
-            page = memory_feed.reading()
-            waiting = page["waiters"]
-            registry = page.get("staff_names", {})
-            self.assertNotIn("nate", registry)
-            self.assertIn('data-color-text="role.showrunner"', registry.get(nate.id, ""))
-            self.assertEqual(page["priority_text"], 'queue priority: report (nate: "urgent")')
-            self.assertEqual(waiting[0].get("priority_lines"), ['report (nate: "urgent")'])
-            self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
-        fixture.free(60 * admission_records.GIB)
-        write_pressure_reading(fixture.root / "pressure")
-        _ = fixture.server.handle_request(request)
-        _ = fixture.server.run_pass()
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
-            running = memory_feed.reading()["walk"]
-            moved, = [row for row in running if row["pid"] == 201]
-            self.assertNotIn("last_move", moved)
+        self.assertEqual(memory_feed.approved_progress(fixture.state_dir), approved_moves.MoveProgress())
 
     def move_fixture(self) -> AdmissionFixture:
         fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
@@ -1684,9 +1610,12 @@ class MemoryFeedTests(MemoryFeedFixture):
         approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("gone",
             approved_moves.MoveRun("departed-step", 3, approved_moves.WordsApproval(), 1), "queue",
             admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
-        _ = fixture.server.run_pass()
         step_key = fixture.server.waiters[request.episode].row.get("move_id", "")
         assert step_key
+        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("refused",
+            approved_moves.MoveRun(step_key, 1, approved_moves.GrantApproval("missing"), 1), "report",
+            admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), ""))
+        _ = fixture.server.run_pass()
         approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("waiting",
             approved_moves.MoveRun(step_key, 1, approved_moves.WordsApproval(), 1), "report",
             admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
@@ -1696,8 +1625,9 @@ class MemoryFeedTests(MemoryFeedFixture):
         fixture = self.move_fixture()
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
             waiting = memory_feed.reading()["move_notices"]
+            self.assertNotIn("queue", [notice["unit"] for notice in waiting])
             self.assertEqual(waiting, [
-                {"unit": "queue", "detail": "Not applied: the run left the queue"},
+                {"unit": "report", "detail": "Not applied: no grant missing"},
                 {"unit": "report", "detail": "Move saved at 08:30 PST, waiting for the queue"},
             ])
         _ = fixture.server.run_pass()
@@ -1729,6 +1659,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         assert key
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         nate = fixture_member("showrunner", name="nate")
+        _ = fixture_member("unit", name="nate", parent=nate.id)
         approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("move-201",
             approved_moves.MoveRun(key, 2, approved_moves.WordsApproval(), 1), "report", str(nate.id), str(nate.id),
             fixture.clock.now(), "urgent"))
@@ -1738,7 +1669,11 @@ class MemoryFeedTests(MemoryFeedFixture):
         _ = fixture.server.handle_request(request)
         _ = fixture.server.run_pass()
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
-            waiting = memory_feed.reading()["waiters"]
+            page = memory_feed.reading()
+            waiting = page["waiters"]
+            registry = page.get("staff_names", {})
+            self.assertNotIn("nate", registry)
+            self.assertIn('data-color-text="role.showrunner"', registry.get(nate.id, ""))
             self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
             self.assertEqual(waiting[0].get("approved_move"), {"from_place": 2, "to_place": 1, "at": "12:22 PST", "by": "nate",
                                                                "words": "urgent", "grant": False})
@@ -1751,65 +1686,23 @@ class MemoryFeedTests(MemoryFeedFixture):
             moved, = [row for row in running if row["pid"] == 201]
             self.assertNotIn("last_move", moved)
 
-    def test_queue_priority_reaches_the_feed_and_clears_when_removed(self) -> None:
-        base = captured_reading()
-        first = with_queue_priority(base)
-        priority = first.explanation.priority
-        assert isinstance(priority, admission_records.QueuePriority)
-        two = replace(first, explanation=replace(first.explanation, priority=admission_records.QueuePriority(
-            (*priority.entries, {"kind": "UnitPriorityEntry", "unit": "cables", "why": "urgent", "set_at": first.explanation.now,
-                                 "set_by": "actor"}))))
-        cases = ((first, "queue priority: research (the user's bump)"),
-                 (two, "queue priority: research (the user's bump), cables (urgent)"), (base, ""))
-        for reading, expected in cases:
-            with self.subTest(expected=expected):
-                with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
-                    payload = memory_feed.reading()
-                self.assertEqual(payload["priority_text"], expected)
-                entries = reading.explanation.priority
-                self.assertEqual(payload["unmatched_priority_entries"],
-                    list(entries.entries) if isinstance(entries, admission_records.QueuePriority) else [])
+    def test_waiters_keep_the_captured_order_and_arrival_times(self) -> None:
+        reading = queued_reading(reservation_reading())
+        labels = {step.session_id: unit_labels.UnitLabels(step.unit, "fixture-runner", step.unit)
+                  for step in reading.view.waiting}
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
+            payload = memory_feed.reading()
+        self.assertEqual([row["pid"] for row in payload["waiters"]], [200, 201, 202, 203])
+        self.assertEqual([row["since"] for row in payload["waiters"]], [100, 90, 80, 70])
 
-    def test_queued_priorities_follow_the_captured_order_and_clear_when_removed(self) -> None:
-        base = reservation_reading()
-        for units, expected in (((), []), (("research",), ["research"]),
-                                (("research", "cables"), ["research", "cables"]),
-                                (("cables", "research", "absent"), ["research", "cables"]),
-                                (("absent",), [])):
-            with self.subTest(priority=units):
-                reading = queued_reading(base, units)
-                labels = {step.session_id: unit_labels.UnitLabels(step.unit, "fixture-runner", step.unit)
-                          for step in reading.view.waiting}
-                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
-                      mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
-                    payload = memory_feed.reading()
-                self.assertEqual(payload["queued_priority_units"], expected)
-                self.assertEqual([row["pid"] for row in payload["waiters"]], [200, 201, 202, 203])
-                self.assertEqual([row["since"] for row in payload["waiters"]], [100, 90, 80, 70])
-                decoded = cast(dict[str, object], json.loads(memory_feed.page_json(payload)))
-                self.assertEqual(decoded["queued_priority_units"], expected)
-
-    def test_queue_notes_follow_the_head_and_the_priority_unit(self) -> None:
-        reading = cloud_reading(with_queue_priority(with_wait_reason(
-            reservation_reading(), admission_records.StartSpacingWait(110))))
-        for priority, unit in ((True, "research"), (False, "research"), (True, "other")):
-            with self.subTest(priority=priority, unit=unit):
-                labels = {step.session_id: unit_labels.UnitLabels("fixture", "fixture-production", unit)
-                          for step in (*reading.view.running, *reading.view.waiting)}
-                current = reading if priority else replace(reading, explanation=replace(
-                    reading.explanation, priority=admission_records.NoQueuePriority()))
-                with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)),
-                      mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
-                    page = memory_feed.reading()
-                for row in (*page["walk"], *page["waiters"]):
-                    expected = ["research (the user's bump)"] if priority and row["unit"] == "research" else []
-                    self.assertEqual(row.get("priority_lines", []), expected)
-                    self.assertEqual([entry["unit"] for entry in row.get("priority_entries", [])],
-                                     ["research"] if expected else [])
-                self.assertEqual(page["unmatched_priority_lines"],
-                    ["research (the user's bump)"] if priority and unit == "other" else [])
-                self.assertEqual([row for row in page["waiters"] if "head_room" in row], [])
-                self.assertNotIn("head_text", page)
+    def test_cloud_spacing_wait_has_no_head_room_details(self) -> None:
+        reading = cloud_reading(with_wait_reason(reservation_reading(), admission_records.StartSpacingWait(110)))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            page = memory_feed.reading()
+        self.assertTrue(page["waiters"])
+        self.assertEqual([row for row in page["waiters"] if "head_room" in row], [])
+        self.assertNotIn("head_text", page)
 
     def test_can_run_on_names_the_mac_only_when_its_routes_allow_the_step(self) -> None:
         for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or mac"),
@@ -1988,7 +1881,6 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(waiter.reason, placement.all_targets_excluded(reply.eligibility))
             expected = ("all targets excluded · mac: repository lane is closed · "
                         "mac-linux: the target does not support this command · natedev: the fixture lane on natedev is 0")
-            self.assertEqual(limits_view.wait_words(waiter.reason).one, "1 run waits · " + expected)
             with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)):
                 page = memory_feed.reading()
             row, = page["waiters"]
@@ -2262,7 +2154,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         current: admission_records.RankedWaiter = {
             "pid": waiter.pid, "start_time": "waiter", "need": waiter.need, "since": waiter.since,
             "session_id": waiter.session_id, "session_name": waiter.session_name,
-            "step": waiter.step, "folder": waiter.folder, "order": admission_records.NormalOrder(),
+            "step": waiter.step, "folder": waiter.folder,
         }
         reading = replace(base, ordered=((Path("fixture.waiting"), current),))
         proc = self.root / "proc"
@@ -2311,6 +2203,14 @@ class MemoryFeedTests(MemoryFeedFixture):
                 rows = self.macroute_page(mac_state=mac_state, claim_matches=claim_matches, mac_only=mac_only,
                                           placement_reason=placement_reason, hold_owner=hold_owner)["waiters"]
                 self.assertEqual([row.get("mac_text") for row in rows], [mac_note, "", ""])
+                if mac_state == "outage":
+                    self.assertEqual([row.get("runs_on") for row in rows], ["natedev", "natedev", "natedev"])
+                    self.assertEqual(rows[0]["machine_waits"], [
+                        memory_feed.MachineWait(machine="natedev", place=1, reason="memory")])
+                    if placement_reason:
+                        self.assertEqual(rows[0].get("candidate_reasons"),
+                                         "natedev: memory · mac: the target does not answer")
+                    continue
                 route = "mac" if mac_only else "natedev or mac"
                 self.assertEqual([row.get("runs_on") for row in rows], [route, "natedev", "natedev"])
                 waits = [] if mac_only else [memory_feed.MachineWait(machine="natedev", place=1, reason="memory")]
@@ -2453,7 +2353,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             with self.subTest(state=state):
                 head = admission_records.HeadExplanation(reading.view.waiting[0], admission_records.NeedSourceNotRecorded(),
                     admission_records.AdmissionDecision(state, 0, 0, 0, 0), room,
-                    admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True), False,
+                    admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True),
                     cause=cause)
                 current = replace(reading, explanation=replace(reading.explanation, head=head))
                 with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)):
@@ -2471,7 +2371,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         last = reading.view.waiting[-1]
         head = admission_records.HeadExplanation(last, admission_records.NeedSourceNotRecorded(),
             admission_records.AdmissionDecision("hold", 0, 0, 0, 0), room,
-            admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True), False, cause=admission_records.NeedsMemory())
+            admission_records.FreeCheck(30 * gib, 20 * gib, 0, 0, 0, True), cause=admission_records.NeedsMemory())
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(reading, explanation=replace(reading.explanation, head=head)))):
             page = memory_feed.reading()
         last_pid = last.run.pid if isinstance(last.run, LiveBuildRun) else last.pid
@@ -2526,7 +2426,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 check = admission_records.RoomCheck(waiter.need, waiter.need if passes else waiter.need - 1, passes, basis=basis)
                 head = admission_records.HeadExplanation(waiter, admission_records.NeedSourceNotRecorded(),
                     admission_records.AdmissionDecision("hold", 0, 0, 0, 0), check,
-                    admission_records.FreeCheck(captured.available, waiter.need, 0, 0, 0, True), False,
+                    admission_records.FreeCheck(captured.available, waiter.need, 0, 0, 0, True),
                     cause=admission_records.NeedsMemory())
                 current = replace(reading, explanation=replace(reading.explanation, head=head))
                 with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(current)):
@@ -2608,7 +2508,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         from scripts.mac_test import eligibility
 
         _ = write_idle_config(self.root)
-        reading = queued_reading(captured_reading(), ())
+        reading = queued_reading(captured_reading())
         reading = replace(reading, view=replace(reading.view, waiting=tuple(
             replace(row, route=target_config.ANY_ELIGIBLE_TARGET) for row in reading.view.waiting)))
         now = reading.explanation.now
@@ -2620,9 +2520,6 @@ class MemoryFeedTests(MemoryFeedFixture):
             targets.TargetSnapshot(SshTarget("mac", "macos", self.root / "mac.conf"), (block,), (), eligibility.NO_BACKOFF),
             targets.TargetSnapshot(LocalTarget("natedev", "linux"), (targets.Free(),), (), eligibility.NO_BACKOFF))
         labels = {"mac-owner": unit_labels.UnitLabels("director", "hana", "research")}
-        background = limits_view.Background(frozenset({"https://example.invalid/team/hana"}),
-                                            limits_view.Metric("money", None, None, "USD"))
-        mac = limits_view.MacReading(limits={"hana": 1}, claims_readable=True)
         for admission_error, expected in (("", ""), ("fixture down", "MAC IDLE WATCH: admission query failed: fixture down.")):
             with self.subTest(admission_error=admission_error):
                 path = write_idle_alert(self.root / "mac-idle", now)
@@ -2634,13 +2531,8 @@ class MemoryFeedTests(MemoryFeedFixture):
                      mock.patch.object(target_availability, "read_snapshots", return_value=snapshots), \
                      mock.patch.object(unit_labels, "unit_labels_for", return_value=labels), \
                      mock.patch.object(build_targets, "step_policy", return_value=eligibility.KnownRepository("hana")):
-                    page = memory_feed.reading(limit_source=lambda _: background, mac_source=lambda _: mac)
+                    page = memory_feed.reading()
                 self.assertEqual(page["mac_idle_alert"], expected)
-                limits = page.get("build_limits")
-                assert limits is not None
-                self.assertEqual(limits.mac.state, "Held")
-                self.assertEqual([(row.name, row.mac.used, row.mac.limit) for row in limits.repositories],
-                                 [("hana", 0, 1)])
                 reason = "P15 F11 L0 run | " + hold_words.words_line(words)
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": reason,
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
@@ -2648,7 +2540,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or mac"})
                 self.assertEqual({tuple(waiter.get("targets", ())) for waiter in page["waiters"]}, {("natedev", "mac")})
 
-    def test_build_limits_matches_the_page_cap_including_a_shortfall(self) -> None:
+    def test_page_cap_counts_the_reserves_including_a_shortfall(self) -> None:
         gib = admission_records.GIB
         start = datetime.now(UTC) - timedelta(seconds=1)
         end = start + timedelta(minutes=1)
@@ -2660,7 +2552,6 @@ class MemoryFeedTests(MemoryFeedFixture):
         ci = ci_step(gib, RunningServiceJob(start.timestamp()))
         builds = self.root / "user/builds.slice"
         write_scope(builds, current=9 * gib, anonymous=9 * gib)
-        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
         directory = store.root() / "admission"
         directory.mkdir(parents=True)
         for available, expected_cap in ((8, 14.0), (2, 10.0)):
@@ -2671,15 +2562,10 @@ class MemoryFeedTests(MemoryFeedFixture):
             reading = gate.queue_read_from(inputs, policy)
             queue_snapshot.write_view_snapshot(directory, start.timestamp(), end.timestamp(),
                                                wire.encode_reply(wire.ViewReply(reading)).encode())
-            page = memory_feed.reading(limit_source=lambda _: background)
-            limits = page.get("build_limits")
-            assert limits is not None
-            metric = next(metric for metric in limits.natedev.shared if metric.label == "memory")
-            self.assertEqual(page["ram"]["cap_bytes"], int(expected_cap * gib))
-            self.assertEqual(page["cap"], expected_cap)
-            with self.subTest(available=available, text="Build limits"):
-                self.assertEqual(metric.limit, page["cap"])
-                self.assertEqual(metric.used, 6.0)
+            page = memory_feed.reading()
+            with self.subTest(available=available):
+                self.assertEqual(page["ram"]["cap_bytes"], int(expected_cap * gib))
+                self.assertEqual(page["cap"], expected_cap)
 
     def test_memory_report_keeps_the_full_reserves_from_the_saved_pass(self) -> None:
         gib = admission_records.GIB
@@ -2713,92 +2599,25 @@ class MemoryFeedTests(MemoryFeedFixture):
                     + f" − safety {safety:.1f} GiB − {swap:.1f} GiB swap coming back; kept aside 2.0 GiB"
                     + f"; room {room:.1f} GiB{shortfall}")
 
-    def test_build_limits_feed_maps_cells_to_existing_settings(self) -> None:
-        page = self.lane_limits_page()
-        limits = page.get("build_limits")
-        assert limits is not None
-        self.assertEqual({machine: {name: (setting.key, setting.value, setting.minimum, setting.maximum)
-                                    for name, setting in rows.items()}
-                          for machine, rows in limits.lane_settings.items()}, {
-            "natedev": {"claude_commands": ("lanes.natedev.claude_commands", "1", "0", None),
-                        "cargo-liner": ("lanes.natedev.cargo-liner", "0", "0", None),
-                        "bevy_brp": ("lanes.natedev.bevy_brp", "99", "0", None),
-                        "hana": ("lanes.natedev.hana", "1", "0", None),
-                        "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
-            "mac": {},
-            "mac_linux": {},
-            "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),
-                    "hana GPU tests": ("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)},
-        })
-        self.assertIsNotNone(limits.aws_hana_gpu)
-        self.assertEqual(limits.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
-        self.assertEqual([row.name for row in limits.repositories],
-                         ["claude_commands", "hana", "bevy_brp", "cargo-liner", "nateroids", "obsidian_knife"])
-
-    def test_aws_gpu_run_stays_out_of_the_hana_aws_cell(self) -> None:
-        page = self.lane_limits_page(aws_gpu_running=True)
-        limits = page.get("build_limits")
-        assert limits is not None and limits.aws_hana_gpu is not None
-        self.assertEqual(sum(row.get("assignment_target") == "hana-gpu" for row in page["walk"]), 2)
-        cell = next(row.aws for row in limits.repositories if row.name == "hana")
-        self.assertEqual(limits.aws_hana_gpu.used, 1)
-        self.assertEqual((cell.used, cell.limit), (None, 0))
-
-    def test_build_limits_cache_reuses_the_map_until_its_file_changes(self) -> None:
+    def test_target_switches_are_read_again_only_after_their_file_changes(self) -> None:
         path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
         if path.exists():
             self.addCleanup(path.write_bytes, path.read_bytes())
         else:
             self.addCleanup(path.unlink, missing_ok=True)
-        _ = write_config_fixture(path, "enabled.natedev=off\nlanes.natedev.hana.gpu_tests=4\n")
-        with (mock.patch.object(limits_view, "lane_table_settings", wraps=limits_view.lane_table_settings) as make_map,
+        _ = write_config_fixture(path, "enabled.natedev=off\n")
+        with (mock.patch.object(limits_view, "target_switches", wraps=limits_view.target_switches) as make_switches,
               mock.patch.object(conf, "read", wraps=conf.read) as read):
-            first = memory_feed.read_lane_table_settings()
-            self.assertIs(memory_feed.read_lane_table_settings(), first)
-            self.assertEqual(first.switches["natedev"].value, "off")
-            self.assertEqual(first.quotas["natedev"][limits_view.HANA_GPU_TESTS], "4")
-            make_map.assert_called_once()
+            first = memory_feed.read_target_switches()
+            self.assertIs(memory_feed.read_target_switches(), first)
+            self.assertEqual(first["natedev"].value, "off")
+            make_switches.assert_called_once()
             read.assert_called_once()
-            _ = write_config_fixture(path, "enabled.natedev=on\nlanes.natedev.hana.gpu_tests=3\n")
-            second = memory_feed.read_lane_table_settings()
-            self.assertEqual(second.switches["natedev"].value, "on")
-            self.assertEqual(second.edits["natedev"][limits_view.HANA_GPU_TESTS].value, "3")
-            self.assertEqual(make_map.call_count, 2)
+            _ = write_config_fixture(path, "enabled.natedev=on\n")
+            self.assertEqual(memory_feed.read_target_switches()["natedev"].value, "on")
+            self.assertEqual(make_switches.call_count, 2)
             path.unlink()
-            self.assertEqual(memory_feed.read_lane_table_settings(), limits_view.LaneTableSettings())
-
-    def test_build_limits_disables_an_invalid_live_value(self) -> None:
-        limits = self.lane_limits_page(gpu_slots="-1").get("build_limits")
-        assert limits is not None
-        self.assertNotIn(limits_view.HANA_GPU_TESTS, limits.lane_settings["natedev"])
-        hana = next(row for row in limits.repositories if row.name == "hana")
-        assert hana.natedev.gpu is not None
-        self.assertEqual(hana.natedev.gpu.limit, 4)
-
-    def test_feed_carries_saved_machine_facts_into_build_limits(self) -> None:
-        reading = queued_reading(captured_reading(), ())
-        now = reading.explanation.now
-        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
-        saved: machine_facts.SavedFacts = {"version": machine_facts.VERSION, "written": now, "machines": {
-            "natedev": machine_facts.facts("read", load=8.04, cpus=32),
-            "mac": machine_facts.facts("read", link_ms=3.2, load=1.5, cpus=12, battery={"percent": 85, "mains": True}),
-            "aws": machine_facts.facts("no_box")}}
-
-        def limits() -> limits_view.BuildLimits:
-            with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)), \
-                 mock.patch.object(time, "time", return_value=now):
-                page = memory_feed.reading(limit_source=lambda _: background, mac_source=lambda _: None)
-            shown = page.get("build_limits")
-            assert shown is not None
-            return shown
-
-        self.assertEqual(limits().mac.facts, "facts not sampled")
-        _ = (self.root / "machine-facts.json").write_text(json.dumps(saved))
-        shown = limits()
-        self.assertEqual(shown.words["mac"], "mac")
-        self.assertEqual((shown.natedev.facts, shown.mac.facts, shown.aws.facts),
-                         ("load 8.0/32", "link 3 ms · load 1.5/12", "no box running"))
-        self.assertEqual(shown.mac.battery, {"percent": 85, "mains": True})
+            self.assertEqual(memory_feed.read_target_switches(), {})
 
     def test_cloud_rows_show_stage_and_location(self) -> None:
         reading = cloud_reading(reservation_reading())
@@ -2993,19 +2812,11 @@ class MemoryFeedTests(MemoryFeedFixture):
                     self.assertEqual(row.get("showrunner"), "hana")
                     self.assertEqual(row["unit"], owner.unit)
 
-    def test_unknown_showrunner_keeps_queue_and_limits_labels(self) -> None:
+    def test_unknown_showrunner_keeps_the_queue_labels(self) -> None:
         owner = unit_labels.make_labels("director", unit_labels.NoShowrunner(), unit_labels.DirectsUnit("research"))
-        origin = "https://example.invalid/team/hana"
-        background = limits_view.Background(frozenset({origin}), limits_view.Metric("money", None, None, "USD"),
-            routes=limits_view.RoutesRead(), origins=limits_view.Origins(resolved={"/private/cloud": origin, "/private/waiting": origin}))
-        page = self.owner_machine_page(owner, limit_background=background)
+        page = self.owner_machine_page(owner)
         mac, = (row for row in page["walk"] if row.get("kind") == "mac-build")
         self.assertEqual((mac["unit"], mac.get("row_owner"), mac.get("showrunner")), ("research", "research", "—"))
-        limits = page.get("build_limits")
-        assert limits is not None
-        aws = next(repo.aws for repo in limits.repositories if repo.name == "hana")
-        self.assertEqual(aws.runs, ["route-one: nextest"])
-        self.assertEqual([name for group in aws.waits.values() for name in group.names], ["route-two: nextest"])
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         self.assertIn('<span class="name">research</span></span><span class="owner"></span>', table)
@@ -3186,10 +2997,11 @@ class MemoryFeedTests(MemoryFeedFixture):
         with mock.patch.object(land_runs, "process_start", side_effect=read_start):
             lands, _, _ = memory_feed._land_queue_views(self.merge_archive, memory_feed.FeedStaff(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
-        lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
-        match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
-        self.assertIs(lookup(processes, lands, 73, "73"), match.STANDALONE)
-        self.assertIs(lookup(processes, lands, 74, "74"), match.NO_RECORD)
+        lookup = memory_feed._process_land  # pyright: ignore[reportPrivateUsage]
+        land = lookup(processes, lands, 73, "73")
+        assert land is not None
+        self.assertIs(lands[land], memory_feed._LandMatch.STANDALONE)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(lookup(processes, lands, 74, "74"))
 
     def test_a_merge_row_names_its_real_state_and_cause(self) -> None:
         group = self.merge_group_fixture()
@@ -3210,10 +3022,10 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual([
             state(group, view, running=True, line=line({}, {}, 0)),
             state(held, view, running=False, line=line(stops, {}, 0)),
-            state(group, view, running=False, line=line(stops, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line(stops, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, {}, 0)),
             state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, {}, 0)),
-            state(group, view, running=False, line=line({}, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({}, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({}, {"other": "other x"}, 63)),
             state(group, view, running=False, line=line({}, {}, 0))], [
             f"The merge unit prepares test run {group.run_count + 1}.",
@@ -3221,9 +3033,11 @@ class MemoryFeedTests(MemoryFeedFixture):
             "stopped, because the copy to the Mac failed at the last step",
             "stopped, because the copy to the live folders failed at the last step",
             "stopped, because the merge run failed in its run step",
-            "waits for the bump of linus x to merge first",
+            "waits for Merge first of linus x",
             "waits for the merge group of 63 changes to finish",
             "waits for its first test run"])
+        land_queue.hold_killed(group.group_id)
+        self.assertEqual(state(group, view, running=False, line=line(stops, {}, 63)), "Killed from the Builds page")
         words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([words({**view, "part": "all", "changes": 63, "round": 1}),
                           words({**view, "part": "main", "pending": 38, "round": 2}),
@@ -3484,7 +3298,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                           step="build", folder=str(folder), project="hana")
         ordered: admission_records.RankedWaiter = {
             "pid": pid, "start_time": str(pid), "need": waiting.need, "since": waiting.since,
-            "order": admission_records.NormalOrder(),
+
         }
         reading = replace(base, view=replace(base.view, waiting=(waiting,)), ordered=[(folder, ordered)])
         runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
@@ -4100,6 +3914,13 @@ class MemoryFeedTests(MemoryFeedFixture):
         write_scope(builds / "verify.scope", members=(101, 102), anonymous=20 * 1024)
         self.assertEqual(self.tool_split(102), memory_feed.BuildToolRam(0, 0, 0, waiting_runs=20 * 1024))
 
+    def test_the_wait_of_a_session_is_no_verify_shell(self) -> None:
+        relaunch = "/fixture/relaunch.py run -- claude /fixture/verify.sh"
+        _ = self.tool_process(101, f"bash -p /fixture/relaunch_wait.sh /bin/python3 {relaunch}", 10, children=(102,))
+        _ = self.tool_process(102, "python3 local_release_wait.py", 10, parent=101)
+        with mock.patch.object(memory_feed, "PROC", self.root / "proc"):
+            self.assertEqual(memory_feed.ToolProcessReader().verify_chain(102), [])
+
     def test_waiting_tools_skip_unrelated_processes_and_cgroup_subtrees(self) -> None:
         builds = self.root / "builds.slice"
         shell = self.tool_process(101, "bash /fixture/verify.sh test", 10, children=(102,))
@@ -4547,7 +4368,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         member = admission_records.QueueMoveMember("fixture-wait")
         line = admission_records.QueueMoveLine("fixture-revision", (member,))
         row = gate.rank_waiter({"pid": step.pid, "since": step.since, "start_time": "wait-start",
-                               "need": step.need, "move_id": member.row_id}, admission_records.NormalOrder())
+                               "need": step.need, "move_id": member.row_id})
         reading = replace(base, view=replace(base.view, waiting=(step,), move_line=line),
                           ordered=[(self.root / "fixture", row)])
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
@@ -4560,7 +4381,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         unnamed = replace(step, pid=201, step="", folder="", project="", run=NoLiveBuildRun())
         unnamed_member = admission_records.QueueMoveMember("unnamed-wait")
         unnamed_row = gate.rank_waiter({"pid": 201, "since": unnamed.since, "start_time": "unnamed-start",
-            "need": unnamed.need, "move_id": unnamed_member.row_id}, admission_records.NormalOrder())
+            "need": unnamed.need, "move_id": unnamed_member.row_id})
         complete = replace(line, members=(unnamed_member, *line.members))
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(reading,
                                view=replace(reading.view, waiting=(unnamed, step), move_line=complete),

@@ -41,7 +41,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import cloud_progress, limits_view, memory_feed, progress_profile
+from scripts.build_queue import cloud_progress, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, BUILD_QUEUE_ADDRESS, FixedSystemReader, GIB, only_admitted,
@@ -339,7 +339,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
             self.assertEqual(output.getvalue().strip(), "waiting for hana-gpu: All Hana GPU claims are in use")
             inputs = fixture.server.last_inputs
             assert isinstance(inputs, records.QueueInputs)
-            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.waiter_orders)
+            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.ordered_owners())
             self.assertNotIn(over_total.episode, fixture.server.reservations)
 
             fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
@@ -861,6 +861,39 @@ class AwsGatePlacementTests(unittest.TestCase):
                 check.set_result(ALLOWED_HOST)
                 _ = fixture.run_pass()
                 self.assertIn(second.episode, fixture.server.current_assignments)
+
+    def test_a_run_that_replaces_a_waiting_aws_run_starts_in_its_place(self) -> None:
+        """The new run starts before a run that asked after the old run, and the old run leaves the line."""
+        with (PlacementFixture() as fixture, mock.patch.dict(
+                os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            fixture.configure_cloud_lanes(1)
+
+            def unit_gate(unit: str, *replaces: wire.RunIdentity) -> tuple[wire.PlacementRequest, wire.Reply]:
+                fixture.clock.advance(10)
+                request = aws_gate_request(fixture)
+                request = replace(request, run=fixture.run_owner(), identity=replace(
+                    request.identity, unit=unit, job=StepJob("test-affected"), replaces=replaces))
+                _ = read_aws_gate_evidence(fixture, request)
+                reply, = fixture.server.handle_request(request)
+                return request, reply
+
+            running, _ = unit_gate("other")
+            self.assertIn(running.episode, fixture.server.current_assignments)
+            old, waits = unit_gate("queue")
+            self.assertIsInstance(waits, wire.PlacementWait)
+            between, waits = unit_gate("other")
+            self.assertIsInstance(waits, wire.PlacementWait)
+            assert isinstance(old.run, wire.RunIdentity)
+            new, waits = unit_gate("queue", old.run)
+            self.assertIsInstance(waits, wire.PlacementWait)
+            self.assertNotIn(old.episode, fixture.server.placement_requests)
+
+            fixture.configure_cloud_lanes(2)
+            for request in (between, new):
+                _ = read_aws_gate_evidence(fixture, request)
+            _ = fixture.run_pass()
+            self.assertIn(new.episode, fixture.server.current_assignments)
+            self.assertNotIn(between.episode, fixture.server.current_assignments)
 
     def test_a_run_outside_the_daily_limit_starts_when_the_day_is_full(self) -> None:
         """A full day holds a counted AWS run; nate's words give a run its own spending answer, and it starts."""
@@ -2206,10 +2239,6 @@ class PlacementTests(unittest.TestCase):
             # The run has no cloud row, but it holds one of the 16 slots.
             assert isinstance(reading, wire.CloudQueueRead), reading
             self.assertEqual((reading.cloud, reading.cloud_slots, reading.cloud_slots_used), ((), 16, 1))
-            saved = limits_view.Background(frozenset(), limits_view.Metric("money", 0, 5, "USD", "estimate"))
-            limits = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
-            used = next(metric for metric in limits.aws.shared if metric.label == "cloud")
-            self.assertEqual((used.used, used.limit), (1, 16))
 
     def test_scaler_reconciles_only_pending_expired_bookings_on_the_worker(self) -> None:
         self.check_worker_reconcile(guest=False)
@@ -2961,7 +2990,8 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply), view
             row, = view.reading.view.waiting
-            self.assertIsInstance(limits_view.waiting_cause(row), records.MemoryPressure)
+            cause = row.reason.cause if isinstance(row.reason, records.HeadAdmissionStatus) else row.reason
+            self.assertIsInstance(cause, records.MemoryPressure)
 
     def test_a_placement_wait_row_waits_for_a_machine_choice_not_a_reading(self) -> None:
         with PlacementFixture() as fixture:
@@ -2985,7 +3015,6 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(row.reason, records.MachineChoiceWait())
             self.assertEqual(records.reason_phrase(row.reason, (row,)), "waits for a machine choice")
             self.assertEqual(memory_feed.wait_why(row.reason), "machine choice")
-            self.assertEqual(limits_view.wait_words(limits_view.waiting_cause(row)).one, "1 run waits for a machine choice.")
 
     def test_a_guest_reading_after_backoff_can_restore_a_waiting_guest(self) -> None:
         configuration = self.enterContext(TemporaryDirectory())
@@ -3334,9 +3363,9 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(set(fixture.server.reservations), {parent.episode})
                 self.assertEqual(fixture.server.reservations[parent.episode].reservation_id, grant.reservation)
 
-    def test_fixed_and_movable_waiters_share_order_and_priority_changes(self) -> None:
-        for prioritize_movable in (False, True):
-            with self.subTest(prioritize_movable=prioritize_movable), PlacementFixture() as fixture:
+    def test_fixed_and_movable_waiters_share_order_after_an_approved_move(self) -> None:
+        for move_to_head in (False, True):
+            with self.subTest(move_to_head=move_to_head), PlacementFixture() as fixture:
                 fixture.free(0)
                 fixture.hold_starts()
                 fixed = fixture.request(since=fixture.clock.now() - 60, run=fixture.run_owner())
@@ -3345,7 +3374,7 @@ class PlacementTests(unittest.TestCase):
                     candidates=(local_candidate(fixture),)))
                 labels = {fixed.identity.session_id: UnitLabels("older", unit="older"),
                           movable.identity.session_id: UnitLabels("movable", unit="movable")}
-                with mock.patch.object(gate, "priority_labels", return_value=labels):
+                with mock.patch.object(gate, "session_units", return_value=labels):
                     self.assertIsInstance(fixture.connect(fixed).replies()[-1], wire.Wait)
                     self.assertIsInstance(fixture.connect(movable).replies()[-1], wire.PlacementWait)
                     view, = fixture.connect(wire.ViewRequest()).replies()
@@ -3354,12 +3383,12 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual([row.pid for row in view.reading.view.waiting],
                                      [fixed.owner.pid, movable.owner.pid])
                     places = dict(fixture.server.run_places)
-                    if prioritize_movable:
-                        self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                            "movable-first", "movable", "the user", "fixture-director")), [wire.Ok()])
+                    if move_to_head:
+                        moves = fixture.approve_move(movable.owner.pid, words="the user", unit="movable")
+                        self.assertEqual(len(moves.moves), 1)
                     view, = fixture.connect(wire.ViewRequest()).replies()
                     assert isinstance(view, wire.ViewReply)
-                    expected = ([movable.owner.pid, fixed.owner.pid] if prioritize_movable
+                    expected = ([movable.owner.pid, fixed.owner.pid] if move_to_head
                                 else [fixed.owner.pid, movable.owner.pid])
                     self.assertEqual([row.pid for row in view.reading.view.waiting], expected)
                     self.assertEqual(fixture.server.run_places, places)
@@ -3367,8 +3396,8 @@ class PlacementTests(unittest.TestCase):
                     write_pressure_reading(fixture.root / "pressure")
                     _ = fixture.run_pass()
                     self.assertEqual(set(fixture.server.reservations),
-                                     {movable.episode if prioritize_movable else fixed.episode})
-                    if prioritize_movable:
+                                     {movable.episode if move_to_head else fixed.episode})
+                    if move_to_head:
                         granted, = fixture.connect(movable).replies()
                         self.assertIsInstance(granted, wire.LocalPlacementGranted)
 
@@ -3812,7 +3841,7 @@ class PlacementTests(unittest.TestCase):
                 ("reservations", state.reservations), ("places", state.places), ("ledger", dict(state.ledger.items())),
                 ("run_places", state.run_places), ("assignments", state.assignments),
                 ("current_assignments", state.current_assignments), ("held_places", state.held_places),
-                ("queue_pins", state.queue_pins), ("run_steps", state.run_steps), ("priority", state.priority))}
+                ("queue_pins", state.queue_pins), ("run_steps", state.run_steps), ("moves", state.moves))}
             for episode, request in state.placement_requests.items():
                 profile = request.profile
                 assert isinstance(profile, records.StepProfile)
@@ -8430,7 +8459,7 @@ class MacOrderTests(unittest.TestCase):
             busy = ("busy", "the target is busy")
             self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
             key = claim_state.pending_start_key(identity)
-            with (mock.patch.object(gate, "priority_labels", return_value={"lost-session": UnitLabels("director", unit="organon")}),
+            with (mock.patch.object(gate, "session_units", return_value={"lost-session": UnitLabels("director", unit="organon")}),
                   mock.patch.object(user_zone, "user_zone", return_value=ZoneInfo("Asia/Ho_Chi_Minh"))):
                 mac_test.save_lost_claim_reasons(paths, claims, {key: "the Mac does not answer"})
                 line = "Mac held by a lost run of organon since 17:05: the Mac does not answer"

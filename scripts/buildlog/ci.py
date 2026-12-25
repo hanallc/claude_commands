@@ -90,6 +90,7 @@ class GhJob(TypedDict):
     started_at: str | None
     completed_at: str | None
     runner_name: str | None
+    runner_group_name: NotRequired[str | None]
     labels: list[str]
     steps: NotRequired[list[GhStep]]
 
@@ -485,6 +486,33 @@ def _request_rerun(repo: str, run_id: int, timeout: float) -> subprocess.Complet
     return subprocess.run(["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo],
                           timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+
+
+def attempt_run(repo: str, run_id: int, attempt: int) -> GhRun:
+    """Read one attempt of a run. A later attempt does not change this answer."""
+    return cast(GhRun, gh_get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}", {}))
+
+
+def running_runs(repo: str) -> list[GhRun]:
+    data = cast(GhRuns, gh_get(f"repos/{repo}/actions/runs", {"status": "in_progress", "per_page": str(PER_PAGE)}))
+    return data["workflow_runs"]
+
+
+def running_jobs(repo: str, run_id: int, attempt: int) -> list[GhJob]:
+    jobs, _ = _attempt_jobs(repo, run_id, attempt, gh_get)
+    return [job for job in jobs if job["status"] == "in_progress"]
+
+
+def cancel_run(repo: str, run_id: int) -> None:
+    """Ask GitHub to cancel the whole run. The run ends later; attempt_run shows its end."""
+    try:
+        result = subprocess.run(["gh", "run", "cancel", str(run_id), "--repo", repo],
+                                timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GhError(f"gh run cancel {run_id}: {error}") from error
+    if result.returncode != 0:
+        raise GhError(f"gh run cancel {run_id}: {(result.stderr.strip().splitlines() or ['no output'])[-1]}")
 
 
 def _rerun_evidence(attempt: int, jobs: list[GhJob]) -> _RerunEvidence:

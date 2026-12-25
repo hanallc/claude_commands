@@ -13,7 +13,7 @@ import platform
 import re
 import sys
 
-from scripts.lib import conf, live_settings, main_publish
+from scripts.lib import conf, live_settings, main_publish, ssh_command
 from scripts.build_hold.override_guard import refuse_overrides
 
 SUBJECT = "tune("
@@ -68,6 +68,7 @@ def change(args: RequestedValueChange) -> int:
     """Make the value live on both machines and put its row on the waiting list for main."""
     source = conf.path(args.file).resolve()
     _ = main_publish.checkout_of(source)  # The row reaches main later, so the file must be in a checkout now.
+    args.key = conf.full_name(args.file, args.key)
 
     def describe(old: str, value: str) -> str:
         return (f"{SUBJECT}{args.file}): {args.key} {old} -> {value}\n\n"
@@ -101,7 +102,8 @@ def main(arguments: list[str] | None = None) -> int:
     argv = sys.argv[1:] if arguments is None else arguments
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("file", help="Config file stem, for example accounts.")
-    _ = parser.add_argument("key", help="Exact key in the file, for example move.next_percent.")
+    _ = parser.add_argument("key", help="Exact key in the file, for example move.next_percent. "
+                        + "In a file with sections, section.key, for example code_mode.unit.")
     _ = parser.add_argument("value")
     _ = parser.add_argument("--why", required=True)
     _ = parser.add_argument("--user-words", required=True)
@@ -123,7 +125,7 @@ def main(arguments: list[str] | None = None) -> int:
                     or args.value not in ("on", "off") or not live_settings.is_codex_credit_label(args.credit_use_for)):
                 raise main_publish.Refusal("Use --credit-use-for with accounts codex_credit_accounts on|off and a codexN label.")
         if platform.system() == "Darwin":
-            return main_publish.forward("lib/tune.py", argv, label="tune", ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+            return ssh_command.forward("lib/tune.py", argv, label="tune", ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         return change(args)
     except SystemExit as error:
         return error.code if isinstance(error.code, int) else 2
