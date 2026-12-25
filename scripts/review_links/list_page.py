@@ -16015,18 +16015,18 @@ function deleteListPicture(button){
  const signed=editRequest(key,row.parentElement.dataset);
  const body=new URLSearchParams({...signed,keeper,id,request:freshListRequest(signed.request),
   action:'delete-picture',words:picture,until:''});
- void finishPictureDelete(picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
+ void finishPictureDelete(key,picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
   itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),hasWords:false,headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);
    return `Picture deleted. ${remaining} second${remaining===1 ? '' : 's'} left.`;
-  }},null),button,readEditedAnswer(key));
+  }},null),button);
 }
 function restorePictureDeletes(){
  if(!content.dataset.pictureDeletes) return;
  for(const [picture,{hold,seconds}] of Object.entries(JSON.parse(content.dataset.pictureDeletes))){
   if(pendingPictureDeletes.has(picture)) continue;
-  void finishPictureDelete(picture,async onUndo=>{
+  void finishPictureDelete(null,picture,async onUndo=>{
    if(seconds>0){
     const toast=heldFetch.showSaved({hold,seconds,onUndo,reason:'Picture deleted.'});
     if(await toast.done.catch(error=>{
@@ -16039,11 +16039,13 @@ function restorePictureDeletes(){
   });
  }
 }
-async function finishPictureDelete(picture,send,button,answer){
+async function finishPictureDelete(key,picture,send,button){
  const pending={restoring:false,reason:''};
  pendingPictureDeletes.set(picture,pending);
- setPictureRows(picture,true);
+ // Start the save first, so the item stays open while its row is out.
  startListSave();
+ const answer=key && readEditedAnswer(key);
+ setPictureRows(picture,true);
  let saved=false;
  const failure='The picture could not be deleted. Try again.';
  const onUndo=()=>{

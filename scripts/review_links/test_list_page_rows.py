@@ -479,9 +479,10 @@ class ListPageTests(ListPageFixture):
    line.dataset.listPicture=line.querySelector('a').hash.split('=')[1];
    line.insertAdjacentHTML('beforeend','<button type="button" data-delete-picture>Delete picture</button>');
    line.querySelector('[data-delete-picture]').click();
-  }],
+  },()=>[...itemRow('edited').querySelectorAll('.item-links *')].some(part=>!part.children.length &&
+   part.textContent.includes('Delete a picture failed.') && part.getClientRects().length)],
  ];
- for(const [label,name,press,keepsWords=()=>true] of actions){
+ for(const [label,name,press,returns=()=>true] of actions){
   show('answered');
   const item=itemRow(name);
   if(!item.getClientRects().length){check(false,label+' starts in Answered.');continue;}
@@ -493,7 +494,7 @@ class ListPageTests(ListPageFixture):
    await waitForAction(()=>requests.length>count);
    finishPost({reason:label+' failed.'});
    await waitForAction(()=>itemRow(name).getClientRects().length && itemRow(name).textContent.includes(label+' failed.'));
-   check(keepsWords(),label+' keeps the words.');
+   check(returns(),label+' shows its words or its reason again.');
   }catch(error){check(false,label+' brings the row back with the reason. '+error.message);}
  }
 """, add_item=False, open_number=plain.number, reduced_motion=True)
