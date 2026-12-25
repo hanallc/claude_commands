@@ -135,11 +135,13 @@ The command removes the files of an earlier full run from the folder.
 It makes one fresh copy. Before a program runs on it, `box.same_start` gives a second copy with the same start.
 The run removes the second copy after part (a).
 `--approved <approved folder>` names the folder of the approved report. After part (a), the run compares its operations with that report.
-Use a different folder for `--report`, because the run removes the old `report.json` from that folder.
+The command reads the approved report before it removes a file or makes a copy.
+`--report` can name the same folder. The run then compares with the old report, and the new report replaces it.
 All differences are one failure on the page. Its small line names each operation and its changed parts.
 Without a compare, the page names the compare as a missing result and is not ready for Go.
 There is no compare without `--approved`, with `--cutover-only`, or if part (a) gives no operation.
-An absent or damaged approved report also gives no compare. The error goes to stderr and stops no part.
+An absent approved report stops the command with an error before it removes a file.
+A damaged approved report gives no compare. The error goes to stderr and stops no part.
 `report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal.
 `--cutover-only` skips part (a) and makes no second copy. The page then shows part (a) as not run.
 `--stays <item number>` names an item for a known fault that the move does not repair. Use it one time for each item.
@@ -183,7 +185,7 @@ After all parts passed, the program in the box can still end with a bad exit cod
 The run then adds a failure to the last part in `full.json`, so the page shows it.
 `validation.limit_seconds` limits part (a) and, separately, parts (b) to (e).
 After a failure or the time limit, the run exports its files and writes the page.
-Exit 0 means that each operation and each part passed, and that a compare found no difference.
+Exit 0 means that no operation or part that ran failed, and that no compare found a difference.
 A missing result does not change the exit code. Read the page to see if the run is ready for Go.
 
 ## Validate the List

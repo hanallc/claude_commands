@@ -129,7 +129,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return validation_result.compare(cast(Path, options.approved), cast(Path, options.new))
     if command == "validate":
         validation.clear_report(cast(Path, options.report))
+    approved: str | None = None
     if command == "full":
+        # The two folders can be the same, so read the approved report before the removal.
+        if (folder := cast(Path | None, options.approved)) is not None:
+            approved = (folder / "report.json").read_text(encoding="utf-8")
         full_run.clear_report(cast(Path, options.report))
     settings = manifest.read()
     # A stop signal ends the block, so the run removes its copy and releases its base.
@@ -140,7 +144,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return validation.validate(copy, cast(Path, options.report), part=cast(str, options.part),
                                        first=cast(int, options.first))
         if command == "full":
-            return full_run.full(copy, cast(Path, options.report), approved=cast(Path | None, options.approved),
+            return full_run.full(copy, cast(Path, options.report), approved=approved,
                                  cutover_only=cast(bool, options.cutover_only), stays=cast(list[int], options.stays))
         if command == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,

@@ -185,8 +185,8 @@ def add_list_failures(folder: Path, failures: Sequence[str]) -> bool:
     return not errors
 
 
-def compare_operations(approved: Path | None, folder: Path) -> bool:
-    """Save the differences from the approved report in report.json. Give True if the compare found none.
+def compare_operations(approved: str | None, folder: Path) -> bool:
+    """Save the differences from the text of the approved report in report.json. Give True if the compare found none.
 
     Without a compare, report.json does not get the key. The page then shows a missing result.
     """
@@ -196,14 +196,15 @@ def compare_operations(approved: Path | None, folder: Path) -> bool:
         return True
     printed = io.StringIO()
     with continue_after("The run did not compare the List operations with the approved report"):
-        with redirect_stdout(printed):
-            _ = validation_result.compare(approved, folder)
+        with tempfile.TemporaryDirectory() as name, redirect_stdout(printed):
+            _ = (Path(name) / "report.json").write_text(approved, encoding="utf-8")
+            _ = validation_result.compare(Path(name), folder)
         report["differences"] = printed.getvalue().splitlines()
         write_text_atomic(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return not report.get("differences")
 
 
-def list_operations(copy: SealedCopy, folder: Path, approved: Path | None) -> bool:
+def list_operations(copy: SealedCopy, folder: Path, approved: str | None) -> bool:
     """Run part (a) in its own copy with the validation clock. A failure does not stop the other parts."""
     code = 1
     failures: list[str] = []
@@ -242,7 +243,7 @@ def add_end_failure(folder: Path) -> None:
             write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def full(copy: SealedCopy, folder: Path, *, approved: Path | None, cutover_only: bool, stays: Sequence[int]) -> int:
+def full(copy: SealedCopy, folder: Path, *, approved: str | None, cutover_only: bool, stays: Sequence[int]) -> int:
     """Run all parts, or only parts (b) to (e). Write the page, also after a failure."""
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
     folder.mkdir(parents=True, exist_ok=True)

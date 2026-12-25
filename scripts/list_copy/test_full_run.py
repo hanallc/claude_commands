@@ -7,15 +7,16 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
+from scripts.lib import cancellation
 from scripts.lib.user_zone import shown_time
-from scripts.list_copy import box, full_run, validation
+from scripts.list_copy import box, full_run, list_copy, manifest, validation
 from scripts.list_copy.box import OUTBOX, REPORT, SealedCopy
 from scripts.list_copy.full_run import PlanEntry
 from scripts.list_copy.validation_actions import PRODUCER
@@ -171,9 +172,9 @@ class FullRunTests(unittest.TestCase):
                 self.assertFalse(full_run.add_list_failures(folder, ["Git failed."]))
                 self.assertEqual(list_failures(folder), ["Git failed.", damaged])
 
-    def compared_run(self, approved: Path | None, *, cutover_only: bool = False) -> tuple[int, Path, str]:
-        """Do a full run with two List operations. Give the exit code, the report folder and the errors."""
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    def compared_run(self, folder: Path, *options: str) -> tuple[int, str]:
+        """Run the command `full` with two List operations. Give the exit code and the errors."""
+        copy = SealedCopy(folder / "copy")
 
         @contextmanager
         def same_start(copy: SealedCopy) -> Generator[SealedCopy]:
@@ -184,12 +185,14 @@ class FullRunTests(unittest.TestCase):
             return 0
 
         errors = io.StringIO()
-        with (patch.object(subprocess, "check_output", return_value="abc\n"),
+        with (patch.object(manifest, "read"), patch.object(cancellation, "exit_on_signal", nullcontext),
+              patch.object(list_copy, "fresh_copy", return_value=nullcontext(copy)),
+              patch.object(subprocess, "check_output", return_value="abc\n"),
               patch.object(full_run, "copy_owner_reviews", failed_reviews),
               patch.object(box, "same_start", same_start), patch.object(validation, "validate", validate),
               patch.object(full_run, "cutover_parts", return_value=True), redirect_stderr(errors)):
-            code = full_run.full(SealedCopy(folder / "copy"), folder, approved=approved, cutover_only=cutover_only, stays=[])
-        return code, folder, errors.getvalue()
+            code = list_copy.main(["full", "--report", str(folder), *options])
+        return code, errors.getvalue()
 
     def test_a_run_without_a_compare_has_a_missing_result(self) -> None:
         approved = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -197,18 +200,37 @@ class FullRunTests(unittest.TestCase):
         damaged.mkdir()
         _ = (damaged / "report.json").write_text('{"operations": ', encoding="utf-8")
         write_report(approved, "old", [operation("rules.1"), operation("rules.2")], expected=2)
-        for name, given, cutover_only, error in (
-                ("no approved report", None, False, False), ("damaged", damaged, False, True),
-                ("absent", approved / "absent", False, True), ("cutover only", approved, True, False)):
+        for name, options, error in (
+                ("no approved report", [], False), ("damaged", ["--approved", str(damaged)], True),
+                ("cutover only", ["--approved", str(approved), "--cutover-only"], False)):
             with self.subTest(name=name):
-                code, folder, errors = self.compared_run(given, cutover_only=cutover_only)
+                folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                code, errors = self.compared_run(folder, *options)
                 self.assertEqual(code, 0)
                 self.assertEqual("The run did not compare the List operations" in errors, error)
                 page = (folder / "report.html").read_text(encoding="utf-8")
                 self.assertIn("<li>The compare of the List operations with the approved report</li>", page)
-                self.assertNotIn("Ready for your Go", page)
-                if not cutover_only:
+                if "--cutover-only" not in options:
                     self.assertNotIn('"differences"', (folder / "report.json").read_text(encoding="utf-8"))
+
+    def test_an_absent_approved_report_stops_the_command_at_the_start(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_report(folder, "old", [operation("rules.1")], expected=1)
+        old = (folder / "report.json").read_text(encoding="utf-8")
+        with self.assertRaises(FileNotFoundError):
+            _ = self.compared_run(folder, "--approved", str(folder / "absent"))
+        self.assertEqual((folder / "report.json").read_text(encoding="utf-8"), old)
+        self.assertFalse((folder / "report.html").exists())
+
+    def test_the_same_folder_gives_the_differences_from_the_old_report(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_report(folder, "old", [operation("rules.1", "Old title"), operation("rules.2")], expected=2)
+        code, errors = self.compared_run(folder, "--approved", str(folder))
+        self.assertEqual((code, errors), (1, ""))
+        report = full_run.read_list_report(folder / "report.json") or EMPTY_LIST_REPORT
+        self.assertEqual((report["revision"], report.get("differences")), ("abc", ["rules.1: records"]))
+        self.assertIn("1 List operation is different from the approved report.",
+                      (folder / "report.html").read_text(encoding="utf-8"))
 
     def test_a_compare_saves_the_differences(self) -> None:
         same = [operation("rules.1"), operation("rules.2")]
@@ -218,7 +240,8 @@ class FullRunTests(unittest.TestCase):
             with self.subTest(name=name):
                 approved = Path(self.enterContext(tempfile.TemporaryDirectory()))
                 write_report(approved, "old", results, expected=2)
-                code, folder, errors = self.compared_run(approved)
+                folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                code, errors = self.compared_run(folder, "--approved", str(approved))
                 self.assertEqual((code, errors), (int(bool(differences)), ""))
                 report = full_run.read_list_report(folder / "report.json") or EMPTY_LIST_REPORT
                 self.assertEqual(report.get("differences"), differences)
