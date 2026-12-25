@@ -1373,10 +1373,15 @@ class BerthHookTests(unittest.TestCase):
             + f"a, b, c, d: held by reservation gone. {self.DEFAULT_ORDER} "
             + f"Another unit also holds these files. c: held by {third}. The claim recorded that this work merges after these holders."))
         # The short form does not count a holder that the board does not show for the file.
-        with mock.patch.object(holders, "NOTICE_LIMIT", 0):
-            self.assertIn("files: 4 files. ", holders.default_order_notice(orders, ""))
-        with mock.patch.object(holders, "NOTICE_LIMIT", len(holders.default_order_notice(orders, "")) - 1):
-            self.assertIn("files: a (1 holder), b (2 holders), c (1 holder), d. ", holders.default_order_notice(orders, ""))
+        config = self.root / "notice-config"
+        config.mkdir()
+        size = len(holders.default_order_notice(orders, ""))
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            for limit, expected in ((1, "files: 4 files. "), (size, "files. a: held by"),
+                                    (size - 1, "files: a (1 holder), b (2 holders), c (1 holder), d. ")):
+                _ = (config / "production.conf").write_text(f"# whole: 1..\nberth_notice_max_chars={limit}\n")
+                with self.subTest(limit=limit):
+                    self.assertIn(expected, holders.default_order_notice(orders, ""))
 
     # Four files and the numbers of the 25 reservations that hold each one.
     MANY_HOLDERS: dict[str, tuple[int, ...]] = {

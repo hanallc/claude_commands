@@ -228,7 +228,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The edit hooks, `record-active` and `claim` give this notice too.
    With this key, the first claim of a phase records that this work merges after each holder without a requested order.
    The edit hooks and `claim` give one notice of that order too.
-   Each notice about files that another unit holds has at most 800 characters. A longer one uses a short form.
+   Each notice about files that another unit holds has at most 800 characters (`berth_notice_max_chars` in `config/production.conf`). A longer one uses a short form.
    The short form names each file that fits with the number of its holders, then the number of the other files.
    A holder that the board does not show for the file is not in this number. A file with no other holder has no number.
    A file also has no number when only a message of cargo-berth names its holders.

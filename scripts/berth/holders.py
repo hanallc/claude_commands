@@ -23,11 +23,9 @@ from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 
 from scripts.agents import remote
-from scripts.lib import berth_board, copy_record
+from scripts.lib import berth_board, conf, copy_record
 from scripts.production import staff
 
-# The most characters of one notice about files that other work also holds, with all its sentences.
-NOTICE_LIMIT = 800
 # The short form keeps this many characters of a refusal before it names files, and more when there is room.
 REFUSAL_START = 100
 HOLDERS_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/berth/holders.py"
@@ -152,11 +150,12 @@ def show_holders(roots: Iterable[Path]) -> str:
 
 
 def notice_in_limit(complete: str, short: Sequence[ShortPart]) -> str:
-    """Return the complete notice, or its short form when the complete one is longer than NOTICE_LIMIT.
+    """Return the complete notice, or its short form when the complete one is longer than `berth_notice_max_chars`.
 
     The short form names the files of its sentences in turn while they fit. It never cuts a `str` part.
     """
-    if len(complete) <= NOTICE_LIMIT:
+    limit = conf.read_or_repository("production", missing_keys_from_repository=True).whole("berth_notice_max_chars")
+    if len(complete) <= limit:
         return complete
     named: list[list[str]] = [[] for _ in short]
 
@@ -171,9 +170,9 @@ def notice_in_limit(complete: str, short: Sequence[ShortPart]) -> str:
             if not file:
                 continue
             names.append(file)
-            if len(text()) > NOTICE_LIMIT:
+            if len(text()) > limit:
                 _ = names.pop()
-    return text(REFUSAL_START + max(0, NOTICE_LIMIT - len(text())))
+    return text(REFUSAL_START + max(0, limit - len(text())))
 
 
 def default_orders(root: Path, scopes: list[str], *, answered: tuple[str, ...], after: tuple[str, ...]) -> list[DefaultOrder]:
