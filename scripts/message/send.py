@@ -17534,19 +17534,23 @@ def transcript_peer(text: str, owner: str) -> Message | None:
 
 
 GROUP_ENTRY = re.compile(r"^(?=\d+\. [^\n]*\n   Sent: )", re.MULTILINE)
+# send.py writes `Shown sender:`. cargo-courier writes `Sender:`.
+# The body has no first line if the first line of the message is empty.
+READ_HEADER = re.compile(r"(?:[^\n]*\n)?Sender native id: [^\n]+\n(?:Shown sender|Sender): ([^\n]+)")
 
 
 def received_messages(session: str, sender: str, at: str) -> list[str]:
     """Find each message that the session read from this sender at this Sent time. A group gives only its entry.
 
-    The Sent time has no date. The first line of each result gives the time of the transcript line.
+    Each day matches. A Sent time of cargo-courier has a date, and a Sent time of send.py has none. The first line of
+    each result gives the time of the transcript line.
     """
     name = re.compile(rf"(?<![\w-]){re.escape(sender)}(?![\w-])", re.IGNORECASE)
-    sent = re.compile(rf"^\s*Sent: {re.escape(at)}\b", re.MULTILINE)
+    sent = re.compile(rf"^\s*Sent: (?:\d{{4}}-\d{{2}}-\d{{2}} )?{re.escape(at)}\b", re.MULTILINE)
     found: dict[str, str] = {}
     for source in unread_sources(session):
         for line in transcripts.transcript_lines(source):
-            if b"cross-session-message" not in line or f"Sent: {at}".encode() not in line:
+            if b"cross-session-message" not in line or at.encode() not in line:
                 continue
             fields = transcripts.transcript_fields(line) or {}
             match fields:
@@ -17568,8 +17572,8 @@ def received_messages(session: str, sender: str, at: str) -> list[str]:
                 body = envelope[1].strip()
                 entries = GROUP_ENTRY.split(body)[1:]
                 if not entries:
-                    header = PEER_HEADER.match(body)
-                    entries = [body] if header and name.search(header[3] or "") else []
+                    header = READ_HEADER.match(body)
+                    entries = [body] if header and name.search(header[1]) else []
                 else:
                     entries = [entry.strip() for entry in entries if name.search(entry.partition("\n")[0])]
                 for entry in filter(sent.search, entries):
