@@ -7356,6 +7356,7 @@ with patch.object(fcntl, "flock", admission):
                 detail = warning.split('--detail "')[1].split('"')[0]
                 printed_start = datetime.fromisoformat(warning.split("--started-at ")[1].split()[0]).timestamp()
                 self.assertEqual(printed_start, base + 200.5)
+                self.assertIn("with --phase-id 3, the same activity text", warning)
                 window = datetime.fromtimestamp(base + 201, UTC).isoformat()
                 self.assertIn("code 0 findings, review-worker minutes 1,",
                               self.run_command(*trial, "--started", window, at=base + 900))
@@ -7363,8 +7364,8 @@ with patch.object(fcntl, "flock", admission):
                 if way == "finding entered":
                     self.open_subagent_finding(session, base + 910, "--detail", detail)
                 else:
-                    # A start time in whole seconds also settles the review.
-                    start = int(printed_start) if way == "recorded again" else base + 910
+                    # A start some seconds before the live record also settles the review.
+                    start = base + 195 if way == "recorded again" else base + 910
                     self.record_subagent_review(session, start, start + 60, "1 minor", "adversary lens")
                 minutes = 2 if way == "finding entered" else 3
                 self.assertIn(f"code 1 findings, review-worker minutes {minutes},", self.run_command(*trial, at=base + 1_000))

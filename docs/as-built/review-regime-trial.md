@@ -27,7 +27,7 @@ Review records and closure replies of Codex reviewers do not change the counts.
 
 Completed `Subagent review` and `UX review` activities in the window can also supply findings.
 A canceled review has no result. It adds no count, no warning and, for a `Subagent review`, no minutes.
-A `UX review` that did not complete adds only its minutes.
+A `UX review` that was interrupted, canceled or ended with an error adds only its minutes.
 `scripts/direct/subagent_reviews.py` finds the subagent reviews that have no code finding in the ledger:
 
 - A finding whose `--detail` contains `subagent review <id>` belongs only to the reviews that it names.
@@ -61,8 +61,8 @@ It adds no minutes, and the line gives `unknown` for the code count.
 One warning on stderr for each such review gives its activity text and start time, and the two ways to settle it:
 
 - Enter each of its findings with the `findings.py open` options in the warning. One finding that names the review settles it.
-- Record the review again as completed, with the same activity text, the `--started-at` value in the warning and its real end.
-  Each completed review with the same activity text that started in the same second or later settles it.
+- Record the review again as completed, with the `--phase-id` option, the same activity text, the `--started-at` value in the warning and its real end.
+  Each completed review with the same activity text that ended after the start of the review settles it.
 
 For each `unknown` count that a review without a readable count or a known result causes, one more line gives the number of findings that the command can read.
 

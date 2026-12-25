@@ -142,7 +142,7 @@ def reviews_without_result(events: Collection[Mapping[str, object]], phase_insta
     """Read the activities with this label whose result is not known. A canceled review has no result to know.
 
     A finding that names the review settles it.
-    A completed review with the same activity text that started in the same second or later also settles it.
+    A completed review with the same activity text that ended after the start of the review also settles it.
     """
     # The finish event of an activity replaces its start event.
     latest = {
@@ -161,7 +161,7 @@ def reviews_without_result(events: Collection[Mapping[str, object]], phase_insta
     return [
         review for review in reviews
         if review.reference not in named
-        and not any(other.activity == review.activity and int(other.started_at) >= int(review.started_at) for other in completed)
+        and not any(other.activity == review.activity and other.finished_at > review.started_at for other in completed)
     ]
 
 

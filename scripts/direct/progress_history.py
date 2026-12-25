@@ -8948,7 +8948,7 @@ def _trial_findings(kind: str, in_ledger: int,
             warning = f'the result of the {name} has no readable finding count: "{review.result}". {enter}'
         else:
             warning = (f"the {name} has no result, because it is not closed, was interrupted, or ended with an error. {enter}, "
-                       + f"or record the review again as completed with the same activity text, --started-at {started_at.isoformat()} and its real end.")
+                       + f"or record the review again as completed with --phase-id {phase_id}, the same activity text, --started-at {started_at.isoformat()} and its real end.")
         all_readable = False
         print(f"Warning: {warning}", file=sys.stderr)
     if all_readable:
