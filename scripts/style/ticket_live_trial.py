@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1].parent
 CAPTURES = Path("/build/cargo-liner/style/captures")
 MEMORY = 16 << 30
 DISK = 30_000_000_000
-# The build disk must have this much free space before a copy starts. bob accepted 250 GiB for one run, Dec 25.
+# The build disk must have this much free space before a copy starts. This limit is for one run.
 FREE = 250 << 30
 SECONDS = 1200
 BINARY = "cargo-style"
