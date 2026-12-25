@@ -1393,6 +1393,54 @@ class WorkerCommandTests(unittest.TestCase):
         assert current is not None
         self.assertIsInstance(current.exited, staff.Exited)
 
+    def check_restore_reports_an_unreadable_reply(self, *, canceled: bool) -> None:
+        """Remove the transcript of an exited worker, and prove that a normal restore only reports it."""
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        if canceled:
+            self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        before = staff.by_id(row.id), worker_panes.worker_pass(row, self.run_dir)
+        launches, prompts = len(self.fixture.world.launches), len(self.fixture.prompts())
+        reason = "no source transcript found"
+        with patch.object(worker_admission, "transcript_source", side_effect=ValueError(reason)):
+            unreadable = self.command("restore")
+        source.unlink()
+        for (code, output, errors), cause in ((unreadable, reason),
+                                              (self.command("restore"), "worker transcript backend is unavailable")):
+            self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+            self.assertIn(f"{row.name}: The worker exited and stays stopped. Run `agents resume {row.id}`. "
+                          + f"It can have a finished reply, but the restore cannot read it: {cause}\n", output)
+        self.assertEqual((len(self.fixture.world.launches), len(self.fixture.prompts())), (launches, prompts))
+        self.assertEqual((staff.by_id(row.id), worker_panes.worker_pass(row, self.run_dir)), before)
+
+    def test_a_normal_restore_reports_the_unreadable_reply_of_an_exited_worker(self) -> None:
+        self.check_restore_reports_an_unreadable_reply(canceled=False)
+
+    def test_a_normal_restore_reports_the_unreadable_reply_of_a_canceled_task(self) -> None:
+        self.check_restore_reports_an_unreadable_reply(canceled=True)
+
+    def test_a_normal_restore_names_no_resume_for_an_exited_worker_that_it_removes(self) -> None:
+        self.assertIs(worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse("impl"), "impl", self.prompt,
+            session_dir=self.run_dir, slot="impl", phase="8", kind="impl", launcher_command=["assign.sh"], reply=self.reply,
+            completion_actions=progress_history.CompletionActions(end_worker=True)), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            code, output, errors = self.command("restore")
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(self.reply.read_text().strip(), self.agent.replies[-1])
+        self.assertIn(f"{row.name}: The restore delivered the finished reply and removed the worker\n", output)
+        self.assertNotIn("stays stopped", output)
+        self.assertNotIn("agents resume", output)
+
     def select_restore_account(self) -> Path:
         target = Path.home() / ".codex2"
         write_codex_account(target, Path(os.environ["AGENT_NOTES_DIR"]), "codex2")

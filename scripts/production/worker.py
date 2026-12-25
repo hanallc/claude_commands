@@ -3934,8 +3934,7 @@ class RestoreReport:
     failures: dict[StaffId, tuple[str, str]] = field(default_factory=dict)
     run_failures: dict[Path, str] = field(default_factory=dict)
     skipped: dict[StaffId, str] = field(default_factory=dict)
-    # The names of the skipped workers that a pause or an exit keeps.
-    held: dict[StaffId, str] = field(default_factory=dict)
+    held_names: dict[StaffId, str] = field(default_factory=dict)
     record_busy: set[StaffId] = field(default_factory=set)
     failure_actions: dict[StaffId, RestoreFailureAction] = field(default_factory=dict)
 
@@ -4035,38 +4034,58 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         if report is not None:
             report.restored.add(row.id)
 
-    def keep_stopped(row: staff.StaffRow, held: str = "") -> None:
+    def keep_stopped(row: staff.StaffRow, hold_reason: str = "") -> None:
         """Report a worker that no-worker mode, a pause or an exit keeps. No-worker mode refuses a resume by name."""
         nonlocal outcome
         if worker_hold is WorkerHold.END:
             outcome = ExitCode.REFUSED
         if report is None:
-            print(f"{row.name}: {held or 'not resumed: no-worker mode'}")
+            print(f"{row.name}: {hold_reason or 'not resumed: no-worker mode'}")
             return
-        report.skipped[row.id] = held or "No-worker mode keeps this worker stopped"
-        if held:
-            report.held[row.id] = row.name
+        report.skipped[row.id] = hold_reason or "No-worker mode keeps this worker stopped"
+        if hold_reason:
+            report.held_names[row.id] = row.name
+
+    def deliver_finished_reply(state: worker_panes.StoppedWorker | worker_panes.ClosedWorker, director: staff.StaffRow,
+                               run: Path, passed: dict[str, object], hold: worker_panes.WorkerLockHold,
+                               record: staff.StaffSnapshot) -> CompletionRecovery:
+        """Deliver a reply that the worker finished before it stopped. This starts no session."""
+        if not progress_history.parked_worker_pass(passed) and passed.get("status") != "canceled":
+            try:
+                plan = _resume_needed(state, (run, *held_runs), record)
+            except (OSError, ValueError) as error:
+                raise worker_panes.ReplyEvidenceUnknown(str(error)) from error
+            if isinstance(plan, DispatchEvidenceUnknown):
+                raise worker_panes.ReplyEvidenceUnknown(plan.reason)
+            if plan is not None:
+                return CompletionRecovery.NO_PENDING_NOTICE
+        return completion_notices.recover_completion(state.row, director, run, hold, record=record)
 
     def keep_held(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
                   director: staff.StaffRow, run: Path, passed: dict[str, object], hold: worker_panes.WorkerLockHold,
                   record: staff.StaffSnapshot) -> bool:
-        """Keep a paused or exited worker as it is. Return false when the restore must continue.
-
-        If the worker finished its reply and then stopped, deliver the reply. This starts no session."""
+        """Keep a paused or exited worker, and deliver its finished reply. Return false when the restore must continue."""
         row = state.row
         if worker_hold is WorkerHold.END or not staff.is_paused_or_exited(row):
             return False
-        live = isinstance(state, worker_panes.OpenWorker)
-        keep_stopped(row, _kept_worker_reason(row, live=live))
-        if live or moves.has_open_family_switch(row.id):
+        reason = _kept_worker_reason(row, live=isinstance(state, worker_panes.OpenWorker))
+        if isinstance(state, worker_panes.OpenWorker) or moves.has_open_family_switch(row.id):
+            keep_stopped(row, reason)
             return True
-        if not progress_history.parked_worker_pass(passed) and passed.get("status") != "canceled":
-            plan = _resume_needed(state, (run, *held_runs), record)
-            if isinstance(plan, DispatchEvidenceUnknown):
-                failed(row, plan.reason, notice=f"anomaly: {row.name}: {plan.reason}")
-            if plan is not None:
-                return True
-        recovery = completion_notices.recover_completion(row, director, run, hold, record=record)
+        recovery = CompletionRecovery.NO_PENDING_NOTICE
+        try:
+            recovery = deliver_finished_reply(state, director, run, passed, hold, record)
+        except worker_panes.ReplyEvidenceUnknown as error:
+            cause = " ".join(str(error).splitlines())
+            reason = f"{reason}. It can have a finished reply, but the restore cannot read it: {cause}"
+        if staff.authority_snapshot().by_id(row.id) is None:
+            removed = "The restore delivered the finished reply and removed the worker"
+            if report is None:
+                print(f"{row.name}: {removed}")
+            else:
+                report.skipped[row.id] = removed
+            return True
+        keep_stopped(row, reason)
         if recovery is CompletionRecovery.PENDING_CLOSE:
             failed(row, recovery.value, notice=f"{row.name}: {recovery.value}")
         return True

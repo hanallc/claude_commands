@@ -329,6 +329,10 @@ class CompletionRecovery(Enum):
     WAITING_ON_REAP = "reap must record the run result"
 
 
+class ReplyEvidenceUnknown(ValueError):
+    """The recovery cannot read if the worker finished its reply."""
+
+
 @dataclass(frozen=True)
 class Kept:
     reason: str | CompletionRecovery

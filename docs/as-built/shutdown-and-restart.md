@@ -911,10 +911,14 @@ A restore also handles a test worker as a worker with no open change when no sav
 
 Of the restores, only `agents resume <worker>` starts a paused or exited worker.
 Each other restore exits 0 if there is no other fault, and it reports the worker as skipped.
-It prints `<worker>: The worker is paused and stays stopped.` and the resume command with the staff ID. The report of a restart names the worker also.
+It prints `<worker>: The worker is paused and stays stopped.` and the resume command with the staff ID.
+The report of `agents restart` names the worker only if the worker is one of its targets. The report of `agents reboot` does not name it.
 The pause or the exit, the open task and a program change stay as they are.
 If the session stopped after its `DONE` and before its end-of-turn hook, the restore delivers the finished reply to the director.
 It does not do this for a worker with an open program change.
+If the restore cannot read whether a finished reply exists, it adds the reason to the printed line and exits 0.
+If the delivery cannot close the pane, the restore exits 8. The next restore tries the close again.
+If the assignment ends the worker, the delivery removes the worker. The restore says this and gives no resume command.
 If the session still runs, the restore says so. It sends no prompt and does not stop the session.
 The result of a detached run stays in the queue until the worker resumes.
 
