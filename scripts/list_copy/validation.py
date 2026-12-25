@@ -518,6 +518,8 @@ if (document.querySelector('[data-studio-old]')) return false;
 const item = document.querySelector(selector);
 if (!item || !item.checkVisibility()) return false;
 if (item.dataset.listCardVersion === previous && !item.dataset.detailRevision?.startsWith('action:')) return false;
+// Studio can first show a kept copy of the item. It then replaces the copy, or removes this mark if the copy is current.
+if (item.querySelector('[data-old-detail]')) return false;
 const content = item.querySelector('[data-list-item-content]');
 if (!content || !content.checkVisibility()) return false;
 const stamp = item.querySelector('[data-log-index="' + index + '"] > time');

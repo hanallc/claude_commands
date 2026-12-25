@@ -845,6 +845,31 @@ class RunTests(unittest.TestCase):
                 # The record did not change, so the same card is current.
                 _ = pages.open_item(item)
 
+    def test_the_driver_reads_an_item_after_studio_replaced_the_kept_copy(self) -> None:
+        item = Item(RUNNER.id, "L41")
+        document = Path(self.enterContext(tempfile.TemporaryDirectory())) / "item.html"
+        _ = document.write_text(f'<!doctype html><section data-list-item data-key="{item.key}"><div data-old-detail="copy">'
+                                + '<div data-list-item-content>The item</div><p data-log-index="0">'
+                                + f'<time datetime="{validation.START.isoformat()}"></time></p></div></section>', encoding="utf-8")
+        address = document.as_uri()
+        browser = shared_firefox()
+        with browser.page(address, 1024, 768):
+            browser.wait_for_load(address)
+            page = Page(browser, Mock(spec=inside.PageServer))
+            pages = validation.Pages(page.server)
+            pages.tab_page = page
+
+            def show_current(_seconds: float) -> None:
+                """Replace the copy when the driver waits, as Studio does. Only the current item has the button."""
+                _ = page.script("""const copy = document.querySelector('[data-old-detail]');
+                    copy.querySelector('[data-list-item-content]').innerHTML = '<button name="action">Add to queue</button>';
+                    delete copy.dataset.oldDetail;""")
+
+            record = PropertyMock(return_value=Mock(log=[Mock(time=validation.START)]))
+            with (patch.object(Item, "record", record), patch.object(validation, "last_shown_entry", return_value=0),
+                  patch.object(pages, "navigate"), patch.object(time, "sleep", show_current)):
+                self.assertEqual(pages.read(item)["buttons"], ["add_to_queue"])
+
     def test_an_approval_presses_only_the_button_of_its_document(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         document = root / "item.html"
