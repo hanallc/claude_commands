@@ -2,6 +2,8 @@
 
 from scripts.review_links import send_hold
 
+UNCONFIRMED_SAVE = "The server did not confirm the save."
+
 SCRIPT = r'''window.saveOutbox || (() => {
  const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER;
  const delays=[1000,2000,5000,10000,15000];
@@ -135,6 +137,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function sendPictures(entry){
   entry.confirmed=true;
   update(entry);
+  // The words arrived, so the press does not wait now.
+  changed();
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
@@ -343,10 +347,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(entry.final) remember(event.key,entry.final);
   }catch{}
  });
+ function finalReply(entry){return entry.final || read(entry.key)?.final || replies.get(entry.key);}
  function saved(entry){
-  const reply=entry.final || read(entry.key)?.final || replies.get(entry.key);
-  return reply ? new Response(reply.body,reply) :
-   Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  const reply=finalReply(entry);
+  // Without a reply, nothing proves that the server has the words. The page keeps them.
+  return reply ? new Response(reply.body,reply) : Response.json({reason:UNCONFIRMED_SAVE},{status:503});
  }
  // The page that shows this refusal can be closed. Only the first window that reads the refusal keeps it.
  function storeRefusal(entry){
@@ -367,14 +372,19 @@ SCRIPT = r'''window.saveOutbox || (() => {
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
   if(outcome==='confirmed'){
-   const reply=saved(entry);
-   if(!entry.pictures?.length) remove(entry);
-   else{
-    entry.accepted=true;
-    entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
-    void confirm(entry);
+   const proof=!finalReply(entry) && (await response.clone().json()).reply;
+   if(!proof){
+    const reply=saved(entry);
+    if(!entry.pictures?.length) remove(entry);
+    else{
+     entry.accepted=true;
+     entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
+     void confirm(entry);
+    }
+    return reply;
    }
-   return reply;
+   // The server proves the save, so this is the final reply of the press.
+   response=Response.json(proof);
   }
   entry.accepted=response.ok;
   const returned=!response.ok && returnPictures(entry);
@@ -515,4 +525,5 @@ SCRIPT = r'''window.saveOutbox || (() => {
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
-'''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))
+'''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace(
+    "REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace("UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE))

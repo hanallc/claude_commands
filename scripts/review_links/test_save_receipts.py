@@ -653,6 +653,40 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 self.assertEqual(save_receipts.check(path, {}, body, key), Done({"answer": ""}))
                 direct.result = send_hold.HeldResponse(200, "application/json", b'{"answer":""}')
 
+    def test_a_change_press_runs_one_time_after_damage_to_its_file(self) -> None:
+        for outcome in ("validate", "question", "feedback"):
+            # The server can stop after the action and before the line of its result.
+            for logged in (False, True):
+                with self.subTest(outcome=outcome, logged=logged):
+                    self.check_a_damaged_change_press(outcome, logged=logged)
+
+    def check_a_damaged_change_press(self, outcome: str, *, logged: bool) -> None:
+        case = self.review_fixture(changes=1)
+        path = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        body = case.body("page-owner/C1", outcome, "Check the layout.").encode()
+        runs: list[bytes] = []
+
+        def apply(_path: str, _headers: object, form: bytes) -> send_hold.HeldResponse:
+            runs.append(form)
+            if len(runs) == 1:
+                _ = review_page.submit(case.root, form.decode(), case.status)
+            return send_hold.HeldResponse(200, "application/json", b'{"answer": ""}')
+
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(case.root)), redirect_stderr(StringIO()):
+            holds = serve.StudioSendHolds(case.root / send_hold.HOLD_FOLDER, apply)
+            self.addCleanup(holds.stop_if_idle)
+            key = send_hold.new_hold_id()
+            for _ in range(2):
+                _ = holds.hold(path, {}, body, 0, request_id=key, immediate=True)
+                result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse)
+                self.assertEqual((result.status, cast(object, json.loads(result.body))), (200, {"answer": ""}))
+                self.assertEqual(runs, [body])
+                _ = (case.root / send_hold.HOLD_FOLDER / f"{key}.json").write_text("not json")
+                if not logged:
+                    log = case.root / save_log.FILE
+                    _ = log.write_text(log.read_text().splitlines(keepends=True)[0])
+
     def test_zero_undo_stores_the_request_before_the_action(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         keeper = self.configure_list_keeper()
@@ -708,6 +742,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 client.request(method, url, payload, {**headers, "Origin": f"http://127.0.0.1:{self.port}"})
                 with client.getresponse() as response:
                     self.assertEqual((response.status, response.getheader("X-Send-Hold-Outcome")), (expected, "confirmed"))
+                    self.assertEqual(json.loads(response.read()), {"hold_state": "confirmed", "reply": {
+                        "answer": "", "delivery_pending": False, "detail_unavailable": True}})
         self.assertEqual(settings_page.theme(self.root), settings_page.Theme.LIGHT)
         refused = send_hold.new_hold_id()
         request = {**headers, send_hold.REQUEST_HEADER: refused}
@@ -719,6 +755,26 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         rows = [cast(dict[str, object], json.loads(line)) for line in log.splitlines()]
         self.assertEqual([(row["request_id"], row["pressed_ms"], row["delay_seconds"]) for row in rows
                           if row["state"] == "confirmed"], [(key, 1780000000000, 1.54)])
+
+    def test_a_confirmed_review_reply_reads_the_record_of_its_save(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        folder = self.server.store_folder / send_hold.HOLD_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = {"answer": "", "delivery_pending": False, "state": "Done", "words_saved": True}
+        failure = serve.ReviewDeliveryFailure("The owner is offline.", "a" * 32)
+        cases: tuple[tuple[str, serve.SavedReviewAttempt | serve.ReviewSaveAttemptState, dict[str, object] | None], ...] = (
+            ("saved", serve.SavedReviewAttempt(True), {**saved}),
+            ("failed send", serve.SavedReviewAttempt(True, delivery_outcome=failure), {**saved, "send_failure": failure.message}),
+            ("no save", serve.ReviewSaveAttemptState.MISSING, None))
+        for name, outcome, reply in cases:
+            with self.subTest(name=name):
+                key = send_hold.new_hold_id()
+                confirmed: send_hold.ConfirmedFile = {"state": "confirmed", "digest": "", "confirmed_at": time.time(),
+                                                      "reply": {"review_save_record": True, "state": "Done"}}
+                _ = (folder / f"{key}.json").write_text(json.dumps(confirmed))
+                self.server.review_attempts.finish(key, outcome)
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2],
+                                 (404, {"hold_state": "confirmed", **({} if reply is None else {"reply": reply})}))
 
     def test_response_repeats_only_the_missing_message(self) -> None:
         _ = self.enterContext(patch.object(review_link, "review_root", return_value=self.server.review_attempts.folder.parent))

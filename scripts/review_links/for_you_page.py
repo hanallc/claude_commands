@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -617,6 +618,10 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
+// Without proof, the server possibly has the answer.
+function goNotSent(reason,message=reason){
+ return reason===''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''' ? reason : 'Not sent: '+message;
+}
 // The server answers after the save and before the send. Report only a send that fails.
 async function followGoDelivery(path,data,check,notice,itemName,buttonName){
  const body=new URLSearchParams(data);
@@ -974,7 +979,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    failure.className='for-you-notice';
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
-   report(failure,'Not sent: '+reason);
+   report(failure,goNotSent(reason));
   },(message,failed)=>{
    report(notice,failed ? message+' The server sends it again until it arrives.' : message);
    // An answer that did not apply has no delivery.

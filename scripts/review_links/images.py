@@ -2596,9 +2596,9 @@ async function submit(event) {
     const saved = !question && (result?.saved === true || response.ok && result?.state === 'pending');
     if (!response.ok && !saved) {
       retryable = response.status >= 500;
-      const reason = result?.reason;
-      checkingSend = response.status === 503 && result?.code !== 'console_down' || response.headers.get('X-Send-Hold-Outcome') === 'missing';
-      throw response.status < 500 ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
+      const reason = result?.reason, unproved = reason === """ + json.dumps(page_frame.UNCONFIRMED_SAVE) + r""";
+      checkingSend = !unproved && (response.status === 503 && result?.code !== 'console_down' || response.headers.get('X-Send-Hold-Outcome') === 'missing');
+      throw response.status < 500 || unproved ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
         : new Error(reason || 'HTTP ' + response.status);
     }
     const completed = question || saved || (response.status === 200 && result?.state === 'done');

@@ -2154,7 +2154,12 @@ class ListPageTests(ListPageFixture):
  const section=document.querySelector('[data-stops-now]'),cards=section.querySelector('[data-for-you-cards]');
  cards.innerHTML=ROW_MARKUP;
  const card=cards.querySelector('[data-action^="list-go/"]');
- for(const answer of ['go','no']){
+ for(const [answer,reply,text] of [
+  ['go',{reason:'The server refused this answer.',status:409},'Not sent: The server refused this answer.'],
+  ['no',{reason:'The server refused this answer.',status:409},'Not sent: The server refused this answer.'],
+  // Another page confirmed this press, and no fact proves the save.
+  ['go',{hold_state:'confirmed',headers:{'X-Send-Hold-Outcome':'confirmed'}},UNCONFIRMED_SAVE],
+ ]){
   const restored=new Promise(resolve=>{
    const observer=new MutationObserver(()=>{
     if(card.hidden) return;
@@ -2167,10 +2172,10 @@ class ListPageTests(ListPageFixture):
   card.querySelector('[data-go-box-form="'+answer+'"] button').click();
   check(requests.length===before+1,answer+' starts one POST');
   check(card.hidden,answer+' hides the request before the reply');
-  finishPost({reason:'The server refused this answer.',status:409});
+  finishPost(reply);
   await restored;
   const failure=card.querySelector('[data-go-failure]');
-  check(failure?.textContent.startsWith('Not sent: The server refused this answer.'),answer+' shows the failure on its row');
+  check(failure?.textContent.startsWith(text),answer+' shows the failure on its row');
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
  const notice=section.querySelector('[data-for-you-notice]');
@@ -2254,7 +2259,7 @@ class ListPageTests(ListPageFixture):
   check(notice.checkVisibility() && notice.textContent.startsWith('The sender has not confirmed delivery.'),
    answer+' reports a refused read of its result');
  }
-""".replace("ROW_MARKUP", json.dumps(row)), add_item=False)
+""".replace("ROW_MARKUP", json.dumps(row)).replace("UNCONFIRMED_SAVE", json.dumps(page_frame.UNCONFIRMED_SAVE)), add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_needs_me_count_includes_stops_once(self) -> None:
