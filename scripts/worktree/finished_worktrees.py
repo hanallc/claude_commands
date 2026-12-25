@@ -132,7 +132,7 @@ SKIP_OPEN_WORK = SkipOpenWorkCheck()
 
 
 def run_work(run: Path) -> tuple[set[Path], set[str]]:
-    """Return the folders that the open work of the run names, and each open phase that names no checkout."""
+    """Return the folders that the open work of the run names, and each open phase that has no record of its checkout."""
     from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
     from scripts.lib import session_folder
 
