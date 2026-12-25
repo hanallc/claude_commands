@@ -70,7 +70,10 @@ class SaveOrderTests(ListPageFixture):
         _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo}\npage_request_timeout_seconds={timeout}\n")
 
     def save_twice(self, first: str, second: str, fault: Fault, *, undo: int = 0) -> tuple[list[str], list_records.ListItem]:
-        """Press two actions. Return the first request of each action in order and the item after each page has its result."""
+        """Press two actions. Return the first request of each action in order and the item after each page has its result.
+
+        For "unanswered", return each older save that the newer save sent, and then each request that got an answer.
+        """
         item = self.add_item()
         self.configure(undo, fault)
         if "unpark" in (first, second):
@@ -96,6 +99,8 @@ class SaveOrderTests(ListPageFixture):
                             # The outage ends while the browser waits only for the newer save.
                             outage_ended.set()
                         return False
+                    if self.headers["X-Test-Sent-By"] == "newer save":
+                        received.append(action)
                     lost.release()
                     _ = outage_ended.wait(TEST_HANG_GUARD_SECS)
                     self.close_connection = True
@@ -150,6 +155,9 @@ class SaveOrderTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=all")
             if fault != "outage":
                 _ = browser.command("Emulation.setUserAgentOverride", {"userAgent": FIRST_TAB}, first_session)
+                if fault == "unanswered":
+                    # Only the first tab has the short time limit. The newer save then waits for its answer.
+                    self.configure(undo)
                 browser.open_fixture_tab()
                 self.open_studio_review_fixture(origin, "#show=all")
                 _ = browser.command("Page.bringToFront", {}, first_session)
@@ -173,18 +181,22 @@ class SaveOrderTests(ListPageFixture):
                 self.wait_for("saveOutbox.waiting()[0].failedAt")
                 # Do the next try at once.
                 _ = self.studio_evaluate("addEventListener('console-save-failed',()=>setTimeout(()=>dispatchEvent(new Event('online'))));")
+            if fault == "unanswered":
+                # A save that repeats itself always names `keepalive`. The newer save sends an older save without it.
+                _ = self.studio_evaluate("""(()=>{
+ const send=window.fetch;
+ window.fetch=(url,options)=>send(url,options?.method==='POST' && !('keepalive' in options)
+  ? {...options,headers:[...new Headers(options.headers),['X-Test-Sent-By','newer save']]} : options);
+})()""")
             second_pressed.set()
             self.press(second)
             if fault == "unanswered":
-                # The page does not count a try without a health answer, so wait for the newer save itself.
                 newer_arrived = second_saved.wait(TEST_HANG_GUARD_SECS)
-                before_the_answer = list(dict.fromkeys(received))
                 outage_ended.set()
                 self.assertTrue(newer_arrived, "The newer save did not leave.")
                 # The older save now arrives.
                 self.wait_for("!saveOutbox.waiting().length")
-                self.assertIn(first, received)
-                return before_the_answer, list_records.load(MORTY.id, item.id)
+                return received, list_records.load(MORTY.id, item.id)
             if fault == "silent":
                 self.wait_for(f"failed.filter(action=>action==='{second}').length>3 || !document.sendActive()")
                 outage_ended.set()
@@ -241,15 +253,24 @@ class SaveOrderTests(ListPageFixture):
     def test_unpark_then_park_after_a_long_silent_outage(self) -> None:
         self.assertEqual(self.check_parked("silent"), ["unpark", "park"])
 
+    def check_unanswered(self, first: str, second: str) -> list_records.ListItem:
+        """The newer save leaves one time, after its first try of the older save and three more. The older save arrives last."""
+        received, item = self.save_twice(first, second, "unanswered")
+        self.assertEqual(received.count(second), 1, received)
+        newer = received.index(second)
+        self.assertEqual(set(received[:newer]), {first}, received)
+        # The page does not count a try without a health answer, so a slow answer can only add a try.
+        self.assertGreaterEqual(newer, 4, received)
+        self.assertIn(first, received[newer:], received)
+        return item
+
     def test_unanswered_save_does_not_block_a_newer_save(self) -> None:
-        received, item = self.save_twice("park", "work-on-now", "unanswered")
-        self.assertEqual(received, ["work-on-now"])
+        item = self.check_unanswered("park", "work-on-now")
         self.assertIs(item.state, list_records.ItemState.WORKING)
-        self.assertIs(item.parked_until, list_records.NoTimestamp.UNSET)
+        self.assertIsNot(item.parked_until, list_records.NoTimestamp.UNSET)
 
     def test_late_park_does_not_undo_a_newer_unpark(self) -> None:
-        received, item = self.save_twice("park", "unpark", "unanswered")
-        self.assertEqual(received, ["unpark"])
+        item = self.check_unanswered("park", "unpark")
         self.assertIs(item.parked_until, list_records.NoTimestamp.UNSET)
 
     def check_late_park_of_the_same_tab(self, clock_days: int = 0) -> None:
@@ -266,8 +287,8 @@ class SaveOrderTests(ListPageFixture):
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 action = parse_qs(body.decode()).get("action", [""])[0]
-                if action == "park" and not lost.is_set():
-                    # The first try fails only after the newer save applied.
+                if action == "park" and not unparked.is_set():
+                    # Each try fails, and only after the newer save applied.
                     lost.set()
                     _ = unparked.wait(TEST_HANG_GUARD_SECS)
                     self.close_connection = True

@@ -24,7 +24,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
 from scripts.lib import conf
-from scripts.review_links import save_log
+from scripts.review_links import press_order, save_log
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.list_stop import admission
 
@@ -176,9 +176,9 @@ class PictureBatch(TypedDict):
 
 
 class ReplacedPresses(TypedDict):
-    """The value that an applied press set. The older requests must not set it again."""
+    """An applied press and the older presses that had no answer when the user made it."""
 
-    value: str
+    press: press_order.ListPress
     requests: list[str]
 
 
@@ -439,7 +439,7 @@ class Holds:
         self.list_stopped: bool = False
         # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
         self._picture_waits: dict[str, float] = {}
-        # The replaced presses of each applied press, from its hold file.
+        # Each applied press with its older presses, from its hold file.
         self._replaces: dict[str, ReplacedPresses] = {}
         self._unwritten: dict[str, ReleasedFile] = {}
         self._confirmed_during_release: set[str] = set()
@@ -870,16 +870,19 @@ class Holds:
         del saved
         return frozenset()
 
-    def value_set(self, path: str, body: bytes) -> str:
-        """A server can name the one value that a press sets. A newer press of this value replaces an older one."""
+    def list_press(self, path: str, body: bytes) -> press_order.ListPress | None:
+        """A server can describe a List press. Only a described press can replace an older press."""
         del path, body
-        return ""
+        return None
 
-    def replaced(self, hold_id: str, path: str, body: bytes) -> bool:
-        """Tell if a newer press of the same browser set the value of this press."""
+    def late_press(self, hold_id: str, path: str, body: bytes) -> press_order.Answer:
+        """Tell what the newer presses that already applied do to this press."""
         with self._lock:
-            values = {newer["value"] for newer in self._replaces.values() if hold_id in newer["requests"]}
-        return bool(values) and self.value_set(path, body) in values
+            newer = [applied["press"] for applied in self._replaces.values() if hold_id in applied["requests"]]
+        older = self.list_press(path, body) if newer else None
+        if older is None:
+            return press_order.Answer.APPLIES
+        return max(press_order.answer(press, older) for press in newer)
 
     def order_values(self, hold_id: str, saved: PendingFile) -> frozenset[str]:
         """Return the values that put this request behind each earlier request with one of them."""
@@ -1237,8 +1240,8 @@ class Holds:
             released["pictures"] = self._picture_receipt(count, saved, response)
         older = _header(saved, OLDER_HEADER).split()
         if older and accepted and not outcome.kept and (
-                value := self.value_set(saved["path"], base64.b64decode(saved["body"]))):
-            released["replaces"] = {"value": value, "requests": older}
+                press := self.list_press(saved["path"], base64.b64decode(saved["body"]))):
+            released["replaces"] = {"press": press, "requests": older}
         digest = saved.get("digest")
         if saved["path"] in self.new_item_paths:
             original = base64.b64decode(saved["body"])
@@ -1296,10 +1299,16 @@ class Holds:
             print(f"review-links pictures of send hold {hold_id}: {error}", file=sys.stderr)
 
     def _track_replaced(self, hold_id: str, saved: HoldFile | BadFile) -> None:
-        """Remember the older presses that an applied press replaced. The caller holds the lock."""
-        if (saved is not BadFile.UNREADABLE and (saved["state"] == "released" or saved["state"] == "confirmed")
-                and "replaces" in saved):
-            self._replaces[hold_id] = saved["replaces"]
+        """Remember an applied press and its older presses. The caller holds the lock."""
+        if saved is BadFile.UNREADABLE or saved["state"] not in ("released", "confirmed") or "replaces" not in saved:
+            return
+        try:
+            press, requests = saved["replaces"]["press"], saved["replaces"]["requests"]
+            # The rule reads each field that it needs, so a value of the wrong shape stops here.
+            _ = press_order.answer(press, press), hold_id in requests
+            self._replaces[hold_id] = {"press": press, "requests": requests}
+        except (KeyError, TypeError, AttributeError) as error:
+            print(f"review-links older presses of send hold {hold_id}: {error}", file=sys.stderr)
 
     def picture_waits(self) -> dict[str, float]:
         """Return the start of the alert time of each applied save that waits for a picture."""

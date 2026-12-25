@@ -76,7 +76,7 @@ from scripts.review_links import accounts_page, alerts_page, branch_page, change
 from scripts.review_links import console_tune, form_nonce, full_cleanup, go_ledger, item_details, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, waiting_presses, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
+from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_log, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
 from scripts.review_links.start_order import StartJob
 from scripts.whoami import agent_accounts, usage_store
@@ -264,8 +264,6 @@ CONSOLE_DOCUMENTS = {
 
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
-# Park and Unpark of an item with a schedule send "schedule" and "unschedule".
-STATE_ACTIONS = frozenset(("park", "schedule", "unpark", "unschedule", "add-to-queue", "work-on-now", "remove"))
 PRIORITY_ACTIONS = frozenset(("top", "clear-top"))
 HOLD_ID_HEADER = "X-Send-Hold-Id"
 STORED_LIST_FIELDS = frozenset((b"failure_attempt", list_page.PICTURE_DELETE_SOURCE.encode()))
@@ -6677,15 +6675,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.save_list_action(server, body, fields, attempt, stored=stored, accepted_hold=bool(repair_hold),
                                   repair_hold=repair_hold)
 
-    @staticmethod
-    def needs_note(fields: Mapping[str, list[str]]) -> bool:
-        """Tell if a replaced press has words, or starts work that the newer press did not start."""
-        action = fields["action"][0]
-        words = [] if action in list_page.ListTagAction else fields.get("words", [])
-        if any(text.strip() for text in (*words, *fields.get("schedule_words", []))):
+    def end_replaced_press(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]], attempt: str = "",
+                           hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE) -> bool:
+        """Answer an older press that a newer press replaced. Return False when the older press must apply."""
+        answer = server.send_holds.late_press(self.save_request_id(), self.path, body.encode())
+        if answer is press_order.Answer.APPLIES:
+            return False
+        # These two actions put the tag or the next item of the queue in the words field.
+        names_target = fields["action"][0] in (*list_page.ListTagAction, "queue-move")
+        words = [] if names_target else fields.get("words", [])
+        typed = any(text.strip() for text in (*words, *fields.get("schedule_words", [])))
+        if typed or answer is press_order.Answer.REPLACED_WITH_NOTE:
+            self.keep_action(fields, "A newer press already changed this.", attempt, hold_id)
             return True
-        keeper = staff.StaffId(fields["keeper"][0])
-        return action == "top" and list_page.top_starts_work(keeper, list_records.load(keeper, fields["id"][0]))
+        server.review_attempts.finish(attempt, SavedReviewAttempt(False, hold_id))
+        self.json_response(200, {"state": "saved", "kept": True, "applied": False, "words_saved": False,
+                                 "delivery_pending": False, "detail_unavailable": True})
+        return True
 
     def release_repair_hold(self, server: ReviewLinksServer, body: str) -> None:
         """Record a Not fixed send that needs no Undo time."""
@@ -6719,7 +6725,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         token_checked = accepted_hold or self.stored_token_checked()
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
         if action in org_chart.QUEUE_ACTIONS:
-            self.save_queue_action(server, body, token_checked=token_checked)
+            if not self.end_replaced_press(server, body, fields):
+                self.save_queue_action(server, body, token_checked=token_checked)
             return
         try:
             if not fixture and fields.get("action") == ["retry-words"]:
@@ -6731,12 +6738,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 hold_id = server.review_attempts.start_save(attempt)
             if accepted_hold and action != "delete-picture":
                 list_page.validate_held_action(body)
-            if server.send_holds.replaced(self.save_request_id(), self.path, body.encode()):
-                if not self.needs_note(fields):
-                    self.json_response(200, {"state": "saved", "kept": True, "applied": False, "words_saved": False,
-                                             "delivery_pending": False, "detail_unavailable": True})
-                    return
-                raise the_list.ActionChanged("A newer press already changed this.")
+            if self.end_replaced_press(server, body, fields, attempt, hold_id):
+                return
             with server.list_store_access():
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
@@ -8201,39 +8204,39 @@ class StudioSendHolds(send_hold.Holds):
             page = fields.get("page", "")
             return frozenset((f"setting/{page if page == machines_page.PAGE else fields.get('key', '')}",))
         action = fields.get("action", "")
-        if action in PRIORITY_ACTIONS:
-            return frozenset((self.priority_value(fields),))
-        if action not in org_chart.QUEUE_ACTIONS:
+        if action not in org_chart.QUEUE_ACTIONS and action not in PRIORITY_ACTIONS:
             return frozenset()
         try:
             item = list_records.load(staff.StaffId(fields["keeper"]), fields["id"])
         except (KeyError, OSError, ValueError):
-            return frozenset(("queue/*",))
-        return frozenset((f"queue/{item.owner}",))
-
-    @staticmethod
-    def priority_value(fields: Mapping[str, str]) -> str:
-        try:
-            item = list_records.load(staff.StaffId(fields["keeper"]), fields["id"])
-        except (KeyError, OSError, ValueError):
-            return "priority/*"
-        return f"priority/{item.producer}"
+            return frozenset(("queue/*" if action in org_chart.QUEUE_ACTIONS else "priority/*",))
+        if action in org_chart.QUEUE_ACTIONS:
+            return frozenset((f"queue/{item.owner}",))
+        return frozenset((f"priority/{item.producer}",))
 
     @override
-    def value_set(self, path: str, body: bytes) -> str:
-        """Name the state, the top priority or the tag that a List press sets. Words always apply, so they set no value."""
+    def list_press(self, path: str, body: bytes) -> press_order.ListPress | None:
+        """Describe the press for the rule of a late older press."""
         if urlsplit(path).path not in LIST_ACTION_PATHS:
-            return ""
+            return None
         fields = dict(parse_qsl(body.decode(errors="replace")))
-        action = fields.get("action", "")
-        if action in PRIORITY_ACTIONS:
-            return self.priority_value(fields)
-        item = f'{fields.get("keeper", "")}/{fields.get("id", "")}'
-        if action in STATE_ACTIONS:
-            return f"state/{item}"
-        if action in list_page.ListTagAction:
-            return f'tag/{item}/{list_records.Tag(fields.get("words", "")).text}'
-        return ""
+        try:
+            action, keeper, identity = fields["action"], staff.StaffId(fields["keeper"]), fields["id"]
+            if action not in press_order.SETS:
+                return None
+            press = press_order.ListPress(action=action, item=f"{keeper}/{identity}", scope=fields.get("scope", ""),
+                                          producer="", tag="", starts_work=False)
+            if action in list_page.ListTagAction:
+                press["tag"] = list_records.Tag(fields.get("words", "")).text
+            if action in PRIORITY_ACTIONS:
+                item = list_records.load(keeper, identity)
+                press["producer"] = item.producer
+                # The same press gives this answer before and after it starts the work.
+                press["starts_work"] = action == "top" and (
+                    list_page.top_starts_work(keeper, item) or the_list.has_priority_start(item, fields["request"]))
+        except (KeyError, OSError, ValueError):
+            return None
+        return press
 
     def plan_pending(self, hold_id: str) -> bool:
         with self._lock:

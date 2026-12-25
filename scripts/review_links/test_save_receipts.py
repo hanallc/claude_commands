@@ -31,7 +31,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import change_move, change_review, list_exchange, list_records, list_settings, queue_order, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_move, change_review, list_exchange, list_records, list_settings, queue_order, repeat_rule, staff, the_list, unrouted_alert, update_registration
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, private_publication_peer
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -685,7 +685,16 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         return the_list.add(self.configure_list_keeper().id, "Fix the view", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
 
-    def press(self, item: list_records.ListItem, action: str, words: str = "", until: str = "") -> bytes:
+    def owned_item(self, changes: the_list.ItemChanges) -> list_records.ListItem:
+        keeper = self.configure_list_keeper()
+        return the_list.add(keeper.id, "Fix the view", owner=keeper.id, source="nate", changes=changes)
+
+    def work_item(self) -> list_records.ListItem:
+        """Add a New item that Top, Work on now and the queue buttons can start."""
+        list_settings.write_model(list_records.folder(self.configure_list_keeper().id), list_settings.Model.NEW)
+        return self.owned_item({"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW})
+
+    def press(self, item: list_records.ListItem, action: str, words: str = "", until: str = "", **schedule: str) -> bytes:
         """Return the form of one press."""
         producer = staff.authority_snapshot().by_id(item.producer)
         assert producer is not None
@@ -693,7 +702,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         request, token = list_page.signed_item_request(list_page.ListRecord(item.producer, item),
                                                        list_page.form_secret(self.root), priority=shown)
         return urlencode(dict(keeper=item.producer, id=item.id, request=request, action=action, words=words,
-                              until=until or ("2099-12-02" if action == "park" else ""), token=token)).encode()
+                              until=until or ("2099-12-02" if action == "park" else ""), token=token, **schedule)).encode()
 
     def send_press(self, key: str, body: bytes, *older: str, undo: bool = False) -> tuple[int, dict[str, object]]:
         headers = {send_hold.REQUEST_HEADER: key, "X-Save-Older": " ".join(older),
@@ -705,52 +714,162 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         saved = list_records.load(item.producer, item.id)
         producer = staff.authority_snapshot().by_id(item.producer)
         assert producer is not None
-        return saved.state, saved.parked_until, saved.tags, producer.top_item
+        return saved.state, saved.parked_until, saved.schedule, saved.tags, producer.top_item
+
+    def apply_press(self, body: bytes, *older: str) -> str:
+        key = send_hold.new_hold_id()
+        status, reply = self.send_press(key, body, *older)
+        self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+        return key
+
+    def check_replaced(self, item: list_records.ListItem, older: bytes, newer: bytes, note: str | None) -> None:
+        """Send the older press after the newer press applied. `note` has the words of its note. None means no note."""
+        late = send_hold.new_hold_id()
+        _ = self.apply_press(newer, late)
+        state = self.shown_state(item)
+        notices = list(the_list.feedback_requests(list_records.load(item.producer, item.id)))
+        status, reply = self.send_press(late, older)
+        self.assertEqual((status, reply.get("kept"), reply.get("applied")), (200, True, False), reply)
+        self.assertEqual(self.send_press(late, older), (status, reply))
+        self.assertEqual(self.shown_state(item), state)
+        saved = unapplied_saves.find(self.root, late)
+        if note is None:
+            self.assertIs(saved, unapplied_saves.NoNote.ABSENT)
+            self.assertNotIn("reason", reply)
+            self.assertEqual(list(the_list.feedback_requests(list_records.load(item.producer, item.id))), notices)
+        else:
+            assert isinstance(saved, unapplied_saves.Note)
+            self.assertEqual(saved.words, note)
+
+    def restart_holds(self) -> None:
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        recovered = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
+                                          send_hold.replay_to(self.server.bound_address, self.port))
+        self.server.send_holds = recovered
+        self.addCleanup(recovered.stop_if_idle)
+        recovered.recover()
 
     def test_late_older_press_does_not_replace_a_newer_press(self) -> None:
         _ = self.press_fixture()
-        presses = (("park", "unpark", ""), ("unpark", "park", ""), ("park", "remove", ""), ("add-tag", "remove-tag", "work"),
-                   ("top", "clear-top", ""), ("clear-top", "top", ""))
-        for (older, newer, tag), words in product(presses, ("", "Keep these words.")):
+        presses = (("park", "park", "unpark", ""), ("park", "unpark", "park", ""), ("", "park", "remove", ""),
+                   ("", "add-tag", "remove-tag", "work"), ("top", "top", "clear-top", ""), ("top", "clear-top", "top", ""))
+        for (first, older, newer, tag), words in product(presses, ("", "Keep these words.")):
             with self.subTest(older=older, newer=newer, words=words):
                 item = self.pressed_item()
-                if first := {"unpark": "park", "clear-top": "top"}.get(newer, {"clear-top": "top"}.get(older)):
-                    self.assertEqual(self.send_press(send_hold.new_hold_id(), self.press(item, first))[0], 200)
-                late, body = send_hold.new_hold_id(), self.press(item, older, tag or words)
-                status, reply = self.send_press(send_hold.new_hold_id(), self.press(item, newer, tag), late)
-                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
-                state = self.shown_state(item)
-                notices = list(the_list.feedback_requests(list_records.load(item.producer, item.id)))
-                for _ in range(2):
-                    status, reply = self.send_press(late, body)
-                    self.assertEqual((status, reply.get("kept"), reply.get("applied")), (200, True, False), reply)
-                    self.assertEqual(self.shown_state(item), state)
-                note = unapplied_saves.find(self.root, late)
-                if tag or not words:
-                    self.assertIs(note, unapplied_saves.NoNote.ABSENT)
-                    self.assertNotIn("reason", reply)
-                    self.assertEqual(list(the_list.feedback_requests(list_records.load(item.producer, item.id))), notices)
-                else:
-                    assert isinstance(note, unapplied_saves.Note)
-                    self.assertEqual(note.words, words)
+                if first:
+                    _ = self.apply_press(self.press(item, first))
+                self.check_replaced(item, self.press(item, older, tag or words), self.press(item, newer, tag),
+                                    words if words and not tag else None)
+
+    def test_late_work_and_close_presses(self) -> None:
+        _ = self.press_fixture()
+        for first, older, newer, note in (
+                ("", "work-on-now", "add-to-queue", None), ("", "add-to-queue", "work-on-now", None),
+                ("add-to-queue", "queue-start", "queue-top", None), ("add-to-queue", "queue-top", "work-on-now", None),
+                ("add-to-queue", "queue-move", "queue-top", None), ("", "work-on-now", "top", None),
+                ("", "park", "remove", None), ("park", "unpark", "remove", None), ("", "work-on-now", "remove", None),
+                ("", "add-to-queue", "remove", None), ("add-to-queue", "queue-start", "remove", None),
+                ("add-to-queue", "queue-top", "remove", None), ("", "remove", "remove", None),
+                ("", "remove", "park", ""), ("park", "remove", "unpark", ""), ("", "remove", "work-on-now", ""),
+                ("", "remove", "add-to-queue", ""), ("add-to-queue", "remove", "queue-start", ""),
+                ("add-to-queue", "remove", "queue-top", ""), ("", "remove", "top", ""), ("", "top", "add-to-queue", "")):
+            with self.subTest(older=older, newer=newer):
+                item = self.work_item()
+                if first:
+                    _ = self.apply_press(self.press(item, first))
+                # The words of queue-move name the next item of the queue. The user did not type them.
+                self.check_replaced(item, self.press(item, older, "L1" if older == "queue-move" else ""),
+                                    self.press(item, newer), note)
+
+    def test_late_schedule_presses(self) -> None:
+        _ = self.press_fixture()
+
+        def press(item: list_records.ListItem, action: str, words: str) -> bytes:
+            if action != "schedule":
+                return self.press(item, action)
+            return self.press(item, action, until="2099-12-02T09:00:00+00:00", schedule_words=words)
+
+        for first, older, newer, note in (
+                ("", "schedule", "park", "Older."), ("schedule", "schedule", "unschedule", "Older."),
+                ("schedule", "unschedule", "schedule", None), ("schedule", "unschedule", "park", None),
+                ("", "park", "schedule", None), ("schedule", "park", "start-now", None),
+                ("schedule", "unschedule", "remove", None)):
+            with self.subTest(older=older, newer=newer):
+                item = self.owned_item({"state": list_records.ItemState.WORKING})
+                if first:
+                    _ = self.apply_press(press(item, first, "First."))
+                self.check_replaced(item, press(item, older, "Older."), press(item, newer, "Newer."), note)
+
+    def test_late_presses_of_a_repeated_item_compare_the_runs(self) -> None:
+        _ = self.press_fixture()
+        for (older, newer, note), action in product((("all", "this", ""), ("this", "all", None)), ("unschedule", "remove")):
+            with self.subTest(action=action, older=older, newer=newer):
+                item = self.owned_item({"state": list_records.ItemState.SCHEDULED, "schedule": list_records.ScheduledSeries(
+                    list_records.ScheduledRun(datetime(2099, 12, 2, 9, tzinfo=UTC), "Check the page."),
+                    repeat_rule.parse("FREQ=DAILY;COUNT=5"), list_records.series_run_limit())})
+                revision = list_records.schedule_revision(list_records.load(item.producer, item.id).schedule)
+                presses = [self.press(item, action, scope=scope, run="1", schedule_revision=revision)
+                           for scope in (older, newer)]
+                self.check_replaced(item, presses[0], presses[1], note)
+
+    def test_late_top_priority_of_another_item_gets_no_note(self) -> None:
+        first, second = self.press_fixture(), self.pressed_item()
+        self.check_replaced(first, self.press(first, "top"), self.press(second, "top"), None)
+        _ = self.apply_press(self.press(first, "top"))
+        self.check_replaced(first, self.press(first, "clear-top"), self.press(second, "top"), None)
 
     def test_replaced_top_priority_that_starts_work_gets_a_note(self) -> None:
-        item, late = self.press_fixture(), send_hold.new_hold_id()
-        self.assertEqual(self.send_press(send_hold.new_hold_id(), self.press(item, "top"))[0], 200)
-        body = self.press(item, "top")
-        self.assertEqual(self.send_press(send_hold.new_hold_id(), self.press(item, "clear-top"), late)[0], 200)
-        with patch.object(list_page, "top_starts_work", return_value=True):
-            status, reply = self.send_press(late, body)
-        self.assertEqual((status, reply.get("applied")), (200, False), reply)
-        self.assertIsInstance(unapplied_saves.find(self.root, late), unapplied_saves.Note)
+        _ = self.press_fixture()
+        for newer in ("top", "clear-top"):
+            with self.subTest(newer=newer):
+                item = self.work_item()
+                # This call sets the top priority and starts no work.
+                _ = the_list.make_top_priority(item.producer, item.id)
+                other = self.work_item() if newer == "top" else item
+                self.check_replaced(item, self.press(item, "top"), self.press(other, newer), "")
+                self.assertIs(list_records.load(item.producer, item.id).state, list_records.ItemState.NEW)
+
+    def test_late_top_priority_applies_after_a_clear_of_another_item(self) -> None:
+        first, second, late = self.press_fixture(), self.pressed_item(), send_hold.new_hold_id()
+        _ = self.apply_press(self.press(second, "top"))
+        body = self.press(first, "top")
+        _ = self.apply_press(self.press(second, "clear-top"), late)
+        status, reply = self.send_press(late, body)
+        self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+        producer = staff.authority_snapshot().by_id(first.producer)
+        assert producer is not None and isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, first.number)
+
+    def test_late_work_on_now_applies_after_an_unpark(self) -> None:
+        _ = self.press_fixture()
+        item, late = self.work_item(), send_hold.new_hold_id()
+        _ = self.apply_press(self.press(item, "park"))
+        body = self.press(item, "work-on-now")
+        _ = self.apply_press(self.press(item, "unpark"), late)
+        status, reply = self.send_press(late, body)
+        self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+        saved = list_records.load(item.producer, item.id)
+        self.assertEqual((saved.state, saved.parked_until), (list_records.ItemState.WORKING, list_records.NoTimestamp.UNSET))
+
+        def message() -> list_records.PageFeedback:
+            requests = the_list.feedback_requests(list_records.load(item.producer, item.id)).values()
+            notice, = (request for request in requests if request.action == "action-words")
+            return notice
+
+        self.assertEqual(message().recipient, item.owner)
+        # The server sends the message after its reply.
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while message().state == "pending":
+            self.assertLess(time.monotonic(), deadline, "The server did not send the message.")
+            time.sleep(0.02)
+        self.assertEqual(message().state, "sent")
 
     def test_press_time_does_not_block_a_later_press(self) -> None:
-        item = self.press_fixture()
+        item, older = self.press_fixture(), list[str]()
         for action, pressed in (("park", "4102444800000"), ("unpark", "1000"), ("park", "2000")):
             with self.subTest(action=action, pressed=pressed):
-                key = send_hold.new_hold_id()
-                status, reply = self.send_press(key, self.press(item, action))
-                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+                key = self.apply_press(self.press(item, action), *older)
+                older.append(key)
                 self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm", headers={
                     send_hold.REQUEST_HEADER: key, "X-Save-Pressed-Ms": pressed, "X-Save-Delay-Ms": "0"})[0], 200)
                 parked = list_records.load(item.producer, item.id).parked_until
@@ -794,10 +913,11 @@ class ServerReceiptTests(ReviewLinksServerFixture):
 
     def test_repeat_of_a_refused_older_press_changes_nothing(self) -> None:
         item, late = self.press_fixture(), send_hold.new_hold_id()
-        body = self.press(item, "park", until="wrong")
+        _ = self.apply_press(self.press(item, "remove"))
+        body = self.press(item, "top", "Start here.")
         refused = self.send_press(late, body)
-        self.assertEqual(refused[0], 400)
-        self.assertEqual(self.send_press(send_hold.new_hold_id(), self.press(item, "unpark"), late)[0], 200)
+        self.assertEqual(refused[0], 409, refused)
+        _ = self.apply_press(self.press(self.pressed_item(), "top"), late)
         state = self.shown_state(item)
         with patch.object(list_page, "save_action", side_effect=AssertionError("The press repeated.")):
             self.assertEqual(self.send_press(late, body), refused)
@@ -830,15 +950,31 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 if confirmed:
                     self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm",
                                                     headers={send_hold.REQUEST_HEADER: key})[0], 200)
-                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
-                recovered = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
-                                                  send_hold.replay_to(self.server.bound_address, self.port))
-                self.server.send_holds = recovered
-                self.addCleanup(recovered.stop_if_idle)
-                recovered.recover()
+                self.restart_holds()
                 status, reply = self.send_press(late, body)
                 self.assertEqual((status, reply.get("applied")), (200, False), reply)
                 self.assertIs(list_records.load(item.producer, item.id).parked_until, list_records.NoTimestamp.UNSET)
+
+    def test_damaged_list_of_older_presses_does_not_stop_saves(self) -> None:
+        _ = self.press_fixture()
+        press = {"action": "unpark", "item": "", "scope": "", "producer": "", "tag": "", "starts_work": False}
+        cases: tuple[object, ...] = ("text", {"requests": []}, {"press": {"action": "unpark"}, "requests": []},
+                                     {"press": press, "requests": 5})
+        for damaged in cases:
+            with self.subTest(damaged=damaged):
+                item, late = self.pressed_item(), send_hold.new_hold_id()
+                body = self.press(item, "park")
+                key = self.apply_press(self.press(item, "unpark"), late)
+                path = self.root / send_hold.HOLD_FOLDER / f"{key}.json"
+                saved = cast(dict[str, object], json.loads(path.read_text()))
+                self.assertIn("replaces", saved)
+                _ = path.write_text(json.dumps({**saved, "replaces": damaged}))
+                with redirect_stderr(StringIO()) as errors:
+                    self.restart_holds()
+                self.assertIn(f"older presses of send hold {key}", errors.getvalue())
+                status, reply = self.send_press(late, body)
+                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+                self.assertIsNot(list_records.load(item.producer, item.id).parked_until, list_records.NoTimestamp.UNSET)
 
     def test_setting_confirmation_records_one_browser_delay_and_ends_for_missing_holds(self) -> None:
         self.server.verified_tailscale_address = self.server.bound_address
