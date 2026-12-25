@@ -15,10 +15,10 @@ nate approved List 1671–1673 on 2026-12-02 at 18:23 EST. He said, "i think all
 
 Send faults, blocks, and nate's own words at once.
 
-nate's order to send a message overrides each delivery rule.
+nate's order to send a message overrides rules 1 to 3 and the batch delay.
 Send it with `--urgent`, name his order in the first line, and ask the recipient to answer with `--urgent`.
 Answer such a message with `--urgent`.
-Use batch delivery only when nate asks for it. nate, 2026-12-25.
+Use batch delivery for such a message only when nate asks for it. nate, 2026-12-25.
 </TurnTraffic>
 
 - **Use `send.py` for peer messages.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py`.

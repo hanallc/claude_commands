@@ -1970,8 +1970,17 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
     return replace(_launch_policy(settings, saved.sandbox, member=row, role=role), permission=saved.permission)
 
 
+class LaunchPolicyRefused(ValueError):
+    """The supplied settings cannot start an agent."""
+
+
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
     """Use the supplied review settings with read-only Codex access and the host diagnostics tools."""
+    settings_given = ((model, "a model", "--model"), (effort, "an effort", "--effort"))
+    missing = [(name, option) for value, name, option in settings_given if not value.strip()]
+    if missing:
+        names, options = (" and ".join(words) for words in zip(*missing))
+        raise LaunchPolicyRefused(f"The Astra review needs {names}. Give {options}.")
     settings = models_registry.LaunchSettings("codex", model, effort, "")
     return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", (), tools=ToolAccess.HOST_DIAGNOSTICS)
 

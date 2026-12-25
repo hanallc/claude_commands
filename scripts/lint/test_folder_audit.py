@@ -90,7 +90,7 @@ class FolderAuditTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        configuration = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         environment = config_environment(configuration)
         _ = write_config_fixture(configuration / "build_folders.conf", "roots.system=/tmp\n"
             + f"roots.build={configuration / 'build'}\nroots.build.natedev={configuration / 'build'}\n"

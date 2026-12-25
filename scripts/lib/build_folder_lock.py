@@ -164,18 +164,29 @@ class ProbeTiming:
 NO_WAIT = ProbeTiming(0, 0)
 
 
-def take_lock(descriptor: int, mode: int, timing: ProbeTiming) -> bool:
-    """Try the lock until the probe wait ends."""
+type LockTiming = ProbeTiming | Callable[[], ProbeTiming]
+
+
+def _try_lock(descriptor: int, mode: int) -> bool:
+    try:
+        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def take_lock(descriptor: int, mode: int, timing: LockTiming) -> bool:
+    """Try the lock until the probe wait ends. A timing function runs only after the first try fails."""
+    if _try_lock(descriptor, mode):
+        return True
+    if not isinstance(timing, ProbeTiming):
+        timing = timing()
     deadline = time.monotonic() + timing.wait_seconds
-    while True:
-        try:
-            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(timing.retry_seconds, remaining))
+        if _try_lock(descriptor, mode):
             return True
-        except BlockingIOError:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            time.sleep(min(timing.retry_seconds, remaining))
+    return False
 
 
 def parent_current(path: Path, directory: int) -> bool:
@@ -197,7 +208,7 @@ def lock_current(path: Path, directory: int, descriptor: int) -> bool:
 
 @contextmanager
 def hold_named_lock(path: Path, root: Path, *, mode: int, create: bool,
-                    busy: BlockingIOError, changed: Exception, timing: ProbeTiming = NO_WAIT,
+                    busy: BlockingIOError, changed: Exception, timing: LockTiming = NO_WAIT,
                     allocation_check: Callable[[Path, int], bool] | None = None) -> Generator[int | None]:
     """Hold the current lock inode within the specified wait time."""
     for _attempt in range(2):
