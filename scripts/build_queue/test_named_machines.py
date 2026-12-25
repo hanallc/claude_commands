@@ -35,7 +35,7 @@ from scripts.build_queue.placement_test_support import (PlacementFixture, assign
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_pressure_reading
 from scripts.mac_test import claim_state, eligibility
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -714,6 +714,64 @@ class RealReadingTests(unittest.TestCase):
 
     def refusals(self, request: wire.PlacementRequest) -> list[str]:
         return named_refusals(self.case.replies(request))
+
+    def lint_step_with_a_natedev_permission(self) -> tuple[wire.PlacementRequest, str]:
+        """A lint step whose run holds proof of the macos fact and can take a natedev permission; and the permission's key."""
+        fixture, server = self.fixture, self.fixture.server
+        permission = wire.MachinePermission("builds-id", "builds", "bob", "natedev", "proof", fixture.clock.now() + 3600)
+        key = service.permission_key("builds-id", "natedev")
+        server.machine_permissions[key] = permission
+        self.case.role_for(named_machines.NotProducer("the showrunner builds", "builds-id"))
+        step = self.step()
+        run = step.run
+        assert isinstance(run, wire.RunIdentity)
+        # An earlier lint step of the run failed on the Mac. This proves the macos fact.
+        write_process(fixture.proc.path, run.pid, start=run.start_time)
+        write_process(fixture.proc.path, os.getpid(), parent=run.pid, name="python3")
+        server.run_steps[admission_records.run_owner(run.pid, run.start_time)] = wire.RunSteps(
+            run, (wire.StepResult("lint", "mac", True, 1),))
+        return replace(step, constraints=replace(step.constraints, command_kind="lint",
+                                                 command=("cargo", "clippy", "--workspace"))), key
+
+    def test_a_macos_step_keeps_the_mac_and_leaves_a_natedev_permission_unused(self) -> None:
+        fixture, server = self.fixture, self.fixture.server
+        lint, key = self.lint_step_with_a_natedev_permission()
+        permission = server.machine_permissions[key]
+        self.assertIsInstance(lint.local, wire.LocalAdmissionContext)
+        macos = needs(lint, "macos")
+        # Memory is free on natedev, so a natedev place would start at once.
+        fixture.free(60 * GIB)
+        write_pressure_reading(fixture.readings.pressure_path)
+        with redirect_stderr(io.StringIO()):
+            reply, = self.case.replies(macos)
+            _ = fixture.run_pass()
+        self.assertFalse(server.reservations)
+        self.assertIsInstance(reply, wire.PlacementWait)
+        self.assertEqual(server.placement_requests[macos.episode].constraints.selection, placement.MacOnlyHost())
+        self.assertEqual((server.machine_permissions, server.pinned_episodes), ({key: permission}, {}))
+        # The next step with no macos fact gets the permission.
+        later = replace(lint, episode=uuid.uuid4().hex)
+        with redirect_stderr(io.StringIO()):
+            _ = self.case.replies(later)
+        self.assertEqual(server.placement_requests[later.episode].constraints.selection, placement.PinnedHost("natedev"))
+
+    def test_a_macos_step_that_waits_with_a_natedev_pin_keeps_it_at_a_new_estimate(self) -> None:
+        fixture, server = self.fixture, self.fixture.server
+        lint, _ = self.lint_step_with_a_natedev_permission()
+        fixture.free(0)
+        first = needs(lint, "macos")
+        # A service from before the macos rule gave this pin, and the state kept it.
+        with redirect_stderr(io.StringIO()), mock.patch.object(named_machines, "offers_mac", return_value=False):
+            _ = self.case.replies(first)
+        self.assertEqual(server.placement_requests[first.episode].constraints.selection, placement.PinnedHost("natedev"))
+        fixture.clock.advance(1)
+        second = replace(first, profile=replace(first.profile, estimated_at=fixture.clock.now()))
+        with redirect_stderr(io.StringIO()):
+            _ = self.case.replies(second)
+            fixture.free(60 * GIB)
+            write_pressure_reading(fixture.readings.pressure_path)
+            _ = fixture.run_pass()
+        self.assertIn(first.episode, server.reservations, "the pinned step starts on natedev")
 
     def test_the_queue_reading_makes_the_candidates(self) -> None:
         # The caller's candidates leave out the Mac; the queue builds them from its own reading (List 2760).

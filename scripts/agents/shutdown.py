@@ -31,6 +31,7 @@ def _usage() -> str:
   agents prune-test-state
   agents duty list
   agents duty move DUTY --to STAFF
+  agents delivery check
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
@@ -199,6 +200,7 @@ class CommandLine(argparse.Namespace):
     batch: str = ""
     account: str | None = None
     to: str | None = None
+    # argparse copies this list before it appends a value.
     duty_to: list[str] = []
     duty_action: str = ""
     duty: str = ""
@@ -1158,6 +1160,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = duty_commands.add_parser("move", help="Assign a duty to a staff member.")
     _ = command.add_argument("duty", metavar="DUTY", choices=tuple(staff.Duty))
     _ = command.add_argument("--to", required=True, metavar="STAFF", dest="target")
+    delivery_commands = commands.add_parser("delivery").add_subparsers(required=True)
+    _ = delivery_commands.add_parser("check", help="Check the holder of each delivery duty and, for Claude, its listener.")
     command = commands.add_parser("rename")
     _ = command.add_argument("old")
     _ = command.add_argument("new")
@@ -1628,6 +1632,10 @@ def main(argv: list[str] | None = None) -> int:
             previous, destination = staff.move_duty(duty, options.target)
             print(f"{duty}: {previous} -> {destination}")
             return 0
+        if options.command == "delivery":
+            from scripts.agents import delivery_check
+
+            return delivery_check.check()
         if options.command in ("pause", "exit", "resume"):
             with _pause_tree_lock(options):
                 return _lifecycle(options)
@@ -2610,11 +2618,33 @@ def retirement_release_reservations(unit: unit_retirement.RetiringUnit, *, setti
             print(f"When the work is on {reservation.target.removeprefix('refs/heads/')}, end it on {remote.local_machine()} with: {command}")
 
 
+BERTH_COMMAND = r"`(?:cargo-berth|git) [^`]*`"
+# These sentences tell a person to do work in the checkout.
+BERTH_ACTION = re.compile(r"(?:\d+\. )?(?:Abandon|Compare|Confirm|Correct|Create|Install|Integrate|On a new branch|"
+                          + r"Put|Register|Restore|Run|Separate)\b")
+# This text and the rest of its line only introduce the numbered commands on the next lines.
+BERTH_STEPS_INTRODUCTION = re.compile(r"\bRun the commands\b.*")
+# A period inside a command or a file name does not end a sentence. A step number belongs to its step.
+BERTH_SENTENCE = re.compile(rf"(?:\d+\. )?(?=\S)(?:{BERTH_COMMAND}|.)+?(?:(?<=\.)(?=\s)|$)", re.MULTILINE)
+BERTH_COMMAND_NOTE = re.compile(r"(?:This|That|The) command\b|.*\bthe command\.$")
+
+
 def retirement_open_reason(result: subprocess.CompletedProcess[str]) -> str:
-    """Berth's reason without its next step: that step needs the checkout that the retire removes."""
+    """Berth's reason without its next steps: they need the checkout that the retire removes.
+
+    Drop each sentence that gives a command or an action, the next sentence when it only explains that command,
+    and the introduction of numbered commands."""
     message = berth_release.read_reply(result.stdout).get("message")
     reason = message if isinstance(message, str) and message else unit_retirement.retirement_failure(result)
-    return " ".join(re.sub(r"(?:Restore access|Run `[^`]*`)[^.`]*\.", "", reason).split())
+    kept: list[str] = []
+    after_command = False
+    for sentence in cast(list[str], BERTH_SENTENCE.findall(BERTH_STEPS_INTRODUCTION.sub("", reason))):
+        gives_command = re.search(BERTH_COMMAND, sentence) is not None
+        if not (gives_command or BERTH_ACTION.match(sentence)
+                or after_command and BERTH_COMMAND_NOTE.match(sentence)):
+            kept.append(sentence)
+        after_command = gives_command
+    return " ".join(" ".join(kept).split())
 
 
 def retirement_resolve_command(folder: Path, reservation: berth_board.Reservation, *, settings: conf.ConfigRead) -> str:

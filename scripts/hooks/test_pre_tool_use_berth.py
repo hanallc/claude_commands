@@ -5,6 +5,7 @@ import io
 import json
 import os
 import runpy
+import shlex
 import shutil
 import signal
 import subprocess
@@ -576,6 +577,89 @@ class ClaudeBerthTests(unittest.TestCase):
                     self.assertEqual(phase_reservation.main(args), 0)
                 self.assertFalse(phase.directory.exists())
                 self.protected_tip = ""
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+    def test_an_outstanding_commit_in_the_branch_ends_the_adhoc_record(self) -> None:
+        # List 6330: a phase checkpoint released the reservation, and Berth removed the session mapping.
+        for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            with self.subTest(kind=kind):
+                self.board_status = self.protected_tip = ""
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                phase, = phase_reservation.open_phases(self.session_dir)
+                _ = (self.repo / "example.txt").write_text(kind)
+                self.protected_tip = commit_repository(self.repo, kind)
+                self.head = commit_repository(self.repo, "Later work", allow_empty=True)
+                if kind == phase_reservation.PENDING:
+                    phase_reservation.committed(phase.directory, self.head)
+                args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                        "--commit", self.head]
+                with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+                    self.assertEqual(phase_reservation.main(args), 0)
+                self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
+                self.assertFalse(phase.directory.exists())
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+    def test_an_outstanding_reservation_without_full_proof_keeps_the_adhoc_record(self) -> None:
+        other = commit_repository(self.repo, "Other work", allow_empty=True)
+        _ = subprocess.run(["git", "-C", str(self.repo), "reset", "--hard", self.head], check=True, capture_output=True)
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        example = self.repo / "example.txt"
+        _ = example.write_text("Committed work.\n")
+        self.head = commit_repository(self.repo, "Checkpoint")
+        self.board_status = "outstanding"
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            if kind == phase_reservation.PENDING:
+                phase_reservation.committed(phase.directory, self.head)
+            for case, tip, text, code, reason in (
+                ("no commit", "", "Committed work.\n", 2, "Berth has no commit for reservation r1"),
+                ("commit not in the branch", other, "Committed work.\n", 2,
+                 f"Berth protects {other}, which HEAD does not contain"),
+                ("uncommitted change", self.head, "More work.\n", 0, "uncommitted changes: 'example.txt'"),
+            ):
+                with self.subTest(kind=kind, case=case):
+                    self.protected_tip = tip
+                    _ = example.write_text(text)
+                    with (mock.patch.object(staff, "caller_identity", return_value="fixture-session"),
+                          redirect_stderr(io.StringIO()) as errors):
+                        self.assertEqual(phase_reservation.main(args), code)
+                    self.assertIn(reason, errors.getvalue())
+                    self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], kind)
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+    def test_a_later_commit_of_an_adhoc_file_keeps_the_adhoc_record(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        example = self.repo / "example.txt"
+        _ = example.write_text("Protected work.\n")
+        self.protected_tip = commit_repository(self.repo, "Checkpoint")
+        _ = subprocess.run(["git", "-C", str(self.repo), "switch", "-qc", "side"], check=True, capture_output=True)
+        _ = example.write_text("Work of another branch.\n")
+        side = commit_repository(self.repo, "Other work")
+        _ = subprocess.run(["git", "-C", str(self.repo), "switch", "-q", "main"], check=True, capture_output=True)
+        _ = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                            "merge", "--no-ff", "-qm", "Merge", "side"], check=True, capture_output=True)
+        merged = phase_reservation.commit_id(self.repo, "HEAD")
+        _ = example.write_text("Later work.\n")
+        later = commit_repository(self.repo, "Later work")
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo), "--commit"]
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+                with self.subTest(kind=kind):
+                    if kind == phase_reservation.PENDING:
+                        phase_reservation.committed(phase.directory, merged)
+                    with redirect_stderr(io.StringIO()) as errors:
+                        self.assertEqual(phase_reservation.main([*args, later]), 0)
+                    self.assertIn(f"change the ad hoc files: {later}. "
+                                  + f"Run `cd {shlex.quote(str(self.repo))} && cargo-berth release r1`", errors.getvalue())
+                    self.assertNotIn(side, errors.getvalue())
+                    self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], kind)
+            _ = subprocess.run(["git", "-C", str(self.repo), "reset", "--hard", merged], check=True, capture_output=True)
+            with self.subTest(case="merged work does not count"):
+                self.assertEqual(phase_reservation.main([*args, merged]), 0)
+                self.assertFalse(phase.directory.exists())
         self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
 
     def test_a_checkpoint_in_another_checkout_keeps_the_invoking_checkouts_adhoc_record(self) -> None:

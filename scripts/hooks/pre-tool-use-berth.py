@@ -42,6 +42,14 @@ def _deny(reason: str) -> Answer:
     }}) + "\n")
 
 
+def _allow(notice: str) -> Answer:
+    """Allow the edit and give the agent the notice."""
+    return Answer(output=json.dumps({"systemMessage": notice, "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "additionalContext": notice,
+    }}) + "\n") if notice else ALLOWED
+
+
 def _refuse(reason: str) -> Answer:
     return _deny(f"cargo-berth refused this edit: {reason} Do not retry around it; "
                  + "tell your unit director, who answers berth overlaps.")
@@ -71,6 +79,7 @@ def _check(raw: str, *, claude: bool) -> Answer:
         from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 
         bound_environment = BOUND_PHASE_ENVIRONMENT
+        from scripts.berth.holders import default_order_notice
         from scripts.hooks import berth_edit_check
 
         answer = berth_edit_check.check_edit(fields, claude=claude)
@@ -83,7 +92,8 @@ def _check(raw: str, *, claude: bool) -> Answer:
         return _native_claude_hook(raw)
     if answer.native_claude:
         return _native_claude_hook(raw)
-    return _refuse(answer.reason) if answer.reason else ALLOWED
+    return (_refuse(answer.reason) if answer.reason
+            else _allow(default_order_notice(answer.default_orders)))
 
 
 def _check_in_time(raw: str, *, claude: bool, whole_process: bool) -> Answer:

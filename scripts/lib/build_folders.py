@@ -3920,15 +3920,16 @@ def numbered_copy_use_lease(path: Path) -> Generator[NumberedCopyUseLease | Numb
             directory = stack.enter_context(build_folder_lock.folder_parent(path, build_root(), create=False))
             inherited = next((str(fd) for fd, held in _locks.items() if held == path),
                              os.environ.get(NUMBERED_COPY_LOCK_ENV, ""))
-            descriptor = build_folder_lock.open_lock(path, directory, create=False)
-            _ = stack.callback(os.close, descriptor)
-            has_inherited_lock = False
+            descriptor = None
             if inherited.isdecimal():
                 with suppress(OSError, OverflowError):
                     if build_folder_lock.lock_current(path, directory, int(inherited)):
                         descriptor = os.dup(int(inherited))
-                        _ = stack.callback(os.close, descriptor)
-                        has_inherited_lock = True
+            has_inherited_lock = descriptor is not None
+            if descriptor is None:
+                # Open the lock last. A new descriptor can reuse a closed inherited number.
+                descriptor = build_folder_lock.open_lock(path, directory, create=False)
+            _ = stack.callback(os.close, descriptor)
             if not _take_lock(descriptor, fcntl.LOCK_EX, wait=False) or not build_folder_lock.lock_current(path, directory, descriptor):
                 raise BlockingIOError(f"{path}: numbered copy is busy")
             record = _numbered_copy_record(path, form, directory)

@@ -1,9 +1,10 @@
 """Add queued and imported prompts to the prompt record (List 923).
 
-Claude Code runs no prompt hook for words that nate types while a session works. They
-reach the conversation file only, which the List 922 guard keeps from agent writes.
+A prompt that arrives while a session works waits in a queue. The prompt hook runs at its
+submission and records who typed it. The conversation file shows its delivery.
 `record_queued` checks each conversation file for newly delivered prompts after its last read.
-`import_recent` runs once, at the first typed prompt
+It gives a prompt the mark of nate only when the prompt hook recorded it as typed.
+`import_recent` runs once, at the first line of the prompt hook
 after deploy: it adds the prompts of the last days, so nate types no older words again.
 The import also sets the record start and the offset of each file.
 """
@@ -28,7 +29,7 @@ from typing import BinaryIO, NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, prompt_ledger, transcripts
 from scripts.production.nate_turns import (
-    QueuedNateWords, TranscriptPrompt, TypedCommandWords, absorbed_command, queued_turn, typed_turn,
+    QueuedNateWords, TranscriptPrompt, TypedCommandWords, absorbed_command, queued_turn, row_time, typed_turn,
 )
 
 STATE_NAME = ".queued.json"
@@ -91,13 +92,14 @@ def _complete_lines(stream: BinaryIO, end: int) -> Iterator[bytes]:
 class QueuedDeliveryScan:
     def __init__(self, removes_without_attachment: Iterable[str]) -> None:
         self.unmatched_removes: set[str] = set(removes_without_attachment)
-        self.absorbed: set[str] = set(self.unmatched_removes)
+        # The time of each delivery. A checkpoint keeps no times.
+        self.absorbed: dict[str, datetime | None] = dict.fromkeys(self.unmatched_removes)
         self.attachments: set[str] = set()
         self.pending: dict[str, list[tuple[int, QueuedNateWords]]] = {}
 
     def delivered(self, row: dict[str, object], position: int) -> Iterator[QueuedNateWords]:
         if command := absorbed_command(row):
-            self.absorbed.add(command)
+            self.absorbed[command] = row_time(row)
             if command not in self.attachments:
                 self.unmatched_removes.add(command)
             for _, words in self.pending.pop(command, ()):
@@ -123,6 +125,23 @@ class QueuedDeliveryScan:
         if self.pending:
             result["oldest_attachment"] = min(attachments[0][0] for attachments in self.pending.values())
         return result
+
+
+def _delivered_source(folder: Path, session: str, words: QueuedNateWords,
+                      delivered: datetime | None) -> prompt_ledger.Source:
+    """Read who typed a delivered prompt from the line of the prompt hook.
+
+    Claude Code queues a prompt after its prompt hook ends, so the line is there before each reader.
+    The hook runs in the session, so the reader needs no pane or script evidence.
+    """
+    until = delivered or datetime.now(UTC)
+    match prompt_ledger.hook_source(folder, session, words.full_text, words.time, until):
+        case "typed":
+            return "queued"
+        case "script":
+            return "script"
+        case None:
+            return "unproved"
 
 
 def record_queued(path: Path) -> None:
@@ -159,7 +178,8 @@ def record_queued(path: Path) -> None:
                 for position, row in _rows(stream, size, QUEUE_MARKERS):
                     for words in scan.delivered(row, position):
                         if position >= offset and (since is None or words.time >= since):
-                            write(prompt_ledger.Entry(session, words.full_text, words.time, "queued"))
+                            source_kind = _delivered_source(folder, session, words, scan.absorbed[words.source_uuid])
+                            write(prompt_ledger.Entry(session, words.full_text, words.time, source_kind))
                 queues[session] = scan.checkpoint()
             state["offsets"][session] = stream.tell()
         _save(folder, state)
