@@ -10,7 +10,8 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch or session.
+Use prove <rule> <list> <list> <list> for cargo-berth-output, ended-work-folder, finished-worktree,
+idle-worktree-output, old-unit, retired-unit-run, scratch or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -2362,6 +2363,21 @@ def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.C
     return removal_guard.Removed()
 
 
+def release_verify_pair(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                        removed: removal_guard.Removed) -> removal_guard.Removed:
+    """Remove the lock and lease of a removed Verify output. A later checkout at the same path makes them again."""
+    try:
+        release = build_folders.release_removed_folder(path, parent=parent)
+    except (OSError, RuntimeError, ValueError) as error:
+        fault = removal_guard.single_line(error)
+    else:
+        if release in (build_folders.FolderPairRelease.RELEASED, build_folders.FolderPairRelease.PAIR_ABSENT):
+            return removed
+        fault = release.value
+    detail = f"the lock and lease stay: {fault}"
+    return removal_guard.Removed(f"{removed.detail}. {detail}" if removed.detail else detail)
+
+
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
     if (kind := row_kind(row)) is None:
@@ -2386,12 +2402,21 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                     return removal_guard.Kept(removal_guard.single_line(error), stop=True)
                 raise
         # The guard checks the path template before the removal opens any folder.
-        _ = guard.checked_location(row.path)
+        _, form = guard.checked_location(row.path)
+        idle_forms = {
+            finished_output.IDLE_WORKTREE_OUTPUT_REASON: (removal_guard.Form.VERIFY, removal_guard.Form.SHORT),
+            finished_output.IDLE_BERTH_REASON: (removal_guard.Form.SHORT,),
+        }.get(row.reason)
+        if form is removal_guard.Form.VERIFY if idle_forms is None else form not in idle_forms:
+            return removal_guard.Kept("the folder form does not fit the reason of the row")
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
-            return finished_output.remove_listed_output(
+            result = finished_output.remove_listed_output(
                 row, guard, parent=parent, check_use=form_folder_use, on_failure=on_failure,
                 record_delete=lambda path: record_target_deletes([path], known_targets=[path]),
             )
+            if form is removal_guard.Form.VERIFY and isinstance(result, removal_guard.Removed):
+                return release_verify_pair(row.path, parent, result)
+            return result
     except removal_guard.Refused as error:
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, str(error)))
         raise
@@ -7613,7 +7638,7 @@ def save_judged_outputs(judged: JudgedOutputs, outputs: Collection[Path] | None)
 def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float, notices: SweepNotices, *,
                        removing: bool) -> int:
-    """Judge and list the unused outputs of open worktrees; with removing, remove each one before the next one.
+    """Judge and list the unused outputs of open worktrees and of Verify; with removing, remove each one before the next one.
 
     The order is random, so a slow output cannot stop each sweep before the same outputs.
     """
@@ -7624,7 +7649,7 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
         guard = removal_guard.read()
     except removal_guard.Refused as error:
         detail = removal_guard.single_line(error)
-        print(f"kept {len(waiting)} unused outputs of open worktrees: {detail}")
+        print(f"kept {len(waiting)} unused outputs: {detail}")
         for path in waiting:
             notices.record_failure(path, finished_output.SweepFailure(
                 finished_output.SweepFailureKind.GUARD_REFUSAL, detail))
@@ -7645,7 +7670,7 @@ def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
                 listing, hashlib.sha256(listing.read_bytes()).hexdigest(), frozenset((path,)), guard,
                 removal_guard.print_row, stop_requested=stop_requested)
     if waiting:
-        print(f"unused outputs of open worktrees: the sweep stopped, {len(waiting)} of "
+        print(f"unused outputs: the sweep stopped, {len(waiting)} of "
               + f"{len(finished.idle_worktree_outputs)} not assessed")
     return status
 
@@ -7715,7 +7740,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # The published list is the record of each removal, and it exists before the first removal.
     # Whole outputs go first, then sessions and copies. The parts go after them, because their
     # backlog has no fixed end: each kept output is judged, listed and cleared before the next one (List 2901).
-    # The unused outputs of open worktrees use only the time that is left after the other kinds (List 6356).
+    # The unused outputs of open worktrees and of Verify use only the time left after the other kinds (List 6356).
     scans = PROFILE_USES.set({})
     walks = target_leftovers.WALKS.set({})
     try:

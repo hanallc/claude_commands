@@ -16,7 +16,7 @@ from scripts.aws_target.daily_limit import (
 )
 from scripts.production import merge_checkpoint
 from scripts.lib import scratch
-from scripts.production.merge_checkpoint_test_support import REAL_MERGE_TESTS, STARTED, STUB
+from scripts.production.merge_checkpoint_test_support import REAL_MERGE_TESTS, STARTED, TRIAL, STUB
 from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
 from scripts.production.checkpoint_run_test_support import set_up_checkpoint_merge
 
@@ -367,7 +367,7 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         sha = self.checkpoint()
         alternate = self.run_checkpoint(sha, trial="review trial: UX 2, code 3, review 14 min, UX check 4 min, UX repair 1 min")
         self.assertEqual(alternate.process.returncode, 1)
-        self.assert_stopped_before_merge(alternate, "failed", "review trial: ux <N> findings")
+        self.assert_stopped_before_merge(alternate, "failed", "review trial: ux <N or unknown> findings")
         self.assertIn("input: failed", alternate.process.stdout)
         result = self.run_checkpoint(sha)
         self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
@@ -380,6 +380,16 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                             ("--ux-repair-minutes", "1")):
             self.assertEqual(review[0][review[0].index(flag) + 1], value)
         self.assertNotIn("--note", review[0])
+
+    def test_an_unknown_code_count_reaches_the_record_without_a_number(self) -> None:
+        sha = self.checkpoint()
+        refused = self.run_checkpoint(sha, trial=TRIAL.replace("minutes 14", "minutes unknown"))
+        self.assert_stopped_before_merge(refused, "failed", "code <N or unknown> findings")
+        result = self.run_checkpoint(sha, trial=TRIAL.replace("code 3", "code unknown"))
+        self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
+        review, = self.events("review_regime.py")
+        self.assertNotIn("--code-findings", review)
+        self.assertEqual(review[review.index("--ux-findings") + 1], "2")
 
     def test_a_checkpoint_merge_adds_a_review_row_beside_an_older_row(self) -> None:
         self.env["MERGE_CHECKPOINT_REVIEW_REGIME"] = str(Path(__file__).with_name("review_regime.py"))
