@@ -42,7 +42,7 @@ from scripts.list_copy.validation_actions import (
 )
 from scripts.list_copy.validation_list import PARTS
 from scripts.list_copy.validation_result import (
-    Names, NotBuilt, OperationResult, PartResult, read_report, write_joined_report, write_report,
+    Names, NotBuilt, OperationResult, PartResult, item_numbers, read_report, write_joined_report, write_report,
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
@@ -218,14 +218,21 @@ class Placeholders:
     def press(self, action: Press) -> Press:
         steps = tuple(Click(self.text(step.selector)) if isinstance(step, Click)
                       else Type(self.text(step.selector), self.text(step.words)) for step in action.before)
-        return Press(self.text(action.selector), steps, self.text(action.page))
+        return Press(self.text(action.selector), steps, self.text(action.page), action.sends)
 
 
 type Records = dict[str, dict[str, object]]
 PROJECTION_CHANGED: dict[str, object] = {"changed": True}
 
 
-# Exclude process locks, admission leases, the count and review caches, and handoff index timestamps.
+def without_projections(changed: Records) -> Records:
+    """Leave out the projections. A projection repeats an item, and the page server can write it at any time."""
+    return {name: fields for name, fields in changed.items() if fields != PROJECTION_CHANGED}
+
+
+# The page server writes this file in the root of the state folder at each start, with a clock value.
+SERVER_START_FILE = Path("review-reply-proofs-moved.json")
+# Exclude process locks, admission leases, the count and review caches, handoff index timestamps and SERVER_START_FILE.
 # Exclude the notices of the page server about documents that the copy does not hold. Each run makes them again at another time.
 # Projections repeat the item. Keep a change marker for each projection.
 SKIP_DIRECTORIES = {"counts", "review-folders", "admission", "question-locks", "investigation-locks", ".review-save-faults", "__pycache__"}
@@ -288,6 +295,8 @@ class StoreSnapshot:
                 if name.endswith(".lock") or name == ".list-handoffs.stamps":
                     continue
                 path = Path(directory) / name
+                if path.relative_to(root) == SERVER_START_FILE:
+                    continue
                 try:
                     status = path.lstat()
                 except FileNotFoundError:
@@ -914,6 +923,19 @@ class Validation:
         start = self.start(action, values)
         if start.refusal or did_nothing(start.output):
             raise Failed(start.refusal or start.output)
+        _ = self.error_words(start)
+
+    def error_words(self, start: ToolStart, expected: str = "") -> str:
+        """Give the error lines about the items of the run from a start that ended with 0. They must be the expected words.
+
+        Leave out the other lines, because an item of the copied List can have an old fault.
+        """
+        numbers = self.names.items.keys() | set(self.reserved_numbers(record_store.state_root()))
+        words = "\n".join(line for line in start.errors.splitlines()
+                          if numbers & item_numbers(line) or any(re.search(rf"\b{re.escape(question)}\b", line) for question in self.names.questions))
+        if words != expected:
+            raise Failed(f"The tool gave the errors {words!r}. Expected {expected!r}.")
+        return words
 
     def refusal_words(self, action: Refusal, start: ToolStart, values: Placeholders) -> str:
         """Give the words of a start that did not do the work. They must be the expected words."""
@@ -923,6 +945,7 @@ class Validation:
                            else (start.output, reason))
         if self.names.normalize(words) != self.names.normalize(expected):
             raise Failed(f"The tool gave {words!r}. Expected refusal {reason!r}.")
+        _ = self.error_words(start)
         return words
 
     def together(self, action: Together, operation: Operation, at: datetime) -> str:
@@ -937,19 +960,21 @@ class Validation:
             raise Failed(f"{len(winners)} starts did the work. Expected 1. "
                          + " ".join(start.refusal or start.output for start in lost.values()))
         winner, = winners
+        _ = self.error_words(starts[runs.index(winner)])
         (loser, start), = lost.items()
         self.runs[operation.name] = winner
         self.names.runs.update({winner: values.run, loser: f"{values.run}-lost"})
         return self.refusal_words(action.tool, start, replace(values, run=winner))
 
-    def unsent_tool(self, action: Tool, values: Placeholders, cursor: int) -> str:
-        """Run the tool while each send fails. It can stop, or save its work and end with 0."""
+    def unsent_tool(self, action: FailedSend, values: Placeholders, cursor: int) -> str:
+        """Run the tool while each send fails. It can stop, or save its work and end with 0. The error words are the result."""
         with sends_with("failed 3"):
-            start = self.start(action, values)
+            start = self.start(action.action, values)
         if not any(map(failed_send, read_outbox(cursor, outbox_end()))):
             raise Failed(f"{NO_EFFECT} {start.refusal}".rstrip())
+        errors = self.error_words(start, values.text(action.error))
         self.wait_for_notices()
-        return start.refusal
+        return start.refusal or errors
 
     def unsaved_tool(self, action: Tool, values: Placeholders, fault: AbstractContextManager[None]) -> str:
         """Run the tool while its write fails. The error words are the result."""
@@ -1001,7 +1026,7 @@ class Validation:
                    work: Callable[[], dict[str, object]]) -> dict[str, object]:
         """Do the page action. The page server replies first and sends its messages later, so wait for them."""
         notices = self.unsent_notices()
-        if isinstance(action, MoveUp) or not action.page:
+        if isinstance(action, MoveUp) or not action.sends:
             return with_sends(work(), "The page server did not send its message.",
                               lambda: self.unsent_notices() <= notices)
         answers = unsent_answers()
@@ -1034,7 +1059,7 @@ class Validation:
                     self.pages.press, self.items[operation.items[0]], values.press(action)))
             case FailedSend() as action:
                 self.runs[operation.name] = values.run
-                return self.unsent_tool(action.action, values, cursor), {}
+                return self.unsent_tool(action, values, cursor), {}
             case BrokenWrite() as action:
                 fault = broken_write(values.path(action.path))
                 if isinstance(action.action, Press):
@@ -1094,17 +1119,16 @@ class Validation:
         if len(numbers) != len(expected):
             raise Failed(f"The operation made {len(numbers)} items. Its row names {len(expected)}.")
 
-    def early_writes(self, before: StoreSnapshot) -> Generator[str]:
-        """Name each write after the last operation. A projection repeats an item, and a read can write it."""
-        for name, fields in self.baseline.diff(before, self.names).items():
-            if fields != PROJECTION_CHANGED:
-                yield f"Before this operation: {name} changed: {', '.join(fields)}."
+    def late_writes(self, now: StoreSnapshot, when: str) -> Generator[str]:
+        """Name each write after the last operation."""
+        for name, fields in without_projections(self.baseline.diff(now, self.names)).items():
+            yield f"{when} this operation: {name} changed: {', '.join(fields)}."
 
-    def early_sends(self, end: int) -> Generator[str]:
+    def late_sends(self, end: int, when: str) -> Generator[str]:
         """Name each message after the last operation. Leave out the fault messages of the copied List."""
         for line in read_outbox(self.outbox_read, end):
-            if "copied_fault" not in cast(dict[str, object], self.names.normalize(line)):
-                yield f"Before this operation: {line['program']} {' '.join((*line['arguments'], line['text']))}".rstrip()
+            if not self.names.copied_fault(line):
+                yield f"{when} this operation: {line['program']} {' '.join((*line['arguments'], line['text']))}".rstrip()
 
     def run(self, operation: Operation, at: datetime) -> OperationResult:
         action = operation.action
@@ -1128,13 +1152,13 @@ class Validation:
         with collect("records", failures):
             before = StoreSnapshot.capture(record_store.state_root())
             if begun:
-                failures.extend(self.early_writes(before))
+                failures.extend(self.late_writes(before, "Before"))
             self.baseline.preserve(before)
             ready = True
         with collect("outbox", failures):
             cursor = outbox_end()
             if begun:
-                failures.extend(self.early_sends(cursor))
+                failures.extend(self.late_sends(cursor, "Before"))
             self.outbox_read = cursor
         with collect("action", failures):
             set_clock(CLOCK_OFFSET, at)
@@ -1149,7 +1173,7 @@ class Validation:
                 with collect("items", failures):
                     self.name_additions(operation, after)
                 changed = self.baseline.diff(after, self.names)
-                if isinstance(action, Refusal) and refusal and changed:
+                if isinstance(action, Refusal) and refusal and without_projections(changed):
                     failures.append("The refused action changed a record.")
                 records = self.names.normalize(changed)
                 self.baseline.preserve(after)
@@ -1181,6 +1205,23 @@ class Validation:
                 pages["workflow"] = self.names.normalize(self.pages.workflow())
         return OperationResult(operation.name, records, sent, work, pages,
                                tuple(str(self.names.normalize(error)) for error in failures), refusal)
+
+    def run_last(self, operation: Operation, at: datetime) -> OperationResult:
+        """Do the last operation of the part. No later operation can find its late changes, so look for them now."""
+        return self.with_late_changes(self.run(operation, at))
+
+    def with_late_changes(self, result: OperationResult) -> OperationResult:
+        """Add each write and message after the last operation to its failures."""
+        if not self.baseline.root.exists():
+            return result
+        failures: list[str] = []
+        with collect("pages", failures):
+            self.pages.finish()
+        with collect("records", failures):
+            failures.extend(self.late_writes(StoreSnapshot.capture(record_store.state_root()), "After"))
+        with collect("outbox", failures):
+            failures.extend(self.late_sends(outbox_end(), "After"))
+        return replace(result, failures=(*result.failures, *(str(self.names.normalize(error)) for error in failures)))
 
 
 class OperationTimeout(BaseException):
@@ -1230,11 +1271,12 @@ def main(revision: str, part: Part, first: int) -> int:
             for operation in operations:
                 cancellation.check()
                 at += timedelta(hours=1) + operation.later
+                run = validation.run_last if operation is operations[-1] else validation.run
                 start = time.monotonic()
                 _ = signal.alarm(limit)
                 try:
                     try:
-                        result = cancellation.interruptible(partial(validation.run, operation, at))
+                        result = cancellation.interruptible(partial(run, operation, at))
                     finally:
                         _ = signal.alarm(0)
                     cancellation.check()

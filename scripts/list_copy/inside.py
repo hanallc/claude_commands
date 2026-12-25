@@ -85,14 +85,16 @@ def sends_with(outcome: str) -> Generator[None]:
 
 @dataclass(frozen=True)
 class ToolStart:
-    """One start of a tool. A refused start keeps the words of the tool."""
+    """One start of a tool. A refused start keeps the words of the tool. `errors` is the stderr of a start that ended with 0."""
     output: str
     refusal: str
+    errors: str = ""
 
 
 def start_tool(role: ScriptedRole, arguments: Sequence[str], *, program: Path) -> ToolStart:
     try:
-        return ToolStart(role.tool(*arguments, program=program).stdout.strip(), "")
+        done = role.tool(*arguments, program=program)
+        return ToolStart(done.stdout.strip(), "", done.stderr.strip())
     except RuntimeError as error:
         return ToolStart("", str(error))
 

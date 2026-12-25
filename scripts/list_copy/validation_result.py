@@ -53,6 +53,11 @@ _RUN_VALUE = re.compile(
     r'(?P<before>\b(?:L|[Ii]tem |[Pp]lan )|"(?:' + "|".join(sorted(_ITEM_FIELDS)) + r')\\*": \\*"?)(?P<number>\d+)\b|[0-9a-f]')
 
 
+def item_numbers(words: str) -> set[int]:
+    """Give the number of each item that the words name."""
+    return {int(match["number"]) for match in _REFERENCE.finditer(words) if match["number"]}
+
+
 @dataclass
 class Names:
     """Keep the identities of the copy and the clock reading at each operation."""
@@ -194,6 +199,16 @@ class Names:
 
         return [entry for entry in fields.items() if not _RANDOM_LABEL.search(entry[0])] + sorted(random, key=content)
 
+    def copied_fault(self, line: Mapping[str, object]) -> bool:
+        """Tell if this is a fault message of the copied List. Read the words of the program, and give no value a name."""
+        arguments = cast(list[str], line["arguments"])
+        if line["program"] != "send" or "review_save_bug" not in arguments:
+            return False
+        generations = [word.split(":")[-2] for flag, word in zip(arguments, arguments[1:])
+                       if flag == "--key" and word.startswith("review-save-fault:")]
+        mentions_item = any(self.items.keys() & item_numbers(word) for word in (*arguments, str(line.get("text", ""))))
+        return not mentions_item and bool(self.copied_faults.intersection(generations))
+
     def _outbox_line(self, fields: dict[str, object]) -> dict[str, object]:
         """Use the operation clock even when the program runs with isolated Python."""
         arguments = iter(cast(list[str], fields["arguments"]))
@@ -210,13 +225,8 @@ class Names:
             if word in ("--session-id", "--system-prompt"):
                 _ = next(arguments, None)
         line = {**fields, "arguments": kept, "time": self._operations[-1][1]}
-        if fields["program"] == "send" and "review_save_bug" in kept:
-            generations = [word.split(":")[-2] for flag, word in zip(kept, kept[1:])
-                           if flag == "--key" and word.startswith("review-save-fault:")]
-            mentions_item = any(match["number"] and int(match["number"]) in self.items
-                                for word in (*kept, str(fields.get("text", ""))) for match in _REFERENCE.finditer(word))
-            if not mentions_item and self.copied_faults.intersection(generations):
-                line["copied_fault"] = True
+        if self.copied_fault(fields):
+            line["copied_fault"] = True
         return line
 
     def _value(self, value: object, key: str) -> object:

@@ -66,10 +66,13 @@ class Press:
     `page` is the page that holds the control: an address that starts with "/", or a fragment of Studio.
     The selectors then count from the document.
     Without it, the page is that of the first item, and the selectors count from the item.
+    `sends` tells that the page server sends a message that no saved notice of the item shows.
+    The operation then waits for a send in the outbox, and fails without one.
     """
     selector: str
     before: tuple[Click | Type, ...] = ()
     page: str = ""
+    sends: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,8 +86,12 @@ class Together:
 
 @dataclass(frozen=True)
 class FailedSend:
-    """Run the tool while each send fails. Then let the sends succeed again. The tool must try to send."""
+    """Run the tool while each send fails. Then let the sends succeed again. The tool must try to send.
+
+    `error` holds the exact error lines about the items of the run when the tool ends with 0. Empty: it prints none.
+    """
     action: Tool
+    error: str = ""
 
 
 @dataclass(frozen=True)
