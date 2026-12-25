@@ -29,11 +29,12 @@ REFUSED = "after.cycle"
 OTHERS = [name for name in BUILT if name != REFUSED]
 
 
-def change_check(different: int = 0, permitted: int = 0, after_move: int = 0, before: int = 7024) -> ChangeCheck:
+def change_check(different: int = 0, permitted: int = 0, after_move: int = 0, before: int = 7024,
+                 wrong: str = "open to closed") -> ChangeCheck:
     """Give a check with one class for the differences and one for the permitted differences."""
     classes: list[ChangeClass] = [
         {"class": name, "count": count, "permitted": name == "closed to open", "examples": ["sdlc/C291 on L1009"]}
-        for name, count in (("open to closed", different), ("closed to open", permitted)) if count]
+        for name, count in ((wrong, different), ("closed to open", permitted)) if count]
     return {"time": "2026-12-24T01:40:00+00:00", "total": 7024, "total_before": before, "different": different,
             "permitted": permitted, "after_move": after_move, "classes": classes}
 
@@ -473,10 +474,13 @@ class ReportPageTests(unittest.TestCase):
                 (change_check(different=1), "The state of the changes has 1 difference from the view before the move.",
                  (row.format("open to closed", 1, "Different"),)),
                 (change_check(different=926), "The state of the changes has 926 differences from the view before the move.", ()),
-                (change_check(before=7025), "The check found 7024 changes, but the view before the move has 7025.", ()),
+                (change_check(different=1, before=7025, wrong="not read now | no verdict"),
+                 "The state of the changes has 1 difference from the view before the move.",
+                 (row.format("not read now | no verdict", 1, "Different"),)),
+                (change_check(before=7023), "", ()),
                 (change_check(permitted=3, after_move=2), "",
                  ("Permitted differences: 3. They are not a failure.", row.format("closed to open", 3, "Permitted"),
-                  "Differences on items that changed after the move: 2. They are not a failure."))):
+                  "Differences on items that changed after the move, or on changes filed after the move: 2. They are not a failure."))):
             with self.subTest(check=check):
                 _ = path.write_text(json.dumps(check), encoding="utf-8")
                 page = self.page(full_run())
@@ -487,7 +491,7 @@ class ReportPageTests(unittest.TestCase):
                 group = self.section(page, title)
                 self.assertEqual("The check found no failure." in group, not failure)
                 time = shown_time(datetime.fromisoformat(check["time"]), labeled=True)
-                for text in ("the shown state of 7024 changes with the view before the move.",
+                for text in (f"the shown state of 7024 changes with the view before the move. That view has {check['total_before']} changes.",
                              f"Time of the check: {time}.", failure, *words):
                     self.assertIn(text, group)
         path.unlink()

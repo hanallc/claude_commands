@@ -152,7 +152,7 @@ class ChangeCheck(TypedDict):
     total_before: int        # the number of changes in the view before the move
     different: int           # without the permitted differences
     permitted: int
-    after_move: int          # differences on items that changed after the move
+    after_move: int          # differences on items that changed after the move, or on changes filed after the move
     classes: list[ChangeClass]
 
 
@@ -415,14 +415,10 @@ def _problems(report: ListReport, full: FullRun) -> list[Problem]:
 
 
 def _change_problems(check: ChangeCheck) -> list[Problem]:
-    """Give one failure for a different number of changes, and one for all differences."""
-    total, before, different = check["total"], check["total_before"], check["different"]
-    failures: list[str] = []
-    if total != before:
-        failures.append(f"The check found {plural(total, 'change')}, but the view before the move has {before}.")
-    if different > 0:
-        failures.append(f"The state of the changes has {plural(different, 'difference')} from the view before the move.")
-    return [Problem(failure, "", "The state of each change") for failure in failures]
+    """Give one failure for all differences."""
+    different = check["different"]
+    return [Problem(f"The state of the changes has {plural(different, 'difference')} from the view before the move.", "",
+                    "The state of each change")] if different > 0 else []
 
 
 def _recording_exists(folder: Path, full: FullRun) -> bool:
@@ -646,12 +642,13 @@ def _change_states(check: ChangeCheck) -> str:
     result = "".join(_text(problem.fault, "bad") for problem in problems) or _text("The check found no failure.")
     others = "".join(_text(f"{words}: {count}. They are not a failure.") for words, count in (
         ("Permitted differences", check["permitted"]),
-        ("Differences on items that changed after the move", check["after_move"])) if count > 0)
+        ("Differences on items that changed after the move, or on changes filed after the move", check["after_move"])) if count > 0)
     classes = _table({"Class": 46, "Count": 10, "Result": 14, "Examples": 30}, (
         (html.escape(row["class"]), html.escape(str(row["count"])), "Permitted" if row["permitted"] else "Different", _list(row["examples"]))
         for row in check["classes"])) if check["classes"] else ""
     return _group(title, _card(
-        _text(f"The check compared the shown state of {plural(check['total'], 'change')} with the view before the move."),
+        _text(f"The check compared the shown state of {plural(check['total'], 'change')} with the view before the move. "
+              + f"That view has {plural(check['total_before'], 'change')}."),
         _text(f"Time of the check: {_time(check['time'])}."), result, others, classes), failed=bool(problems))
 
 

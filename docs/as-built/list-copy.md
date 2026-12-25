@@ -144,15 +144,21 @@ There is no compare without `--approved`, with `--cutover-only`, or if part (a) 
 An absent approved report stops the command with an error before it removes a file.
 A damaged approved report gives no compare. The error goes to stderr and stops no part.
 `report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal.
-`--changes <file>` names the JSON result of the check of the changes. The command `/session/sneezy/change-move-check/check_changes_view.py --json <file>` writes it. That command compares the shown state of each change with the view before the changes moved to the new store.
+`--changes <file>` names the JSON result of the check of the changes. The command `scripts/production/check_changes_view.py` writes it. That command compares the shown state of each change with the view before the changes moved to the new store.
+Run `~/.claude/scripts/lib/py -B ~/.claude/scripts/production/check_changes_view.py --backup <backup of the stop> --tables <saved tables> --moved-at <ISO time with zone> --json <file>`.
+`--moved-at` must not be earlier than the last log event that the move wrote. A later time is safe.
+Exit 0 means no difference, or only permitted classes. Exit 1 means a difference. Exit 2 means that the input is not usable, or that the page cannot read or show a record.
 Remove the older result file before you start that command. Run the command directly before `full`. Continue only if it wrote a new file.
-Exit code 0 or 1 alone does not prove a new file, because Python also gives exit code 1 for a crash.
+Exit code 0 or 1 alone does not prove a new file, because Python also gives exit code 1 if the program cannot start.
 The keys of the file are `time`, `total`, `total_before`, `different`, `permitted`, `after_move` and `classes`. Each class has `class`, `count`, `permitted` and `examples`.
 The command `full` reads the file before it removes a file, and saves it as `changes.json` in the report folder. It saves the file before it makes the copy. An absent file, or a file that is not UTF-8, stops the command with an error before it removes a file.
-All differences are one failure on the page. A number of changes that is not equal to the number before the move is one more failure.
+All differences in `different` are one failure on the page. An old change that the new view lost is in `different`. Its class starts with "not shown now" if an item showed the change before, and with "not read now" if no item showed it.
+An old change that the new view does not read is always in `different`, also if its item changed after the move.
+The page shows `total` and `total_before` as information. Two different numbers alone are not a failure, because a person can file a change after the move.
 The page shows the time of the check. A file is damaged if a key is absent, a count is not a whole number of 0 or more, or a total is 0.
 It is also damaged if the time has no zone, or if the counts of the classes do not add up to `different` and `permitted`.
-Permitted differences, and differences on items that changed after the move, are not a failure.
+`after_move` counts the differences on items that changed after the move, or on changes filed after the move.
+These differences and the permitted differences are not a failure.
 The check does not change the exit code of `full`.
 Without the check, or with a damaged file, the page names the check as a missing result and is not ready for Go.
 `--cutover-only` skips part (a) and makes no second copy. The page then shows part (a) as not run.
