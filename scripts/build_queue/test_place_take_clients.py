@@ -12,12 +12,15 @@ import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records as records
-from scripts.build_queue import first_step, memory_feed, placement, queue_place, test_memory_feed
+from scripts.build_queue import first_step, memory_feed, pending_replacement, placement, queue_place, test_memory_feed
+from scripts.build_queue import admission_service as service
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, Exchange, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes, wait_reply,
+    AdmissionFixture, Exchange, FixedSystemReader, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes, wait_reply,
 )
-from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
-from scripts.build_queue.placement_test_support import local_candidate, placement_request
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON, NotReplaced
+from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+from scripts.build_queue.test_place_take import mac_step, unit_place, unit_request, wait_in_line
 from scripts.lib import build_folders
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -184,6 +187,65 @@ class ReplacedClientTests(unittest.TestCase):
                     CopyQueuePosition(request.episode, request.since),
                     wire.RunIdentity(request.owner.pid, request.owner.start_time), replaces=replaced)
                 self.assertEqual(program.refresh().identity.replaces, replaced)
+
+    def test_a_grant_ends_the_pending_ids_and_a_wait_or_a_refusal_keeps_them(self) -> None:
+        run, replaced = wire.RunIdentity(4242, "99"), (wire.RunIdentity(11, "22"),)
+        refusal = "--replace 11:22 names no waiting run of unit queue in fixture; this run did not enter the line"
+        for kind in ("refusal", "wait", "grant"):
+            with self.subTest(kind), AdmissionFixture() as fixture:
+                request = placement_request(fixture)
+                request = replace(request, run=run, identity=replace(request.identity, replaces=replaced))
+                answer = (wire.Refused(refusal) if kind == "refusal"
+                          else wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+                          if kind == "wait"
+                          else wire.Assignment(placement.PlacementAssignment(request.episode, "attempt",
+                              request.constraints.candidates[0].destination, request.constraints.source_key, request.owner,
+                              request.constraints.session, request.since)))
+                answer_with(fixture, Exchange(reply_bytes(answer)))
+                environment = pending_replacement.save(fixture.root / "pending.json",
+                                                       pending_replacement.PendingReplacement(run, replaced))
+                with mock.patch.dict(os.environ, environment), redirect_stderr(io.StringIO()):
+                    # A program that starts its own run in the same process tree does not get the ids.
+                    self.assertEqual(pending_replacement.runs_to_replace(wire.RunIdentity(4243, "99")), ())
+                    self.assertEqual(pending_replacement.runs_to_replace(run), replaced)
+                    if kind == "refusal":
+                        with self.assertRaises(client.ReplacementRefused):
+                            _ = client.request_placement(request)
+                    else:
+                        self.assertEqual(client.request_placement(request), answer)
+                    self.assertEqual(pending_replacement.runs_to_replace(run), () if kind == "grant" else replaced)
+                    self.assertEqual(pending_replacement.is_pending(os.environ), kind != "grant")
+
+    def test_a_wait_before_the_queue_knows_the_run_keeps_the_ids_for_the_next_request(self) -> None:
+        with PlacementFixture() as fixture:
+            old_run = fixture.run_owner()
+            wait_in_line(fixture, unit_request(fixture, old_run))
+            _ = fixture.run_pass()
+            reading = fixture.server.system_evidence
+            assert isinstance(reading, service.SystemEvidence)
+            answer_with(fixture, *(Exchange(answer=lambda item: fixture.server.handle_request(item)[0]) for _ in range(2)))
+            reader = fixture.server.system_reader
+            # The process reading of the queue is older than the new run.
+            fixture.server.system_reader = FixedSystemReader(reading)
+            new_run = fixture.run_owner()
+            environment = pending_replacement.save(fixture.root / "pending.json",
+                                                   pending_replacement.PendingReplacement(new_run, (old_run,)))
+
+            def next_request() -> wire.PlacementRequest:
+                request = mac_step(fixture, new_run)
+                return replace(request, identity=replace(request.identity, job=GATE_JOB_NOT_RECORDED,
+                                                         replaces=pending_replacement.runs_to_replace(new_run)))
+
+            with mock.patch.dict(os.environ, environment):
+                first = next_request()
+                self.assertEqual(client.request_placement(first), wire.PlacementWait(first.episode, first.since, 0, ()))
+                self.assertIsInstance(unit_place(fixture, old_run).replaced_by, NotReplaced)
+                fixture.server.system_reader = reader
+                second = next_request()
+                self.assertEqual(second.identity.replaces, (old_run,))
+                self.assertIsInstance(client.request_placement(second), wire.PlacementWait)
+            self.assertEqual(unit_place(fixture, old_run).replaced_by, new_run)
+
 
 class TeamRunsTests(unittest.TestCase):
     """List 590: the first wait names the other waiting runs of the unit, and a unit withdraws its own run."""
