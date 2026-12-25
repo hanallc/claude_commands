@@ -1,13 +1,14 @@
 """Check the exact lock inode for a build folder."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Generator
+from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 from importlib import import_module
 import os
 from pathlib import Path
+import re
 import stat
 import time
 from typing import Literal, Protocol, cast
@@ -51,6 +52,20 @@ class ProtectedBuildNames:
 
 
 USER_REMOVAL_ROOTS = frozenset({"slot"})
+# Verify puts the output of a checkout with no output link in <build root>/<repo>/.verify/w-<hash>, but the output of a
+# task clone stays in the clone. The hash is the SHA-256 of the checkout path.
+# The repository is VERIFY_REPO when Git gives no usable name.
+VERIFY_REPO = "verify"
+VERIFY_UNIT = ".verify"
+VERIFY_PREFIX = "w-"
+_VERIFY_NAME = re.compile(re.escape(VERIFY_PREFIX) + r"[0-9a-f]{64}")
+
+
+def names_verify_output(parts: Sequence[str]) -> bool:
+    """Whether a path below the build root, as parts, has the exact form of a Verify output."""
+    return len(parts) == 3 and parts[1] == VERIFY_UNIT and _VERIFY_NAME.fullmatch(parts[2]) is not None
+
+
 _LOCK_MARK = b"build-folder-lock\n"
 
 

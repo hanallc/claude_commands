@@ -34,11 +34,11 @@ from scripts.message import review_hold, send as message_send, send_result, sess
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
-    change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
+    change_review, change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
     unrouted_alert,
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
-from scripts.review_links import answer_sources, change_page, decision_items, question_answers, question_record
+from scripts.review_links import answer_sources, change_browser, change_page, decision_items, question_answers, question_record
 from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold, serve
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (
@@ -3060,12 +3060,18 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             chip = re.findall(r'data-reply-chip="([^"]*)"', body)
             return chip[0], body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
 
+        def published_chip() -> str:
+            body = list_page.render(self.root / "reviews", include_counts=False,
+                                    rows_from=list_page.StudioRows.PUBLISHED).decode()
+            return body.split('data-reply-chip="', 1)[1].split('"', 1)[0]
+
         _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
             "tell-680", "Start the work.", recipient=DWIGHT.id))
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "Words that wait for delivery show no note.")
-        self.assertNotEqual(chip, "answering")
-        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
+        self.assertEqual(chip, "answering", "The save starts Answering.")
+        self.assertEqual(published_chip(), "answering", "The published row agrees with the record.")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERING)
         the_list.deliver_feedback(MORTY.id, item.id, "tell-680", lambda _, feedback: replace(feedback, state="sent"))
         chip, cell = row()
         self.assertEqual(chip, "answering")
@@ -3079,7 +3085,165 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "The note ends when the producer writes.")
         self.assertNotEqual(chip, "answering")
-        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
+        self.assertNotEqual(published_chip(), "answering")
+        self.assertIs(moved_chip(), the_list.OrdinaryStateChip.FROM_ITEM_STATE, "A read answer leaves Answered.")
+
+    def test_a_delivered_tell_keeps_a_read_answer_out_of_answered(self) -> None:
+        """The published row has no log, so it must also show the read and the Tell (List 6338)."""
+        root = self.root / "reviews"
+
+        def shown(number: int, rows: list_page.StudioRows) -> tuple[str, bool, str]:
+            page = without_scripts(list_page.render(root, rows_from=rows).decode())
+            row, = (part for part in page.split("data-list-item")[1:] if f' data-number="{number}"' in part.split(">", 1)[0])
+            count = page.split('data-filter-value="answered"', 1)[1].split('data-filter-count="', 1)[1].split('"', 1)[0]
+            return row.split('data-reply-chip="', 1)[1].split('"', 1)[0], "<small data-new-answer>" in row, count
+
+        for answer in ("item", "linked change"):
+            with self.subTest(answer), patch.object(change_review, "_commit"):
+                if answer == "item":
+                    item = self.answered_item("Check the page layout")
+                    self.assertIsNotNone(item.conversation)
+                else:
+                    item = self.add("Check the window")
+                    _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+                    _, page, status = self.linked_change_records(item)
+                    self.seed_old_change_ask(page, status, "C1", "Does the window stay open?")
+                    self.answer_linked_change(page, status, "C1", "The window stays open.")
+                for rows in list_page.StudioRows:
+                    self.assertEqual(shown(item.number, rows), ("answered", True, "1"), rows)
+                signed = list_page.signed_tag_request(root, MORTY.id, item.id)
+                delivery, _ = list_page.save_action(root, urlencode({**signed, "keeper": MORTY.id, "id": item.id, "action": "tell",
+                                                                     "words": "Make the line shorter.", "until": ""}))
+                for rows in list_page.StudioRows:
+                    self.assertEqual(shown(item.number, rows), ("answering", False, "0"), ("saved", rows))
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                    list_page.deliver(delivery)
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual([notice.state for notice in the_list.feedback_requests(saved).values()
+                                  if notice.action == "tell"], ["sent"])
+                self.assertFalse(list_records.unread_answer_ids(saved))
+                for rows in (*list_page.StudioRows, *list_page.StudioRows):
+                    self.assertEqual(shown(item.number, rows), ("answering", False, "0"), ("delivered", rows))
+
+    def test_each_saved_action_reads_the_answer_that_the_page_showed(self) -> None:
+        root = self.root / "reviews"
+        # A tag or title change reads only when the page sends the replies that it showed.
+        # A removal with an Undo and the Undo of a title send none.
+        for action, fields, unread in (
+                ("top", {}, False), ("tell", {"words": "Use the short menu."}, False), ("read-shown", {}, False),
+                ("add-tag", {"words": "menu", "change_read": ""}, False), ("remove-tag", {"words": "speed"}, True),
+                ("edit-title", {"words": json.dumps(["Check edit-title", "Check the menu"]), "change_read": ""}, False),
+                ("edit-title", {"words": json.dumps(["Check edit-title", "Undo the title"])}, True),
+                ("edit-description", {"words": json.dumps(["The page reads the saved records.", "The top row."])}, False)):
+            with self.subTest(action), patch.object(change_page, "send_to_staff", return_value=None):
+                item = self.answered_item(f"Check {action}")
+                _ = list_page.save_action(root, urlencode(self.fields(item, action, **fields)),
+                                          top_priority=list_page.TopPriority.SHOWN)
+                self.assertEqual(bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id))), unread)
+        with self.subTest("sequence-add"):
+            other, item = self.add("Read the menu"), self.answered_item("Check the link")
+            words = json.dumps([other.number, "after", [item.number]])
+            _ = list_page.save_action(root, urlencode(self.fields(item, "sequence-add", words=words)))
+            self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+        for update in ("shown", "newer"):
+            with self.subTest("No", update=update):
+                item = self.answered_item(f"Check the {update} No")
+                ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run the gate.",
+                                       why="The layout fits.", config=False, requester=MORTY.id, source="morty")
+                fields, = (row.fields for row in list_page.go_rows(root) if f'value="{item.id}"' in row.fields)
+                go = {match[1]: html.unescape(match[2]) for match in
+                      re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', fields)}
+                if update == "newer":
+                    go["seen_update"] = "0" * 64
+                closed = list_page.save_go_no(root, urlencode({**go, "page": "/console/studio.html"}))
+                self.assertEqual(closed.ask.ask_id, ask.ask_id)
+                self.assertEqual(bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id))), update == "newer")
+        for reply in ("shown", "newer"):
+            with self.subTest("Go", reply=reply):
+                item = self.answered_item(f"Check the {reply} Go")
+                ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                       what="Check approval.", why="The change needs approval.", config=False,
+                                       requester=MORTY.id, source="morty")
+                item = list_records.load(MORTY.id, item.id)
+                secret = change_browser.browser_manifest(change_page.console_folder(root))[0]
+                form = list_page.approval_form(list_page.ListRecord(MORTY.id, item), ask, secret)
+                go = {match[1]: html.unescape(match[2]) for match in
+                      re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                if reply == "newer":
+                    go["seen_update"] = "0" * 64
+                _ = list_page.save_go(root, root, urlencode({**go, "page": "/console/studio.html"}), "192.0.2.2")
+                unread = bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+                self.assertEqual(unread, reply == "newer", "A Go reads only the reply that the page showed.")
+
+    def test_an_action_reads_an_answer_that_only_a_linked_change_has(self) -> None:
+        item, page, status = self.linked_change_records()
+        root = status.root
+        lost = change_review.RowNotListed("The change is not on a review list.")
+        with patch.object(change_review, "_commit"), patch.object(change_page, "send_to_staff", return_value=None):
+            _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+            for number, (action, failure) in enumerate((("add-tag", None), ("edit-title", None), ("tell", None), ("Go", None),
+                                                        ("tell", lost), ("Go", lost)), start=1):
+                with self.subTest(action, failure=failure), ExitStack() as patches:
+                    ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                           what=f"Check approval {number}.", why="The change needs approval.", config=False,
+                                           requester=MORTY.id, source="morty") if action == "Go" else None
+                    change_review.record_review_log(page.review_list, f"C{(number - 1) % 3 + 1}", "Answer: The window stays open.",
+                                                    page.production, OWNER.id, event_time=NOW + timedelta(minutes=number))
+                    signed = list_page.signed_tag_request(root, MORTY.id, item.id)
+                    self.assertTrue(signed["change_read"])
+                    current = list_records.load(MORTY.id, item.id)
+                    self.assertFalse(list_records.unread_answer_ids(current))
+                    if failure is not None:
+                        read = patches.enter_context(patch.object(change_review, "record_review_log", side_effect=failure))
+                    else:
+                        read = None
+                    if ask is not None:
+                        secret = change_browser.browser_manifest(change_page.console_folder(root))[0]
+                        form = list_page.approval_form(list_page.ListRecord(MORTY.id, current), ask, secret,
+                                                       change_read=signed["change_read"])
+                        go = {match[1]: html.unescape(match[2]) for match in
+                              re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                        go_id, state = list_page.save_go(root, root, urlencode({**go, "page": "/console/studio.html"}), "192.0.2.2")
+                        asks = list_records.load(MORTY.id, item.id).asks
+                        self.assertEqual([saved.go_id for saved in asks if saved.ask_id == ask.ask_id], [go_id])
+                    else:
+                        words = json.dumps([current.title, "Check the menu"]) if action == "edit-title" else "menu"
+                        delivery, state = list_page.save_action(root, urlencode({**signed, "keeper": MORTY.id, "id": item.id,
+                                                                                 "action": action, "words": words, "until": ""}),
+                                                                include_detail=True)
+                        if action == "tell":
+                            self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
+                    # A failed read of the linked Change does not change the saved result. The answer stays unread.
+                    self.assertIsNotNone(state)
+                    if read is not None:
+                        read.assert_called()
+                    self.assertEqual(bool(list_page.signed_tag_request(root, MORTY.id, item.id)["change_read"]), failure is not None)
+
+    def test_an_answer_line_after_the_close_counts_by_its_time(self) -> None:
+        item = self.answered_item("Check the menu")
+        self.assertTrue(list_records.unread_answer_ids(item))
+        last, = (index for index, entry in enumerate(item.log) if isinstance(entry.what, list_records.QuestionAnswered))
+        answer, before = item.log[last], item.log[:last]
+        close = list_records.FieldChange("Closed", {})
+        minute = timedelta(minutes=1)
+        read_line = list_records.MarkedRead()
+        change = (("change", "sdlc/C1"),)
+        for read, what, source, keys, unread in (
+                ("close after the answer", close, "nate", (), False), ("close before the answer", close, "nate", (), True),
+                ("close at the answer time", close, "nate", (), True), ("change close after the answer", close, "nate", change, True),
+                ("undone close after the answer", close, "nate", (), True),
+                ("read after the answer", read_line, list_records.PAGE_SOURCE, (), True),
+                ("change read after the answer", read_line, "nate", change, True),
+                ("picture answer after the answer", read_line, list_records.IMAGE_ANSWER_SOURCE, (), True)):
+            with self.subTest(read):
+                moment = answer.time + (minute if "after" in read else -minute if "before" in read else timedelta())
+                state = item.state if read.startswith("undone") else list_records.ItemState.CLOSED
+                line = list_records.ItemChange(moment, what, source, extra_keys=keys)
+                saved = replace(item, state=state, log=(*before, line, answer))
+                self.assertEqual(bool(list_records.unread_answer_ids(saved)), unread)
+                chip = list_page.item_reply(saved, parked=False, unread_reply=unread, open_question=False,
+                                            open_ask=False, agent_question=False).chip
+                self.assertEqual(chip is list_page.ListChip.ANSWERED, unread)
 
     def test_list_question_delivery_accepts_a_keeper_folder_symlink(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
