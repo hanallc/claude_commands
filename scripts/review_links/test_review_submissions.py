@@ -33,6 +33,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock, urgency
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -96,6 +97,8 @@ class ReviewSubmissionTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
+        # The fixture files are disposable; on a loaded disk the syncs of one test wait for minutes.
+        _ = self.enterContext(fsync_skipped())
         _ = self.enterContext(patch("scripts.review_links.decision_items.file_proposal"))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.checkout = self.root / "checkout"
