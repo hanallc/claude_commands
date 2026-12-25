@@ -2937,11 +2937,13 @@ An ambiguous shown ID refuses the command and lists the matching keys and their 
 The link command refuses unknown IDs and keys.
 The unlink command refuses unknown shown IDs and shown IDs that the item does not hold.
 Use `--review-key` to remove a saved key when Review cannot resolve its shown ID.
-Closed items refuse `link`.
+After the move of the changes to the List, `link` moves a change with its full record. Then only the new item holds the change.
+If a stop interrupts the move, repeat the same `link` command.
+A Closed item accepts `link` only if no other item holds the key. It stays Closed.
 On a Closed item, `unlink --review-key` removes the review link and keeps the item Closed.
 On a Closed item, `unlink --review` refuses the request and names `--review-key`.
 Repeated links and unlink requests for absent exact keys cause no write or log entry.
-Each changed record gets one log entry with the resolved keys.
+Each changed record gets one log entry with the resolved keys. A command that only moves changes adds no link entry. The log entries of a change move with it.
 Old records without the reviews field load with no links.
 
 Use `change_review.py clear-item --list PATH --row C3 --item L42` to clear a wrong Item cell.

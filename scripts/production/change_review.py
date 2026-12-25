@@ -8560,7 +8560,7 @@ def _run(options: CommandLine) -> int:
                                requested_item=requested_item, requester=caller.id if caller else list_exchange.Nate.USER)
             console_text.clear_refusal(key)
             row = row_id(rows[0])
-            print(row.split("/")[2] if item_changes.native(row) else row)
+            print(row)
             for line in hold_for_row(path, row, options.hold or []):
                 print(line)
         case "batch":

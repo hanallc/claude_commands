@@ -675,7 +675,7 @@ For each distinct user-visible result:
 
 1. Check the project's live log for entries it replaces.
 2. Read every `change review: ok` line from `merge_checkpoint.py`.
-   Identify each `C<n>` row by the list path on its report line.
+   Identify each `C<n>` row by the list path on its report line. A name that starts with `change/` is complete.
    The script checks the `Change-Review:` line on each incoming non-merge commit.
    A commit can omit the line if every changed file is Markdown or matches a test path.
    On a `change review: failed` line, add the missing rows to the named list.
@@ -749,6 +749,7 @@ returns it to its unit.
    projects close out through `/validate_and_push`, so skip to step 2. The
    feature-log review ID remains bare `C<n>` on hana's list.
    Other lists retain `<list>/C<n>`, using the list filename's showrunner.
+   A new change retains its full `change/` name.
    Use that stored ID even when the page displays a different responsible showrunner.
    A row with no proposal skips this step.
    - A landing row runs `add --review <id>`, or `supersede --review <id>` when

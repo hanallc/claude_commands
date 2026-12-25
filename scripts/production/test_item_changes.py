@@ -302,6 +302,52 @@ class ItemWrites(ListPageFixture):
         events = review_events.decode(result["Review log"])
         self.assertEqual((events[0].who, events[-1].words), (OWNER.name, "Reopened: Try again."))
 
+    def test_link_moves_the_full_record(self) -> None:
+        """The key moved without its record, and a native key stayed on both items."""
+        native = self.native()
+        hana = item_changes.save(self.path.with_name("change-review - hana.md"), self.identity, "Old switch.", {
+            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "", "listing": "change-review - hana.md",
+            "live": "2026-11-14", "image": "", "production": "Studio", "from_record": False, "urgency": "",
+            "request": ""}, False, key="hana/D1")
+        self.assertEqual(hana["#"], "D1")
+        review.record_review_log(self.path, native, ASK.words, self.root, feedback_request_id=SLOT)
+        target = self.add("Check the other switch")
+        self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}))
+        for key in (KEY, native, "hana/D1"):
+            with self.subTest(key):
+                before = item_changes.cells(self.saved(), key)
+                arguments = ["link", target.id, "--review-key", key, "--source", "morty"]
+                self.assertEqual(the_list.main(arguments), 0)
+                source, after = self.saved(), records.load(MORTY.id, target.id)
+                self.assertNotIn(key, source.reviews)
+                self.assertEqual(item_changes.cells(source, key), {})
+                self.assertEqual(item_changes.cells(after, key), {**before, "Item": target.id})
+                self.assertEqual(item_changes.index().holders[key], target.id)
+                self.assertEqual(the_list.main(arguments), 0)
+                self.assertEqual((self.saved(), records.load(MORTY.id, target.id)), (source, after))
+
+    def test_link_finishes_an_interrupted_transfer(self) -> None:
+        native, target = self.native(), self.add("Check the other switch")
+        self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}))
+        arguments = ["link", target.id, "--review-key", KEY, "--review-key", native, "--source", "morty"]
+        save = the_list.save_change_text
+
+        def stop_at_source(store: record_store.NumberedRecords, item: records.ListItem, text: record_store.RecordText) -> None:
+            if item.id == self.identity:
+                raise InterruptedError
+            save(store, item, text)
+
+        with patch.object(the_list, "save_change_text", stop_at_source):
+            self.assertEqual(the_list.main(arguments), 1)
+        self.assertIn(KEY, self.saved().record_details)
+        self.assertIn(KEY, records.load(MORTY.id, target.id).record_details)
+        self.assertEqual(the_list.main(arguments), 0)
+        after = records.load(MORTY.id, target.id)
+        for key in (KEY, native):
+            self.assertEqual(item_changes.cells(self.saved(), key), {})
+            self.assertNotIn(key, self.saved().reviews)
+            self.assertEqual(item_changes.cells(after, key)["Item"], target.id)
+
     def test_transfer(self) -> None:
         native = self.native()
         target = self.add("Check the other switch")
