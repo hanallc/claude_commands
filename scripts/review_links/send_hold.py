@@ -1232,7 +1232,7 @@ class Holds:
                     self._record_replay(hold_id, response)
                     return True
                 if isinstance(receipt, NotDone) and "log_result" in saved:
-                    # The run ended before the damage. The page reports success without details.
+                    # The run ended before the damage. The page learns only that the server completed the press.
                     response = HeldResponse(200, "application/json; charset=utf-8", b'{"hold_state": "confirmed"}',
                                             kept=saved["log_result"] == "kept by rule 3")
                     self._record_replay(hold_id, response)

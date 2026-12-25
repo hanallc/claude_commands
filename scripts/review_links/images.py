@@ -2587,6 +2587,8 @@ async function submit(event) {
       throw response.status < 500 ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
         : new Error(reason || 'HTTP ' + response.status);
     }
+    if (result?.applied === true && result.detail_unavailable === true)
+      throw new PageSaveRefusal(""" + json.dumps(page_frame.COMPLETED_PRESS) + r""");
     const completed = question || saved || (response.status === 200 && result?.state === 'done');
     if (!question && image === lastAnswerImage && completed) {
       sendWaits = feedbackWaits(result) || null;

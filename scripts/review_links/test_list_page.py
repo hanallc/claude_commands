@@ -3370,6 +3370,35 @@ addEventListener('load',async()=>{
             self.studio_wait("reason()===''")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_completed_answer_without_a_receipt_does_not_look_like_a_failed_save(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=(url,options)=>String(url)===reviewSaveFailurePath ? outcome : request(url,options);
+ window.card=()=>recordDetails(row(1))?.querySelector('[data-studio-question-card]');
+ window.reason=()=>card()?.querySelector('[data-send-status]')?.textContent;
+ const refresh=pageRefresh.refresh;
+ window.refreshes=0;
+ pageRefresh.refresh=(...args)=>{refreshes++;return refresh(...args);};
+ // A POST that replaces a damaged press file gets this reply if the save log says applied.
+ window.reply=Promise.resolve(Response.json({hold_state:'confirmed'},{headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ await ask(1,questionCard,'Which totals?','answer');
+""")
+            self.studio_wait(f"reason()==={json.dumps(page_frame.COMPLETED_PRESS)}")
+            self.studio_wait("refreshes>0 && card()?.querySelector('[name=feedback]')?.value==='Which totals?'")
+            # A failed read of the item adds these words to the reason.
+            self.studio_review_check("""
+ tableView.showActionResult(row(1),undefined,'Item 1',{kind:'failure',questionKey:card().dataset.studioQuestionCard,
+  message:reason()+' The item could not refresh.'});
+ settle();
+""")
+            self.studio_wait("reason()==='' && card()?.querySelector('[name=feedback]')?.value===''")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_saved_action_removes_only_its_words_from_the_box(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
         actions = ("read", "park-until-delivered", "unpark", "top")

@@ -135,6 +135,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function sendPictures(entry){
   entry.confirmed=true;
   update(entry);
+  // The words arrived, so the press does not wait now.
+  changed();
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}

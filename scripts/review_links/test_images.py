@@ -2289,6 +2289,39 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_a_completed_answer_without_a_receipt_does_not_look_like_a_failed_save(self) -> None:
+        identity = self.register()["id"]
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window);
+ const form = () => document.getElementById('feedback-IDENTITY').form;
+ const reason = () => form().querySelector('[data-image-status]').textContent;
+ let posts = 0;
+ window.fetch = async (url, options) => {
+   if (String(url).endsWith('/confirm')) return Response.json({});
+   if (url !== location.pathname) return realFetch(url, options);
+   if (options?.method !== 'POST') return new Response(FRESH);
+   posts++;
+   return Response.json({state:'saved', kept:true, applied:true, detail_unavailable:true});
+ };
+ form().elements.feedback.value = 'Keep the title.';
+ form().elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
+ form().querySelector('button[value=feedback]').click();
+ for (let step = 0; step < 80 && !reason(); step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(reason() === REASON, 'The card says that the server completed the press.');
+ check(form().closest('article').getClientRects().length && form().elements.feedback.value === 'Keep the title.',
+       'The card returns with its words.');
+ check(!document.getElementById('image-action-failure').textContent, 'The page shows no second reason.');
+ check(posts === 1, 'The page sends the answer once.');
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>""".replace("IDENTITY", identity).replace("REASON", json.dumps(page_frame.COMPLETED_PRESS)).replace(
+            "FRESH", json.dumps(page).replace("</", "<\\/"))
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
     def test_retry_changes_at_the_press_and_shows_a_failed_read(self) -> None:
         _ = self.register()
         page = images.render(self.status).decode()

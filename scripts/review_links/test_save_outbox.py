@@ -565,6 +565,8 @@ document.documentElement.append(script);
         entry = {"key": "console-save:" + hold, "id": hold, "hold": hold, "path": "/answer?item=7", "body": "words=Keep",
                  "headers": [], "stored": True, "timeout": 3000, "order": 0, "delay": 0, "confirmed": True,
                  "pictures": pictures, **fields}
+        # A field with the value None is absent from the stored press.
+        entry = {name: value for name, value in entry.items() if value is not None}
         self.pages["/seed"] = "<script>" + save_outbox.SCRIPT + """</script><script>
 addEventListener('pageshow',()=>setTimeout(async()=>{
  const entry=ENTRY,file=FILE;
@@ -592,6 +594,21 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
         self.assertEqual([row[0] for row in self.confirmations], [f"/send-hold/{hold}/confirm"])
         self.assertEqual(set(self.uploads["old.png"]), {(hold, "1", b"image", "")})
         self.assertEqual(self.posts, [])
+
+    def test_a_confirmed_press_stops_waiting_before_its_picture_arrives(self) -> None:
+        self.refuse_pictures = True
+        hold = self.seed_entry({"name": "late.png"}, file="image", confirmed=None, delay=None)
+        # Another page confirmed this press. The server gives no final reply for it.
+        self.completed.add(hold)
+        self.pages["/console"] += """<script>
+addEventListener('console-save-changed',()=>{window.waitingPresses=saveOutbox.waiting().filter(entry=>!entry.confirmed).length;});
+</script>"""
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.assertTrue(self.refusals.acquire(timeout=10))
+        # A page that reads the presses only at this event must not count the press.
+        self.assertEqual(self.browser.script("return [window.waitingPresses,localStorage.length];", []), [0, 1])
+        self.refuse_pictures = False
+        self.until("!saveOutbox.active.size && !localStorage.length")
 
     def test_a_picture_without_a_file_goes_out_empty_once(self) -> None:
         capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
@@ -648,8 +665,10 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
  return entry?.refused && entry.pictures.length===3;
 })()"""
         for _ in range(2):
+            # Navigate can return before the old page is gone.
+            _ = self.browser.script("window.oldPage=true;", [])
             _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
-            self.until(kept + " && performance.now()>500")
+            self.until("!window.oldPage && " + kept + " && performance.now()>500")
             self.check_kept_picture()
             # The second page load sends no request.
             self.assertEqual((len(self.posts), len(self.confirmations)), (2, 1))

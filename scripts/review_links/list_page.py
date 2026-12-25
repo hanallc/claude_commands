@@ -9990,10 +9990,10 @@ function refreshAfterListSave(needed){
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
-// A check found the save. End only the reason that the page could not confirm it.
+// A check found the save. End only a reason that the page had no proof of it.
 function endUnconfirmedSave(notices){
  for(const notice of document.querySelectorAll(notices))
-  if(notice.textContent===reviewUnconfirmedSave) showActionFailure(notice);
+  if(reviewUnprovedReason(notice.textContent)) showActionFailure(notice);
  refreshAfterListSave(true);
 }
 let parkExpiryTimer,parkExpiryOwed=false;
@@ -10542,7 +10542,7 @@ function restoreMissingAnswers(item){
  for(const [id,{edit,message}] of reviewDrafts){
   if(edit?.itemKey!==key || edit.requestId || !edit.draft.feedback ||
      detail.querySelector('[data-studio-question-card="'+CSS.escape(id)+'"],[data-studio-change="'+CSS.escape(id)+'"]')) continue;
-  returnStudioWords([key,{words:edit.draft.feedback},'words'],message);
+  returnStudioWords([key,{words:edit.draft.feedback},'words'],message || tableView.actionNotice(item,id));
   reviewDrafts.delete(id);
  }
 }
@@ -11254,13 +11254,14 @@ function bindStudioQuestion(item,card,form,view){
    saved:()=>closes ? undefined : loadStudioQuestion(item,card,view),
    refused:()=>{},
    failed:refuse,unconfirmed:asks ? refuse : showNotice,
+   deliveryFailed:reason=>{refreshNeeded=true;return refuse(reason);},
    undone:message=>{
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
    foundSaved:result=>{
     if(asks && !result.words_saved) return;
-    tableView.clearQuestionNotice(resultItem,questionKey,reviewUnconfirmedSave);
+    tableView.clearActionNotice(resultItem,questionKey,reviewUnprovedReason);
     if(asks){stops.ask(key);void stops.askEnded(key,true);}
     endUnconfirmedSave('[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]');
    },

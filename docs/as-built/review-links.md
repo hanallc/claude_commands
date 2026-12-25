@@ -771,23 +771,6 @@ An old `?page=for-you` link and the old Studio place `#go-requests` open the sam
 The Needs me chip count adds the rows that stop work now.
 While a stop row shows, Needs me hides the empty result and **Show all items**.
 When neither group shows a row, the empty result returns without a reload.
-
-#### Saved answers that wait
-
-A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
-Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
-The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
-An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
-`waiting_presses.py` joins two sources:
-
-- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
-- The browser lists the answers in its own save outbox.
-
-The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
-A press that is only in one browser does not show on a different device before the server has it.
-If the server refuses the answer, the item goes back to its place with its buttons.
-The Needs me chip, the total line and the Studio menu count leave out the saved answers.
-`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -868,6 +851,28 @@ The entry marks a retained count as stale.
 A partial count stays visible only until the next read result.
 The browser saves only confirmed counts for this console origin.
 A zero count hides the entry even if the count is stale.
+
+#### Saved answers that wait
+
+A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
+Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
+The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
+`waiting_presses.py` joins two sources:
+
+- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
+- The browser lists the answers in its own save outbox.
+
+The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
+A damaged press file is an exception after a restart of the server. The server cannot read the press, so its list does not have the answer.
+Other browsers then show the item with its buttons. The browser that holds the press still shows the saved answer.
+The producer gets one alert for the damaged file. See “Receipts for held saves”.
+A press that is only in one browser does not show on a different device before the server has it.
+If the server refuses the answer, the item goes back to its place with its buttons.
+The Needs me chip, the total line and the Studio menu count leave out the saved answers.
+`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
+
+#### Other console parts
 
 `rebuilds.url` in `config/console.conf` still names `change_page.rebuilds_url`.
 That function returns `/console/rebuilds.html`.
@@ -3266,6 +3271,9 @@ Undo brings the row back at once, and the form keeps the words. A failed save al
 The reason above the rows stays after an action on a different item. The next action in the item form or a question card of the item ends it, also from the item dialog.
 For a question from a question card, the reason is “The server did not confirm the save.” if the page cannot confirm the save.
 An answer and a change verdict show the same reason in their card. If a later check finds the save, this reason ends and the List refreshes.
+If the server completed the press but gives no result, the reason is “The server completed this press, but its receipt is not available. Read the item before you send again.”
+The card keeps the words and the List refreshes. The later check also ends this reason if it finds the save.
+The check clears only words that are equal to the saved words. Newer words stay in the box.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
@@ -6277,7 +6285,7 @@ The server writes the browser delay once before it records confirmation.
 A repeated confirmation returns 200. Each successful confirmation gives the time limit for the picture tries in `keep_seconds`.
 A final read has `X-Send-Hold-Outcome: result`.
 After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
-Another tab uses the stored reply or reports success without details. It does not send the action again.
+Another tab uses the stored reply. Without one, it knows only that the server completed the press. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
 The sweep keeps each file that the server cannot read, and a refusal beside such a file.

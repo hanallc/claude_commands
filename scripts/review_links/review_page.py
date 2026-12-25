@@ -4529,6 +4529,9 @@ const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' 
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewUnreadableSave=''' + json.dumps(page_frame.UNREADABLE_SAVE) + r''';
 const reviewUnconfirmedSave=''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''';
+const reviewCompletedPress=''' + json.dumps(page_frame.COMPLETED_PRESS) + r''';
+// A page can add words after the reason.
+const reviewUnprovedReason=text=>[reviewUnconfirmedSave,reviewCompletedPress].some(reason=>text.startsWith(reason));
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function createReviewSaveReports(drafts,requestSignal,changed){
@@ -4590,6 +4593,9 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    }
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
+   // The report can hold other words than the box, for example after Retry. Only equal words leave the box.
+   const boxWords=draft.edit.draft.feedback;
+   if(result.words_saved===true && boxWords && boxWords!==report.body.get('feedback')) result.words_saved=false;
    if(!reviewReceiptSavedWords(result)){
     if(report.outcomeUnknown && typeof result.reason==='string') draft.message=result.reason;
     if(result.outcome==='undone') draft.message='This send was undone.';
@@ -5012,6 +5018,10 @@ async function saveReviewAction(data,{
   if(draft && reviewDrafts.get(key)===draft) draft.feedbackRetry=new URLSearchParams(data);
   form.showFeedbackRetry(data);
  };
+ const endFeedbackRetry=()=>{
+  if(draft) delete draft.feedbackRetry;
+  form.querySelector('[data-review-feedback-retry]')?.remove();
+ };
  const attempt=newSaveAttempt();
  const seconds=reviewRequestSeconds();
  let conflict=false,confirmed=false,response,result;
@@ -5079,6 +5089,13 @@ async function saveReviewAction(data,{
    if(result?.action_feedback===true && typeof result.words_saved!=='boolean') result.words_saved=true;
   if(typeof result?.answer!=='string' || typeof result.words_saved!=='boolean'){
    hold.restore();
+   if(result?.applied===true && result.detail_unavailable===true){
+    // The server completed the press, but nothing proves the words. The check can still find the save.
+    if(retrying) endFeedbackRetry();
+    deliveryFailed(reviewCompletedPress);
+    noteFailure(reviewCompletedPress,true);
+    return;
+   }
     if(carriesOptionalWords) offerFeedbackRetry();
    unconfirmed(reviewUnconfirmedSave);
    noteFailure(reviewUnreadableSave,true);
@@ -5089,8 +5106,7 @@ async function saveReviewAction(data,{
   confirmedSave?.(result);
   showMovedItem(result);
    if(retrying){
-    if(draft) delete draft.feedbackRetry;
-    form.querySelector('[data-review-feedback-retry]')?.remove();
+    endFeedbackRetry();
     if(reviewDraftWords(key) && reviewDraftWords(key)!==data.get('feedback')){
      form.dataset.reviewSavedDraft='';
      hold.restore();
@@ -5374,6 +5390,7 @@ function bindCard(row,zone,settings){
    // Show no reason while the page checks the outcome of the save.
    unconfirmed:()=>report(''),
    deliveryFailed:report,
+   foundSaved:()=>{if(reviewUnprovedReason(notice.textContent)) report('');},
    undone:message=>{
     report(message);
     if(boxFrame?.hidden) boxFrame.dataset.focusReviewDraft='';
@@ -6106,6 +6123,12 @@ function bindForm(row){
    deliveryFailed:message=>{
     retainDeliveryCard();
     showFailure(message);
+   },
+   foundSaved:()=>{
+    if(!reviewUnprovedReason(view.actionNotice(row))) return;
+    setReviewDraftMessage(key,'');
+    view.clearActionNotice(row,undefined,reviewUnprovedReason);
+    drawSaveState(key);
    },
    undone:async message=>{
     pendingSaves.delete(key);

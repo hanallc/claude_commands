@@ -881,14 +881,15 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         self.use_legacy_change_index()
         _ = self.decisions()
         setup = r"""<script>
-const realFetch=fetch,posts=[];
+const realFetch=fetch,posts=[],found=Promise.withResolvers();
 window.setInterval=()=>0;
 window.fetch=async(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
  if(String(url).endsWith('/confirm')) return Response.json({});
+ if(url===reviewSaveFailurePath) return found.promise;
  posts.push(new URLSearchParams(options.body));
  if(posts.length===1) return Response.json({action_feedback:true,send_failure:'The owner is offline.'});
- return Response.json({action_feedback:true,answer:'declined',state:'Done',detail_closed:true,later:0});
+ return Response.json(RETRY_REPLY);
 };
 </script>"""
         probe = r"""<script>
@@ -923,12 +924,29 @@ window.fetch=async(url,options)=>{
   if(posts[1].get('feedback')!=='Send these words.') failures.push('Retry changed the original words.');
   if(words.value!=='Keep these new words.') failures.push('Retry cleared the newer words.');
   if(!form.getClientRects().length || !recordIsOpen(row)) failures.push('Retry hid the box with the newer words.');
+  if(form.querySelector('[data-review-feedback-retry]')) failures.push('Retry stayed after the server completed it.');
+  if(RETRY_REPLY.applied){
+   const reason=()=>form.querySelector('[data-send-status]').textContent;
+   await until(()=>reason()===reviewCompletedPress,'The card did not say that the server completed the press.');
+   if(TYPED){
+    words.value='Keep these last words.';
+    words.dispatchEvent(new Event('input',{bubbles:true}));
+   }
+   found.resolve(Response.json({outcome:'saved',words_saved:true}));
+   await until(()=>reason()===(TYPED ? '' : reviewWordsUnsent),'The reason stayed after the check found the save.');
+   if(words.value!==(TYPED ? 'Keep these last words.' : 'Keep these new words.')) failures.push('The check cleared the newer words.');
+  }
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        markup = old_review_markup(self.root).replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        completed = "{state:'saved',kept:true,applied:true,detail_unavailable:true}"
+        for reply, typed in (("{action_feedback:true,answer:'declined',state:'Done',detail_closed:true,later:0}", "false"),
+                             (completed, "true"), (completed, "false")):
+            with self.subTest(reply=reply, typed=typed):
+                markup = (old_review_markup(self.root).replace('<head>', '<head>'+setup, 1)
+                          .replace('</body>', probe+'</body>').replace('RETRY_REPLY', f'({reply})').replace('TYPED', typed))
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_undo_keeps_the_card_words_and_a_second_send_posts_again(self) -> None:
