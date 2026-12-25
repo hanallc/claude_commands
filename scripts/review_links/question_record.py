@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -77,6 +78,11 @@ class StoredQuestion(StoredQuestionRecipient):
     asked_at: str
     words: str
     answer: StoredAnswer | None
+
+
+def shown_words(words: str, picture_lines: Iterable[str]) -> str:
+    """Add the lines of the later pictures to the words of a question for display. The saved words do not change."""
+    return "\n".join((words, *picture_lines))
 
 
 def recipient_fields(recipient: QuestionRecipient) -> StoredQuestionRecipient:
