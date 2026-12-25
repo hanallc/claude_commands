@@ -136,6 +136,37 @@ class PaneAstraReviewTests(unittest.TestCase):
             "--prompt", str(self.command_case.prompt), "--reply-file", str(run / "review.md")],
             os.environ.copy(), ROOT)
 
+    def test_an_astra_review_does_not_start_a_paused_reviewer(self) -> None:
+        case = self.command_case
+        row = case.opened("astra-reviewer", "astra-reviewer").row
+        _ = case.fixture.world.stop(row, case.fixture.world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        launches = len(case.fixture.world.launches)
+        result = self.run_review()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"The worker is paused. Run `agents resume {row.id}`", result.stderr)
+        self.assertEqual((len(case.fixture.world.launches), case.agent.submitted), (launches, []))
+        self.assertEqual(staff.by_id(row.id), held)
+
+    def test_a_repeat_of_an_open_astra_review_does_not_start_a_paused_reviewer(self) -> None:
+        case = self.command_case
+        case.agent.finish_after = 100
+        first = self.run_review()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        row = case.agent.row(case.agent.submitted[0][0])
+        run = case.fixture.root / "astra-run"
+        passed = worker_panes.worker_pass(row, run)
+        self.assertEqual(passed["status"], "active")
+        _ = case.fixture.world.stop(row, case.fixture.world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        launches = len(case.fixture.world.launches)
+        result = self.run_review()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"The worker is paused. Run `agents resume {row.id}`", result.stderr)
+        self.assertEqual((len(case.fixture.world.launches), len(case.agent.submitted)), (launches, 1))
+        self.assertEqual(worker_panes.worker_pass(row, run), passed)
+        self.assertEqual(staff.by_id(row.id), held)
+
     def test_named_review_refuses_an_unreadable_staff_reread(self) -> None:
         case = self.command_case
         begin = assign.execute_herdr

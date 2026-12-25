@@ -79,6 +79,7 @@ Both reply writes and dispatch reply paths use the checked `Arguments.reply_file
 Worker lists and automatic selection check all saved passes for each worker.
 An older pass can hold the worker while it waits for `DONE`.
 Automatic selection skips a held worker even if its pane is idle.
+It also skips a paused or exited worker. [Tasks for a paused or exited worker](#tasks-for-a-paused-or-exited-worker) describes this.
 If all reusable panes are held, the selector can choose a free worker name.
 The launcher checks the selected worker under its lock before it records a new pass or starts compaction.
 Detached run records identify the owner by staff ID.
@@ -1192,6 +1193,23 @@ The sweep uses staff ownership and pane states to retain live run folders.
 Stopped or closed workers can supply end evidence.
 Unknown or incomplete evidence retains the folder and names the cause.
 Detached command records retain their own process and working directory checks.
+
+### Tasks for a paused or exited worker
+
+A task does not start a paused or exited worker. Only `agents resume <worker>` starts it, and then it gets tasks again.
+`staff.must_stay_stopped` is the condition, and `worker.task_refusal` gives the reason with the resume command.
+The reason does not say if the session runs, because the refusal does not read the pane.
+`select_worker` reads such a worker as absent, also when its session runs. The worker does not count as free or as busy.
+Its name stays in use. If no other worker of the role exists, the selector gives the lowest free name and a new worker starts.
+If the other workers of the role are busy, `worker.py assign` refuses with exit 6 and `assign.sh` with exit 2.
+An assignment or `worker.py add` by name refuses with exit 2 and prints the resume command.
+`assign.sh` refuses before it writes the assignment files or records a pass.
+`worker.dispatch` and `worker.add` check the row again under the worker lock, because the worker can pause after the selection.
+An Astra review also makes this check under the lock, before it starts its reviewer.
+A repeat of an open pass gets the same refusal, also with `--retry-pass` or `--resume-pass`. The pass stays open and unchanged.
+`agents resume <worker>` ends the pause or the exit before it continues the pass, so the saved command then starts the same pass.
+A repeat of a completed pass with `--retry-pass` or `worker.py assign` starts nothing. It sends only the notice of the pass, also for a paused or exited worker.
+A second `assign.sh` command without `--retry-pass` opens a new pass, so the rules for a new task apply to it.
 
 ## Shared helpers
 

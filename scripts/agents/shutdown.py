@@ -698,8 +698,14 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
         return _resume_on(row, machine, options)
     from scripts.production import worker
 
-    code = worker.restore(parent.id, only=frozenset({row.id}))
+    # The restore checks no-worker mode and the holds. Then it ends the pause or the exit, and starts the worker.
+    code = worker.restore(parent.id, only=frozenset({row.id}), worker_hold=worker.WorkerHold.END)
     if code == worker.ExitCode.OK:
+        current = staff.initial_snapshot().by_id(row.id)
+        if (staff.is_paused_or_exited(row) and current is not None
+                and (current.paused, current.exited) == (row.paused, row.exited)):
+            # The worker needed no start, so its pause or its exit is still there.
+            _ = staff.resume(str(row.id))
         print(f"{row.name}: restored under {parent.name}")
     return int(code)
 
@@ -5235,6 +5241,9 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
             if isinstance(row.worktree, staff.WorktreeUnfilled):
                 raise RenameRefused(f"{old}: no unit worktree")
             checkout = unit_move.move_checkout(record, row)
+            if pending is not None and pending.branch == to_branch and not checkout.exists():
+                # A stopped move can leave Git with the former path. The apply step repairs it and checks the branch.
+                return RenamePlan(row, name, UnitBranchMove(pending.source_branch, to_branch))
             return RenamePlan(row, name, UnitBranchMove(rename_check_branch(checkout, to_branch), to_branch))
         return RenamePlan(row, name, KeepDocBranch())
     staff.validate_name(row.kind, new)
@@ -5805,6 +5814,7 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
         replaced_pending = False
         saved = pending
         if pending is not None:
+            unit_move.repair_interrupted_move(row.id, pending.source, pending.destination)
             pending = unit_move.current_rename(row, pending)
         if pending is not None and (pending.name != request.name or isinstance(request.move, UnitBranchMove)
                                     and request.move.branch != pending.branch):

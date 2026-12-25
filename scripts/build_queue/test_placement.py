@@ -3879,6 +3879,39 @@ class PlacementTests(unittest.TestCase):
             self.assertTrue(saved.move_id)
             self.assertEqual(saved.repository, "fixture")
 
+    def test_a_run_leaves_after_its_unconfirmed_guest_settles_and_not_before(self) -> None:
+        with (PlacementFixture(private_child_starts=True) as fixture,
+              mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker),
+              mock.patch.object(mac_linux, "reconcile_unproven")):
+            request = self.inherited_gate_on_ssh(fixture)
+            run = request.run
+            assert isinstance(run, wire.RunIdentity)
+            remote = assignment_for(fixture, request)
+            holder = guest_gate(fixture, remote)
+            authorized, = consume_guest_permission(fixture, remote, holder, proof_required=True)
+            assert isinstance(authorized, wire.FirstAuthorization), authorized
+            fixture.end_owner(holder)
+            # natedev has no room, so the run waits after the guest.
+            fixture.free(0)
+            fixture.hold_starts()
+            _ = publish_candidate(fixture, request, placement.TemporaryExclusion("disk"))
+            _ = fixture.server.handle_request(wire.ClaimFailure(
+                "guest-did-not-start", remote, placement.MAC_LINUX_START_UNCONFIRMED))
+            self.assertNotIn(request.episode, fixture.server.current_assignments)
+            withdraw = wire.RunWithdrawRequest("early", run, request.identity.unit)
+            self.assertIsInstance(fixture.server.handle_request(withdraw)[0], wire.Refused)
+
+            write_guest_no_start_proof(fixture, authorized.claim)
+            _ = fixture.run_pass()
+            attempt = execution_identity.attempt_key(remote.episode, remote.attempt)
+            key = fixture.server.settlement_host_keys[attempt]
+            worker = fixture.server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            self.assertEqual(worker.probe_next(), key)
+            _ = fixture.run_pass()
+            self.assertIsInstance(fixture.server.assignments[attempt].state, placement.ClosedAssignment)
+            self.assertEqual(fixture.server.handle_request(replace(withdraw, request_id="after")), [wire.Ok()])
+
     def test_local_gate_saves_inherited_rank_after_a_silent_guest_proves_no_start(self) -> None:
         self.assert_local_gate_saves_rank_after_guest_settlement(journal_unreadable=False)
 

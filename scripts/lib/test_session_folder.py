@@ -762,7 +762,7 @@ with (patch.object(session_records, "read_registry", return_value=session_record
         with self.assertRaises(OSError):
             _ = session_folder.make_temp_folder(folder)
 
-    def test_restore_without_an_owned_link_makes_the_former_folder(self) -> None:
+    def test_restore_without_an_owned_link_makes_no_folder(self) -> None:
         self.root.mkdir()
         for case in ("no link", "stale link"):
             with self.subTest(case=case):
@@ -773,12 +773,55 @@ with (patch.object(session_records, "read_registry", return_value=session_record
                     session_folder.write_record(occupied, record)
                     session_folder.link(self.root, "abc", occupied)
                 session_folder.restore("abc")
-                folder = self.former / "abc"
-                self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
-                folder.rmdir()
+                self.assertFalse(self.former.exists())
+                self.assertEqual([folder.name for folder, _ in session_folder.session_folders(self.root)],
+                                 ["occupied"] if case == "stale link" else [])
                 if case == "stale link":
                     self.assertEqual(session_folder.read_record(self.root / "occupied"),
                                      {"owner": "current", "session_id": "current"})
+
+    def start_folder(self, session_id: str) -> str:
+        variables = session_folder.start_variables(session_id, "/checkout")
+        folder = self.root / variables[session_folder.FOLDER_ENV]
+        self.assertEqual(variables["TMPDIR"], str(session_folder.temp_folder(folder)))
+        self.assertTrue(session_folder.temp_folder(folder).is_dir())
+        record = session_folder.read_record(folder)
+        assert record is not None
+        self.assertEqual(record["session_id"], session_id)
+        return folder.name
+
+    def test_a_start_without_a_launch_folder_takes_no_folder_of_a_running_session(self) -> None:
+        self.root.mkdir()
+        self.assertEqual(self.start_folder("first"), "checkout")
+        self.liveness = {"first": session_records.LiveSessionProcess(1)}
+        for session_id, state, name in (
+                ("live", session_records.LiveSessionProcess(2), "checkout-2"),
+                ("unknown", session_records.SessionLivenessUnknown("unreadable"), "checkout-3"),
+                ("last", session_records.LiveSessionProcess(3), "checkout-4")):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(self.start_folder(session_id), name)
+                self.liveness[session_id] = state
+                # A compaction or a resume keeps the folder of the session.
+                self.assertEqual(self.start_folder(session_id), name)
+        self.liveness = {}
+        self.assertEqual(self.start_folder("third"), "checkout")
+        self.member = Member("m1", "verify")
+        self.assertEqual(self.start_folder("staffed"), "verify")
+
+    def test_a_start_without_a_launch_folder_leaves_a_folder_that_another_process_holds(self) -> None:
+        self.root.mkdir()
+        launch = session_folder.claude_launch(["--session-id", "same"])
+        with session_folder.prepare_launch(launch, {}, Path("/checkout")) as held:
+            self.liveness = {"same": session_records.LiveSessionProcess(1)}
+            self.assertEqual(held[session_folder.FOLDER_ENV], "checkout")
+            self.assertEqual(self.start_folder("same"), "checkout-2")
+
+    def test_one_lock_wait_limits_a_start_without_a_launch_folder(self) -> None:
+        self.root.mkdir()
+        with (session_folder.root_lock(self.root), patch.object(session_folder, "_lock_wait_seconds", return_value=0),
+              self.assertRaisesRegex(TimeoutError, "timed out waiting for the session root lock")):
+            _ = session_folder.start_variables("abc", "/checkout")
+        self.assertEqual(session_folder.session_folders(self.root), [])
 
 
 if __name__ == "__main__":

@@ -105,7 +105,7 @@ Under ${REVIEW_POSTURE} = **open**: premise-challenges are first-class; this fir
 The invoking session runs each lens itself, one after the other, in the chosen order.
 
 1. Choose 3–5 lenses for each cycle.
-2. On the first cycle, create an absolute `${SESSION_DIR}` under `/tmp/claude/team_review/<uuid>/` for the findings.
+2. On the first cycle, create an absolute `${SESSION_DIR}` at `${TMPDIR}/team_review-<uuid>/` for the findings.
 
 On the first cycle, run this preamble before the first lens.
 

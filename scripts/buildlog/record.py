@@ -4,7 +4,7 @@
 port_lint.py writes its own call records through write_call() here.
 
   record.py step STATUS START END TTY LOG PEAK ARGV...
-      From invoke.sh's run(), detached, after every step. START and END are
+      From invoke.sh's run(), after every step, in its own session. The step waits for it. START and END are
       epoch seconds; TTY is 1 when a terminal watched the step (no log is
       captured then); LOG is the step's output handed off by run(), PEAK the
       file the cgroup scope wrote memory.peak and memory.pressure to. Either may be empty. Both
@@ -457,8 +457,8 @@ class VerifyEvent(TypedDict):
 def detach() -> None:
     """Leave the caller's session and every descriptor it handed down.
 
-    run() starts this in the background, so it must not hold the caller's
-    terminal, a pipe the caller waits on for EOF, or a lock the caller took.
+    A signal to the caller's group must not stop the recorder, and the recorder must not
+    hold the caller's terminal, a pipe the caller waits on for EOF, or a lock the caller took.
     """
     try:
         _ = os.setsid()
@@ -902,6 +902,11 @@ def _delete_step_sources(held: Path | NoHeldLog, peak: Path | NoPeakFile,
 def _finish_step(path: Path, pending: PendingStep, publish: Callable[[PendingStep], bool]) -> PublishedStep:
     if isinstance(pending.test_phase, UnreadableTestPhaseRecord):
         raise OSError(f"test-phase sidecar unreadable: {pending.test_phase.reason}")
+    saved_log = pending.row.get("log")
+    if (isinstance(saved_log, str) and not (store.root() / saved_log).is_file()
+            and isinstance(pending.held_log, Path) and not pending.held_log.is_file()):
+        # The held log went away with the folder of its run. Finish the row without a log.
+        pending = replace(pending, row={**pending.row, "log": None})
     row = pending.row
     saved_log = row.get("log")
     if isinstance(saved_log, str):

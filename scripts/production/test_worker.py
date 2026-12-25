@@ -927,6 +927,101 @@ class WorkerCommandTests(unittest.TestCase):
         close.assert_not_called()
         submit.assert_not_called()
 
+    @contextmanager
+    def stopped_start(self, row: staff.StaffRow) -> Generator[list[staff.Paused | staff.Active]]:
+        """Stop each worker start, and save the pause that the worker has at that time."""
+        pauses: list[staff.Paused | staff.Active] = []
+
+        def start(*_arguments: object, **_options: object) -> None:
+            pauses.append(self.pause_of(row))
+            raise OSError("Fixture stop.")
+
+        with patch.object(worker_panes, "start_or_resume", side_effect=start):
+            yield pauses
+
+    @staticmethod
+    def pause_of(row: staff.StaffRow) -> staff.Paused | staff.Active:
+        current = staff.by_id(row.id)
+        assert current is not None
+        return current.paused
+
+    def idle_restart_worker(self) -> staff.StaffRow:
+        """Stop a Codex worker without a task, and save its restart entry."""
+        from scripts.agents import shutdown_record
+
+        row = self.opened().row
+        self.assertIsInstance(staff.backend(row), staff.CodexBackend)
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        shutdown_record.save([str(row.id)])
+        return row
+
+    def test_no_worker_mode_reads_the_new_program_of_an_idle_worker(self) -> None:
+        from scripts.whoami import quota_state
+
+        row = self.idle_restart_worker()
+        _ = write_registry(self.fixture.root / "conf/models.conf", {"roles": {
+            role: "claude:opus:high, codex:gpt-test:high"
+            for role in ("worker.implement", "worker.test", "worker.fix", "worker.review")}})
+        self.assertEqual(worker_panes.resume_launch_kind("impl", row), "claude")
+        report = worker.RestoreReport()
+        with patch.object(quota_state, "no_worker_mode", return_value=True), self.stopped_start(row) as pauses:
+            _ = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
+        self.assertEqual((len(pauses), report.skipped), (1, {}))
+
+    def check_no_worker_mode_keeps_an_idle_worker_stopped(self, row: staff.StaffRow) -> None:
+        from scripts.whoami import quota_state
+
+        report = worker.RestoreReport()
+        with patch.object(quota_state, "no_worker_mode", return_value=True), self.stopped_start(row) as pauses:
+            _ = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
+        self.assertEqual((pauses, report.skipped), ([], {row.id: "No-worker mode keeps this worker stopped"}))
+
+    def test_no_worker_mode_keeps_an_idle_worker_of_an_unknown_program_stopped(self) -> None:
+        row = self.idle_restart_worker()
+        with patch.object(worker_panes, "resume_launch_kind", return_value=None):
+            self.check_no_worker_mode_keeps_an_idle_worker_stopped(row)
+
+    def test_no_worker_mode_keeps_an_idle_claude_worker_that_starts_codex_stopped(self) -> None:
+        from scripts.agents import shutdown_record
+
+        row = self.fixture.worker("claude-idle", family="claude")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        shutdown_record.save([str(row.id)])
+        _ = write_registry(self.fixture.root / "conf/models.conf", {"roles": {
+            role: "codex:gpt-test:high, claude:opus:high"
+            for role in ("worker.implement", "worker.test", "worker.fix", "worker.review")}})
+        self.assertEqual(worker_panes.resume_launch_kind("impl", row), "codex")
+        self.check_no_worker_mode_keeps_an_idle_worker_stopped(row)
+
+    def test_a_restore_ends_the_pause_of_an_idle_worker_after_the_checks_and_before_the_start(self) -> None:
+        from scripts.whoami import quota_state
+
+        row = self.idle_restart_worker()
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        _ = staff.set_hold(row.id, pause)
+
+        def restore() -> worker.ExitCode:
+            return worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=worker.RestoreReport(),
+                                  worker_hold=worker.WorkerHold.END)
+
+        with self.stopped_start(row) as pauses:
+            with patch.object(quota_state, "no_worker_mode", return_value=True):
+                self.assertIs(restore(), worker.ExitCode.REFUSED)
+            self.assertEqual((pauses, self.pause_of(row)), ([], pause))
+            self.assertIs(restore(), worker.ExitCode.UNCERTAIN)
+        self.assertEqual(pauses, [staff.Active()])
+
+    def test_a_normal_restore_keeps_a_held_idle_worker_with_a_restart_entry_stopped(self) -> None:
+        row = self.idle_restart_worker()
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        for mode in worker.RestoreMode:
+            with self.subTest(mode=mode), self.stopped_start(row) as pauses:
+                report = worker.RestoreReport()
+                self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report, mode=mode),
+                              worker.ExitCode.OK)
+                self.assertEqual((pauses, report.restored, report.failures), ([], set(), {}))
+                self.assertIn("The worker exited and stays stopped.", report.skipped[row.id])
+
     def test_restart_restore_waits_for_the_name_and_dispatch_locks(self) -> None:
         opened = self.opened()
         row = opened.row
@@ -1316,6 +1411,106 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(len(self.fixture.prompts()), prompts)
         self.assertEqual(self.reply.read_text().strip(), self.agent.replies[-1])
         self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch)
+
+    def test_a_normal_restore_delivers_the_finished_reply_of_an_exited_worker(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        # The exit stops the session after its DONE and before its Stop hook.
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.ActiveDispatch)
+        launches, prompts = len(self.fixture.world.launches), len(self.fixture.prompts())
+        code, output, errors = self.command("restore")
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIn(f"{row.name}: The worker exited and stays stopped.", output)
+        self.assertEqual((len(self.fixture.world.launches), len(self.fixture.prompts())), (launches, prompts))
+        self.assertEqual(self.reply.read_text().strip(), self.agent.replies[-1])
+        self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch)
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertIsInstance(current.exited, staff.Exited)
+
+    def check_restore_reports_an_unreadable_reply(self, *, canceled: bool) -> None:
+        """Remove the transcript of an exited worker, and prove that a normal restore only reports it."""
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        if canceled:
+            self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        before = staff.by_id(row.id), worker_panes.worker_pass(row, self.run_dir)
+        launches, prompts = len(self.fixture.world.launches), len(self.fixture.prompts())
+        reason = "no source transcript found"
+        with patch.object(worker_admission, "transcript_source", side_effect=ValueError(reason)):
+            unreadable = self.command("restore")
+        source.unlink()
+        for (code, output, errors), cause in ((unreadable, reason),
+                                              (self.command("restore"), "worker transcript backend is unavailable")):
+            self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+            self.assertIn(f"{row.name}: The worker exited and stays stopped. Run `agents resume {row.id}`. "
+                          + f"It can have a finished reply, but the restore cannot read it: {cause}\n", output)
+        self.assertEqual((len(self.fixture.world.launches), len(self.fixture.prompts())), (launches, prompts))
+        self.assertEqual((staff.by_id(row.id), worker_panes.worker_pass(row, self.run_dir)), before)
+
+    def test_a_normal_restore_reports_the_unreadable_reply_of_an_exited_worker(self) -> None:
+        self.check_restore_reports_an_unreadable_reply(canceled=False)
+
+    def test_a_normal_restore_reports_the_unreadable_reply_of_a_canceled_task(self) -> None:
+        self.check_restore_reports_an_unreadable_reply(canceled=True)
+
+    @contextmanager
+    def exited_worker_to_remove(self) -> Generator[staff.StaffRow]:
+        """Give an exited worker with a finished reply whose assignment ends the worker."""
+        self.assertIs(worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse("impl"), "impl", self.prompt,
+            session_dir=self.run_dir, slot="impl", phase="8", kind="impl", launcher_command=["assign.sh"], reply=self.reply,
+            completion_actions=progress_history.CompletionActions(end_worker=True)), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            yield row
+
+    def test_the_restore_report_names_an_exited_worker_that_the_restore_removes(self) -> None:
+        from scripts.agents import restart
+
+        parent, report = self.fixture.parent, worker.RestoreReport()
+        with self.exited_worker_to_remove() as row:
+            self.assertIs(worker.restore(parent.id, report=report), worker.ExitCode.OK)
+        self.assertIsNone(staff.by_id(row.id))
+        with redirect_stdout(io.StringIO()) as output:
+            restart.WorkerRestoreReports({parent.id: (parent, report)}).report()
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"{parent.name}: worker {row.name}: The restore delivered the finished reply and removed the worker",
+            f"{parent.name}: 0 workers restored"])
+
+    def test_a_normal_restore_claims_no_delivery_for_a_removed_worker_with_an_unreadable_reply(self) -> None:
+        def remove(row: staff.StaffRow, *_arguments: object, **_options: object) -> None:
+            _ = staff.retire(row.id)
+            raise worker_panes.ReplyEvidenceUnknown("Fixture cause.")
+
+        with self.exited_worker_to_remove() as row, patch.object(turn_end, "recover_completion", side_effect=remove):
+            code, output, errors = self.command("restore")
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertIn(f"{row.name}: The worker is removed. "
+                      + "It can have a finished reply, but the restore cannot read it: Fixture cause.\n", output)
+        self.assertNotIn("delivered", output)
+        self.assertNotIn("agents resume", output)
+
+    def test_a_normal_restore_names_no_resume_for_an_exited_worker_that_it_removes(self) -> None:
+        with self.exited_worker_to_remove() as row:
+            code, output, errors = self.command("restore")
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(self.reply.read_text().strip(), self.agent.replies[-1])
+        self.assertIn(f"{row.name}: The restore delivered the finished reply and removed the worker\n", output)
+        self.assertNotIn("stays stopped", output)
+        self.assertNotIn("agents resume", output)
 
     def select_restore_account(self) -> Path:
         target = Path.home() / ".codex2"
@@ -4851,7 +5046,8 @@ class WorkerCommandTests(unittest.TestCase):
     def test_stopped_run_restores_the_worker_after_park_close(self) -> None:
         self.check_stopped_parked_worker(prior_done=False, close_pending=True)
 
-    def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
+    def parked_worker(self) -> staff.StaffRow:
+        """Park a Codex worker that waits for a detached run."""
         self.agent.finish_after = 1
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
@@ -4864,7 +5060,43 @@ class WorkerCommandTests(unittest.TestCase):
             self.agent.complete(pane)
             self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
         self.assertNotIn(pane, self.fixture.world.locations)
-        parent = self.fixture.parent.id
+        return row
+
+    def test_a_restore_ends_the_pause_of_a_parked_worker_after_the_checks_and_before_the_start(self) -> None:
+        from scripts.whoami import quota_state
+
+        row, parent = self.parked_worker(), self.fixture.parent.id
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        _ = staff.set_hold(row.id, pause)
+        request = worker.ParkedRestoreRequest(frozenset({row.id}), worker_panes.ConfiguredWorkerAccount.CURRENT,
+                                              {}, herdr.CodexLaunchRead.CURRENT, worker_hold=worker.WorkerHold.END)
+        with (worker_panes.worker_lock(parent, staff.WorkerName.parse(row.name)) as hold,
+              self.stopped_start(row) as pauses):
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            with patch.object(quota_state, "no_worker_mode", return_value=True):
+                self.assertIsInstance(worker.restore_parked_worker(row, parent, hold, request=request), worker.ParkedStartRefused)
+            self.assertEqual((pauses, self.pause_of(row)), ([], pause))
+            with self.assertRaisesRegex(OSError, "Fixture stop."):
+                _ = worker.restore_parked_worker(row, parent, hold, request=request)
+        self.assertEqual(pauses, [staff.Active()])
+
+    def test_a_run_result_and_a_normal_restore_keep_a_held_parked_worker_stopped(self) -> None:
+        row, parent = self.parked_worker(), self.fixture.parent.id
+        _ = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        reason = f"The worker is paused and stays stopped. Run `agents resume {row.id}`"
+        with self.stopped_start(row) as pauses:
+            with worker_panes.worker_lock(parent, staff.WorkerName.parse(row.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                refused = worker.restore_parked_worker(row, parent, hold)
+            self.assertEqual((refused, pauses), (reason, []))
+            report = worker.RestoreReport()
+            with pane_fixtures.live_detached_run(self.run_dir, row):
+                self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=report), worker.ExitCode.OK)
+        self.assertEqual((pauses, report.failures, report.skipped), ([], {}, {row.id: reason}))
+        self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+
+    def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
+        row, parent = self.parked_worker(), self.fixture.parent.id
         empty = accounts.ExhaustedAccount("codex2", datetime.now(timezone.utc) + timedelta(days=2))
         request = worker.ParkedRestoreRequest(frozenset({row.id}), worker_panes.ConfiguredWorkerAccount.CURRENT,
                                               {}, herdr.CodexLaunchRead.CURRENT)
@@ -6807,6 +7039,165 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(add("old-name"), ("old-name", ""))
         self.assertEqual({row.name for row in staff.snapshot().children(self.fixture.parent.id, "worker")},
                          {"impl", "impl2", "old-name"})
+
+    def held_worker(self, hold: staff.Paused | staff.Exited, name: str = "impl") -> staff.StaffRow:
+        """Give a stopped worker that is paused or exited."""
+        row = self.opened(name).row
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        return staff.set_hold(row.id, hold)
+
+    def assign_impl(self, name: str = "", model: str = "") -> tuple[int, str]:
+        with redirect_stderr(io.StringIO()) as errors:
+            code = worker.assign(self.fixture.parent.id, "impl", self.prompt, name=name, model=model,
+                session_dir=self.run_dir, slot="impl", phase="8", kind="impl", launcher_command=["assign.sh"],
+                reply=self.reply)
+        return code, errors.getvalue()
+
+    @contextmanager
+    def pause_before_the_lock(self, row: staff.StaffRow) -> Generator[None]:
+        """Pause the worker after the selection and before its lock."""
+        acquire = worker_panes.worker_lock
+
+        @contextmanager
+        def pause_first(parent: staff.StaffId, name: staff.WorkerName, *, blocking: bool = False
+                        ) -> Generator[worker_panes.WorkerLockHold | worker_panes.Kept]:
+            _ = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+            with acquire(parent, name, blocking=blocking) as hold:
+                yield hold
+
+        with patch.object(worker_panes, "worker_lock", new=pause_first):
+            yield
+
+    def test_the_selection_skips_a_paused_or_exited_worker(self) -> None:
+        parent = self.fixture.parent.id
+        _ = self.held_worker(staff.Paused("now", "user", "Fixture pause."))
+        _ = self.held_worker(staff.Exited("now", "user", "Fixture exit."), "impl2")
+        # A worker can be paused while its session runs.
+        running = self.opened("impl3")
+        self.fixture.world.locations[running.pane]["agent_status"] = "working"
+        _ = staff.set_hold(running.row.id, staff.Paused("now", "user", "Fixture pause."))
+        free = staff.WorkerName.parse("impl4")
+        self.assertEqual(worker.select_worker(parent, "impl", staff.snapshot()), free)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(worker.worker_for_name(parent, "impl", "style-ticket-7", staff.snapshot()), free)
+        opened = self.opened("impl4")
+        self.assertEqual(worker.select_worker(parent, "impl", staff.snapshot()), free)
+        self.fixture.world.locations[opened.pane]["agent_status"] = "working"
+        self.assertEqual(worker.select_worker(parent, "impl", staff.snapshot()),
+                         worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE, "workers unavailable: impl4"))
+
+    def test_an_assignment_and_an_add_without_a_name_leave_a_paused_worker_stopped(self) -> None:
+        row = self.held_worker(staff.Paused("now", "user", "Fixture pause."))
+        self.assertEqual(self.assign_impl()[0], worker.ExitCode.OK)
+        self.assertEqual(self.agent.row(self.agent.submitted[-1][0]).name, "impl2")
+        self.fixture.world.locations[self.agent.submitted[-1][0]] = {
+            **self.fixture.world.locations[self.agent.submitted[-1][0]], "agent_status": "working"}
+        added = worker.add(self.fixture.parent.id, "impl")
+        assert isinstance(added, worker_panes.OpenWorker)
+        self.assertEqual(added.row.name, "impl3")
+        self.assertEqual(staff.by_id(row.id), row)
+
+    def check_a_named_task_leaves_the_worker_stopped(self, hold: staff.Paused | staff.Exited) -> None:
+        row = self.held_worker(hold)
+        state = self.run_dir / unit_runs.STATE_FILE
+        before = state.read_bytes(), len(self.fixture.world.launches), dict(self.fixture.world.locations)
+        state_text = "is paused" if isinstance(hold, staff.Paused) else "exited"
+        reason = f"The worker {state_text}. Run `agents resume {row.id}`"
+        self.assertEqual(self.assign_impl("impl", "gpt-test"), (worker.ExitCode.REFUSED, f"impl: {reason}\n"))
+        self.assertEqual(worker.add(self.fixture.parent.id, "impl", name="impl"), worker_panes.AdmissionRefused(reason))
+        self.assertEqual((state.read_bytes(), len(self.fixture.world.launches), dict(self.fixture.world.locations)), before)
+        self.assertEqual((staff.by_id(row.id), self.agent.submitted), (row, []))
+
+    def test_a_named_task_does_not_start_a_paused_worker(self) -> None:
+        self.check_a_named_task_leaves_the_worker_stopped(staff.Paused("now", "user", "Fixture pause."))
+
+    def test_a_named_task_does_not_start_an_exited_worker(self) -> None:
+        self.check_a_named_task_leaves_the_worker_stopped(staff.Exited("now", "user", "Fixture exit."))
+
+    def test_a_task_does_not_start_a_worker_that_pauses_after_the_selection(self) -> None:
+        for name in ("", "impl"):
+            with self.subTest(name=name), ExitStack() as cleanup:
+                case = set_up_fixture(cleanup.callback, WorkerCommandTests("runTest"))
+                row = case.opened().row
+                _ = case.fixture.world.stop(row, case.fixture.world)
+                launches = len(case.fixture.world.launches)
+                with case.pause_before_the_lock(row):
+                    code, errors = case.assign_impl(name)
+                    added = worker.add(case.fixture.parent.id, "impl", name=name) if name else None
+                reason = f"The worker is paused. Run `agents resume {row.id}`"
+                case.assertEqual((code, errors), (worker.ExitCode.REFUSED, f"impl: {reason}\n"))
+                case.assertIn(added, (None, worker_panes.AdmissionRefused(reason)))
+                case.assertEqual((len(case.fixture.world.launches), case.agent.submitted), (launches, []))
+
+    def test_an_add_does_not_start_a_worker_that_pauses_after_the_selection(self) -> None:
+        row = self.opened().row
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        launches = len(self.fixture.world.launches)
+        with self.pause_before_the_lock(row):
+            added = worker.add(self.fixture.parent.id, "impl")
+        self.assertIsInstance(added, worker_panes.AdmissionRefused)
+        self.assertEqual(len(self.fixture.world.launches), launches)
+
+    def test_the_refusal_for_a_paused_worker_whose_session_runs_does_not_say_that_it_is_stopped(self) -> None:
+        row = self.opened().row
+        _ = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        reason = f"The worker is paused. Run `agents resume {row.id}`"
+        self.assertEqual(self.assign_impl("impl"), (worker.ExitCode.REFUSED, f"impl: {reason}\n"))
+        self.assertEqual(worker.add(self.fixture.parent.id, "impl", name="impl"), worker_panes.AdmissionRefused(reason))
+        self.assertEqual(self.agent.submitted, [])
+
+    def test_a_repeat_of_an_open_pass_does_not_start_a_paused_worker_until_agents_resume(self) -> None:
+        from scripts.agents import shutdown
+
+        self.agent.interrupt = "prompt"
+        with self.assertRaisesRegex(OSError, "interrupted after prompt"):
+            _ = self.assign_impl("impl")
+        row = self.agent.row(self.agent.submitted[-1][0])
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        self.assertEqual(passed["status"], "active")
+        state = self.run_dir / unit_runs.STATE_FILE
+        before = state.read_bytes(), len(self.fixture.world.launches), len(self.agent.submitted)
+        for name in ("impl", ""):
+            with self.subTest(name=name):
+                code, errors = self.assign_impl(name)
+                self.assertEqual((code, errors), (worker.ExitCode.REFUSED,
+                                                  f"impl: The worker is paused. Run `agents resume {row.id}`\n"))
+                self.assertEqual((state.read_bytes(), len(self.fixture.world.launches), len(self.agent.submitted)), before)
+                self.assertEqual(staff.by_id(row.id), held)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(output):
+            self.assertEqual(shutdown.main(["resume", str(row.id)]), 0, output.getvalue())
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertFalse(staff.is_paused_or_exited(current))
+        self.assertEqual(len(self.fixture.world.launches), before[1] + 1)
+        self.assertEqual(worker_panes.worker_pass(current, self.run_dir)["instance_id"], passed["instance_id"])
+
+    def test_a_repeat_of_a_completed_pass_only_retries_the_notice_of_a_paused_worker(self) -> None:
+        self.assertEqual(self.assign_impl("impl")[0], worker.ExitCode.OK)
+        self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        before = len(self.fixture.world.launches), len(self.agent.submitted)
+        self.assertEqual(self.assign_impl("impl"), (worker.ExitCode.OK, ""))
+        self.assertEqual((len(self.fixture.world.launches), len(self.agent.submitted)), before)
+        self.assertEqual(staff.by_id(row.id), held)
+
+    def test_a_worker_gets_tasks_again_after_agents_resume(self) -> None:
+        from scripts.agents import shutdown
+
+        row = self.held_worker(staff.Paused("now", "user", "Fixture pause."))
+        self.assertEqual(self.assign_impl("impl")[0], worker.ExitCode.REFUSED)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(output):
+            self.assertEqual(shutdown.main(["resume", str(row.id)]), 0, output.getvalue())
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertFalse(staff.is_paused_or_exited(current))
+        self.assertEqual(worker.select_worker(self.fixture.parent.id, "impl", staff.snapshot()), staff.WorkerName.parse("impl"))
+        self.assertEqual(self.assign_impl("impl")[0], worker.ExitCode.OK)
+        self.assertEqual(self.agent.row(self.agent.submitted[-1][0]).id, row.id)
 
     def test_first_standard_assignment_creates_the_default_team(self) -> None:
         default_team = {"impl", "fix", "review", "test"}

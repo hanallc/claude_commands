@@ -8,6 +8,7 @@ set -euo pipefail
 
 # shellcheck source=/dev/null
 source "$HOME/.claude/scripts/lint/invoke.sh"
+trap lint_remove_run_folder EXIT
 
 usage() {
   cat <<EOF

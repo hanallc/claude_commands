@@ -6064,10 +6064,11 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
 
 
 def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
-    from scripts.lint import session_sweep, tmp_sweep
+    from scripts.lint import outside_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+    return {kinds.OUTSIDE: outside_sweep.RULE,
+            kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
             kinds.IDLE_WORKTREE_OUTPUT: IDLE_WORKTREE_OUTPUT_RULE,
             kinds.CARGO_BERTH_OUTPUT: CARGO_BERTH_OUTPUT_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
@@ -6131,6 +6132,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.CARGO_BERTH_OUTPUT
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
+    if row.tool is removal_guard.Tool.OUTSIDE:
+        return kinds.OUTSIDE
     if row.tool is removal_guard.Tool.TEMPORARY:
         if row.reason == tmp_sweep.RETIRED_RUN_REASON:
             return kinds.RETIRED_UNIT_RUN
@@ -6172,12 +6175,11 @@ def open_sweep_report(path: Path) -> Generator[BinaryIO]:
         yield stream
 
 
-def newest_temporary_report() -> Path | None:
-    """Find the newest list that the tmp sweep published."""
+def newest_tool_report(tool: removal_guard.Tool) -> Path | None:
+    """Find the newest list that a sweep with its own lists published."""
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    tool = removal_guard.Tool.TEMPORARY.value
-    name = re.compile(rf"{re.escape(tool)}-[0-9a-f]+\.jsonl")
-    lists = [path for path in folder.glob(f"{tool}-*.jsonl") if name.fullmatch(path.name)]
+    name = re.compile(rf"{re.escape(tool.value)}-[0-9a-f]+\.jsonl")
+    lists = [path for path in folder.glob(f"{tool.value}-*.jsonl") if name.fullmatch(path.name)]
     return max(lists, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
@@ -6303,7 +6305,7 @@ class FirstRun:
         print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
         judged = self.finished_worktrees
         for index, row in enumerate(self.rows):
-            print(f"{row.path}\t{size_text(row_size(row))}\t{row.reason}")
+            print(f"{removal_guard.single_line(str(row.path))}\t{size_text(row_size(row))}\t{row.reason}")
             if judged:
                 print(judged[index].line)
         print(f"total: {self.total}")
@@ -6318,7 +6320,9 @@ class FirstRun:
         print(f"after nate's yes: {SWEEP_COMMAND} approve --words \"<nate's exact words>\" "
               + shlex.quote(f"{kind.value}={self.report}"))
         print("Ask nate for a yes in one text, your last. It holds the next two lines, and those of each other kind:")
-        print("A yes also covers later rows of this kind.")
+        # A yes for the outside kind names one list. Its paths come from a review, so it has no later rows.
+        print("A yes covers only the paths of this list." if kind is removal_approval.RemovalKind.OUTSIDE
+              else "A yes also covers later rows of this kind.")
         print(f"{kind.words}: {self.total} {removal_approval.list_mark(kind, self.digest)}")
 
 
@@ -6402,16 +6406,17 @@ def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
     """Read one kind from the newest full sweep list."""
     if fault := unlisted_kind(kind):
         return fault
-    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
-    if report is None:
-        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
-    return read_first_run(kind, report)
+    if kind is removal_approval.RemovalKind.OUTSIDE:
+        report, missing = newest_tool_report(removal_guard.Tool.OUTSIDE), "no outside sweep removal list exists"
+    elif kind in TEMPORARY_KINDS:
+        report, missing = newest_tool_report(removal_guard.Tool.TEMPORARY), "no tmp sweep removal list exists"
+    else:
+        report, missing = newest_report(), "no full sweep removal list is available"
+    return missing if report is None else read_first_run(kind, report)
 
 
 def unlisted_kind(kind: removal_approval.RemovalKind) -> str:
     """Why this machine has no removal list of the kind."""
-    if kind is removal_approval.RemovalKind.OUTSIDE:
-        return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
     return ""
@@ -6561,7 +6566,7 @@ def stop_main(argv: list[str]) -> int:
         print(f"usage: sweep.py stop {{{','.join(kinds)}}} ...", file=sys.stderr)
         return 2
     for name in argv:
-        # The outside kind has no list yet, but each machine can stop it.
+        # Only natedev lists the outside kind, but each machine can stop it.
         if name != removal_approval.RemovalKind.OUTSIDE.value and (fault := unlisted_kind(kinds[name])):
             print(f"stop: {fault}\nstop: no kind is stopped", file=sys.stderr)
             return 1

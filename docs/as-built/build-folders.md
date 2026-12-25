@@ -18,6 +18,14 @@ A stamp that Verify makes is empty. Only the folder check of the Cargo front wri
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
+`lint/invoke.sh` keeps each log, peak file and wait file of a run in the `lint-run` tool folder (`LINT_RUN_DIR`).
+The parent is `TMPDIR`, else `CARGO_TARGET_DIR`, else `target` in the root folder of the Git checkout. Without a checkout, it is `target` in the start folder. The Mac runs have no `TMPDIR`, so their folder is `target/lint-run`.
+`lint` and `pre_release_checks.sh` remove the folder at their end. After a stop, the next claim in the same parent removes it.
+If the claim fails, the step prints one line and ends with exit 2.
+Verify gives `lint/invoke.sh` its own `verify` tool folder, so a Verify run has one folder.
+The background sweep can outlive the run, so it claims its own `lint-run` folder below its stamp folder.
+Two early files of Verify (`verify-plan.*` and `verify-helper.*`) are in the same parent, because Verify makes them before it claims the folder. Its `verify-exit.*` and `verify-result.*` files are there too, because Verify needs them after the removal of the folder. After a KILL, these early and late files stay. The `verify-tree` tool folder has the same parent.
+
 AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
 The `cpu-gate-image` tool folder lasts for the upload scope.
 Each `trial-<id>` target folder lasts until the trial removes its inputs.
@@ -788,10 +796,11 @@ A worktree is finished when all of these are true:
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 5. No lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). `finish` makes the same check before its first removal.
 6. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
-   An open phase can have no phase folder, or no `worktree` file in it. Then nothing proves which worktree it uses, so each worktree that it can use stays.
+   A phase that is claimed in the unit home has a `phase_baseline` file and no `worktree` file. It keeps only the unit home.
+   An open phase can have no phase folder, or none of these two files in it. Then nothing proves which worktree it uses, so each worktree that it can use stays.
    A phase of a unit or of its worker can use each worktree of that unit. A phase of a showrunner can use the worktrees of each unit below it, at any depth (`finished_worktrees.units_below`). No staff row names the producer of a showrunner, so a phase of a producer keeps the worktrees of every unit.
    With an owner that the staff record does not know, every worktree stays. The unit home always stays (point 1).
-   The printed reason is `open phase <phase> of <owner> names no worktree`. End the phase, or write its `worktree` file, and the worktree gets its check again.
+   The printed reason is `open phase <phase> of <owner> names no worktree`. End the phase, and the worktree gets its check again. A unit can also claim its phase (`phase_reservation.py claim`).
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
@@ -1064,6 +1073,7 @@ Only these two kinds measure at `first-run`: they measure the build folder of ea
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
 `A yes also covers later rows of this kind.` and `<kind words>: <total> (<kind> <first 12 characters of the digest>)`.
+For `outside`, the first line is `A yes covers only the paths of this list.` A new list has a new code and needs a new yes.
 The text in brackets is the list mark. The `total:` line has the same `<total>`, in one of these forms:
 
 - Each row is measured: `<n> rows, <x.xx> GiB`.
@@ -1071,19 +1081,38 @@ The text in brackets is the list mark. The `total:` line has the same `<total>`,
 - No row is measured: `<n> rows, size not measured`.
 - `finished-worktree` and `finished-worktree-equal`: `<n> rows, <g> go now and <s> stay, <x.xx> GiB of build folders`. It counts only the build folders of the rows that go. `, <m> rows not measured` can follow. Without a measured size, the end is `size not measured`. If no row that goes has a build folder, it is `no build folders to remove`.
 
-`outside` has no report yet.
+`outside` has its own list, `outside-<hex>.jsonl`. `scripts/lint/outside_sweep.py list --review <file>` writes it on natedev and removes nothing.
+It is for one cleanup of the reviewed folders outside the folder model. A review names each path, in groups. The program adds no path.
+The program checks each path again. A path stays when one of these checks fails:
+
+1. The path is absolute and plain, exists, has no link in it, and is a folder or a regular file.
+2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the folder of a running session, or a mount point.
+3. It is not in another path of the review.
+4. It holds no Git repository and no Git objects (a folder with `info` and `pack`), and it is not in one. The one exception is `~/.claude/.git/worktrees/*/cloud-gates/*`, the saved results of cloud tests.
+5. Each entry in it belongs to this user, and none changed after the review. The check reads the change time (ctime), which a copy or a move with an old time also sets. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
+6. No process of this user that the scan can read uses it.
+
+Checks 2, 3 and 6 compare files, not names, because one folder can have two names (`/session`).
+If the process scan is not complete, the program writes no list.
+
+The program prints a summary of each group: the count, the size, what it is, what is not in it, and three examples. Then it prints each path that stays, with the reason.
+The rows have the reason `outside the folder model, no work of a person`. `sweep.py prove outside` uses `outside-removal-proof.json`.
+No code removes a path of this kind yet, also after a yes.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
 The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) and reads no folder name (`scripts/lint/ended_work.py`).
-1. The work ended. Work with a List item ended when the item closed. Delivered is not Closed. Other work ended at the `end` time of its record.
+1. The work ended. Work with a List item ended when the item closed. Delivered is not Closed. If the work started after the item closed, the start time counts. Other work ended at the `end` time of its record.
 2. `work_folder.keep_days` days passed after that time.
 3. No open phase, worker, running command, process or file claim uses the folder. An open phase keeps the folder of a Closed item.
 4. The folder has no `KEEP` file and no `bulk/KEEP` file.
 5. Nothing in the folder changed in the last 4 hours, and its Git work is saved.
+6. No work folder directly in the folder stays. Later work of a List item can be in `L<n>/<name>`.
 A folder with an unreadable record, or with an item that the List cannot find or read, stays. The sweep names it.
 A folder with no `work.json` is outside this kind.
+`progress_history.py work-folder` writes the record when it makes the folder, also before the phase starts.
+The scratch guard refuses a new folder that an agent makes by hand beside the `unit` folder (`build-memory-admission.md`).
 The sweep lists a closed phase folder without `work.json` in `<run>/phases/` with no removal kind.
 A `KEEP` or `bulk/KEEP` file keeps the folder off the list.
 A folder with a `work.json` gets no row from another rule. A retired run goes as one `retired-unit-run` row.
@@ -1392,18 +1421,22 @@ It retires recovered removal authority after the transfer succeeds.
 
 ## Folder operations that use a name
 
-The removals through `CheckedRemovalTree` and the copy to a move stage use an open folder or a saved identity.
+The removals through `CheckedRemovalTree`, the copy to a move stage and the moves through `rename_checked` use an open folder or a saved identity.
+`rename_checked` moves a worktree and a conversation folder. It refuses a replaced source and an occupied destination.
+Before it moves a linked worktree, `worktrees.py` makes the checks of `git worktree move`. After the move, `git worktree repair` records the new path.
+The exit code of that command also covers other worktrees. The move thus reads the registration and the `.git` pointer of its own worktree.
+If they are wrong, a move without a journal puts the folder and its registration back. A move with a journal completes on its next run.
+After a stop between the move and the repair, the next run of the same move repairs Git and completes.
 The operations in this table use the name of a folder or file after its check.
 A program that replaces the entry between the two gets the write or the move.
-The first 11 operations keep the name because they can lose no work of a person.
-The last two can move a folder that replaced the checked one. They move it and delete nothing.
+All these operations keep the name because they can lose no work of a person.
 
 | Operation | Place | What a replacement can change |
 | --- | --- | --- |
 | Creation of a linked checkout or a numbered copy | `lib/build_folders.py`, `_create_build_folder` | Git data in another repository: a branch, a registration, objects. No work file. |
 | Fetch, push and `git worktree add` of a landing | `lib/land_main.py`, `run_git` | Git objects and refs. No work file. |
 | Registration of a fixed build checkout | `lib/build_folders.py`, `_register_fixed_build_checkout` | Registration data of a build checkout. |
-| `git worktree repair` after a move | `worktree/worktrees.py`, `_publish_move_source` | Git pointer files or a registration. |
+| `git worktree repair` after a move | `worktree/worktrees.py`, `_repair_linked_checkout` and `_publish_move_source` | Git pointer files or a registration. |
 | Fetch for a Mac smoke folder | `mac_test/mac_queue_worker.py`, `run_smoke_folder` | More Git objects. Nothing is lost. |
 | Write and removal of a Mac run bundle | `production/mac_run.sh`, prepare and cleanup | One temporary file with a random name. |
 | Replacement of a `target` folder with its link | `worktree/worktrees.py`, `_link_with_held_target` and `_save_target_and_link` | Build output. |
@@ -1411,8 +1444,6 @@ The last two can move a folder that replaced the checked one. They move it and d
 | Publication of a Mac queue run folder | `mac_test/mac_queue_run.py`, `run_directory` | Run state. |
 | Move of a conversation entry | `worktree/worktree_links.py`, `MovedEntry` | One conversation file. Only its own session writes it, and that session is stopped. |
 | Removal of a dispatch fence | `mac_test/offload_folder_record.py` and `mac_test/offload.py` | One empty lock file. |
-| `git worktree move` | `worktree/worktrees.py`, the worktree moves | The location of a checkout. |
-| Rename of a conversation folder | `worktree/worktree_links.py`, `ProjectFolderRename` | The location of a conversation folder. |
 
 ## Publication root record
 
