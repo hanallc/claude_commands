@@ -3346,11 +3346,11 @@ def studio_question_receivers(target: review_actions.StudioQuestionTarget,
     return dict.fromkeys(('answer', 'question', 'later'), receiver)
 
 
-@item_changes.session
 def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
                         sources: ReviewSourceStamps | None = None) -> Mapping[str, ReviewItem]:
-    return {item.key: item for item in read_linked_change_candidates(
-        root, frozenset(keys), members, zone=zone, sources=sources)}
+    with item_changes.named(keys):
+        return {item.key: item for item in read_linked_change_candidates(
+            root, frozenset(keys), members, zone=zone, sources=sources)}
 
 
 @item_changes.session
@@ -3429,10 +3429,10 @@ def read_change_answers(source: review_items.ChangeSource) -> frozenset[tuple[st
     The time separates a later answer with equal words.
     """
     key = item_changes.row_key(source.path, source.row['#'])
-    index = item_changes.index()
-    if key not in index.holders:
+    holder = item_changes.holder(key)
+    if holder is item_changes.NoChangeHolder.ABSENT:
         return frozenset()
-    return frozenset((pair.answer.text, pair.answer.time) for pair in index.items[index.holders[key]].item.filed_exchanges
+    return frozenset((pair.answer.text, pair.answer.time) for pair in holder.item.filed_exchanges
                      if pair.source_key == key and isinstance(pair.answer, list_exchange.ExchangeAnswer)
                      and pair.answer.read is list_exchange.AnswerRead.READ and isinstance(pair.answer.time, datetime))
 
@@ -3443,11 +3443,10 @@ def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
 
 def change_feedback_ids(source: review_items.ChangeSource) -> set[str]:
     key = item_changes.row_key(source.path, source.row['#'])
-    index = item_changes.index()
-    if key not in index.holders:
+    holder = item_changes.holder(key)
+    if holder is item_changes.NoChangeHolder.ABSENT:
         return set()
-    saved = index.items[index.holders[key]].item
-    return set(cast(list[str], saved.record_details[key].get('feedback_ids', [])))
+    return set(cast(list[str], holder.item.record_details[key].get('feedback_ids', [])))
 
 
 def linked_change_answers(source: review_items.ChangeSource,
