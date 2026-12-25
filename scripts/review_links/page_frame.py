@@ -1411,7 +1411,7 @@ document.addEventListener('click',async event=>{
 # A touch screen has no hover, so a tap only moves and never shows a tip that names a key.
 # The zoom keeps hrefs, not link nodes, so a page refresh while it is open changes nothing.
 # Crop attaches a part of the image to the feedback box of the image, on the path of a pasted picture (pasted_image.py).
-# The pane beside the panel has a second box of the same draft, and its buttons press the buttons of the page.
+# The pane beside the panel has a second box of the same draft. Its buttons are copies that press the buttons of the page.
 ZOOM_STYLE = '''
 :root[data-image-zoom-open]{overflow:hidden;scrollbar-gutter:stable}
 [data-image-zoom]{cursor:zoom-in}
@@ -1484,7 +1484,7 @@ background:var(--card,#1a1a19);border:1px solid var(--line,#34332f);border-radiu
 [data-crop-status]{position:absolute;bottom:8px;left:8px;box-sizing:border-box;max-width:calc(100% - 16px);margin:0;
 padding:6px 12px;border-radius:6px;background:var(--card,#1a1a19);font:13px/20px system-ui,sans-serif}
 [data-crop-status]:empty{display:none}
-[data-feedback-pane]{position:absolute;box-sizing:border-box;width:350px;overflow:auto;padding:16px;
+[data-feedback-pane]{position:absolute;box-sizing:border-box;overflow:auto;padding:16px;
 border:1px solid var(--line,#34332f);border-radius:8px;background:var(--card,#1a1a19);color:var(--ink,#f0efec);
 box-shadow:0 8px 32px #0008}
 [data-feedback-pane][hidden]{display:none}
@@ -1558,43 +1558,54 @@ let feedback=null, field=null, paneWanted=false;
 // The crop in natural pixels of the image, and the pointer that changes it.
 let selection=null, grip=null;
 const clamp=(value,low,high)=>Math.min(high,Math.max(low,value));
+// A card in a List item has its own box. A picture belongs to the nearest card, never to the box of a different card.
+const CARDS='article,.studio-change-card,[data-studio-question-card],.list-ask,section[data-type="changes"],'
+ +'.list-panel,[data-review-card]';
 function feedbackFor(link){
  if(!document.pastedPictures || link.closest('.paste-image-previews,.saved-pictures')) return null;
- const area=link.closest('article,.studio-change-card,.list-panel,[data-review-card]');
- return [...area?.querySelectorAll('textarea[data-paste-image]') || []]
-  .find(box=>!box.matches(':disabled,[readonly]') && box.getClientRects().length) ?? null;
+ const card=link.closest(CARDS);
+ // The words of a schedule have no name. They are not feedback.
+ return [...card?.querySelectorAll('textarea[data-paste-image][name]') || []]
+  .find(box=>box.closest(CARDS)===card && !box.matches(':disabled,[readonly]') && box.getClientRects().length) ?? null;
 }
 // A page refresh replaces the box. The new box has the same draft key.
 function liveBox(box){
- const key=box.dataset.pasteImage;
- if(box.isConnected || !key) return box;
- return [...document.querySelectorAll('textarea[data-paste-image="'+CSS.escape(key)+'"]')]
+ if(box.isConnected) return box;
+ return [...document.querySelectorAll('textarea[data-paste-image="'+CSS.escape(box.dataset.pasteImage)+'"]')]
   .find(other=>!dialog.contains(other)) ?? box;
 }
-function sendActions(){
- return feedback.isConnected ? feedback.form?.querySelector('.review-actions,.list-tell') : null;
+// The buttons that send the words of the box.
+const SENDS='.review-actions button:not(.later-menu *),[data-refusal-editor] button,.answer-actions [name=outcome],'
+ +'[data-feedback-form] :is([value=question],[value=tell],[value="not works"]),[data-bug-verdicts] [value=works]';
+function sendButtons(){
+ return feedback.isConnected ? [...feedback.form.querySelectorAll(SENDS)].filter(button=>!button.closest('[hidden]')) : [];
+}
+// Copy the buttons with their parents and the name of their group, so the styles of the page apply.
+function copyActions(part,sends){
+ const send=sends.includes(part), whole=send || part.matches('.review-action-group>span');
+ if(!whole && !sends.some(button=>part.contains(button))) return [];
+ const copy=part.cloneNode(whole);
+ copy.removeAttribute('id');
+ if(send) copy.type='button';
+ if(!whole) copy.append(...[...part.children].flatMap(child=>copyActions(child,sends)));
+ return [copy];
 }
 let shownActions=null;
 const paneSync=new MutationObserver(syncPane);
 function syncPane(){
  feedback=liveBox(feedback);
  if(field.value!==feedback.value) field.value=feedback.value;
- const actions=sendActions();
- if(shownActions && actions?.isEqualNode(shownActions)) return;
- feedbackPane.querySelector('.review-actions')?.remove();
- shownActions=actions?.cloneNode(true);
- if(!actions) return;
- const copy=actions.cloneNode(true);
- copy.className='review-actions';
- copy.querySelectorAll('button').forEach((button,index)=>button.addEventListener('click',()=>{
-  const press=sendActions()?.querySelectorAll('button')[index];
-  close();press?.click();
- }));
- copy.querySelectorAll('.later-menu,.action-select,[role=status]').forEach(part=>part.remove());
- copy.querySelectorAll('.review-action-group:not(:has(button))').forEach(group=>group.remove());
- copy.querySelectorAll('[id]').forEach(part=>part.removeAttribute('id'));
- feedbackPane.append(copy);
+ const sends=sendButtons(), [actions=null]=sends.length ? copyActions(feedback.form,sends) : [];
+ if(shownActions===actions || shownActions?.isEqualNode(actions)) return;
+ shownActions?.remove();shownActions=actions;
+ if(actions) feedbackPane.append(actions);
 }
+feedbackPane.addEventListener('click',event=>{
+ const button=event.target.closest('button'), index=[...shownActions?.querySelectorAll('button') || []].indexOf(button);
+ if(index<0) return;
+ const press=sendButtons()[index];
+ close();press?.click();
+});
 function openPane(){
  let box=feedback;
  const label=make('label');
@@ -1625,12 +1636,12 @@ function measure(link){
  const width=Math.min(view-32,Math.max(right-left,480));
  bounds={left:Math.max(16,Math.min(left,view-16-width)),width,top:own.top};
 }
+const PANE_WIDTH=350, PANE_GAP=20;
 function layout(){
  const top=Math.max(16,parseFloat(getComputedStyle(dialog).getPropertyValue('--page-window-top')) || 0);
  const most=innerHeight-top-16;
- const beside=370, room=dialog.clientWidth-32-beside;
- // A box without a draft key cannot have a second box.
- const side=paneWanted && Boolean(feedback.dataset.pasteImage) && room>=480;
+ const beside=PANE_WIDTH+PANE_GAP, room=dialog.clientWidth-32-beside;
+ const side=paneWanted && room>=480;
  if(side!==Boolean(field)){if(side) openPane();else closePane();}
  const width=side ? Math.min(bounds.width,790,room) : bounds.width;
  const left=side ? (dialog.clientWidth-width-beside)/2 : bounds.left;
@@ -1644,7 +1655,7 @@ function layout(){
  feedbackPane.style.maxHeight=most+'px';
  const tallest=Math.max(panel.offsetHeight,feedbackPane.offsetHeight);
  panel.style.top=feedbackPane.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-tallest))+'px';
- feedbackPane.style.left=left+width+20+'px';
+ feedbackPane.style.left=left+width+PANE_GAP+'px';feedbackPane.style.width=PANE_WIDTH+'px';
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
  dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
@@ -1652,18 +1663,23 @@ function layout(){
  cropper.disabled=!image.complete || !wide;
  placeCropActions();
 }
+// The part of the image at a place in the view stays at that place when the layout changes.
+function keepPlace(place,change){
+ const view=frame.getBoundingClientRect(), box=image.getBoundingClientRect(), [inside,below]=place(view);
+ const across=box.width ? (view.left+inside-box.left)/box.width : .5;
+ const down=box.height ? (view.top+below-box.top)/box.height : .5;
+ change();
+ const moved=frame.getBoundingClientRect(), grown=image.getBoundingClientRect(), [right,low]=place(moved);
+ frame.scrollLeft+=grown.left+across*grown.width-(moved.left+right);
+ frame.scrollTop+=grown.top+down*grown.height-(moved.top+low);
+}
+const middle=view=>[view.width/2,view.height/2];
 // The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
 function zoomTo(next,x,y){
  next=Math.max(0,Math.min(LEVELS.length-1,next));
  if(next===at) return;
- const view=frame.getBoundingClientRect(), box=image.getBoundingClientRect();
- if(x===undefined){x=view.left+view.width/2;y=view.top+view.height/2;}
- const across=box.width ? (x-box.left)/box.width : .5, down=box.height ? (y-box.top)/box.height : .5;
- const [inside,below]=[x-view.left,y-view.top];
- at=next;layout();
- const moved=frame.getBoundingClientRect(), grown=image.getBoundingClientRect();
- frame.scrollLeft+=grown.left+across*grown.width-(moved.left+inside);
- frame.scrollTop+=grown.top+down*grown.height-(moved.top+below);
+ const view=frame.getBoundingClientRect(), point=x===undefined ? middle(view) : [x-view.left,y-view.top];
+ keepPlace(()=>point,()=>{at=next;layout();});
 }
 // The two buttons stay below the crop and in the view, and leave its corner free.
 function placeCropActions(){
@@ -1691,7 +1707,7 @@ const pixelScale=()=>image.naturalWidth/image.getBoundingClientRect().width;
 let paneBefore=false;
 function enterCrop(){
  paneBefore=paneWanted;paneWanted=true;
- layout();
+ keepPlace(middle,layout);
  const scale=pixelScale(), box=image.getBoundingClientRect(), view=frame.getBoundingClientRect();
  const {naturalWidth:width,naturalHeight:height}=image;
  const right=view.left+frame.clientWidth, bottom=view.top+frame.clientHeight;
@@ -1708,7 +1724,7 @@ function leaveCrop(){
 }
 function dropCrop(){
  leaveCrop();paneWanted=paneBefore;
- layout();cropper.focus({preventScroll:true});
+ keepPlace(middle,layout);cropper.focus({preventScroll:true});
 }
 function changeCrop(start,edge,across,down){
  const {naturalWidth:width,naturalHeight:height}=image;
@@ -1727,10 +1743,11 @@ function changeCrop(start,edge,across,down){
  });
 }
 // Keep the full size when the server accepts it. Else make the picture smaller in proportion until it fits.
+// The server refuses an area at the limit, so the area stays below it.
 async function cropPng(crop,{bytes,side,pixels}){
  const left=Math.round(crop.left), top=Math.round(crop.top), canvas=make('canvas'), pen=canvas.getContext('2d');
  const wide=Math.max(1,Math.round(crop.right)-left), high=Math.max(1,Math.round(crop.bottom)-top);
- let scale=Math.min(1,side/wide,side/high,Math.sqrt(pixels/(wide*high)));
+ let scale=Math.min(1,side/wide,side/high,Math.sqrt((pixels-1)/(wide*high)));
  for(;;){
   canvas.width=Math.max(1,Math.floor(wide*scale));canvas.height=Math.max(1,Math.floor(high*scale));
   pen.imageSmoothingQuality='high';
@@ -1813,6 +1830,7 @@ addEventListener('resize',()=>{
 const escape=()=>{if(selection) dropCrop();else close();};
 dialog.addEventListener('cancel',event=>{event.preventDefault();escape();});
 dialog.addEventListener('keydown',event=>{
+ if(event.isComposing) return;
  if(event.key==='Escape'){event.preventDefault();escape();return;}
  if(event.target===field) return;
  if(event.altKey || event.ctrlKey || event.metaKey) return;

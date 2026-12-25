@@ -2499,9 +2499,10 @@ function bind(root) {
   showSequences(root);
   document.restorePastedImagePreviews?.(root);
   for (const form of forms(root)) {
-    const state = pictureState(imageId(form));
-    syncAnswerRoutes(form, state.draft);
+    syncAnswerRoutes(form, pictureState(imageId(form)).draft);
     form.elements.feedback?.addEventListener('input', () => {
+      // A refresh can remove the card and its state while the image zoom still writes to the form.
+      const state = pictureState(imageId(form));
       readEdit(form, state, true);
       syncAnswerRoutes(form, state.draft);
       saveDrafts();

@@ -1,18 +1,24 @@
-"""Test the crop tool of the image zoom in Firefox, on the Mockups page of a private server."""
+"""Test the crop tool of the image zoom on private servers of the Mockups page, the Changes page and the List."""
 from __future__ import annotations
 
+import base64
+import re
 import shutil
 import subprocess
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import images
+from scripts.production import change_review, list_exchange, list_records, list_settings, staff, the_list
+from scripts.production import list_destination
+from scripts.review_links import change_browser, image_store, images
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
+from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
+from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.test_images import WHEN_IMAGE, ImagesServerFixture
 
 WIDTH, HEIGHT = 1000, 600
@@ -25,9 +31,15 @@ const zoom = one('[data-image-zoom-dialog]'), pane = one('[data-feedback-pane]')
 const pageBox = () => one('[data-images] textarea[name=feedback]');
 const cropping = () => tool('crop').getAttribute('aria-pressed') === 'true';
 const pictures = root => root.querySelectorAll('.paste-image-preview');
+// The middle of the view, as a part of the image.
+const center = () => {
+ const view = one('[data-image-zoom-frame]').getBoundingClientRect();
+ const box = one('[data-image-zoom-frame] img').getBoundingClientRect();
+ return [(view.left + view.width / 2 - box.left) / box.width, (view.top + view.height / 2 - box.top) / box.height];
+};
 const saved = root => root.querySelectorAll('[data-paste-image-name] img');
-async function openCrop() {
- one('[data-images] a[data-image-zoom]').click();
+async function openCrop(link = '[data-images] a[data-image-zoom]') {
+ one(link).click();
  await one('[data-image-zoom-frame] img').decode();
  await whenImage(() => !tool('crop').disabled);
  tool('crop').click();
@@ -37,24 +49,44 @@ async function openCrop() {
 type Box = tuple[float, float, float, float]
 
 
+def draw(path: Path, size: str = f"{WIDTH}x{HEIGHT}", pattern: str = "gradient:#bed7f2-#315c32") -> None:
+    _ = subprocess.run(["magick", "-seed", "1", "-size", size, pattern, str(path)], check=True, timeout=30)
+
+
+@contextmanager
+def firefox_page(port: int, path: str, width: int = 1440) -> Generator[MarionetteFirefox]:
+    url = f"http://127.0.0.1:{port}{path}"
+    browser = shared_firefox()
+    with browser.single_origin_page(url, width, 1000):
+        browser.wait_for_load(url)
+        yield browser
+
+
+def set_pointer(script: str) -> None:
+    browser = shared_firefox()
+    _ = browser.command("Marionette:SetContext", {"value": "chrome"})
+    try:
+        _ = browser.script(script, [])
+    finally:
+        _ = browser.command("Marionette:SetContext", {"value": "content"})
+
+
+def run_script(browser: MarionetteFirefox, body: str) -> object:
+    """Run the body of an async function and return its value. A failure returns its text."""
+    script = f"const done=arguments[0];{HELPERS}(async()=>{{{body}}})().then(done,error=>done(String(error)));"
+    result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"script": script, "args": []}))
+    return result["value"]
+
+
 @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
 class ImageCropTests(ImagesServerFixture):
     @contextmanager
-    def crop_page(self, width: int = 1440, pattern: str = "gradient:#bed7f2-#315c32") -> Generator[MarionetteFirefox]:
-        _ = subprocess.run(["magick", "-seed", "1", "-size", f"{WIDTH}x{HEIGHT}", pattern, str(self.shot)],
-                           check=True, timeout=30)
+    def crop_page(self, width: int = 1440, pattern: str = "gradient:#bed7f2-#315c32",
+                  size: str = f"{WIDTH}x{HEIGHT}") -> Generator[MarionetteFirefox]:
+        draw(self.shot, size, pattern)
         _ = self.register("Crop this image")
-        url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
-        browser = shared_firefox()
-        with browser.single_origin_page(url, width, 1000):
-            browser.wait_for_load(url)
+        with firefox_page(self.port, images.PAGE_PATH, width) as browser:
             yield browser
-
-    def run_script(self, browser: MarionetteFirefox, body: str) -> object:
-        """Run the body of an async function and return its value. A failure returns its text."""
-        script = f"const done=arguments[0];{HELPERS}(async()=>{{{body}}})().then(done,error=>done(String(error)));"
-        result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"script": script, "args": []}))
-        return result["value"]
 
     def rect(self, browser: MarionetteFirefox, selector: str = "[data-crop-box]") -> Box:
         left, top, right, bottom = cast(list[float], browser.script("""
@@ -85,6 +117,10 @@ return [left,top,right,bottom];
             "actions": [{"type": kind, "value": key} for key in keys for kind in ("keyDown", "keyUp")],
         }]})
 
+    def press(self, browser: MarionetteFirefox, selector: str, move: tuple[int, int] = (0, 0)) -> None:
+        left, top, right, bottom = self.rect(browser, selector)
+        self.drag(browser, ((left + right) / 2, (top + bottom) / 2), move)
+
     def pasted_files(self) -> list[Path]:
         return list((self.temporary / "review-attachments" / "pasted").glob("*"))
 
@@ -95,7 +131,7 @@ return [left,top,right,bottom];
 
     def test_a_side_a_corner_and_a_move_set_the_picture(self) -> None:
         with self.crop_page() as browser:
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 await openCrop();
 return [tool('crop').getAttribute('aria-label'), document.activeElement === one('[data-crop-box]'),
         [...document.querySelectorAll('[data-crop-edge]')].map(handle => getComputedStyle(handle).cursor)];
@@ -120,7 +156,7 @@ return [tool('crop').getAttribute('aria-label'), document.activeElement === one(
             _ = browser.script("document.querySelector('[data-image-zoom-tool=larger]').click()", [])
             zoomed = self.rect(browser)
             self.assertAlmostEqual(zoomed[2] - zoomed[0], (moved[2] - moved[0]) * 1.5, delta=0.05)
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 tool('use-crop').click();
 await whenImage(() => saved(pane).length);
 return [cropping(), zoom.open, pictures(pane).length, pictures(pageBox().form).length,
@@ -132,7 +168,7 @@ return [cropping(), zoom.open, pictures(pane).length, pictures(pageBox().form).l
 
     def test_the_selection_stays_in_the_image_and_keeps_a_minimum_size(self) -> None:
         with self.crop_page() as browser:
-            _ = self.run_script(browser, "await openCrop();")
+            _ = run_script(browser, "await openCrop();")
             image = left, top, right, bottom = self.rect(browser)
             # The pointer ends outside the panel. This drag must not close the zoom.
             self.drag(browser, (left + 200, bottom - 3), (0, 150))
@@ -144,26 +180,29 @@ return [cropping(), zoom.open, pictures(pane).length, pictures(pageBox().form).l
 
     def test_cancel_and_escape_add_no_picture(self) -> None:
         with self.crop_page() as browser:
-            self.assertEqual(self.run_script(browser, """
-const press = () => document.activeElement.dispatchEvent(
- new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
+            self.assertEqual(run_script(browser, """
+const press = options => document.activeElement.dispatchEvent(
+ new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true, ...options}));
 pageBox().value = 'Keep this feedback.';
 await openCrop();
 const seen = [pane.querySelector('textarea').value];
 tool('cancel-crop').click();
 seen.push(cropping(), pane.hidden, zoom.open);
 tool('crop').click();
+// Escape ends the text composition of an input method. It does not cancel the crop.
+press({isComposing:true});
+seen.push(cropping());
 press();
 seen.push(cropping(), pane.hidden, zoom.open);
 press();
 seen.push(zoom.open, pageBox().value, document.querySelectorAll('.paste-image-preview').length);
 return seen;
-"""), ["Keep this feedback.", False, True, True, False, True, True, False, "Keep this feedback.", 0])
+"""), ["Keep this feedback.", False, True, True, True, False, True, True, False, "Keep this feedback.", 0])
             self.assertEqual(self.pasted_files(), [])
 
     def test_an_image_without_a_feedback_box_has_no_crop_tool(self) -> None:
         with self.crop_page() as browser:
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 await openCrop();
 tool('use-crop').click();
 await whenImage(() => saved(pane).length);
@@ -177,9 +216,9 @@ return [preview, tool('crop').hidden];
 
     def test_a_crop_above_the_byte_limit_becomes_smaller(self) -> None:
         limit = 60_000
-        _ = write_config_fixture(conf.path("review_links"), f"new_item.max_image_bytes={limit}\n")
+        _ = write_config_fixture(self.temporary / "config" / "review_links.conf", f"new_item.max_image_bytes={limit}\n")
         with self.crop_page(pattern="plasma:fractal") as browser:
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 await openCrop();
 tool('use-crop').click();
 await whenImage(() => document.querySelector('[data-upload=failed],[data-reason]') || saved(pane).length);
@@ -195,7 +234,7 @@ return [saved(pane).length, document.querySelectorAll('[data-upload]').length, o
 
     def test_a_crop_that_the_browser_cannot_make_keeps_the_selection(self) -> None:
         with self.crop_page() as browser:
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 await openCrop();
 const box = one('[data-crop-box]'), before = box.style.cssText;
 HTMLCanvasElement.prototype.toBlob = done => done(null);
@@ -206,17 +245,17 @@ return [one('[data-crop-status]').textContent, cropping(), box.style.cssText ===
 """), ["Your browser cannot make this picture.", True, True, False, 0])
 
     def test_send_from_the_pane_sends_the_words_and_the_crop_once(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        _ = write_config_fixture(self.temporary / "config" / "review_links.conf", "undo_seconds=0\n")
         with self.crop_page() as browser:
             identity = cast(str, browser.script("return document.querySelector('[data-image]').dataset.image", []))
             wait_for_delivery = self.watch_deliveries(identity)
-            _ = self.run_script(browser, """
+            _ = run_script(browser, """
 await openCrop();
 tool('use-crop').click();
 await whenImage(() => saved(pane).length);
 """)
             self.type_keys(browser, "Larger, please.")
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 const same = pageBox().value === pane.querySelector('textarea').value;
 [...pane.querySelectorAll('button')].find(button => button.textContent === 'Send Feedback').click();
 return [same, zoom.open];
@@ -228,7 +267,7 @@ return [same, zoom.open];
 
     def test_a_page_refresh_during_the_save_keeps_the_crop(self) -> None:
         with self.crop_page() as browser:
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 const load = window.fetch, held = Promise.withResolvers();
 window.fetch = async (path, options) => {
  if (path === '/console/pasted-image') await held.promise;
@@ -246,7 +285,7 @@ await whenImage(() => saved(pane).length && saved(pageBox().form).length);
 return seen;
 """), [1, 0])
             self.type_keys(browser, "Larger, please.")
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 tool('close').click();
 const box = pageBox();
 return [box.value.split('\\n')[0], box.textLength, pictures(box.form).length, saved(box.form).length];
@@ -254,13 +293,266 @@ return [box.value.split('\\n')[0], box.textLength, pictures(box.form).length, sa
 
     def test_a_narrow_window_puts_the_crop_in_the_box_of_the_page(self) -> None:
         with self.crop_page(width=800) as browser:
-            self.assertEqual(self.run_script(browser, """
+            self.assertEqual(run_script(browser, """
 await openCrop();
 const shown = [pane.hidden, cropping()];
 tool('use-crop').click();
 await whenImage(() => saved(pageBox().form).length);
 return [...shown, pane.hidden, pictures(pageBox().form).length, document.activeElement === tool('crop')];
 """), [True, True, True, 1, True])
+
+    def test_a_press_reaches_each_control_at_each_width(self) -> None:
+        draw(self.shot)
+        _ = self.register("Crop this image")
+        for width in (1440, 800, 390):
+            with self.subTest(width=width), firefox_page(self.port, images.PAGE_PATH, width) as browser:
+                _ = run_script(browser, """
+window.pressed = [];
+zoom.addEventListener('pointerdown', event => {
+ const control = event.target.closest('[data-crop-edge],[data-image-zoom-tool]');
+ pressed.push(control?.dataset.cropEdge ?? control?.dataset.imageZoomTool);
+}, true);
+await openCrop();
+""")
+                edges = ["n", "e", "s", "w", "nw", "ne", "sw", "se"]
+                controls = {edge: f"[data-crop-edge={edge}]" for edge in edges}
+                controls |= {name: f"[data-image-zoom-tool={name}]" for name in ("cancel-crop", "use-crop")}
+                for name, selector in controls.items():
+                    left, top, right, bottom = self.rect(browser, selector)
+                    self.assertTrue(0 <= left < right <= width and 0 <= top < bottom <= 1000, (name, left, top, right, bottom))
+                for edge in edges:
+                    self.press(browser, controls[edge])
+                self.assertEqual(browser.script("return pressed", []), edges)
+                left, top, right, bottom = self.rect(browser)
+                self.press(browser, controls["w"], (40, 0))
+                self.check_rect(browser, (left + 40, top, right, bottom))
+                self.press(browser, controls["ne"], (-30, 36))
+                self.check_rect(browser, (left + 40, top + 36, right - 30, bottom))
+                self.press(browser, controls["cancel-crop"])
+                self.assertEqual(run_script(browser, "return [cropping(), zoom.open];"), [False, True])
+                self.press(browser, "[data-image-zoom-tool=crop]")
+                self.press(browser, controls["use-crop"])
+                self.assertEqual(run_script(browser, """
+await whenImage(() => saved(document).length);
+return [cropping(), zoom.open];
+"""), [False, True])
+
+    def test_the_tip_of_crop_shows_in_the_window(self) -> None:
+        draw(self.shot)
+        _ = self.register("Crop this image")
+        # The test browser has a coarse pointer, and a tip needs hover. Firefox uses bits for fine (2) and hover (4).
+        set_pointer("Services.prefs.setIntPref('ui.primaryPointerCapabilities', 6)")
+        self.addCleanup(set_pointer, "Services.prefs.clearUserPref('ui.primaryPointerCapabilities')")
+        for width in (1440, 390):
+            with self.subTest(width=width), firefox_page(self.port, images.PAGE_PATH, width) as browser:
+                _ = run_script(browser, """
+one('[data-images] a[data-image-zoom]').click();
+await whenImage(() => !tool('crop').disabled);
+""")
+                left, top, right, bottom = self.rect(browser, "[data-image-zoom-tool=crop]")
+                _ = browser.command("WebDriver:PerformActions", {"actions": [{
+                    "type": "pointer", "id": "crop-pointer", "parameters": {"pointerType": "mouse"},
+                    "actions": [{"type": "pointerMove", "origin": "viewport", "x": round((left + right) / 2),
+                                 "y": round((top + bottom) / 2), "duration": 0}],
+                }]})
+                self.assertEqual(run_script(browser, """
+const tip = tool('crop').querySelector('[data-image-zoom-tip]'), box = tip.getBoundingClientRect();
+// Each corner must show: no panel cuts it, and nothing covers it.
+tip.style.pointerEvents = 'auto';
+tip.style.borderRadius = '0';
+const corners = [[box.left + 1, box.top + 1], [box.right - 1, box.top + 1],
+                 [box.left + 1, box.bottom - 1], [box.right - 1, box.bottom - 1]];
+return [tip.textContent, getComputedStyle(tip).visibility,
+        corners.every(([x, y]) => document.elementFromPoint(x, y) === tip)];
+"""), ["Crop", "visible", True])
+
+    def test_a_crop_stays_in_the_side_and_area_limits(self) -> None:
+        with self.crop_page() as browser:
+            for limits, largest in (("side:500", (500, 300)), (f"pixels:{WIDTH * HEIGHT}", (WIDTH, HEIGHT))):
+                with self.subTest(limits=limits):
+                    before = set(self.pasted_files())
+                    _ = run_script(browser, f"""
+if (!zoom.open) await openCrop();
+else tool('crop').click();
+const count = saved(pane).length;
+Object.assign(document.pastedPictures, {{side:8192, pixels:1e9, {limits}}});
+tool('use-crop').click();
+await whenImage(() => saved(pane).length > count);
+""")
+                    [picture] = set(self.pasted_files()) - before
+                    width, height = self.picture_size(picture)
+                    self.assertTrue(width <= largest[0] and height <= largest[1], (width, height))
+                    # ImageMagick refuses an area at the limit.
+                    self.assertLess(width * height, WIDTH * HEIGHT)
+                    self.assertAlmostEqual(height, width * HEIGHT / WIDTH, delta=1)
+
+    def test_the_server_accepts_the_largest_crop_of_the_page(self) -> None:
+        with self.crop_page(pattern="xc:#315c32", size="8000x4000") as browser:
+            self.assertEqual(run_script(browser, """
+await openCrop();
+tool('use-crop').click();
+await whenImage(() => saved(pane).length || one('[data-reason],[data-upload=failed]'));
+return [saved(pane).length, [...document.querySelectorAll('.paste-image-status')].map(status => status.textContent).join('')];
+"""), [1, ""])
+        [picture] = self.pasted_files()
+        width, height = self.picture_size(picture)
+        self.assertGreater(width, 7990)
+        self.assertAlmostEqual(height, width / 2, delta=1)
+
+    def test_a_magnified_image_keeps_its_place_when_the_pane_opens_and_closes(self) -> None:
+        with self.crop_page() as browser:
+            seen = cast(list[list[float]], run_script(browser, """
+one('[data-images] a[data-image-zoom]').click();
+await one('[data-image-zoom-frame] img').decode();
+await whenImage(() => !tool('crop').disabled);
+for (let step = 0; step < 4; step++) tool('larger').click();
+const frame = one('[data-image-zoom-frame]');
+frame.scrollTo(frame.scrollWidth * .5, frame.scrollHeight * .4);
+const seen = [center()], width = frame.clientWidth;
+tool('crop').click();
+seen.push(center(), [frame.clientWidth < width ? 1 : 0]);
+tool('cancel-crop').click();
+return [...seen, center()];
+"""))
+            start, cropped, narrower, after = seen
+            self.assertEqual(narrower, [1])
+            for place in (cropped, after):
+                for actual, wanted in zip(place, start, strict=True):
+                    self.assertAlmostEqual(actual, wanted, delta=0.002)
+
+    def test_words_and_a_crop_after_a_refresh_removed_the_card_stay_a_draft(self) -> None:
+        with self.crop_page() as browser:
+            _ = run_script(browser, "await openCrop();")
+            # A new registration replaces the card, because it has the same owner and title.
+            _ = self.register("Crop this image")
+            _ = run_script(browser, """
+const before = pageBox();
+document.dispatchEvent(new Event('visibilitychange'));
+await whenImage(() => !before.isConnected);
+tool('use-crop').click();
+await whenImage(() => saved(pane).length);
+""")
+            self.type_keys(browser, "Larger, please.")
+            self.assertEqual(run_script(browser, """
+tool('close').click();
+const draft = () => one('[data-image-draft] textarea[name=feedback]');
+document.dispatchEvent(new Event('visibilitychange'));
+await whenImage(() => draft() && saved(draft().form).length);
+return [draft().value.split('\\n')[0], pictures(draft().form).length];
+"""), ["Larger, please.", 1])
+
+
+@unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+class ChangesPageCropTests(ReviewLinksServerFixture):
+    def test_a_crop_of_a_change_goes_to_its_box(self) -> None:
+        case = self.review_fixture(changes=1)
+        shot = case.fixture.temporary / "change.png"
+        draw(shot)
+        _ = change_review.edit_row(case.fixture.review_list, "C1", change_review.KeepRowText(), date(2026, 11, 1),
+                                   case.fixture.production, image=image_store.register_change(shot))
+        markup = change_browser.render(change_browser.page_at(case.root, "/console/changes.html"), case.status).decode()
+        # The page is a file, so the picture is in the page.
+        data = "data:image/png;base64," + base64.b64encode(shot.read_bytes()).decode()
+        page = case.fixture.temporary / "changes.html"
+        _ = page.write_text(re.sub(r"/change-images/[^\"]+", data, markup), encoding="utf-8")
+        browser = shared_firefox()
+        with browser.page(page.as_uri(), 1440, 1000):
+            browser.wait_for_load(page.as_uri())
+            self.assertEqual(run_script(browser, """
+const box = one('section[data-type=changes] textarea[name=feedback]');
+await openCrop('section[data-type=changes] a[data-image-zoom]');
+const shown = [pane.hidden, [...pane.querySelectorAll('button')].map(button => button.textContent.trim())];
+tool('use-crop').click();
+await whenImage(() => pictures(box.form).length);
+const buttons = [...box.form.querySelectorAll('button[name=outcome]')].map(button => button.textContent.trim());
+return [shown[0], shown[1].join() === buttons.join(), buttons.length > 0, pictures(pane).length, pictures(box.form).length];
+"""), [False, True, True, 1, 1])
+
+
+@unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+class ListItemCropTests(ListPageFixture):
+    def add_picture(self) -> str:
+        """Give the JavaScript that puts a picture with the zoom link in a card."""
+        return HELPERS + r"""
+const drawing=document.createElement('canvas');drawing.width=600;drawing.height=400;
+const addPicture=async(card,color)=>{
+ const pen=drawing.getContext('2d');pen.fillStyle=color;pen.fillRect(0,0,600,400);
+ const link=document.createElement('a');link.dataset.imageZoom='';link.href=drawing.toDataURL();
+ link.innerHTML='<img width="60" alt="A picture">';link.firstChild.src=link.href;
+ card.prepend(link);await link.firstChild.decode();
+ return link;
+};
+const cropFrom=async link=>{
+ link.click();await one('[data-image-zoom-frame] img').decode();await until(()=>!tool('crop').disabled);
+ tool('crop').click();
+};
+"""
+
+    def test_a_crop_goes_to_the_box_of_its_own_question(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.studio_team_question()
+        other = list_exchange.Exchange(
+            list_exchange.Source.STAFF_QUESTION, f"staff/{DWIGHT.id}/other", "question",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which color?", NOW, DWIGHT.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(other.source_key) as source:
+            _ = the_list.file_exchanges(source, (other,), item.title, owner=DWIGHT.id, members=staff.snapshot(),
+                                        linked=list_destination.ListDestination(MORTY.id, item.number))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(self.add_picture() + r"""
+const item=row(1),detail=await openRow(item);
+const cards=()=>[...detail.querySelectorAll('[data-studio-question-card]')];
+await until(()=>cards().length===2 && cards().every(card=>card.querySelector('textarea[name=feedback]')));
+const [first,second]=cards(),boxes=()=>[first,second].map(card=>pictures(card).length).join();
+await addPicture(first,'blue');
+await cropFrom(await addPicture(second,'red'));
+tool('use-crop').click();
+await until(()=>boxes()!=='0,0');
+check(boxes()==='0,1','The crop of the second question goes to a different box: '+boxes());
+tool('close').click();
+
+// The first card has no editable box, and the box of the second card is not its box.
+first.querySelector('textarea[name=feedback]').readOnly=true;
+first.querySelector('a[data-image-zoom]').click();
+check(tool('crop').hidden,'A card without an editable box has a Crop tool.');
+""")
+
+    def test_the_pane_has_the_send_buttons_of_the_item(self) -> None:
+        _ = self.add("Check the crop", number=1)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(self.add_picture() + r"""
+const item=row(1),detail=await openRow(item);
+const words=detail.querySelector('[data-feedback-form] textarea[name=words]');
+const names=buttons=>buttons.map(button=>button.textContent.trim()).join();
+await cropFrom(await addPicture(detail.querySelector('.list-panel'),'blue'));
+const page=words.form.querySelector('[value=tell]'),copy=pane.querySelector('[value=tell]');
+const sends=[...words.form.querySelectorAll('[value=question],[value=tell]')],shown=[...pane.querySelectorAll('button')];
+check(sends.length===2 && names(shown)===names(sends),'The pane has the wrong buttons: '+names(shown));
+for(const name of ['backgroundColor','color','fontSize','fontWeight','height','paddingLeft','borderRadius'])
+ check(getComputedStyle(copy)[name]===getComputedStyle(page)[name],'Tell has a different '+name+' in the pane.');
+tool('use-crop').click();
+await until(()=>pictures(words.form).length===1);
+""")
+
+    def test_words_after_the_question_left_stay_with_the_item(self) -> None:
+        _ = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(self.add_picture() + r"""
+const item=row(1),detail=await openRow(item);
+const card=()=>detail.querySelector('[data-studio-question-card]');
+await until(()=>card()?.querySelector('textarea[name=feedback]'));
+const id=card().dataset.studioQuestionCard;
+await cropFrom(await addPicture(card(),'red'));
+card().remove();
+const field=pane.querySelector('textarea');
+field.value='Larger, please.';field.dispatchEvent(new Event('input',{bubbles:true}));
+// The page returns a draft to the item of its missing question by this key.
+const edit=reviewDrafts.get(id)?.edit;
+check(edit?.draft.feedback==='Larger, please.' && edit.itemKey===item.dataset.key,'The draft lost its item: '+JSON.stringify(edit));
+""")
 
 
 if __name__ == "__main__":

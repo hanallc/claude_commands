@@ -350,7 +350,8 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
-        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
+        form = form.replace(
+            '<textarea ', f'<textarea {pasted_image.ATTRIBUTE}="change-{html.escape(change.key)}" ', 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -1439,8 +1440,10 @@ function detailKey(detail){
 function holdsText(){
  return [...content.querySelectorAll('textarea,input[type=text]')].some(field=>field.value!=='' && !field.closest('form')?.hidden);
 }
+// Words and a crop from the image zoom need the card on the page.
+const zoomOpen=()=>document.documentElement.hasAttribute('data-image-zoom-open');
 function applyHeldPage(){
- if(!heldPage || activeSaves || holdsText()) return;
+ if(!heldPage || activeSaves || zoomOpen() || holdsText()) return;
  const fresh=heldPage;heldPage=null;
  if(fresh.outerHTML===shownPage) return;
  const opened=new Set([...content.querySelectorAll('details[open]')].map(detailKey));
@@ -1498,6 +1501,7 @@ async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{
 }
 const pageRefresh=createPageRefresh(refreshPage,()=>content.dataset.refreshSeconds,()=>
  activeSaves ? 'An answer is saving.' : holdsText() ? 'You have text in a field.' : '');
+document.addEventListener('close',applyHeldPage,true);
 document.addEventListener('input',()=>{applyHeldPage();pageRefresh.changed();});
 window.addEventListener('hashchange',()=>{if(location.hash!==shownHash){navigation++;clearNotice();}show();});
 bindPage();show();

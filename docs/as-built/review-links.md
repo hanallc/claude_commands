@@ -5036,19 +5036,25 @@ The steps are Fit, 1.5×, 2×, 3× and 4× of Fit. + and = step up and − steps
 A tool that turns off at the end of the steps is dim, and focus goes back to the panel.
 A magnified image scrolls in the panel.
 Escape, × or a click on the backdrop closes it.
-**Crop** shows only for an image with an editable feedback box on its card or item. A pasted picture has no Crop tool.
+**Crop** shows only for an image whose nearest card has an editable feedback box that takes pictures. A pasted picture has no Crop tool.
+The crop goes to that box: a picture of a question to the box of that question, a picture of an item to the form of the item, and a picture of a change to the box of that change.
 Crop shows a box over the image and dims the rest. The box starts at the part of the image that is in view.
 A drag on a corner moves its two sides. A drag anywhere along a side moves that side. A drag inside the box moves the box.
 The arrow keys move the box one pixel of the image, and ten pixels with Shift. The box stays in the image and has a minimum size.
 X (Cancel crop) and Escape leave crop mode and add no picture. The next Escape closes the zoom.
+An Escape that ends a text composition does only that.
+A magnified image keeps the middle of its visible part when crop mode starts or ends.
 The check (Use crop) makes a PNG of the box at the natural size of the image and leaves crop mode.
 The PNG goes into the feedback box as a pasted picture, through `document.pastedPictures` of `pasted_image.py`.
-A PNG above `new_item.max_image_bytes`, or above the side or area limit of the server, becomes smaller in proportion until it fits. No message shows.
+A PNG above `new_item.max_image_bytes` or the side limit of the server, or with an area at or above its area limit, becomes smaller in proportion until it fits. No message shows.
 If the browser cannot make the picture, the box stays and a line says "Your browser cannot make this picture."
-In crop mode, a pane beside the panel shows the feedback box, its pictures and the send buttons of the form.
+In crop mode, a pane beside the panel shows the feedback box, its pictures and the buttons that send the words of the box.
+The buttons have the look of the page. Close item, Park and Mark read are not in the pane.
 The pane stays after Use crop. It has a second box with the draft key of the page box, so both have the same words and pictures, also after a page refresh.
+If a refresh removes the card, later words and a later crop stay in the draft of that card.
+The old Changes page holds its refresh until the zoom closes.
 A button in the pane closes the zoom and presses the same button of the page.
-A window without room for the pane, or a box without a draft key, has no pane. The crop then goes to the box of the page.
+A window without room for the pane has no pane. The crop then goes to the box of the page.
 In a pair zoom, a badge in the tool row says Before or After.
 The left arrow key shows the before image and the right arrow key shows the after image.
 A left and a right arrow button in the tool row do the same. A button is dim and off at the end of the pair. A move shows the next image at Fit.

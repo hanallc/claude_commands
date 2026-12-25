@@ -401,7 +401,7 @@ def _decode_images(images: tuple[PastedImage, ...], limits: NewItemLimits) -> tu
     return tuple(uploads)
 
 
-# ImageMagick refuses a larger picture. The crop tool of the page makes its picture fit.
+# ImageMagick refuses a longer side, and an area at or above the area limit. The crop tool of the page makes its picture fit.
 PICTURE_SIDE_PIXELS = 8192
 PICTURE_AREA_PIXELS = 32_000_000
 
