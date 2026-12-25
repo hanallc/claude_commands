@@ -1813,7 +1813,7 @@ def _deliver_answer(directory: Path, identity: str, key: str, *, draft: _AnswerD
     members = staff.snapshot()
     reasons = [f"{_recipient_name(members, failure.recipient)} did not get the message ({failure.error})."
                for failure in failures if isinstance(failure.recipient, str) and failure.recipient in missing]
-    raise SavedAnswerAwaitingDelivery(" ".join((*reasons, "The server will send the saved feedback again.")))
+    raise SavedAnswerAwaitingDelivery(" ".join((*reasons, "Your answer is saved and waits. You do not need to do anything.")))
 
 
 @dataclass(frozen=True)

@@ -5,15 +5,23 @@ import html
 import json
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 from urllib.parse import parse_qs
 
-from scripts.review_links import go_ledger, new_item_dialog, unapplied_saves
+from scripts.review_links import for_you_page, go_ledger, new_item_dialog, save_fault, unapplied_saves
 
 HEADER = "X-Waiting-Presses"
 
 # These List actions answer the item. An other action answers no request.
 ITEM_ANSWERS = frozenset(("tell", "works", "not works", "remove"))
+# These List presses give an answer. The text of each other press names an action.
+ANSWERS = (ITEM_ANSWERS - {"remove"}) | {"answer-question", "question"}
+# These List actions send words of nate. The field `words` of a different action holds a value of the page.
+WITH_WORDS = ANSWERS | {"remove", "read", "park", "schedule", "unpark", "unschedule", "unpause", "start-now", "top"}
+# These List actions send the text before the edit and the new text.
+EDITS = frozenset(("edit-title", "edit-description"))
+# The page sends this List action without a press.
+PAGE_ACTIONS = frozenset(("read-shown",))
 
 
 class ActiveBodies(Protocol):
@@ -26,6 +34,7 @@ class WaitingPress:
     item: str
     answer: str
     action: str
+    kind: Literal["answer", "action"] = "answer"
 
 
 def _press(path: str, body: bytes) -> WaitingPress | None:
@@ -44,6 +53,8 @@ def _press(path: str, body: bytes) -> WaitingPress | None:
             return None
         item = f"{fields['keeper'][0]}/{fields['id'][0]}"
         answer = fields["question_id"][0] if action == "answer-question" else ""
+        if action not in ANSWERS:
+            return WaitingPress(item, answer, unapplied_saves.button_name(path, fields), "action")
     return WaitingPress(item, answer, unapplied_saves.button_name(path, fields))
 
 
@@ -80,7 +91,8 @@ STYLE = """
 .stop-row[data-saved-answer] :is(.stop-controls,.stop-pill,.unapplied-save,.for-you-notice){display:none}
 .list-ask[data-saved-answer]{border-color:var(--line)}
 .list-ask[data-saved-answer] form,[data-studio-question-card][data-saved-answer] form{display:none}
-[data-saved-text],.stop-main [data-saved-text]{margin:14px 0 0;color:var(--ink);overflow-wrap:anywhere}
+[data-saved-text],[data-saved-words],.stop-main :is([data-saved-text],[data-saved-words]){margin:14px 0 0;color:var(--ink);overflow-wrap:anywhere}
+[data-saved-words]{white-space:pre-wrap}
 .saved-answers{background:var(--card);text-align:left}
 .saved-answers>.stops-group{border-top:1px solid var(--line)}
 .list-table+.saved-answers{margin:16px 0;border:1px solid var(--line);border-radius:12px;overflow:hidden}
@@ -91,37 +103,48 @@ STYLE = """
 def script(list_paths: Iterable[str]) -> str:
     """Join the presses that the server holds with the presses that this browser holds."""
     paths = {"go": (go_ledger.GO_PATH, go_ledger.GO_NO_PATH), "card": new_item_dialog.STUDIO_CARD_PATH,
-             "list": sorted(list_paths), "itemAnswers": sorted(ITEM_ANSWERS)}
-    return "const waitingPressPaths=" + json.dumps(paths) + ";" + _SCRIPT
+             "clear": for_you_page.CLEAR_PATH, "list": sorted(list_paths), "itemAnswers": sorted(ITEM_ANSWERS),
+             "answers": sorted(ANSWERS), "withWords": sorted(WITH_WORDS), "edits": sorted(EDITS),
+             "pageActions": sorted(PAGE_ACTIONS)}
+    return "const waitingPressPaths=" + json.dumps(paths) + ";\n" + save_fault.SCRIPT + _SCRIPT
 
 
 _SCRIPT = r'''
-/** Read one stored save as a press, in the same way as the server. */
+/**
+ * Read one stored save as a press. This is the one place that knows each press on an item.
+ * The server reads the item and the answer in the same way.
+ * `waits` is true for a press that the server also lists. The composer shows the words of its own presses.
+ * `message` is true for a Tell and an Ask. `kind` names what the text says about a press without words.
+ */
 function waitingPress(entry){
  if(!entry.path || typeof entry.body!=='string') return null;
  const path=new URL(entry.path,location.origin).pathname,fields=new URLSearchParams(entry.body);
- let item=fields.get('keeper')+'/'+fields.get('id'),answer;
+ const press={id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),answer:'',action:entry.button,
+  words:fields.get('words') || fields.get('schedule_words') || '',kind:'answer',stored:entry.stored,waits:true,composer:false,message:false,failed:false};
  if(waitingPressPaths.go.includes(path)){
-  if(fields.has('delivery-mode')) return null;
-  answer=fields.get('ask');
- }else if(path===waitingPressPaths.card){
-  if(fields.get('outcome')!=='answer') return null;
-  item=fields.get('studio_item') || fields.get('list_item');
-  answer=fields.get('row');
- }else if(waitingPressPaths.list.includes(path)){
-  const action=fields.get('action');
-  if(action==='answer-question') answer=fields.get('question_id');
-  else if(waitingPressPaths.itemAnswers.includes(action)) answer='';
+  const mode=fields.get('delivery-mode');
+  if(mode===null) return {...press,answer:fields.get('ask'),composer:true};
+  // This body sends the words of an earlier answer again, or it reads their state only.
+  return mode==='status' ? null : {...press,words:mode==='retry' ? '' : press.words,kind:'action',waits:false};
  }
- return item && typeof answer==='string' ? {item,answer,action:entry.button} : null;
-}
-/** Read the words of a Tell or an Ask. */
-function tellOrAsk(entry){
- if(!entry.path || typeof entry.body!=='string') return;
- const fields=new URLSearchParams(entry.body);
- if(!waitingPressPaths.list.includes(new URL(entry.path,location.origin).pathname) ||
-    !['tell','question'].includes(fields.get('action')) || !fields.get('words')) return;
- return {id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),words:fields.get('words')};
+ if(path===waitingPressPaths.card){
+  const outcome=fields.get('outcome'),onQuestion=['answer','question','later'].includes(outcome);
+  // A press on a linked change has no box for its text, so the composer shows its words.
+  return {...press,item:fields.get('studio_item') || fields.get('list_item') || '',answer:fields.get('row'),
+   words:fields.get('feedback') ?? '',kind:onQuestion ? 'answer' : 'action',composer:!onQuestion,
+   waits:outcome==='answer',message:outcome==='question'};
+ }
+ // A row of the section at the top can have no item, so its own ID names it.
+ if(path===waitingPressPaths.clear) return {...press,item:'',answer:fields.get('card'),kind:'action',waits:false};
+ const action=fields.get('action');
+ if(!waitingPressPaths.list.includes(path) || !action || waitingPressPaths.pageActions.includes(action)) return null;
+ const answer=['answer-question','question'].includes(action) && fields.get('question_id') || '',edits=waitingPressPaths.edits.includes(action);
+ return {...press,item:fields.has('id') ? press.item : '',answer,
+  words:edits ? JSON.parse(press.words)[1] : waitingPressPaths.withWords.includes(action) ? press.words : '',
+  kind:waitingPressPaths.answers.includes(action) ? 'answer' : 'action',composer:!answer && !edits,message:action==='tell' || action==='question',
+  waits:action==='answer-question' || waitingPressPaths.itemAnswers.includes(action),
+  // The button that sends this press again.
+  value:{schedule:'park',unschedule:'unpark'}[action] ?? action};
 }
 /** Keep the presses that wait: the list of the server and the saves of this browser. */
 function createWaitingPresses({resolve,changed}){
@@ -131,41 +154,45 @@ function createWaitingPresses({resolve,changed}){
  const saves=new Map();
  let server=[],presses=[];
  function join(){
-  const known=[...saves.values()].filter(save=>save.press);
-  // The page of a press shows it in its own way, so its own press never counts here.
-  // Unsaved words show in the box of their item, so their press does not count here also.
-  const own=known.filter(save=>save.own || save.sent).map(save=>save.press);
-  const others=known.filter(save=>!save.own && !save.sent).map(save=>save.press);
+  const known=[...saves.values()].flatMap(({press})=>press ? [press] : []);
+  // A press that is not saved shows on its item, also on its own page.
+  const failed=known.filter(press=>press.failed);
+  // The page of a press shows it in its own way while it does not fail.
+  const local=known.filter(press=>press.waits && (press.own || press.failed));
   // The server knows if it has a press that this browser still sends.
-  presses=[...others.filter(press=>press.unsavedReason==='save_failed'),
-   ...server.filter(press=>!own.some(other=>other.answer===press.answer && resolve(other.item)===resolve(press.item))),
-   ...others.filter(press=>press.unsavedReason!=='save_failed')];
+  presses=[...failed,
+   ...server.filter(press=>!local.some(other=>other.answer===press.answer && resolve(other.item)===resolve(press.item))),
+   ...known.filter(press=>press.waits && !press.own && !press.failed)];
  }
  function scan(){
   const entries=new Map((window.saveOutbox?.unanswered?.() ?? []).map(entry=>[entry.key,entry]));
   let other=false,ended=false,marked=false;
   for(const [key,entry] of entries){
-   let save=saves.get(key);
-   if(!save){
+   if(!saves.has(key)){
     const press=waitingPress(entry);
-    const own=window.saveOutbox.active.has(key) && entry.pressedAt>=performance.timeOrigin;
-    saves.set(key,save={id:entry.id,press,own,words:tellOrAsk(entry)});
-    if(press && !own) other=true;
+    if(press?.words.trim()) press.kind='words';
+    if(press) press.own=window.saveOutbox.active.has(key) && entry.pressedAt>=performance.timeOrigin;
+    saves.set(key,{press});
+    if(press?.waits && !press.own) other=true;
    }
-   const sent=entry.unsavedReason && save.words ? {...save.words,unsavedReason:entry.unsavedReason} : undefined;
-   // A press with a hold ID is on the server.
-   const unsavedReason=entry.unsavedReason==='save_failed' ? 'save_failed' : entry.hold ? undefined : 'not_confirmed';
-   if(sent?.unsavedReason!==save.sent?.unsavedReason ||
-      save.press && !save.own && unsavedReason!==save.press.unsavedReason) marked=true;
-   save.sent=sent;
-   if(save.press) save.press.unsavedReason=unsavedReason;
+   const {press}=saves.get(key);
+   if(!press) continue;
+   const failed=Boolean(entry.unsavedReason),{fault}=entry;
+   // A press with a hold ID is on the server. A press with no reason and no hold ID is on its way.
+   const unsavedReason=entry.unsavedReason || (entry.hold ? undefined : 'not_confirmed');
+   if(failed!==press.failed ||
+      (failed || press.waits && !press.own) && (unsavedReason!==press.unsavedReason || fault!==press.fault)) marked=true;
+   Object.assign(press,{failed,unsavedReason,fault});
   }
   for(const [key,save] of saves){
    if(entries.has(key) || save.ended!==undefined) continue;
    save.ended=performance.now();
-   if((save.press || save.words) && !save.own) ended=true;
-   if(save.sent) marked=true;
-   save.sent=undefined;
+   const {press}=save;
+   if(!press) continue;
+   if(!press.own) ended=true;
+   if(press.failed) marked=true;
+   // The press stays until the list of the server shows its result. It has no failure text then.
+   Object.assign(press,{failed:false,unsavedReason:undefined});
   }
   join();
   return {other,ended,marked};
@@ -194,18 +221,29 @@ function createWaitingPresses({resolve,changed}){
    return JSON.stringify(presses)!==before;
   },
   any:()=>presses.length>0,
-  /** Read the words on this item that the server has not saved. */
-  unsaved(item){
-   const sent=[...saves.values()].map(save=>save.sent).filter(sent=>sent && resolve(sent.item)===item);
-   if(sent.length) return {ids:sent.map(({id})=>id),words:sent.map(({words})=>words).join('\n\n'),unsavedReason:sent[0].unsavedReason};
+  /**
+   * Read the presses on this item that the server has not saved. Leave out the presses that a box shows.
+   * `words` and `actions` come from the composer. The box shows the words of a message, so a message gives no action:
+   * the button stays active for a newer draft.
+   */
+  unsaved(item,shown=[]){
+   const failed=presses.filter(press=>press.failed && !shown.includes(press) && resolve(press.item)===item);
+   if(!failed.length) return;
+   const composed=failed.filter(({composer})=>composer);
+   return {ids:failed.map(({id})=>id),actions:new Set(composed.filter(({message})=>!message).map(({value})=>value)),
+    words:composed.map(({words})=>words).filter(Boolean).join('\n\n'),kind:['words','answer','action'].find(kind=>failed.some(press=>press.kind===kind)),
+    unsavedReason:failed[0].unsavedReason,fault:failed[0].fault,stored:failed.every(({stored})=>stored)};
   },
-  unsavedItems:()=>new Set([...saves.values()].filter(save=>save.sent).map(save=>resolve(save.sent.item))),
-  /** Say if this item has unsaved words during this send. A send with its final reply gives undefined. */
+  unsavedItems:()=>new Set(presses.filter(press=>press.failed && press.item).map(press=>resolve(press.item))),
+  /** Say if the last try to save this send failed. */
+  isFailed:id=>[...saves.values()].some(({press,ended})=>press?.id===id && press.failed && ended===undefined),
+  /** Say if this send or a different press on this item is not saved. A send with its final reply gives undefined. */
   showsUnsaved(id,item){
-   const save=[...saves.values()].find(save=>save.id===id && save.ended===undefined);
-   return save && Boolean(this.unsaved(item));
+   const press=[...saves.values()].find(save=>save.press?.id===id && save.ended===undefined)?.press;
+   return press && (press.failed || item!==undefined && Boolean(this.unsaved(item)));
   },
-  find:(item,answer)=>presses.find(press=>(!press.answer || press.answer===answer) && resolve(press.item)===item),
+  /** An answer to the full item waits for each request. An answer that is not saved shows only in its own place. */
+  find:(item,answer)=>presses.find(press=>(press.answer===answer || !press.answer && !press.failed) && resolve(press.item)===item),
  };
 }
 const savedAnswerLines=new WeakMap();
@@ -216,30 +254,38 @@ function nameSavedAsk(box,saved){
  const [from,to]=saved ? ['Needs your ','Your '] : ['Your ','Needs your '];
  if(title.textContent.startsWith(from)) title.textContent=to+title.textContent.slice(from.length);
 }
-function savedAnswerText({action,words,unsavedReason}){
- if(unsavedReason==='no_answer') return 'The server does not answer. Your words are still here. The page tries again.';
- if(unsavedReason==='save_failed') return 'Your '+(words ? 'words are' : 'answer is')+' not saved yet. The server tries again.';
- if(unsavedReason) return 'Your answer is not saved yet. The page tries again.';
- return 'You pressed '+action+'. Your answer is saved and waits. You do not need to do anything.';
+function savedAnswerText({action,kind,unsavedReason,fault,stored}){
+ if(!unsavedReason) return 'You pressed '+action+'. Your '+(kind==='action' ? 'action' : 'answer')+' is saved and waits. You do not need to do anything.';
+ // The save of a press with the reason 'not_confirmed' did not fail. It is on its way.
+ // The outbox of an older page gives no cause.
+ const cause=unsavedReason==='not_confirmed' ? undefined : fault ?? (unsavedReason==='no_answer' ? 'no_answer' : 'other');
+ return notSavedText(kind,cause,stored);
 }
 /** Show in one box that its answer waits, or that the server has not saved it. */
 function showSavedAnswer(box,press,put=line=>box.append(line)){
- let line=savedAnswerLines.get(box);
+ let shown=savedAnswerLines.get(box);
  if(box.hasAttribute('data-saved-answer')!==Boolean(press)) nameSavedAsk(box,Boolean(press));
  box.toggleAttribute('data-saved-answer',Boolean(press));
  if(!press){
-  line?.remove();
+  shown?.line.remove();
+  shown?.words.remove();
   savedAnswerLines.delete(box);
   return;
  }
- if(!line){
-  line=document.createElement('p');
-  line.dataset.savedText='';
-  line.setAttribute('role','status');
-  savedAnswerLines.set(box,line);
+ if(!shown){
+  shown={line:document.createElement('p'),words:document.createElement('p')};
+  shown.line.dataset.savedText='';
+  shown.line.setAttribute('role','status');
+  shown.words.dataset.savedWords='';
+  savedAnswerLines.set(box,shown);
  }
- const text=savedAnswerText(press);
+ const {line,words}=shown,text=savedAnswerText(press);
  if(line.textContent!==text) line.textContent=text;
  if(!line.parentNode) put(line);
+ // The box hides its form, so it shows the words that are not saved. The composer shows its own words.
+ const unsaved=press.failed && !press.composer ? press.words : '';
+ if(words.textContent!==unsaved) words.textContent=unsaved;
+ if(!unsaved) words.remove();
+ else if(!words.parentNode) line.before(words);
 }
 '''

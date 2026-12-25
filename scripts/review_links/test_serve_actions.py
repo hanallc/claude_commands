@@ -2788,7 +2788,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                               cwd="/fixture/admin-console", requested_by=keeper.id, reason="Check the link.",
                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
                               item=ActionListItem(2403))
-        target = review_page.build_snapshot(self.root).item_targets[2403]
+        target = review_page.build_snapshot(self.root).item_targets.items[2403]
         self.assertEqual(target.keeper, alias)
         fragment = page_frame.list_item_fragment(target.keeper, target.number, only_item=True)
         self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
@@ -2813,7 +2813,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                               cwd="/fixture/admin-console", requested_by=main.id, reason="Check the link.",
                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
                               item=ActionListItem(2403))
-        target = review_page.build_snapshot(self.root).item_targets.get(item.number)
+        target = review_page.build_snapshot(self.root).item_targets.target(item.number)
         assert target is not None, "The main List item must have a link."
         self.assertEqual((target.keeper, target.title), (alias, item.title))
         fragment = page_frame.list_item_fragment(alias, item.number, only_item=True)

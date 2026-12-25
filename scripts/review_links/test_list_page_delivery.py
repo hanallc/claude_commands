@@ -1,6 +1,8 @@
 """Test List delivery actions and receipts."""
 from __future__ import annotations
+
 import base64
+import errno
 import html
 import io
 import json
@@ -13,7 +15,7 @@ import threading
 import time
 import unittest
 import unittest.mock as mock
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -46,9 +48,15 @@ from scripts.review_links.list_page_test_support import (
     load_tests as load_tests,
 )
 
-SAVE_FAILED = "Your words are not saved yet. The server tries again."
-NO_ANSWER = "The server does not answer. Your words are still here. The page tries again."
-NOT_RECORDED = "Your answer is not saved yet. The page tries again."
+NOT_SAVED = "Your words are not saved yet, because the disk of the Studio is full. They stay here until they are saved. You do nothing."
+NO_ANSWER = "Your words are not saved yet, because the Studio does not answer. They stay here until they are saved. You do nothing."
+ACTION_NOT_SAVED = "Your action is not saved yet, because the disk of the Studio is full. It stays here until it is saved. You do nothing."
+
+
+def press_not_saved(action: str, *, answers: bool = True) -> str:
+    kind = "answer" if action in ("go", "works") else "action"
+    text = ACTION_NOT_SAVED.replace("Your action", f"Your {kind}")
+    return text if answers else text.replace("the disk of the Studio is full", "the Studio does not answer")
 
 
 class ListPageDeliveryTests(ListPageFixture):
@@ -2544,7 +2552,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                     def shown() -> str:
                         entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
-                        return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone))
+                        return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0))
 
                     with (patch.object(change_page, "send_to_staff", side_effect=send),
                           patch.object(change_page, "alert_delivery_failures", return_value=True)):
@@ -2578,7 +2587,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                 self.assertEqual(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed())
             entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
-            self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone)))
+            self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)))
 
     def saved_go(self, root: Path, kind: list_records.AskKind = list_records.AskKind.GO) -> tuple[list_records.ListItem, str, Path]:
         """Save one Go for OWNER. The result has the item, the Go id and the alert file."""
@@ -4232,9 +4242,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     @contextmanager
     def failing_saves(self) -> Generator[tuple[str, list[Exception], threading.Event, list[str]]]:
-        """Fail each save of words with the last error in the list. The server reads no send result while the event is clear."""
+        """Fail the save of each press with the last error in the list. The server reads no send result while the event is clear."""
         _ = write_config_fixture(conf.path("review_links"), "save.retry_seconds=1\npage_request_timeout_seconds=4\n")
-        errors: list[Exception] = [OSError("The disk is full.")]
+        errors: list[Exception] = [OSError(errno.ENOSPC, "The disk is full.")]
         answers = threading.Event()
         answers.set()
         save_feedback, hold_result = the_list.save_feedback, serve.ReviewLinksHandler.hold_result
@@ -4258,6 +4268,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 raise errors[-1]
             return ask_question(keeper, identity, request, status, shown=shown, seen=seen, route=route)
 
+        def failing[**P, Saved](save_press: Callable[P, Saved]) -> Callable[P, Saved]:
+            def save_or_fail(*args: P.args, **options: P.kwargs) -> Saved:
+                if errors:
+                    raise errors[-1]
+                return save_press(*args, **options)
+            return save_or_fail
+
         def read(handler: serve.ReviewLinksHandler, hold_id: str) -> None:
             _ = answers.wait(TEST_HANG_GUARD_SECS)
             hold_result(handler, hold_id)
@@ -4273,6 +4290,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         sends: list[str] = []
         with (patch.object(the_list, "save_feedback", save),
               patch.object(list_question_delivery, "ask_question", save_question),
+              patch.object(the_list, "give_go", failing(the_list.give_go)),
+              patch.object(the_list, "close_go_no", failing(the_list.close_go_no)),
+              patch.object(the_list, "mark_read_edit", failing(the_list.mark_read_edit)),
+              patch.object(the_list, "check_report", failing(the_list.check_report)),
+              patch.object(the_list, "park", failing(the_list.park)),
+              patch.object(the_list, "close", failing(the_list.close)),
               patch.object(serve.ReviewLinksHandler, "hold_result", read),
               patch.object(change_page, "send_to_staff", tell), patch.object(change_page, "send_question", ask),
               self.studio_review_server() as origin):
@@ -4323,14 +4346,16 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         with self.failing_saves() as (origin, errors, _, sends):
             errors.clear()
             self.open_studio_review_fixture(origin, "#show=answered")
-            with patch.object(send_hold.Holds, "hold", side_effect=send_hold.StoreError("The disk is full.")):
+            full = send_hold.StoreError("The disk is full.")
+            full.__cause__ = OSError(errno.ENOSPC, "The disk is full.")
+            with patch.object(send_hold.Holds, "hold", side_effect=full):
                 self.send_words(item.number, "tell", words)
-                self.wait_for_words(item.number, count=1, line=NOT_RECORDED, words=words, locked=True)
+                self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
             self.wait_for_words(item.number, count=0, line="", words="", locked=False)
             self.assertEqual(sends, ["tell"])
 
     def check_unsaved_words(self, action: str, *, answers: bool = True) -> None:
-        line = SAVE_FAILED if answers else NO_ANSWER
+        line = NOT_SAVED if answers else NO_ANSWER
         for reloads in (0, 2):
             with self.subTest(reloads=reloads):
                 item, words = self.answered_item("Check the page layout"), "Make the line shorter."
@@ -4374,6 +4399,254 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.assertEqual(sends, [action, *(["tell"] if approves else [])])
                     _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
 
+    def wait_for_press(self, number: int, press: str, *, count: int, line: str, shown: bool | None = None, active: int = 0) -> None:
+        """Wait until the item shows this state of a press. A press that is not saved shows its reason and no active button."""
+        expected = [count, bool(count) if shown is None else shown, [line] if line else [], "", active]
+        state = r"""(()=>{
+ const seen=node=>Boolean(node.getClientRects().length);
+ const row=document.querySelector('[data-list-item][data-number="NUMBER"]'),detail=recordDetails(row);
+ return [Number(document.getElementById('filter-show-answered').dataset.filterCount),seen(row),
+  [...new Set([...detail?.querySelectorAll('[data-saved-text]') ?? []].filter(seen).map(node=>node.textContent))],
+  document.querySelector('[data-hidden-action-status]').textContent,
+  [...detail?.querySelectorAll(BUTTON) ?? []].filter(button=>seen(button) && !button.disabled).length];
+})()""".replace("NUMBER", str(number)).replace("BUTTON", json.dumps(press))
+        try:
+            self.studio_wait(f"JSON.stringify({state})===JSON.stringify({json.dumps(expected)})")
+        except AssertionError:
+            self.assertEqual(self.studio_evaluate(state), expected)
+            raise
+
+    def item_to_press(self, action: str) -> tuple[list_records.ListItem, str]:
+        """Add an item on Answered. Return it with the selector of the button of this action."""
+        item = self.answer_question_on(self.file_repaired_report("Check the menu")) if "works" in action else (
+            self.answered_item("Check the page layout"))
+        if action == "park":
+            return item, "[data-feedback-form] [data-later-toggle]"
+        if action != "go":
+            return item, f'[data-feedback-form] [name="action"][value="{action}"]'
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=MORTY.id, what="Run it.",
+                             why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+        return item, "[data-go-form] button"
+
+    def press_on(self, number: int, press: str, words: str = "") -> None:
+        self.studio_review_check("""
+ const detail=await openRow(row(NUMBER)),field=detail.querySelector('[data-feedback-form]').elements.words;
+ if(WORDS){field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));}
+ detail.querySelector(BUTTON).click();
+ // Park opens its menu. The first choice is Until delivered.
+ detail.querySelector('[data-later-menu]:not([hidden]) [data-later-preset]')?.click();
+""".replace("NUMBER", str(number)).replace("WORDS", json.dumps(words)).replace("BUTTON", json.dumps(press)))
+
+    def check_unsaved_press(self, action: str, *, answers: bool = True, reloads: bool = False, words: str = "",
+                            show: str = "answered") -> None:
+        """Press while the save fails. The item shows the reason with the words, and leaves Answered after the save."""
+        line = ((NOT_SAVED if answers else NO_ANSWER) if words else press_not_saved(action, answers=answers))
+        item, press = self.item_to_press(action)
+        with self.failing_saves() as (origin, errors, answered, _):
+            if not answers:
+                answered.clear()
+            self.open_studio_review_fixture(origin, "#show=" + show)
+            self.press_on(item.number, press, words)
+            if reloads:
+                self.wait_for_press(item.number, press, count=1, line=line)
+                self.reload_item(item.number)
+            self.wait_for_press(item.number, press, count=1, line=line)
+            # A row that leaves Answered can lose its details.
+            field = f"""recordDetails(document.querySelector('[data-list-item][data-number="{item.number}"]'))
+ ?.querySelector('[data-feedback-form]')?.elements.words.value ?? ''"""
+            self.assertEqual(self.studio_evaluate(field), words)
+            errors.clear()
+            answered.set()
+            if show == "answered":
+                self.wait_for_press(item.number, press, count=0, line="")
+            else:
+                self.studio_wait("document.getElementById('filter-show-answered').dataset.filterCount==='0' && "
+                                 + "![...document.querySelectorAll('[data-saved-text]')].some(line=>line.getClientRects().length)")
+            self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+            current = list_records.load(MORTY.id, item.id)
+            if action == "remove":
+                self.assertIs(current.state, list_records.ItemState.CLOSED)
+            elif action == "park":
+                self.assertIs(current.parked_until, list_records.ParkUntilDelivered.DELIVERED)
+            else:
+                self.assertIs(current.unread_at, list_records.NoTimestamp.UNSET)
+            if action == "go":
+                self.assertEqual([ask.is_open for ask in current.asks], [False])
+            if words:
+                self.assertEqual(self.studio_evaluate(field), "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_press("go")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_comes_back_until_the_server_answers(self) -> None:
+        self.check_unsaved_press("go", answers=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_other_items_change_while_a_press_is_not_saved(self) -> None:
+        """A refresh keeps the row, the words and the text of the press. After the save, the row gets its new title."""
+        for action, words, opens in (("tell", "Make the line shorter.", True), ("go", "Check the date too.", False),
+                                     ("read", "", True)):
+            with self.subTest(action=action, words=words, opens=opens):
+                line = NOT_SAVED if words else press_not_saved(action)
+                item, press = self.item_to_press(action)
+                other = self.add("Read the plan")
+                title = "document.querySelector('[data-list-item][data-number=\"NUMBER\"] .list-row').textContent.includes(TITLE)"
+
+                def rename(record: list_records.ListItem, name: str) -> str:
+                    _ = the_list.update(MORTY.id, record.id, {"title": name}, source="morty")
+                    return title.replace("NUMBER", str(record.number)).replace("TITLE", json.dumps(name))
+
+                close_item = the_list.close
+                with self.failing_saves() as (origin, errors, _, _):
+                    self.open_studio_review_fixture(origin, "#show=all")
+                    _ = self.studio_evaluate("window.testPage=true")
+                    self.press_on(item.number, press, words)
+                    toggle = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()"
+                    self.wait_for_press(item.number, press, count=1, line=line)
+                    if not opens:
+                        _ = self.studio_evaluate(toggle)
+                    own = rename(item, "Check the wide layout")
+                    # The first refresh replaces each changed row. The second one replaces only the row that changed again.
+                    for name in ("Read the long plan", "Read the short plan"):
+                        if action == "read" and name == "Read the short plan":
+                            # The open item closes while its press is not saved.
+                            _ = close_item(MORTY.id, item.id, "The test is complete.", source="nate")
+                        changed = rename(other, name)
+                        _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-saved'))")
+                        self.studio_wait(changed)
+                    self.assertIs(self.studio_evaluate(own), False)
+                    self.assertEqual(self.studio_evaluate(
+                        f"document.querySelectorAll('[data-list-item][data-number=\"{item.number}\"]').length"), 1)
+                    if not opens:
+                        _ = self.studio_evaluate(toggle)
+                    self.wait_for_press(item.number, press, count=1, line=line)
+                    self.assertEqual(self.studio_evaluate(f"""recordDetails(document.querySelector('[data-list-item][data-number="{item.number}"]'))
+ .querySelector('[data-feedback-form]').elements.words.value"""), words)
+                    errors.clear()
+                    self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                    self.studio_wait(own)
+                    self.assertIs(self.studio_evaluate("window.testPage"), True)
+                current = list_records.load(MORTY.id, item.id)
+                if action == "go":
+                    self.assertEqual([ask.is_open for ask in current.asks], [False])
+                for record in (item, other):
+                    _ = the_list.close(MORTY.id, record.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_that_is_not_saved_comes_back_after_a_reload(self) -> None:
+        self.check_unsaved_press("go", reloads=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_mark_read_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_press("read")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_works_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_press("works")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_not_fixed_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_press("not works", words="The menu still hides two choices.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_close_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_press("remove")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_park_comes_back_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_press("park")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_with_words_in_all_says_that_it_is_not_saved(self) -> None:
+        self.check_unsaved_press("go", words="Check the date too.", show="all")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_each_press_in_all_says_that_it_is_not_saved(self) -> None:
+        for action, words in (("read", ""), ("works", ""), ("not works", "The menu still hides two choices."), ("park", ""),
+                              ("remove", "")):
+            with self.subTest(action=action):
+                self.check_unsaved_press(action, words=words, show="all")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_undo_after_a_failure_brings_the_item_back_without_the_text(self) -> None:
+        item, press = self.item_to_press("read")
+        with self.failing_saves() as (origin, errors, _, _):
+            errors.clear()
+            _ = write_config_fixture(conf.path("review_links"),
+                                     "undo_seconds=60\nsave.retry_seconds=1\npage_request_timeout_seconds=4\n")
+            self.open_studio_review_fixture(origin, "#show=answered")
+            full = send_hold.StoreError("The disk is full.")
+            full.__cause__ = OSError(errno.ENOSPC, "The disk is full.")
+            with patch.object(send_hold.Holds, "hold", side_effect=full):
+                self.press_on(item.number, press)
+                self.wait_for_press(item.number, press, count=1, line=ACTION_NOT_SAVED)
+            # The next try gets the Undo time.
+            self.wait_for_press(item.number, press, count=0, line="")
+            undo = "document.querySelector('[data-send-undo]:not([hidden]) button')"
+            self.studio_wait(undo)
+            _ = self.studio_evaluate(undo + ".click()")
+            self.wait_for_press(item.number, press, count=1, line="", active=1)
+            self.assertIsNot(list_records.load(MORTY.id, item.id).unread_at, list_records.NoTimestamp.UNSET)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_refusal_after_a_failure_shows_one_text(self) -> None:
+        for action, reloads in (("go", False), ("read", False), ("go", True), ("read", True)):
+            with self.subTest(action=action, reloads=reloads):
+                item, press = self.item_to_press(action)
+                with self.failing_saves() as (origin, errors, _, _):
+                    self.open_studio_review_fixture(origin, "#show=answered")
+                    self.press_on(item.number, press)
+                    self.wait_for_press(item.number, press, count=1, line=press_not_saved(action))
+                    if reloads:
+                        self.reload_item(item.number)
+                        self.wait_for_press(item.number, press, count=1, line=press_not_saved(action))
+                    errors.append(list_records.ListError("The test refuses this press."))
+                    self.wait_for_press(item.number, press, count=1, line="", active=1)
+                    self.studio_wait("document.body.innerText.split('The test refuses this press.').length===2")
+                _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_text_above_the_rows_needs_no_row(self) -> None:
+        """A row can load after the text, and it can leave the page before the save succeeds."""
+        for number in range(41):
+            _ = self.add(f"Studio item {number}")
+        item, press = self.item_to_press("read")
+        above = "document.querySelector('[data-hidden-action-status]').textContent"
+        row = f"""document.querySelector('[data-list-item][data-number="{item.number}"]')"""
+        text = f"Item {item.number}: {ACTION_NOT_SAVED}"
+        shows_text = f"{above}==={json.dumps(text)}"
+        with self.failing_saves() as (origin, errors, _, _):
+            self.open_studio_review_fixture(origin, "#show=answered")
+            self.studio_wait(row)
+            self.press_on(item.number, press)
+            self.wait_for_press(item.number, press, count=1, line=ACTION_NOT_SAVED)
+            _ = self.studio_evaluate(row + ".querySelector('.list-toggle').click()")
+            self.studio_wait(shows_text)
+            browser = self.chrome()
+            added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+const read=window.fetch,rows=Promise.withResolvers();
+window.showRows=rows.resolve;
+window.fetch=async(url,options)=>{
+ if(options?.headers?.['X-Studio-Rows']) await rows.promise;
+ return read(url,options);
+};
+"""}, browser.session)
+            try:
+                # The first screen of this address has no row of Answered.
+                self.open_studio_review_fixture(origin, "?show=parked#show=answered")
+                self.studio_wait(shows_text)
+                self.assertIs(self.studio_evaluate(f"Boolean({row})"), False)
+                _ = self.studio_evaluate("window.showRows()")
+                self.studio_wait(row)
+                self.assertEqual(self.studio_evaluate(above), text)
+                _ = self.studio_evaluate(row + ".remove()")
+                errors.clear()
+                self.studio_wait(f"{above}===''")
+            finally:
+                _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_result_after_failed_saves_gives_the_words_back_once(self) -> None:
         words = "Make the line shorter."
@@ -4388,13 +4661,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 with self.failing_saves() as (origin, errors, _, sends):
                     self.open_studio_review_fixture(origin, "#show=answered")
                     self.send_words(item.number, "tell", words)
-                    self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=words, locked=True)
+                    self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
                     if new_tab:
                         # A new tab has the storage of the browser, but not the storage of the closed tab.
                         _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.clear())")
                     if reloads:
                         self.reload_item(item.number)
-                        self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=words, locked=True)
+                        self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
                     errors.append(error)
                     # The item keeps the words of an action that was not applied, so the box is empty.
                     self.wait_for_words(item.number, count=1, line="", words="" if kept else words, locked=False)
@@ -4423,7 +4696,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
 """.replace("NUMBER", str(item.number)).replace("WORDS", json.dumps(newer)))
             answered.set()
-            self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=newer, locked=False)
+            self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=newer, locked=False)
             errors.clear()
             self.wait_for_words(item.number, count=0, line="", words=newer, locked=False)
             self.assertEqual(sends, ["tell"])
@@ -4435,7 +4708,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             with self.subTest(action=action):
                 item = self.answered_item("Check the page layout")
                 shown = f"""!document.querySelector('[data-list-item][data-number="{item.number}"]').hidden &&
- document.querySelector('[data-hidden-action-status]').textContent==={json.dumps(f"Item {item.number}: {SAVE_FAILED}")}"""
+ document.querySelector('[data-hidden-action-status]').textContent==={json.dumps(f"Item {item.number}: {NOT_SAVED}")}"""
                 with self.failing_saves() as (origin, errors, answered, _):
                     self.open_studio_review_fixture(origin, "#show=answered")
                     answered.clear()
@@ -4447,7 +4720,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
 """.replace("NUMBER", str(item.number)).replace("WORDS", json.dumps(newer)))
                     answered.set()
-                    self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=newer or words, locked=not newer)
+                    self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=newer or words, locked=not newer)
                     self.studio_review_check("""
  recordDetails(row(NUMBER)).querySelector('[data-feedback-form] [value="ACTION"]').click();
  await until(()=>Object.keys(localStorage).filter(key=>key.startsWith('console-save:')).length===2);
@@ -4474,10 +4747,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             close = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()"
             self.send_words(item.number, "tell", "Make the line shorter.")
             self.studio_wait(f"{status}.includes({json.dumps(unread)})")
-            errors.append(OSError("The disk is full."))
+            errors.append(OSError(errno.ENOSPC, "The disk is full."))
             self.send_words(item.number, "tell", "Use a wider column.")
             _ = self.studio_evaluate(close)
-            for reason in (f"Item {item.number}: {SAVE_FAILED}", unread):
+            for reason in (f"Item {item.number}: {NOT_SAVED}", unread):
                 self.studio_wait(f"{status}.includes({json.dumps(reason)})")
             # The words are saved now, but the read fails again.
             errors.clear()
@@ -4555,7 +4828,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         self.assertIn('data-feedback-form', body)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                         self.assertIn("Feedback for morty", without_role_colors(log))
-                        self.assertIn(html.escape(words.splitlines()[0]), log)
+                        self.assertIn(html.escape(words.splitlines()[0]), re.sub(r"</?a\b[^>]*>", "", log))
+                        if action == "park":
+                            # An item has no link to itself.
+                            self.assertIn("parked item 106 until 2026-12-03.", log)
                         self.assertNotIn(fields["request"], log)
                     list_page.deliver(delivery)
                     self.assertEqual(send.call_args.args[0], MORTY.id)
