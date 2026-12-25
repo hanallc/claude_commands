@@ -2686,6 +2686,14 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             start = self.change_start(row, "unread", moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1"))
         self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
 
+    def test_the_accounts_preview_gives_no_start_for_a_worker_with_nothing_to_move(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with (self.connected(row), patch.object(pane_moves, "_source_account",
+                                                side_effect=restart.NoConversationToResume("Fixture transcript."))):
+            self.close_pane(row)
+            start = self.change_start(row, "no-conversation", moves.ProfileMoveTarget("", "", "claude2"))
+        self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
+
     def test_the_accounts_preview_promises_no_next_task_during_an_open_move(self) -> None:
         row = self.worker("claude", open_task=False)
         program = moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1")
@@ -2739,6 +2747,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def save_account(self, row: staff.StaffRow, account: str, request: str) -> None:
         saved = self.submit_account(row, account, request)
         self.assertEqual((saved["state"], saved["reason"]), ("saved", ""), saved)
+
+    def save_idle_account(self, row: staff.StaffRow, account: str) -> None:
+        """Save the account through the move itself, also for a paused worker."""
+        moved = pane_moves.move_worker(self.current(row), staff.local_snapshot(), account, "account move by hand", self.fixture.run_dir,
+                                       operation="a" * 32, idle_account=accounts.IdleWorkerAccount.SAVE)
+        self.assertEqual(moved, accounts.SessionIdlePaneClosed(row.id))
 
     def close_pane(self, row: staff.StaffRow) -> None:
         world = self.fixture.world
@@ -2807,6 +2821,18 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     case.close_pane(row)
                     with case.after_admission(partial(staff.set_hold, row.id, hold)):
                         case.save_account(row, "claude2", "held")
+                    case.assert_account_saved(row, "claude2")
+
+    def test_an_account_save_of_a_worker_that_resumes_saves_the_account_and_starts_nothing(self) -> None:
+        for hold in HOLDS:
+            with self.subTest(hold=hold), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                row = case.worker("claude", open_task=False)
+                with case.connected(row):
+                    case.close_pane(row)
+                    _ = staff.set_hold(row.id, hold)
+                    with case.after_admission(partial(staff.set_hold, row.id, NO_HOLD)):
+                        case.save_idle_account(row, "claude2")
                     case.assert_account_saved(row, "claude2")
 
     def test_an_account_save_gives_the_reason_until_the_pane_shows_the_saved_model(self) -> None:

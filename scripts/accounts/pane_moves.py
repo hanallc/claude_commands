@@ -446,8 +446,8 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
     held = staff.is_paused_or_exited(move.row)
     without_work = _is_idle(state, (active,), detached=bool(detached), admitted=admitted)
     idle = without_work and not held
-    closed_idle = idle and isinstance(state, worker_panes.ClosedWorker)
-    if closed_idle and move.idle_account is accounts.IdleWorkerAccount.LEAVE:
+    closed_idle = without_work and isinstance(state, worker_panes.ClosedWorker)
+    if closed_idle and not held and move.idle_account is accounts.IdleWorkerAccount.LEAVE:
         return _nothing_to_move(move.row)
     if isinstance(state, worker_panes.OpenWorker):
         running = stop_resume.running_on_account(str(move.row.current_session), state.pane, kind=move.family)
@@ -461,15 +461,15 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         try:
             source = _source_account(move.row)
         except restart.NoConversationToResume:
-            if without_work and isinstance(state, worker_panes.ClosedWorker):
+            if closed_idle:
                 return _nothing_to_move(move.row)
             raise
-        if closed_idle:
+        if closed_idle and not held:
             return accounts.IdleWorkerPaneClose(source)
         if idle and source == move.target:
             return accounts.SessionMoveRefused(move.row.id, f"already on {move.target}", 0)
     if held:
-        return accounts.KeepWorkerStopped(source, isinstance(state, worker_panes.OpenWorker))
+        return accounts.KeepWorkerStopped(source, live=isinstance(state, worker_panes.OpenWorker), idle=closed_idle)
     close_check: worker_panes.CloseAllowed | worker_panes.Kept = worker_panes.CloseAllowed()
     # A live run needs an immediate resume to receive its result.
     if ((isinstance(state, worker_panes.OpenWorker) and not detached
@@ -537,12 +537,14 @@ def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_rene
         reason = closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason
         return accounts.SessionMoveRefused(move.row.id, reason)
     if isinstance(decision, (WorkerResume, accounts.KeepWorkerStopped)):
+        idle = isinstance(decision, accounts.KeepWorkerStopped) and decision.idle
         if isinstance(prepared, moves.NoAdmittedMemberMove):
-            return WorkerMoveNeedsAdmission(move, decision.source)
+            return WorkerMoveNeedsAdmission(move, decision.source, idle=idle)
         if moves.read_member_move_claims(move.row.id).admitted != prepared:
             return accounts.SessionMoveRefused(move.row.id, moves.MoveSuperseded(move.row.id).reason)
-        # The code below ends this claim, or keeps it for the next try of this move.
-        idle_save.leave_claim_for_resume()
+        if not idle:
+            # The code below ends this claim, or keeps it for the next try of this move.
+            idle_save.leave_claim_for_resume()
         if isinstance(decision, WorkerResume):
             return _resume_destination(move, decision, hold, prepared)
         if decision.live and not _stop_live_session(move):
@@ -715,6 +717,8 @@ def change_start(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves
     run = run_for_worker(row, record)
     if account_change:
         decision = preview_worker(row, record, account, "account move by hand", run, idle_account=accounts.IdleWorkerAccount.SAVE)
+        if isinstance(decision, accounts.SessionMoveRefused):
+            return ChangeStart.NOT_KNOWN
         waits = isinstance(decision, accounts.IdleWorkerPaneClose)
     else:
         move = _worker_move(row, record, account, "model change by hand", run)

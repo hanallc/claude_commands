@@ -2801,6 +2801,13 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             finish_fails = False
             self.assertEqual(save("b" * 32), accounts.SessionIdlePaneClosed(worker.id))
             assert_saved()
+            finish_fails = True
+            _ = staff.set_hold(worker.id, staff.Paused("now", "user", "Fixture pause."))
+            self.assertEqual(save("c" * 32), accounts.SessionMoveRefused(worker.id, accounts.UnconfirmedMove.COMPLETION, stopped=True))
+            assert_saved()
+            finish_fails = False
+            self.assertIsInstance(save("d" * 32), stop_results.WorkerKeptStopped)
+            assert_saved()
         with patch.object(moves, "store_file", return_value=authority_store):
             self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
 

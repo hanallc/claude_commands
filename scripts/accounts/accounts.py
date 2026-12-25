@@ -4860,6 +4860,8 @@ class KeepWorkerStopped:
 
     source: str
     live: bool
+    idle: bool
+    """The worker has no pane and no work, so the move only saves the account."""
 
 
 @dataclass(frozen=True)
