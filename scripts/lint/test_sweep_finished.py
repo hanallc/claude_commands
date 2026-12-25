@@ -1973,6 +1973,17 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertEqual(listed in printed, not kept, printed)
             self.assertIn(f"kept {landed.with_name('home')}: the worktree is a unit home\n", printed)
 
+        for name, open_phases, expected in (
+            ("l1293", ("l1293p2", "l1293p3"), "l1293p2"), ("p169b", ("169",), "169"),
+            ("p169b", ("16", "169"), "169"), ("P6182", ("6182",), "6182"),
+            ("gate-lock", ("L6403-gate-lock",), "L6403-gate-lock"), ("p7", ("7",), "7"), ("gc2467", ("l2467",), "l2467"),
+            ("l1293p3", ("l1293", "l1293p3"), "l1293p3"), ("landed", ("l6307",), ""), ("p12", ("l12x",), ""),
+            ("a618", ("b6182",), ""), ("", ("l6307",), ""),
+        ):
+            with self.subTest(name=name, open_phases=open_phases):
+                found = finished_worktrees.phase_of_names(
+                    {name}, tuple(finished_worktrees.OpenPhase("unit", phase) for phase in open_phases))
+                self.assertEqual(found.phase if found is not None else "", expected)
         for case, phase, kept in (("no phase folder", "landed", True), ("upper case", "LANDED", True),
                                   ("another phase", "l6307", False), ("closed phase", "", False)):
             with self.subTest(case=case):
@@ -1982,7 +1993,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         for owner, kept in (("other", False), ("proof", False), ("impl", True)):
             with self.subTest(owner=owner):
                 self.move_run(run, owner)
-                check("landed", kept=kept)
+                check("landed-near", kept=kept)
         self.move_run(run, "unit")
         (run / "phases/landed").mkdir(parents=True)
         with self.subTest(case="phase folder without the file"):
@@ -1993,8 +2004,8 @@ class FinishedWorktreeTests(unittest.TestCase):
 
         record = worktree_records.record_file(landed)
         fields = cast(dict[str, object], json.loads(record.read_text()))
-        _ = record.write_text(json.dumps({**fields, "branch": "Unit-L6307"}))
-        with self.subTest(case="recorded branch"):
+        _ = record.write_text(json.dumps({**fields, "branch": "Unit-L6307-fix"}))
+        with self.subTest(case="recorded branch with a near name"):
             check("l6307", kept=True)
         _ = record.write_text(json.dumps(fields))
         self.git(landed, "switch", "-q", "-c", "unit-l6307")
@@ -2003,6 +2014,8 @@ class FinishedWorktreeTests(unittest.TestCase):
         record.unlink()
         with self.subTest(case="no record and the HEAD branch"):
             check("l6307", kept=True)
+        with self.subTest(case="the unit name in the HEAD branch"):
+            check("unit", kept=False)
         self.git(landed, "switch", "-q", "--detach")
         with self.subTest(case="no record and a detached HEAD"):
             check("l6307", kept=False)

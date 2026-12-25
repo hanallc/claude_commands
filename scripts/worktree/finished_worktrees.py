@@ -8,6 +8,7 @@ import fcntl
 from functools import cache
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess
@@ -192,27 +193,44 @@ def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable
     return OpenWork(frozenset(folders), tuple(OpenPhase(unit, phase) for unit, phase in sorted(phases)))
 
 
-def phase_of_worktree(path: Path, unit: str, phases: tuple[OpenPhase, ...]) -> OpenPhase | None:
-    """Return the open phase of the unit that the short name, the recorded branch or the HEAD branch gives."""
+def near_names(first: str, second: str) -> bool:
+    """Tell if one name contains the other, or if both have the same number of 3 or more digits."""
+    if not first or not second:
+        return False
+    numbers = re.compile("[0-9]{3,}")
+    return first in second or second in first or not set(numbers.findall(first)).isdisjoint(numbers.findall(second))
+
+
+def phase_of_names(names: set[str], phases: tuple[OpenPhase, ...]) -> OpenPhase | None:
+    """Return the first phase with an equal name, else the phase with the longest near name."""
     from scripts.direct import phase_paths
 
+    names = {name.casefold() for name in names if name}
+    near: dict[str, OpenPhase] = {}
+    for phase in phases:
+        name = phase_paths.phase_directory_name(phase.phase).casefold()
+        if name in names:
+            return phase
+        if any(near_names(name, other) for other in names):
+            _ = near.setdefault(name, phase)
+    return near[max(near, key=len)] if near else None
+
+
+def phase_of_worktree(path: Path, unit: str, phases: tuple[OpenPhase, ...]) -> OpenPhase | None:
+    """Return the open phase of the unit that the short name, the recorded branch or the HEAD branch gives."""
     phases = tuple(phase for phase in phases if phase.unit == unit)
     if not phases:
         return None
     short_name, branches = path.name, set[str]()
     record = worktree_records.checkout_record(path)
     if record is not None:
-        branches.add(record.branch.casefold())
+        branches.add(record.branch)
         if isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
             short_name = record.layout.short_name
     if isinstance(head := git_files.head(git_files.at(path)), git_files.OnBranch):
-        branches.add(head.name.casefold())
-    branches.add(worktrees.extra_unit_branch(unit, short_name).casefold())
-    for phase in phases:
-        name = phase_paths.phase_directory_name(phase.phase)
-        if worktrees.extra_unit_branch(unit, name).casefold() in branches:
-            return phase
-    return None
+        branches.add(head.name)
+    prefix = worktrees.extra_unit_branch(unit, "").casefold()
+    return phase_of_names({short_name, *(branch.casefold().removeprefix(prefix) for branch in branches)}, phases)
 
 
 def open_work_keep_reason(path: Path, unit: str, work: UnfinishedWorkCheck) -> WorktreeKeepReason | OpenPhase | None:
