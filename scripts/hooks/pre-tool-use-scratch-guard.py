@@ -60,7 +60,11 @@ OTHER_REDIRECTS = frozenset({"<", "<<", "<<<", "<>", "<&"})
 HEREDOC = re.compile(r"(?<!<)<<-?\s*(?:(['\"])(.+?)\1|\\?([A-Za-z_][\w.-]*))")
 ENVIRONMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 # A command follows each of these words.
-LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "time", "builtin", "command"})
+LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "time", "builtin", "command",
+                           "{", "}", ")"})
+# The words that open and close a group: a pipe or `&` beside the group applies to all of it.
+GROUP_OPENS = frozenset({"{", "if", "while", "until", "for", "select", "case"})
+GROUP_CLOSES = frozenset({"}", "done", "fi", "esac"})
 PIPES = frozenset({"|", "|&"})
 FOLDER_COMMANDS = frozenset({"cd", "pushd", "popd"})
 FILE_NUMBER = re.compile(r"[0-9]*-?")
@@ -354,7 +358,8 @@ def commands(text: str) -> Iterator[Command]:
                     continue
                 if words or written:
                     yield Command(words, written, subshell, operator)
-                words, written = [], []
+                # A brace, and the end of a subshell, start the next command: an operator or a redirect can follow them.
+                words, written = [operator] if operator in ("{", "}", ")") else [], []
                 following, redirect = words, ""
                 if operator.endswith("("):
                     subshell = (*subshell, place)
@@ -621,12 +626,23 @@ def without_env(words: list[str]) -> tuple[list[str], str | None]:
 def entered_folder(words: list[str], cwd: Path | None) -> Path | None:
     """The working folder after cd, pushd or popd, or None when this hook cannot follow it."""
     names = operands(words[1:], frozenset())
+    if words[0] != "cd" and "-n" in words:
+        return cwd  # only the list of folders changes
     if words[0] == "cd" and not names:
         return real("~")
     # `cd -`, `pushd +1`, `popd` and `pushd` with no folder use a folder of the past.
     if words[0] == "popd" or not names or names[0] == "-" or names[0].startswith("+"):
         return None
     return expanded(names[0], cwd)
+
+
+@dataclass(frozen=True)
+class Group:
+    """The state of the shell before a group such as `{ }` or a loop."""
+
+    folder: Path | None
+    list_start: Path | None
+    ended: str
 
 
 class WorkingFolders:
@@ -637,23 +653,39 @@ class WorkingFolders:
         # The folder before the command list that runs now, and the last operator, by subshell.
         self.list_start: dict[tuple[int, ...], Path | None] = {}
         self.ended: dict[tuple[int, ...], str] = {}
+        self.groups: dict[tuple[int, ...], list[Group]] = {}  # the open groups, by subshell
         self.piped: bool = False
         self.certain: bool = True
 
     def folder_for(self, command: Command) -> Path | None:
         """The folder in which the command runs."""
         shell = command.subshell
+        around = [shell[:depth] for depth in range(len(shell), -1, -1)]
+        for outer in around:
+            if self.ended.get(outer) == "&":
+                self.folders[outer] = self.list_start[outer]  # the whole list ran in the background
+        cwd = next(self.folders[outer] for outer in around if outer in self.folders)
         ended = self.ended.get(shell, "")
-        if ended == "&" and shell in self.list_start:
-            self.folders[shell] = self.list_start[shell]  # the whole list ran in the background
-        cwd = next(self.folders[shell[:depth]] for depth in range(len(shell), -1, -1) if shell[:depth] in self.folders)
         if ended not in ("&&", "||", *PIPES):
             self.list_start[shell] = cwd
+        words = command.words
+        while words and words[0] in LEADING_WORDS | GROUP_OPENS | GROUP_CLOSES:
+            if words[0] in GROUP_OPENS:
+                self.groups.setdefault(shell, []).append(Group(cwd, self.list_start[shell], ended))
+                self.list_start[shell], ended = cwd, ""
+            elif words[0] in GROUP_CLOSES and self.groups.get(shell):
+                group = self.groups[shell].pop()
+                self.list_start[shell], ended = group.list_start, group.ended
+                if ended in PIPES or command.ended in PIPES:
+                    self.folders[shell] = cwd = group.folder
+            # No function call and no branch of a `case` is followed.
+            self.certain = self.certain and words[0] != "case"
+            words = words[1:]
+        if words[:1] == ["function"] or (command.ended == "()" and len(words) == 1
+                                         and not ENVIRONMENT_WORD.fullmatch(words[0])):
+            self.certain = False
         self.piped = command.ended in PIPES or ended in PIPES
         self.ended[shell] = command.ended
-        # No function call and no branch of a `case` is followed.
-        if command.words[:1] in (["case"], ["function"]) or command.ended == "()" and len(command.words) == 1:
-            self.certain = False
         return cwd
 
     def enter(self, command: Command, folder: Path | None) -> None:
