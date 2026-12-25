@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.herdr import foreground_test_support
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib.checkout_test_support import python_tool_source
 import io
 import builtins
@@ -42,7 +42,7 @@ from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, folder_publication, operation_deadline, peer_reach, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory
+from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory, socket_address
 from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
 from scripts.message import review_hold, send
 from scripts.message import repeat_guard
@@ -118,7 +118,48 @@ class RelayAccountTests(unittest.TestCase):
                     else:
                         self.assertEqual(result.stdout, "")
 
+    def private_system_root(self) -> Path:
+        """Give the relay sockets a private short root."""
+        root = Path(self.enterContext(shared_socket_directory()))
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = config_environment(config)
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.system={root}\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        return root
+
+    def test_the_relay_socket_address_stays_short_with_a_long_tmpdir(self) -> None:
+        live_root = Path(conf.read(conf.repository_root() / "config/build_folders.conf").text("roots.system")).expanduser()
+        root = self.private_system_root()
+        with tempfile.TemporaryDirectory() as temporary:
+            long_tmpdir = Path(temporary) / ("long-session-" * 8)
+            long_tmpdir.mkdir()
+            with (mock.patch.dict(os.environ, {"TMPDIR": str(long_tmpdir)}),
+                  send._relay_proxy_directory() as directory):  # pyright: ignore[reportPrivateUsage]
+                folder = Path(directory)
+                self.assertTrue(folder.is_dir())
+                _ = socket_address(live_root / folder.relative_to(root), send.RELAY_SOCKET_LEAF)
+                self.assertEqual(list(long_tmpdir.iterdir()), [])
+            self.assertEqual(list((root / send.RELAY_SOCKET_PARENT).iterdir()), [])
+
+    def test_the_relay_refuses_a_socket_parent_that_is_not_private(self) -> None:
+        root = self.private_system_root()
+        other = root / "other"
+        other.mkdir()
+        parent = root / send.RELAY_SOCKET_PARENT
+        parent.symlink_to(other)
+        with self.assertRaisesRegex(OSError, "must be a real folder of this user"):
+            with send._relay_proxy_directory():  # pyright: ignore[reportPrivateUsage]
+                self.fail("the relay used a link")
+        self.assertEqual(list(other.iterdir()), [])
+        parent.unlink()
+        parent.mkdir()
+        parent.chmod(0o777)
+        with self.assertRaisesRegex(OSError, "must be a real folder of this user"):
+            with send._relay_proxy_directory():  # pyright: ignore[reportPrivateUsage]
+                self.fail("the relay used a folder that others can write")
+
     def test_killing_the_sender_removes_the_private_relay_socket(self) -> None:
+        root = self.private_system_root()
         with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = str(Path(directory) / "recipient.sock")
             listener.bind(path)
@@ -130,7 +171,7 @@ import os, re, signal, sys
 from scripts.message import review_hold, send, send_later
 
 def killed(_command, prompt, _timeout, _environment, _cwd):
-    print(re.search(r'uds:(/tmp/claude-send-[^"]+/delivery.sock)', prompt)[1], flush=True)
+    print(re.search(r'uds:([^"]+/delivery.sock)', prompt)[1], flush=True)
     os.kill(os.getpid(), signal.SIGKILL)
 
 send.run = killed
@@ -144,13 +185,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                                     cwd=Path(send.__file__).resolve().parents[2])
             self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
             proxy = Path(result.stdout.strip())
-            try:
-                self.assertFalse(proxy.parent.exists(), str(proxy))
-            finally:
-                if proxy.parent.name.startswith("claude-send-"):
-                    proxy.unlink(missing_ok=True)
-                    if proxy.parent.exists():
-                        proxy.parent.rmdir()
+            self.assertEqual(proxy.parent.parent, root / send.RELAY_SOCKET_PARENT)
+            self.assertFalse(proxy.parent.exists(), str(proxy))
 
     def test_recovered_session_without_a_socket_stays_queued(self) -> None:
         address = "uds:/fixture/missing.sock"
