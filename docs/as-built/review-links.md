@@ -195,7 +195,7 @@ It uses the same end as `github-warm-status`. The end is unknown for a warm cach
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Feature, Task, and Scheduled.
-Enhancement changes an existing thing. Feature adds a new thing.
+For the meaning of each type, see "Type" in `commands/new_item.md`.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -1445,7 +1445,10 @@ Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 The producer and assignee notices show the List number or the title.
 The reply command keeps the native key so the answer reaches the correct record.
-The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
+One New item message asks for a short summary title, with the exact `the_list.py update --title` command.
+If nate chose a showrunner or a unit as the assignee, that assignee gets this request. If not, the producer gets it.
+When an agent filed its own words, the producer gets it.
+The command has `--source` when the List producer gets the request.
 This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
 A Scheduled item gets no request: its instruction is its title.
@@ -1566,7 +1569,7 @@ The worker checks a changed path on its next pass.
 If a shared read fails, the worker keeps the current snapshot.
 The worker logs the failure once until a build succeeds.
 After a quiet period, each news request waits up to 10 seconds for the same Review check.
-Before the first snapshot, only one news request at a time waits. The other requests get `not_read` for Review at once.
+Before the first snapshot, only one news request at a time waits. The other requests continue at once.
 The wait ends when the check succeeds or fails.
 The server waits before it takes the List, staff or news locks.
 After that check, news requests use the kept snapshot immediately, even after a save.
@@ -2518,6 +2521,9 @@ The row and the linked card show the same words in "Question to you" while the u
 In the Sequence section, the shown detail stays while the cursor is in the add box or the custom wait, or while the "Starts" menu is open.
 The page shows the new detail as soon as the user finishes. This applies to an old detail, an open row and a linked card.
 A new Sequence section keeps the open add box with its words and its cursor, and the text of a refusal.
+The add box stays in its step. If the step completes, the stack opens to show it.
+The frame then scrolls to keep the box at its place on the screen, as far as the frame can scroll.
+If the step is gone, the add box opens in the last step.
 A linked card that opens as a copy of the open row starts with a closed, empty add box.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
@@ -3280,6 +3286,14 @@ Undo brings the row back at once, and the form keeps the words. A failed save al
 The reason above the rows stays after an action on a different item. The next action in the item form or a question card of the item ends it, also from the item dialog.
 For a question from a question card, the reason is “The server did not confirm the save.” if the page cannot confirm the save.
 An answer and a change verdict show the same reason in their card. If a later check finds the save, this reason ends and the List refreshes.
+An answer to a question from an agent takes effect at the press, after the browser stores it. It has no Undo.
+The item leaves Questions to me, the count changes and the focus goes to the next item. This also applies when a different item is open.
+The item stays while it has a different question with no answer. A refresh during the save does not bring the item back.
+If the save fails, the item returns to its place with the words, and the reason shows in the question box.
+If the item is not open, the reason also shows above the rows.
+If the server saves the words of the answer but refuses the answer, the reason shows and the box does not offer the words again.
+A question that is still open then returns with the next refresh.
+**Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
@@ -3378,54 +3392,43 @@ That request moves the item to the chip for its state and shows its confirmation
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
 The ETA column fits `No ETA yet` on one line.
-The row, the Sequence box, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
+The row, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
 A Paused item shows a dash in each of these places.
 
-The **Sequence** follows the full chain of After links from the open item (List 2257).
-It shows the Related links saved on the open item.
-Each step has a left line and a **Step N** header.
-A step with two or more items adds **In parallel** to its header.
-A box shows the type icon, number, title, state, ETA, and owner.
-In every state, a Blocked or Paused mark hides the state pill in a Sequence box (List 2341).
-The box keeps its marks, wait line, and check line.
+[List pages](the-list.md#list-pages) describes the **Sequence** of the open item: its layout, stack, cards and + buttons.
+In every state, a Blocked or Paused mark hides the state pill on a Sequence card (List 2341).
+The card keeps its marks, wait line, and check line.
 The state pill returns when both marks are absent.
 The State box of the List row shows the New answer indicator for unread replies.
-The Sequence box shows the saved New answer mark as a pill.
-The current box shows **This item**.
-The number in another box opens its detail.
+The Sequence card shows the saved New answer mark as a pill.
+The current card has an outline and the label **this item**.
+The number on another card opens its detail.
 A missing record shows `#N not found`.
-On a narrow page, the steps go down the page.
 
-The plus at the right adds After links from the selected item to the selected step.
-The plus below saves a Related link from a readable member of the step to the selected item.
-The List uses the open item when it is in the step.
-The List checks that the selected item will share the step with all its members.
-Open the member that owns the new link to see the selected item.
-Both controls open a search field for item numbers or words.
+An add in parallel saves the Related link on the open item when that item is in the step.
+Both + buttons open a search field for item numbers or words.
 The field searches page rows and excludes items in the group.
-The Unlink control hides a box at once.
+The Unlink control hides a card at once.
 The page sends the unlink to the server at once.
 The server holds it for `undo_seconds.remove`, which is five seconds by default.
 The general Undo setting does not change this time.
-Each item page that shows a link affected by the unlink hides the box until the server answers.
-A second tab joins the existing hold when both requests remove the same box and make the same link changes.
+Each item page that shows a link affected by the unlink hides the card until the server answers.
+A second tab joins the existing hold when both requests remove the same card and make the same link changes.
 The server refuses the second request when its replacement links differ.
-Undo in either tab cancels the hold and restores the box.
+Undo in either tab cancels the hold and restores the card.
 A retry with the same request ID reads the same result after Undo.
 The page shows the reason if the server refuses the unlink.
 The server saves the unlink after the hold ends, even if the page reloads.
-If the replay connection closes during the write, the box stays hidden until the write handler finishes.
-The step headers update when their item counts change.
+If the replay connection closes during the write, the card stays hidden until the write handler finishes.
+The step numbers, the “now” label and the stack count update when a card hides or returns.
 
-The start delay control appears in the current box when it has After links and is open.
-The control and the other boxes' delay notes name only the items they still wait for.
+The start delay control and the delay notes on other cards name only the items they still wait for.
 The delay choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later, and Custom.
 Custom accepts a number in hours, days, or weeks.
 A change saves through `start-delay`.
-The Sequence shows **After item 531** or **After items 371 and 372** for New, Queued and open Blocked items.
 
 The Links section shows other blockers and URLs.
-A full snapshot replaces the whole Sequence when its links or any box change.
+A full snapshot replaces the whole Sequence when its links, any card or the closed count of the Plan change.
 An open Sequence refreshes when one of its check lines becomes overdue.
 A Closed item can open outside the results with its Sequence and read-only detail.
 The snapshot keeps the Closed row summary of a linked item.
@@ -5861,7 +5864,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
   - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
-    A row holds the item number, After numbers, Related numbers, tags, dependencies and the answers that name a new item.
+    A row holds the item number, After numbers, Related numbers, tags, dependencies, the Plan number, the state and the answers that name a new item.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
@@ -5936,7 +5939,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The producer receives the picture number, file name and path or the reason for a failure.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
-- The × button removes the picture. Undo or a refusal restores the submitted pictures.
+- The × button removes the picture. Undo or a refusal restores the submitted pictures in the open page.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
 - The browser does not upload a picture that nate removes before Send.
 
@@ -5954,7 +5957,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
    On `stale_token`, `save_outbox.py` renews the token for the same draft and recipient.
    If the recipient left, the dialog handles the selection.
 6. **Keep the browser copy.** Store the request before the first POST. Resume the POST, result read or confirmation after a reload.
-   Keep pending pictures until their own replies arrive.
+   Keep each pending picture until its own reply arrives. The time limit stops only the tries.
 7. **Send pictures separately.** File the words first. Use the original hold and picture number for each upload and retry.
    `picture_saves.py` reports an unreadable file by name.
 8. **Keep long text.** Disable the button for a blank required field. New item shortens the title and keeps the full words.
@@ -6216,6 +6219,7 @@ The outer console resumes the entries when a frame closes or the console reloads
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
+An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
 The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
 Cancel, Escape and "Close without saving" do nothing during the wait.
@@ -6262,7 +6266,7 @@ A repeat with the same body uses the same ID.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
 3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
-4. In `confirmed`, the file keeps the request digest, confirmation time and any picture receipts. A repeat starts no new action.
+4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
 List requests and other requests have separate groups. A List stop delays only List actions.
@@ -6282,7 +6286,8 @@ A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/c
 Confirmation removes an applied result from disk or memory and cancels any retry of the result write.
 Confirmation keeps a refusal. Another tab then reads the same refusal and returns the words to the editor.
 The server writes the browser delay once before it records confirmation.
-A repeated confirmation returns 200. A final read has `X-Send-Hold-Outcome: result`.
+A repeated confirmation returns 200. Each successful confirmation gives the time limit for the picture tries in `keep_seconds`.
+A final read has `X-Send-Hold-Outcome: result`.
 After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
 Another tab uses the stored reply or reports success without details. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
@@ -6293,9 +6298,12 @@ The sweep keeps each file that the server cannot read.
 
 The browser sends the picture count in `X-Save-Pictures` with the words.
 A picture that the server refuses stays in the browser. The outbox sends it again. A later save does not wait for it.
-These tries use the same waits as the words and have no limit. The page shows no notice, and the server sends no alert.
+These tries use the same waits as the words. They stop `save.result_keep_days` (30 days) after the press, and the picture stays in the browser.
+A page that loads after that time starts no try. The page shows no notice.
+If a picture is still missing after `save.receipt_alert_minutes` (60 minutes), the server sends one alert. The time starts when the server applies the save.
+After a refusal, the open page takes its pictures back. If that page is closed, the browser keeps them and does not send them.
 The server files the words and starts delivery before any picture arrives.
-The hold keeps the count, destination and results by picture number after the browser confirms the words.
+The hold keeps the count, destination, results by picture number and alert state after the browser confirms the words.
 The same sweep removes missing picture entries and completed receipts with the hold.
 
 The browser can send each file to `POST /console/save-picture` with the query fields `hold`, `number` and `name`. Picture numbers start at 1.
@@ -6751,6 +6759,10 @@ Each save gives one alert, so the later limit gives no second alert.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Kill and settings are such saves.
+An applied save with a missing picture also uses `save.receipt_alert_minutes`. The limit starts when the server applies the save.
+That alert names the item and gives the count of the pictures that arrived.
+It goes to the producer of the item, the recorded recipient of a Kill or the owner of a Mockups image.
+With no known owner, it goes to the holder of `unrouted_alert_recipient`.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
