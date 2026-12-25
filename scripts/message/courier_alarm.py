@@ -18,7 +18,7 @@ from scripts.production import courier_index
 
 # The row "cargo-courier stopped" on the Alerts page (scripts/alerts/registry.py).
 COURIER_ALERT = 83
-# The time of the first failed start since the last good hand-over.
+# The time of the first failed start since the program last started.
 FAULT = "courier-fault"
 # The time of the fault that nate knows. A new fault has another time, so `clear` does not remove this file.
 TOLD = "courier-fault.told"
@@ -29,7 +29,7 @@ REASON_LENGTH = 120
 
 
 def clear(folder: Path) -> None:
-    """cargo-courier took a message, so the fault ended. The caller has a good result, and a fault here must not change it."""
+    """cargo-courier started, so the fault ended. The caller has a result, and a fault here must not change it."""
     try:
         (folder / FAULT).unlink(missing_ok=True)
     except OSError as error:

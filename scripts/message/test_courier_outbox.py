@@ -289,6 +289,36 @@ class CourierOutboxTests(CourierSendFixture):
         self.assertEqual(self.release_without_program(25), [])
         self.assertEqual(len(self.release_without_program(31)), 1)
 
+    def test_a_send_that_is_not_on_the_disk_waits_for_no_push(self) -> None:
+        _ = self.move_readers()
+        self.save_run_result()
+        self.assertEqual(self.release_without_program(0), [])
+        with (mock.patch.object(courier_index, "find_courier", side_effect=ABSENT),
+              mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=11)),
+              mock.patch.object(push_texts, "send_user_push") as push):
+            self.assertEqual(self.send_report().outcome, "kept")
+        push.assert_not_called()
+        self.assertEqual(len(self.release_without_program(11)), 1)
+
+    def test_a_program_that_starts_and_refuses_ends_the_fault(self) -> None:
+        _ = self.move_readers()
+        self.save_run_result()
+        self.assertEqual(len(self.release_without_program(0, 11)), 1)
+        self.answer(REFUSED)
+        _ = self.release(minutes=12)
+        send.queue_run_result(MEMBER, f"{RUN}-second", BODY)
+        self.assertEqual(len(self.release_without_program(13, 24)), 1)
+
+    def test_a_fault_in_the_alert_changes_no_send(self) -> None:
+        _ = self.move_readers()
+        self.save_run_result()
+        # This folder stops the read, the write and the removal of the file.
+        (send.STATE / courier_alarm.FAULT).mkdir(parents=True)
+        self.assertEqual(self.release_without_program(0), [])
+        self.assertEqual(len(self.outbox()), 1)
+        _ = self.release(minutes=1)
+        self.assertEqual(([call.body for call in self.sends()], self.outbox()), ([BODY], []))
+
     def test_nate_gets_no_push_when_the_alert_is_off(self) -> None:
         _ = self.move_readers()
         self.save_run_result()

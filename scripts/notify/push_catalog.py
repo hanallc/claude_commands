@@ -589,7 +589,7 @@ ENTRIES = (
     PushText("message.courier_stopped", "send.py", "decision", "Agent messages are stuck on {machine}",
         ActionTemplate("Ask a session on {machine} to repair cargo-courier, the program that sends messages between agents."),
         "cargo-courier did not start for 10 minutes. The cause is: {reason}.\n\n"
-        + "{waiting} for it. No message is lost: they are on the disk and go out when the program starts again.\n\n"
+        + "{waiting} for it. No message is lost. All mail is on the disk and goes out when the program starts again.\n\n"
         + "This command shows them on {machine}: cat ~/.local/state/message/queue/*courier-outbox*",
         (PushExample("absent", {"machine": "natedev", "waiting": "3 messages wait",
             "reason": "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin"}),

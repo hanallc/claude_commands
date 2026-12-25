@@ -247,13 +247,13 @@ Thus one of the two duties must stay with a member whose mailbox stays with `sen
 
 `courier_alarm.py` sends one push to the phone of nate when `cargo-courier` does not start. The push needs these two conditions:
 
-- The first failed start is 10 minutes old (`courier_index.DUE_NOTICE_SECONDS`), and no `SENT` or `KEPT` result came after it.
+- The first failed start is 10 minutes old (`courier_index.DUE_NOTICE_SECONDS`), and no send of `send.py` started the program after it.
 - The oldest row in the outboxes of this machine is 10 minutes old.
 
-Each failed start of a send checks the conditions. The tries of the release worker are such sends, so no timer is necessary.
+Each failed try of a saved message checks the conditions, so no timer is necessary. A new send does not check them, because its message is not on the disk yet and its caller can have a short time limit.
 The push names the cause, the number of rows and the command that shows them. The number includes the notices that wait.
-The file `courier-fault` in the state folder of `send.py` has the time of the first failed start. A `SENT` or `KEPT` result removes it. The file `courier-fault.told` has the time of the fault that nate knows.
-Thus one fault gives one push, and a new fault after a good result gives a new push. If the push fails, the next failed start sends it again. A stop between the push and the save of `courier-fault.told` can give a second push.
+The file `courier-fault` in the state folder of `send.py` has the time of the first failed start. The next start of the program removes it, also if the program refuses the message. The file `courier-fault.told` has the time of the fault that nate knows.
+Thus one fault gives one push, and a new fault after a good start gives a new push. If the push fails, the next failed start sends it again. A stop between the push and the save of `courier-fault.told` can give a second push.
 Alert 83, **cargo-courier stopped**, on the Alerts page sets this push to off.
 
 A `SENT` result of a notice proves that its reader received it. A saved run result can then leave its queue.
