@@ -4110,18 +4110,30 @@ def _read_list_question_source(owner: staff.StaffId, filename: str, members: sta
         raise ListError(f"Cannot read the source question. {error}") from error
 
 
+def _linked_change_lock(item: ListItem) -> AbstractContextManager[object]:
+    """Take the delivery lock of the linked Changes before a question owner lock. A saved close needs both."""
+    if not item.reviews:
+        return nullcontext()
+    from scripts.production import change_review, change_routing
+
+    root = change_routing.review_root()
+    root.mkdir(parents=True, exist_ok=True)
+    return change_review.review_delivery_lock(root)
+
+
 @contextmanager
 def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
                     close_moved: bool = False, allow_unreadable: bool = False
                     ) -> Generator[update_registration.QuestionRecord | None]:
-    prompt = _refusal_prompt(list_records.load(keeper, identity)) if enabled else None
-    if prompt is None:
+    item = list_records.load(keeper, identity) if enabled else None
+    prompt = _refusal_prompt(item) if item is not None else None
+    if item is None or prompt is None:
         yield None
         return
     key, episode = prompt
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
-    with update_registration.wrap_question_locks(owner):
+    with _linked_change_lock(item), update_registration.wrap_question_locks(owner):
         members = staff.snapshot()
         try:
             record = _read_list_question_source(owner, filename, members)
@@ -4168,6 +4180,7 @@ def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str
         if saved is not None:
             path = item_store(saved[0].keeper).path(saved[1].id)
             _ = locks.enter_context(_question_locks(path, guarded))
+            _ = locks.enter_context(_linked_change_lock(saved[1]))
         _ = locks.enter_context(update_registration.wrap_question_locks(owner))
         record = read_refusal()
         if record.status == "closed":
@@ -11492,7 +11505,8 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
     store = item_store(keeper)
-    with update_registration.filed_staff_question_lock(owner, filename), lock_exchange_source(key) as locked:
+    with (_linked_change_lock(list_records.load(keeper, identity)),
+          update_registration.filed_staff_question_lock(owner, filename), lock_exchange_source(key) as locked):
         with store.locked():
             members = staff.snapshot()
             member = members.by_current_session(caller.member.current_session)
