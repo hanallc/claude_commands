@@ -2839,14 +2839,15 @@ def checkpoint_message(lines: list[str], limit: int, *, commit: str) -> str:
     return text if len(text.encode()) <= limit else ""
 
 
-def checkpoint_send_confirmed(result: subprocess.CompletedProcess[str]) -> bool:
+def checkpoint_send_accepted(result: subprocess.CompletedProcess[str]) -> bool:
+    """The report needs no second send: it was sent, or the sender holds it."""
     from scripts.message.send import is_once_accepted_skip
 
     reply = send_outcome(result.returncode, result.stdout)
     if not isinstance(reply, ConfirmedSendOutcome):
         return False
     header = reply.header
-    return (header.outcome == "sent" or handoff_wait(header) is not None
+    return (header.outcome in ("sent", "kept") or handoff_wait(header) is not None
             or header.outcome == "skipped" and is_once_accepted_skip(header.detail))
 
 
@@ -2952,7 +2953,7 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
         except (*checkpoint_store.CHECKPOINT_ERRORS, subprocess.TimeoutExpired) as error:
             checkpoint_diagnostic(str(error))
             continue
-        if not checkpoint_send_confirmed(result):
+        if not checkpoint_send_accepted(result):
             checkpoint_diagnostic(f"send: {failure_detail(result)}")
             continue
         for checkpoint, _ in items:
