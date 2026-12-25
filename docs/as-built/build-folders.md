@@ -330,7 +330,7 @@ The Cargo front reads `folders.check` in `config/build_folders.conf`. The settin
 
 A real worktree `target` stays in place. `report` warns and lets Cargo run when the folder check finds a legacy or unassigned checkout, a real worktree `target`, or mismatched Cargo paths. `enforce` refuses the same calls. `report` records each such call as a `folder_check` row in the build log, with the reason and the folder, so the count of calls that `enforce` would refuse is known. Both modes refuse a repair that fails. The ordinary check skips `cargo install`, calls in an existing build scope, and nested calls that inherit the check marker.
 
-A Cargo call in an existing build scope starts no Python and uses no queue. When its `target` link names the assigned folder, the shell makes a missing stamp under the shared build folder lock. That stamp is empty. The shell also refreshes an empty stamp or a stamp that names the checkout. If the Git configuration is newer than a stamp that names the checkout, the shell empties the stamp. The time is then the time of this use, and the old proof is gone. The shell makes and refreshes no stamp when the lock file is missing, when the call selects another folder, or when `.git` is in the output folder or in its parent. Outside a build scope, an empty stamp starts the folder check, which writes a new proof.
+A Cargo call in an existing build scope starts no Python and uses no queue. When its `target` link names the assigned folder, the shell makes a missing stamp under the shared build folder lock. That stamp is empty. The shell also refreshes an empty stamp or a stamp that names the checkout. If the Git configuration is newer than a stamp that names the checkout, the shell empties the stamp. The time is then the time of this use, and the old proof is gone. The shell first makes a missing lock file and a missing output folder. A Cargo configuration file or a Cargo argument does not stop these steps. Cargo keeps the shared lock until it ends. The shell makes and refreshes no stamp when another process holds the exclusive lock, when `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` selects another folder, or when `.git` is in the output folder or in its parent. A stamp with other text stays as it is. Outside a build scope, an empty stamp starts the folder check, which writes a new proof.
 
 A full `cargo clean` for an assigned worktree or linked main checkout empties its output folder and frees the disk space. It keeps the folder and the `target` link. The front takes the folder and Cargo output locks before deletion. A narrower clean or a clean in a numbered copy uses Cargo's own clean command.
 
@@ -353,6 +353,8 @@ On other platforms and in test runs, the caller removes the folder in its own pr
 `RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
 
 On Linux, the full unused-folder sweep checks unfinished removals in the build root, in each repository folder and in each unit folder.
+In a unit folder, it completes only a stopped removal of worktree output. The removal of a numbered copy completes the stage of that copy.
+A stage in a unit folder with Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 It lists each ready stage before it removes anything.
 In remove mode, it checks each stage again under its lock and completes one removal at a time.
 A stop request leaves the remaining stages for the next sweep.
@@ -495,16 +497,19 @@ In remove mode, the sweep also records guard refusals that occur during removal.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
-An open worktree is a real folder with `.git` at that place. On Linux, the sweep lists its output when no build used it for `folders.unused_days` (`finished_output.idle_form_keep` and `idle_output_keep`, List 6356).
+An open worktree is a real folder with `.git` at that place. On Linux, the sweep lists its output when no build used it for `folders.unused_days` (`build_folders.unused_output_worktrees` accepts the folder form, and `finished_output.unused_output_keep` holds the complete check, List 6356).
 The row has the reason `unused output of an open worktree` and the kind `idle-worktree-output`. Only the output goes. The worktree, its commits and its changed files stay.
 A commit outside `origin/main` or a changed file does not keep the output. An active staff home does not keep it. Cargo makes the output again at the next build.
 These checks run when the sweep lists the output and again before the removal, under the folder locks:
 
-1. The use mark `.lint-sweep-used` is a regular file and is older than the cutoff. No other time counts. An output with no mark stays.
+1. The use mark `.lint-sweep-used` is a regular file and is older than the cutoff. No other time counts. In remove mode, the sweep first gives a mark to each output that has none (`first_marks`), with the time of its last build record. The sweep can miss a build without a record. The loss is that one build output.
 2. No `<name>.keep` file is beside the output.
-3. Each top name is a name that a build tool here makes: the names of `cargo_output.CARGO_TARGET_DIRS`, `CARGO_TARGET_FILES` and `CARGO_PROFILES`, a target triple, `test-runs`, or a folder with a Cargo lock. An output with another name stays, and the sweep puts it on the manual list.
-4. No program that builds (`cargo`, `rustc`, `verify.sh`, `cargo-nextest`, `mend`) works in the worktree. A shell or an agent session in the worktree does not keep the output.
-5. The checks of each whole build folder pass: no lease, Cargo lock, rustdoc lock, build hold, waiting step or process uses the output. It has no mount and no Git metadata.
+3. Each top name is a name that a build tool here makes: the names of `cargo_output.CARGO_TARGET_DIRS`, `CARGO_TARGET_FILES` and `CARGO_PROFILES`, `test-runs`, a folder with a Cargo lock or `.fingerprint`, or a target triple. A folder is a target triple only when it has a Cargo profile folder and all its own top names are known. An output with another name stays, and the sweep puts it on the manual list.
+4. No program that builds (`cargo`, `rustc`, `rustdoc`, `clippy-driver`, `verify.sh`, `cargo-nextest`, `mend`) works in the worktree. If the process table is unreadable, all outputs stay. The check does not see a program of another user, or a sandbox that has another path for the worktree. A shell or an agent session in the worktree does not keep the output.
+5. The checks of each whole build folder pass: no lease, Cargo lock, rustdoc lock, build hold, waiting or running step, or process uses the output. If the queue view is absent, unreadable or old, the output stays. The output has no mount, no Git metadata and no bare Git repository.
+
+The sweep assesses these outputs last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in a random order and removes each one before it assesses the next one.
+The rows go on the one list of the sweep, which the sweep publishes again. At a stop request, the sweep prints the number of outputs that it did not assess. The rows on the list stay valid.
 
 The scan prints the processes that it cannot read. They keep no folder.
 On the Mac, an unused output of an open worktree gets the Git checks of the finished-worktree rule (`checkout_safety.checkout_keep_reason`) and goes on the manual list.

@@ -2293,6 +2293,22 @@ def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
     return False
 
 
+class NoUnusedOutputForm(Enum):
+    REFUSED = "the unused output rule does not accept this form"
+
+
+def unused_output_worktrees(form: ParsedFolder) -> tuple[Path, ...] | NoUnusedOutputForm:
+    """Give the worktrees that must be open for an unused output of this form, as paths below the worktree root.
+
+    Only this function accepts a form for the unused output rule (List 6356). The selection, the assessment, the
+    removal and the completion of a stopped removal use it. A form that needs no worktree gives an empty tuple.
+    The completion knows only the folder of the output, so it asks with an empty short name.
+    """
+    if isinstance(form, WorktreeOutput) and not form.unit.startswith("."):
+        return (Path(form.repo, form.unit, form.short_name),)
+    return NoUnusedOutputForm.REFUSED
+
+
 class TestRunPlacement(Enum):
     DIRECT = "use the checkout output"
     GATE = "use the build disk outside the checkout"
@@ -7563,6 +7579,12 @@ class StageKept:
         return cls(f"{check}: {type(error).__name__}: {detail}")
 
 
+@final
+@dataclass(frozen=True)
+class StageNeedsPerson(StageKept):
+    """The stage holds Git data, so only a person can remove it."""
+
+
 @dataclass(frozen=True)
 class StageMetadataKept:
     """The sweep removed the folder but could not retire its metadata."""
@@ -7585,9 +7607,14 @@ class ReadyStage:
 def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None = None, *, wait: bool,
                            action: _StageAction | ReadyStage = _StageAction.RECOVER,
                            staged: StagedRemoval | None = None, delete: RemovalTreeAction | None = None,
-                           check_absent: Callable[[], None] | None = None,
+                           check_absent: Callable[[], None] | None = None, refuse_git: bool = False,
                            ) -> StageRemoved | StageMetadataKept | StageKept | ReadyStage:
     """A sweep supplies the stage itself. A recorded removal supplies the source and the stage identity."""
+    git: list[Path] = []
+
+    def find_git(folder: Path, folders: set[str], files: set[str]) -> None:
+        git.extend(folder / name for name in folders | files if name.casefold() == ".git")
+
     review = action is _StageAction.REVIEW
     strict = action is not _StageAction.RECOVER
     path = target
@@ -7679,9 +7706,12 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             if original is not None:
                 layout = FixedFolderRemovalLayout.checked(source or path, parent)
                 refusal = hold_child_leases_at(path, directory, leases, layout, wait=wait, repair_access=not strict,
-                                               legacy_stage=source is None, probe_fds=child_lease_fds)
+                                               legacy_stage=source is None, probe_fds=child_lease_fds,
+                                               inspect=find_git if refuse_git else None)
                 if isinstance(refusal, RefusedRemovalLease):
                     return StageKept("cannot obtain the removal lease of a child folder")
+                if git:
+                    return StageNeedsPerson(f"the stage contains Git data: {git[0]}")
             if (original is not None or strict) and stage.removal_metadata(parent) != expected:
                 return StageKept("the stage metadata changed during the check of child folders")
             if strict:
@@ -7728,14 +7758,20 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
 
 
 def _can_hold_stages(folder: Path, root: Path) -> bool:
-    """Tell whether the sweep completes removals in this folder: the build root, a repository or a unit folder."""
+    """Tell whether the sweep completes removals in this folder: the build root, a repository or a unit folder.
+
+    A unit folder counts only when the unused output rule accepts its outputs.
+    """
     if not folder.is_relative_to(root):
         return False
     names = folder.relative_to(root).parts
     if len(names) > 2 or any(_HIDDEN_REMOVAL.fullmatch(name) for name in names):
         return False
-    return (len(names) < 2 or not names[1].startswith(".") and names[1] not in ("ci", "main")
-            and not any(_TEMPORARY_BUILD_NAME.fullmatch(name) for name in names))
+    if len(names) < 2:
+        return True
+    repo, unit = names
+    return (unit not in ("ci", "main") and not any(_TEMPORARY_BUILD_NAME.fullmatch(name) for name in names)
+            and isinstance(unused_output_worktrees(WorktreeOutput(repo, unit, "")), tuple))
 
 
 def _stage_paths(root: Path) -> Iterator[Path]:
@@ -7774,11 +7810,40 @@ def _stage_paths(root: Path) -> Iterator[Path]:
         yield from scan(root, directory)
 
 
+def _copy_stage_keep(stage: Path) -> str:
+    """Give the reason that a numbered copy keeps a stage in its unit folder. Only the copy removal completes it."""
+    numbers = copy_numbers(stage.parent)
+    for number in sorted(numbers):
+        copy = stage.with_name(str(number))
+        if not numbers[number] and removed_copy_pair(copy):
+            continue
+        record = numbered_copy_record(copy)
+        if isinstance(record, UnreadableNumberedCopySource):
+            return f"cannot read the record of the numbered copy {copy}: {record.reason}"
+        if (isinstance(record, NumberedCopyRemovalPending) and record.checkout_stage is not None
+                and record.checkout_stage.path_for(copy) == stage):
+            return f"the removal of the numbered copy {copy} owns this stage"
+    return ""
+
+
+def _sweep_stage(stage: Path, root: Path, action: _StageAction | ReadyStage,
+                 ) -> StageRemoved | StageMetadataKept | StageKept | ReadyStage:
+    """Review or complete one stage of the sweep.
+
+    A stage in a unit folder is worktree output. Its removal refused Git data before the rename, so Git data in the
+    stage is new work.
+    """
+    in_unit = len(stage.relative_to(root).parts) == 3
+    if in_unit and (reason := _copy_stage_keep(stage)):
+        return StageKept(reason)
+    return _recover_staged_folder(stage, wait=False, action=action, refuse_git=in_unit)
+
+
 def unfinished_removals(root: Path) -> Iterator[tuple[Path, ReadyStage | StageKept]]:
     """Release each stage lock before the caller receives the result."""
     for path in _stage_paths(root):
         try:
-            result = _recover_staged_folder(path, wait=False, action=_StageAction.REVIEW)
+            result = _sweep_stage(path, root, _StageAction.REVIEW)
         except (OSError, ValueError, RecursionError) as error:
             result = StageKept.error("cannot review the stage", error)
         assert isinstance(result, (ReadyStage, StageKept))
@@ -7792,7 +7857,7 @@ def finish_removal(stage: ReadyStage) -> StageRemoved | StageMetadataKept | Stag
     if not _HIDDEN_REMOVAL.fullmatch(path.name) or not _can_hold_stages(path.parent, root):
         return StageKept("the stage is outside the sweep area")
     try:
-        result = _recover_staged_folder(path, wait=False, action=stage)
+        result = _sweep_stage(path, root, stage)
     except (OSError, ValueError, RecursionError) as error:
         return StageKept.error("cannot complete the removal", error)
     assert not isinstance(result, ReadyStage)

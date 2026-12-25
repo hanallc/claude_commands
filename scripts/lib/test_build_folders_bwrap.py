@@ -762,6 +762,25 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         self.assertEqual(inventory(root), {name: value for name, value in remaining.items()
                                            if len(name.parts) == 1 or name.parts[0] in cases})
 
+    def test_full_sweep_keeps_a_stage_of_worktree_output_with_git_data(self) -> None:
+        sandbox = self.sandbox()
+        unit = sandbox.build / "proof" / "unit"
+        ready = self.make_stage(sandbox, unit, 1, "ready")
+        git = self.make_stage(sandbox, unit, 2, "ready")
+        sandbox.host_path(git / "debug/work/.git").mkdir(parents=True)
+        before = inventory(sandbox.host_path(git))
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        self.assertIn(f"removed {str(ready)!r}", result.stdout)
+        self.assertIn(f"kept {str(git)!r}: the stage contains Git data: {git / 'debug/work/.git'}", result.stdout)
+        self.assertEqual(inventory(sandbox.host_path(git)), before)
+        [listing] = [line.removeprefix("removal list: ") for line in result.stdout.splitlines()
+                     if line.startswith("removal list: ")]
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
+        self.assertEqual([(row["path"], row["reason"], row["fingerprint"]) for row in rows if row["path"] == str(git)],
+                         [(str(git), "a stopped removal of this folder holds Git data", "")])
+
     def test_remove_stage_after_the_verify_copy_disappears(self) -> None:
         sandbox = self.sandbox()
         pin = sandbox.home / "verify-scripts.abcdefgh"

@@ -23,6 +23,8 @@ from scripts.lint.test_removal_bwrap import CANARY
 from scripts.lint.test_sweep_finished import set_removal_mode
 
 UNIT = Path("/build/proof/unit")
+# These names have the form of a target triple.
+PERSON_FOLDERS = ("l113-h-before", "shots-before-after", "notes-for-nate")
 IDLE = removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT
 
 SETUP = """
@@ -75,8 +77,11 @@ import sys
 checkout, programs, renewed, *arguments = sys.argv[1:]
 wait = "import sys; print('ready', flush=True); sys.stdin.read()"
 running = []
+script = Path.home() / "verify.sh"
+script.write_text(wait)
 for name, folder in json.loads(programs):
-    child = subprocess.Popen([name, "-c", wait], executable=sys.executable, cwd=folder, stdin=subprocess.PIPE,
+    command = ["bash", str(script)] if name == script.name else [name, "-c", wait]
+    child = subprocess.Popen(command, executable=sys.executable, cwd=folder, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True)
     assert child.stdout.readline() == "ready\\n"
     running.append(child)
@@ -278,8 +283,10 @@ class IdleOutputProofTests(unittest.TestCase):
             "link-mark": "", "new-mark": "", "no-mark": "", "race": "a build used the output after the cutoff",
             "hold": "a build hold protects this folder", "cargo-lock": "the Cargo lock is busy",
             "doc-lock": "the rustdoc lock is held", "lease": "", "keep": "a keep file protects the output",
-            "busy": "works in", "cargo": "runs cargo in", "mend": "runs cargo-mend in",
-            "git-top": "Git", "git-tmp": "Git", "git-deep": "Git",
+            "busy": "works in", "cargo": "runs cargo in", "mend": "runs cargo-mend in", "rustc": "runs rustc in",
+            "nextest": "runs cargo-nextest in", "verify": "runs verify.sh in",
+            "git-top": "Git", "git-tmp": "Git", "git-deep": "Git", "git-bare": "Git",
+            **{name: f"no build tool makes these names: {name}" for name in PERSON_FOLDERS},
             "shots": "no build tool makes these names: shots", "homed": "a staff home folder is in this output",
             "mounted": "mount between the build root and the path", "mount-below": "mount between the build root and the path",
         }
@@ -296,10 +303,11 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         shutil.rmtree(self.build / "proof/unit/mount-below")
         shutil.rmtree(self.build / "proof/unit/mounted")
-        folders = {name: old_output(self.build, name) for name in (*gone, *reasons)}
+        # The worktree of this output is gone, so an older rule removes it.
+        folders = {name: old_output(self.build, name) for name in (*gone, *reasons, "ended")}
         (folders["mount-below"] / "debug/inner").mkdir()
-        for name in ("doc", "package", "tmp", "mend-analyzing", "test-runs", "wasm32-unknown-unknown", "custom"):
-            (folders["known"] / name).mkdir()
+        for name in ("doc", "package", "tmp", "mend-analyzing", "test-runs", "wasm32-unknown-unknown/debug", "custom"):
+            (folders["known"] / name).mkdir(parents=True)
         for lock in ("custom/.cargo-lock", "doc/.lock"):
             _ = (folders["known"] / lock).write_text("")
         os.utime(folders["new-mark"] / build_folders.COPY_USE_STAMP)
@@ -309,6 +317,11 @@ class IdleOutputProofTests(unittest.TestCase):
         mark.symlink_to("debug/old-mark")
         for name, git in (("git-top", ".git"), ("git-tmp", "tmp/test/.git"), ("git-deep", "debug/build/x/.git")):
             (folders[name] / git).mkdir(parents=True)
+        for name in ("HEAD", "objects", "refs"):
+            (folders["git-bare"] / "tmp/store" / name).mkdir(parents=True)
+        for name in PERSON_FOLDERS:
+            (folders[name] / name).mkdir()
+            _ = (folders[name] / name / "notes.md").write_text(CANARY)
         (folders["shots"] / "shots").mkdir()
         _ = build_folders.copy_keep_file(folders["keep"]).write_text("")
         (folders["doc-lock"] / "doc").mkdir()
@@ -343,10 +356,13 @@ class IdleOutputProofTests(unittest.TestCase):
             kept["doc-lock"] = inventory(folders["doc-lock"])
             printed = self.sweep(renewed=str(UNIT / "race"), programs=(
                 ("bash", units / "shell"), ("claude", units / "shell"), ("cargo", units / "cargo"),
-                ("cargo-mend", units / "mend"), ("bash", UNIT / "busy/debug")))
+                ("cargo-mend", units / "mend"), ("bash", UNIT / "busy/debug"), ("rustc", units / "rustc"),
+                ("cargo-nextest", units / "nextest"), ("verify.sh", units / "verify")))
 
         for name in gone:
             self.assertFalse(folders[name].exists(), f"{name}: {printed}")
+            self.assertLess(printed.index(f"removed {str(UNIT / 'ended')!r}"),
+                            printed.index(f"would remove {UNIT / name}: "), printed)
         self.assert_kept(printed, {name: reason for name, reason in reasons.items() if reason})
         self.assertIn(f"kept for a manual removal list: {UNIT / 'shots'} (sweep, expired build folder)", printed)
         after = {name: inventory(folders[name]) for name in reasons} | {str(path): inventory(path) for path in others}
@@ -415,6 +431,9 @@ class IdleOutputProofTests(unittest.TestCase):
             self.assertEqual((folders["during"] / "debug/built").read_text(), "built\n", printed)
         else:
             self.assertRegex(printed, r"build ended 1: cargo: \S")
+            message = next(line for line in printed.splitlines() if line.startswith("build ended 1: "))
+            self.assertIn(str(UNIT / "during"), message)
+            self.assertRegex(message, r"held by pid \d+")
         for name in ("cargo", "queue", "verify", "stopped"):
             self.assertFalse(folders[name].exists(), printed)
         self.assertEqual(inventory(self.worktrees), source, printed)

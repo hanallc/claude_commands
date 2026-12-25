@@ -602,7 +602,7 @@ os.execv({flock!r}, sys.argv)
                 self.assert_cargo(args)
 
     def seed_fast_path_tools(self) -> None:
-        for name in ("uname", "flock", "stat", "touch"):
+        for name in ("uname", "flock", "stat", "touch", "mkdir"):
             executable = shutil.which(name)
             if executable is None:
                 self.skipTest(f"{name} is unavailable")
@@ -760,6 +760,112 @@ cargo_stamp_accepted "$1" "$2"
                 if source is not None:
                     (source / ".git").rmdir()
         self.assertEqual((output / build_folders.COPY_USE_STAMP).read_text(), "")
+
+    def test_build_scope_makes_the_missing_assigned_output_again(self) -> None:
+        """A removal takes the folder and its lock file. A call of rust-analyzer then makes them again."""
+        output, _ = self.seed_fast_path_checkout()
+        lock, target = output.with_suffix(".lock"), self.cwd / "target"
+        other = output.with_name("other")
+        # The user Cargo config and the manifest option make the fast path miss, as on the live machine.
+        cargo_config = self.home / ".cargo/config.toml"
+        cargo_config.parent.mkdir()
+        _ = cargo_config.write_text("[build]\n")
+        arguments = ["check", "--manifest-path", str(self.cwd / "Cargo.toml")]
+        scoped = "0::/user.slice/builds.slice/run-42.scope\n"
+        output.rmdir()
+        lock.unlink()
+        for case, scope, link, selected, made in (
+                ("outside a build scope", "0::/user.slice/app.slice/session.scope\n", output, None, False),
+                ("target link to another output", scoped, other, None, False),
+                ("another CARGO_TARGET_DIR", scoped, output, other, False),
+                ("a link in place of the folder", scoped, output, None, False),
+                ("output in a source checkout", scoped, output, None, False),
+                ("a removal holds the lock", scoped, output, None, False),
+                ("lock file present", scoped, output, None, True),
+                ("lock file missing", scoped, output, None, True)):
+            with self.subTest(case=case), ExitStack() as cleanup:
+                _ = self.cgroup.write_text(scope)
+                target.unlink()
+                target.symlink_to(link, target_is_directory=True)
+                _ = self.env.pop("CARGO_TARGET_DIR", None)
+                if selected is not None:
+                    self.env["CARGO_TARGET_DIR"] = str(selected)
+                if case == "a link in place of the folder":
+                    output.symlink_to(other, target_is_directory=True)
+                    _ = cleanup.callback(output.unlink)
+                if case == "output in a source checkout":
+                    (output.parent / ".git").mkdir()
+                    _ = cleanup.callback((output.parent / ".git").rmdir)
+                if case in ("a removal holds the lock", "lock file present"):
+                    lock.touch(mode=0o600)
+                    _ = cleanup.callback(lock.unlink)
+                if case == "a removal holds the lock":
+                    fcntl.flock(cleanup.enter_context(lock.open("rb")), fcntl.LOCK_EX)
+
+                result = self.invoke(*arguments)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_cargo(arguments)
+                self.assertEqual(output.is_dir(), made)
+                self.assertFalse(other.exists())
+                self.assertFalse(other.with_suffix(".lock").exists())
+                if scope == scoped:
+                    self.assertFalse(self.python_log.exists())
+                    self.assertFalse(self.queue_log.exists())
+                if made:
+                    self.assertEqual((output / build_folders.COPY_USE_STAMP).read_text(), "")
+                    self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+                    self.assertIn(lock.read_text(), ("", "build-folder-lock\n"))
+                    shutil.rmtree(output)
+
+    def test_build_scope_refreshes_the_stamp_with_a_home_cargo_config(self) -> None:
+        """On a machine with a user Cargo config, a call in a build scope still records its use of the output."""
+        output, git_config = self.seed_fast_path_checkout()
+        stamp, lock = output / build_folders.COPY_USE_STAMP, output.with_suffix(".lock")
+        cargo_config = self.home / ".cargo/config.toml"
+        cargo_config.parent.mkdir()
+        _ = cargo_config.write_text("[build]\n")
+        _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
+        arguments = ["check", "--manifest-path", str(self.cwd / "Cargo.toml")]
+        other = str(output.with_name("other"))
+        proof = f"{self.cwd}\n"
+        for case, before, config_time, variable, after in (
+                ("old empty mark", "", 1, None, ""), ("current proof", proof, 1, None, proof),
+                ("outdated proof", proof, 3, None, ""), ("missing mark", None, 1, None, ""),
+                ("missing lock file", "", 1, None, ""),
+                ("another CARGO_TARGET_DIR", proof, 3, "CARGO_TARGET_DIR", proof),
+                ("another CARGO_BUILD_TARGET_DIR", proof, 3, "CARGO_BUILD_TARGET_DIR", proof),
+                ("a removal holds the lock", proof, 3, None, proof),
+                ("proof of another checkout", f"{other}\n", 1, None, f"{other}\n")):
+            with self.subTest(case=case), ExitStack() as cleanup:
+                for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+                    _ = self.env.pop(name, None)
+                if variable is not None:
+                    self.env[variable] = other
+                stamp.unlink(missing_ok=True)
+                if before is not None:
+                    _ = stamp.write_text(before)
+                    os.utime(stamp, (2, 2))
+                for path in (self.cwd / ".git", git_config.parent / "worktrees/director/commondir"):
+                    os.utime(path, (1, 1))
+                os.utime(git_config, (config_time, config_time))
+                refreshed = variable is None and case not in ("a removal holds the lock", "proof of another checkout")
+                _ = self.env.pop("CHECK_CARGO_OUTPUT_LOCK", None)
+                if refreshed:
+                    self.env["CHECK_CARGO_OUTPUT_LOCK"] = str(lock)
+                if case == "missing lock file":
+                    lock.unlink()
+                if case == "a removal holds the lock":
+                    fcntl.flock(cleanup.enter_context(lock.open("rb")), fcntl.LOCK_EX)
+
+                result = self.invoke(*arguments)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_cargo(arguments)
+                self.assertFalse(self.python_log.exists())
+                self.assertFalse(self.queue_log.exists())
+                self.assertEqual(stamp.read_text(), after)
+                self.assertEqual(stamp.stat().st_mtime > 3, refreshed)
 
     def test_fast_path_finds_the_claude_commands_build_folder(self) -> None:
         self.seed_fast_path_tools()

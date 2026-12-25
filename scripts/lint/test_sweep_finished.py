@@ -632,6 +632,60 @@ class FinishedFolderTests(unittest.TestCase):
                 else:
                     self.assertIn(f"{path} (sweep, expired build folder)", printed)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_an_unreadable_process_table_keeps_an_unused_output(self) -> None:
+        source, path = self.old_output()
+        self.git_worktree(source, ahead=False)
+
+        def keep() -> str:
+            return finished_output.unused_output_first_keep(path, self.build, time.time(), finished_output.building_programs())
+
+        self.assertEqual(keep(), "")
+        ended = self.proc / "17"
+        ended.mkdir()
+        self.assertEqual(keep(), "")
+        (ended / "cmdline").mkdir()
+        self.assertIn("cannot read the command of pid 17", keep())
+        (ended / "cmdline").rmdir()
+        builder = self.process(18, uid=os.geteuid(), cwd=self.base)
+        _ = (builder / "cmdline").write_bytes(b"rustdoc\0")
+        self.assertEqual(keep(), "")
+        (builder / "cwd").unlink()
+        (builder / "cwd").mkdir()
+        self.assertIn("cannot read the work folder of rustdoc pid 18", keep())
+        with mock.patch.object(tmp_sweep, "PROC_DIR", str(self.base / "absent")):
+            self.assertIn("cannot read the process table", keep())
+
+    def test_a_stop_ends_the_unused_outputs_and_keeps_the_rows(self) -> None:
+        names = ("first", "second", "third", "fourth", "fifth")
+        paths = tuple(self.build / "proof/unit" / name for name in names)
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        stop = sweep.SweepStop()
+        judged: list[Path] = []
+
+        def assess(path: Path, rows: removal_guard.RemovalList, _on_failure: object) -> None:
+            judged.append(path)
+            if len(judged) == 2:
+                # The stop ends the walk of the second output.
+                stop.requested = True
+                return
+            _ = rows.add_manual(removal_guard.Tool.BUILD, path, path, 0, "proof row")
+
+        token = sweep.SWEEP_STOP.set(stop)
+        try:
+            with (mock.patch.object(removal_guard, "read"),
+                  mock.patch.object(finished_output.UnusedOutputAssessment, "read",
+                                    return_value=mock.Mock(assess=assess)),
+                  redirect_stdout(io.StringIO()) as printed):
+                status = sweep.sweep_idle_outputs(
+                    finished_output.FinishedBuildFolders(idle_worktree_outputs=paths), plan, 0, sweep.SweepNotices(),
+                    removing=False)
+        finally:
+            sweep.SWEEP_STOP.reset(token)
+        self.assertEqual(status, 0)
+        self.assertEqual(list(plan.rows), judged[:1])
+        self.assertIn("the sweep stopped, 4 of 5 not assessed", printed.getvalue())
+
     def head_commit(self, source: Path) -> str:
         return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True,
                               text=True, timeout=30).stdout.strip()
@@ -1989,6 +2043,24 @@ exec "$real_git" "$@"
         self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
         self.assertTrue(stage.is_dir())
 
+    def test_stage_of_a_copy_stays_without_the_approval_of_copies(self) -> None:
+        path = self.idle_copy(1)
+        stage = interrupt_copy_after_staging(path)
+
+        def fault(kind: removal_approval.RemovalKind) -> str:
+            return "idle copies wait" if kind is removal_approval.RemovalKind.IDLE_COPY else ""
+
+        with (mock.patch.object(removal_approval, "approval_fault", side_effect=fault),
+              subprocess.Popen([sys.executable, "-c", HOLD, str(stage)], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True) as child):
+            assert child.stdout is not None
+            self.assertEqual(child.stdout.readline(), "ready\n")
+            status, printed = self.run_sweep("remove")
+            _ = child.communicate(timeout=10)
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(stage)!r}: the removal of the numbered copy {path} owns this stage", printed)
+        self.assertTrue(stage.is_dir())
+
     def test_saved_removal_with_no_started_delete_keeps_the_git_checks(self) -> None:
         # The hand command and the unit release save a removal with no Git check.
         path = self.idle_copy(1)
@@ -2201,6 +2273,13 @@ exec "$real_git" "$@"
 
     @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
     def test_remove_mode_removes_an_idle_numbered_copy_in_bubblewrap(self) -> None:
+        self.run_in_bubblewrap("test_remove_mode_removes_an_idle_numbered_copy_and_records_it")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+    def test_stage_of_a_copy_stays_in_bubblewrap(self) -> None:
+        self.run_in_bubblewrap("test_stage_of_a_copy_stays_without_the_approval_of_copies")
+
+    def run_in_bubblewrap(self, test: str) -> None:
         sandbox = RemovalSandbox(self.root / "sandbox")
         sandbox.configure()
         outside = sandbox.outside.read_bytes()
@@ -2220,8 +2299,7 @@ FinishedNumberedCopyTests.fixed_process_check = False
 unittest.main(module=None)
 """,
             str(LINUX_CHECKOUT), str(Path(git).resolve().parent),
-            "scripts.lint.test_sweep_finished.FinishedNumberedCopyTests."
-            + "test_remove_mode_removes_an_idle_numbered_copy_and_records_it",
+            f"scripts.lint.test_sweep_finished.FinishedNumberedCopyTests.{test}",
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 1 test", result.stderr)
