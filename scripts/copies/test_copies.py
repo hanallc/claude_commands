@@ -22,6 +22,7 @@ from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_records as records, first_step, placement
 from scripts.build_queue.admission_wire import RunIdentity
+from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.build_targets import gate_targets as gate_target_rules
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -155,6 +156,7 @@ class CopyRemoverTests(unittest.TestCase):
             **configuration.environment, "HOME": str(home), "BUILDLOG_DIR": str(root / "buildlog"),
             "WORKTREES_STATE_DIR": str(root / "worktree-state"),
         })))
+        publish_queue_view(root / "buildlog")
         path = build / "proof/queue/topic"
         path.mkdir(parents=True)
         _ = (path / "output").write_text("test output")
