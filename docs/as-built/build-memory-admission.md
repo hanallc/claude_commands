@@ -351,7 +351,13 @@ The title spans the label and value columns, so a long title does not widen the 
 The title and each label stay on one line in this tooltip.
 The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
-The tooltip has no `Program memory` line; `Past run` starts the chart group.
+The Compile and Test charts have no legend or Axis row.
+The active chart heading shows the current count, total, and percent.
+The live trace ends at the vertical marker, which shows the same percent.
+Compile uses the past compile duration when it has one. Test uses its own phase time scale.
+Last compile memory reading shows the final available memory sample from the current compile.
+Past time above half the reserve counts sampled intervals above half the past reserve.
+Past time compiling hana as the final crate counts the past intervals when hana is the last unit.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The Running tooltip uses space above, below, or beside the rows when the viewport has room.
 Machine names in the tooltip use its foreground color.
@@ -3007,7 +3013,8 @@ Each list shows as its own section, such as `Filters 5 tests`. Names with a shar
 The Step cell tooltip is the one place that shows the call; the row tooltip has no `Call` line (List 1086).
 A recorded Verify call that `shlex` cannot split splits at spaces, so its Step cell still has the tooltip.
 The running row tooltip has no `Uses`, `+ Build reserved` or `= In queue cap` lines. The row memory bar shows the use and the reserve (List 1086).
-The stage line of a row tooltip ends with the share done, such as `Building 830 of 843 units · 98.5%`. There is no separate `Done` line.
+The tooltip shows the count and percent in the active chart heading when it has a matching chart.
+Other tooltips show the share done in the stage line, such as `Building 830 of 843 units · 98.5%`.
 `Step` shows the feed's `title.step`, which uses the build step names from `config/build_steps.conf`.
 The hover shows the starting session under `Caller` and the running row's detail under `Detail`.
 An assigned remote step with a repository, a recorded job, and no unit shows the repository and job in its title.

@@ -26,6 +26,7 @@
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
 // Use <output-folder> --running-tip to capture the running step tooltip and its row.
+// Use <output-folder> --program-progress-shots to capture the Compile and Test tooltips.
 // Use <output-folder> --running-card-shots to capture the Running card, GPU tooltip, and preparation row.
 // Use --handler-tip after the output folder to capture the handler tooltip.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
@@ -94,6 +95,7 @@ const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const runningTipProof = previousPage === '--running-tip';
+const programProgressShots = previousPage === '--program-progress-shots';
 const runningCardShots = previousPage === '--running-card-shots';
 const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
@@ -109,7 +111,8 @@ const killEveryRow = previousPage === '--kill-every-row';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
-  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
+  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || programProgressShots
+  || runningCardShots || standingProof || handlerTipProof
   || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
@@ -721,11 +724,12 @@ async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   return checks;
 }
 
-const folder = callerFolder && !runningCardShots ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
+const shotsOnly = runningCardShots || programProgressShots;
+const folder = callerFolder && !shotsOnly ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
-  const sharedFixture = liveAwsCostSource || runningCardShots ? undefined : process.env.PAGE_PROOF_FIXTURE;
+  const sharedFixture = liveAwsCostSource || shotsOnly ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
     for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
@@ -1381,6 +1385,67 @@ try {
         }
         if (runningTipProof) {
           await checkRunningTip(navigate, evaluate, call, desktopWidth);
+          break browserProof;
+        }
+        if (programProgressShots) {
+          const output = resolve(callerFolder);
+          const source = base.walk.find(row => row.queued && !row.ci);
+          assert.ok(source);
+          const gib = 1024 ** 3;
+          const fixture = JSON.parse(await readFile(join(folder, 'program_memory.json'), 'utf8'));
+          function phase(state, seconds, readings, reserve) {
+            const segments = [readings.map((use, i) => [Math.round(1000 * seconds * i / (readings.length - 1)), use * gib])];
+            const peak = segments[0].reduce((a, b) => a[1] >= b[1] ? a : b);
+            return {state, duration_ms:seconds * 1000, segments, peak, reserve_bytes:reserve * gib};
+          }
+          const past = {
+            compile:{...phase('complete', 315, [0,4,6,6.5,7,6.7,7.3,7.4,8,8.7,9.3,9.6,10.7,4.8,0], 14.3),
+              above_half_reserve_ms:180000},
+            test:phase('complete', 960, [0,4,5.9,6.2,4.8,6,7,9.9,5.1,6.9,4.1,5.6,3.1,4.2,2.4,3.3], 0),
+            hana_crate_bands:[[10000,305000]], hana_compile_ms:295000,
+          };
+          const cases = [
+            {stage:'building', seconds:55, count:{done:408,total:1020,unit:'units',percent:40},
+              compile:phase('sampling', 55, [0,1.6,2,2.5,2.2,2.2], 14.3), test:fixture.live.test},
+            {stage:'testing', seconds:660, count:{done:62,total:100,unit:'tests',percent:62},
+              compile:phase('complete', 120, [0,2.5,3,4.4,4.6,4.5,4.8,5.1,4.4,0], 14.3),
+              test:phase('sampling', 540, [0,3.6,5.1,4.9,6,4.7,4.1,4.4,4.8], 0)},
+          ];
+          await mkdir(output, {recursive:true});
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          for (const {stage, seconds, count, compile, test} of cases) {
+            const run = {...source, key:'program-progress', name:'nextest', unit:'', showrunner:'hana',
+              title:{unit:'',step:'nextest'}, caller:stage === 'building' ? 'hana' : 'hana-ci',
+              machine:'natedev', about:'Runs the selected tests', started_at:fixtureTime - seconds,
+              used:stage === 'building' ? 2.2 : 4.8, reserved:stage === 'building' ? 12.1 : 4.6,
+              run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
+                path:'/home/fixture/worktrees/hana/' + (stage === 'building' ? 'hana' : 'hana-ci') + '/worktree'},
+              progress:{kind:'RowProgress',phase:stage,...count}, tokens:stage === 'building' ? 21 : 10,
+              program_memory:{...fixture, past, live:{...fixture.live,compile,test},
+                compile_reserve:{bytes:14.3 * gib,source:'live'}}};
+            servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+            await navigate('memory_live.html');
+            const card = await evaluate(`(() => {
+              const key = 'row:program-progress';
+              const row = document.querySelector('.wrow[data-tip="' + key + '"]').getBoundingClientRect();
+              showTip(key, row.left + 200, row.top);
+              const tip = document.querySelector('#tip > .tip');
+              const box = tip.getBoundingClientRect();
+              const x = Math.floor(box.left + scrollX), y = Math.floor(box.top + scrollY);
+              return {clip:{x,y,width:Math.ceil(box.right + scrollX) - x,
+                height:Math.ceil(box.bottom + scrollY) - y,scale:1},
+                headings:[...tip.querySelectorAll('.program-heading span')].map(node => node.textContent),
+                markers:[...tip.querySelectorAll('.program-percent')].map(node => node.textContent),
+                inside:box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight};
+            })()`);
+            assert.deepEqual(card.headings, [`${count.done} of ${count.total} ${count.unit} · ${count.percent}%`]);
+            assert.deepEqual(card.markers, [`${count.percent}%`]);
+            assert.ok(card.inside);
+            const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:card.clip});
+            const path = join(output, stage + '.png');
+            await writeFile(path, Buffer.from(shot.data, 'base64'));
+            console.log(JSON.stringify({path, ...card}));
+          }
           break browserProof;
         }
         if (runningCardShots) {
@@ -3501,6 +3566,7 @@ try {
                   fitsValue('dd.folder'),
                 charts:card.querySelectorAll('.program-memory svg').length,
                 fields:labels.map(label => [label.textContent, label.nextElementSibling?.textContent ?? '']),
+                progress:card.querySelector('.program-heading span')?.textContent,
                 // nate, 12-01 (List 1086): the tooltip is as wide as its longest text line; the charts add no width.
                 textWidth:(() => {
                   const charts = [...card.querySelectorAll(':scope > dd.program-memory')];
@@ -3528,9 +3594,9 @@ try {
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
             // nate, 12-01 (List 1086): the row memory bar shows Uses, Build reserved and In queue cap, and the Step cell shows the call.
             const shownLabels = layout.fields.map(([label]) => label);
-            for (const gone of ['Uses','+ Build reserved','= In queue cap','Call','Program memory','Done'])
+            for (const gone of ['Uses','+ Build reserved','= In queue cap','Call','Program memory','Done','Building'])
               assert.ok(!shownLabels.includes(gone), `The running tooltip still shows ${gone}. ` + JSON.stringify(layout.fields));
-            assert.deepEqual(layout.fields.find(([label]) => label === 'Building'), ['Building','830 of 843 units · 98.5%']);
+            assert.equal(layout.progress, '830 of 843 units · 98%');
             assert.ok(Math.abs(layout.textWidth[0] - layout.textWidth[1]) <= 1,
               'The charts must not make the running tooltip wider than its text. ' + JSON.stringify(layout.textWidth));
             if (width === 1440) {
@@ -6926,5 +6992,5 @@ try {
     server.closeAllConnections();
   }
 } finally {
-  if (!callerFolder || runningCardShots) await rm(folder,{recursive:true,force:true});
+  if (!callerFolder || shotsOnly) await rm(folder,{recursive:true,force:true});
 }

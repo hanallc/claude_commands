@@ -1456,13 +1456,13 @@ document.querySelector('#result').textContent = JSON.stringify({
         evidence = new_item_dialog.read_evidence(rendered["evidence"])
         assert isinstance(evidence, new_item_dialog.BuildStepEvidence)
         expected = (
-            ("Compile · Live last sample", "4.0 GiB"),
+            ("Compile · Last compile memory reading", "4.0 GiB"),
             ("Compile · Past peak", "7.0 GiB"),
-            ("Compile · Past >½ reserve", "4s"),
-            ("Compile · Past hana crate", "4s"),
+            ("Compile · Past time above half the reserve", "4s"),
+            ("Compile · Past time compiling hana as the final crate", "4s"),
             ("Test · Live sample", "2.0 GiB"),
             ("Test · Past peak", "2.0 GiB"),
-            ("Test · Past >½ reserve", "0s"),
+            ("Test · Past time above half the reserve", "0s"),
         )
         self.assertEqual(evidence.tip[-len(expected):], tuple(new_item_dialog.TipField(*pair) for pair in expected))
         preview = ElementTree.fromstring(cast(str, rendered["preview"]))
@@ -1547,17 +1547,17 @@ document.querySelector('#result').textContent = JSON.stringify({
 
     def test_program_memory_draws_both_phases_with_separate_reserves_and_axes(self) -> None:
         row = program_memory_row(program_memory_fixture(started=True))
+        row["progress"] = {"kind": "RowProgress", "phase": "testing", "unit": "tests",
+                           "done": 62, "total": 100, "percent": 62}
         html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"read_at": 400, "walk": [row]}, walk=True)
         tip = ElementTree.fromstring(str(html))
-        self.assertEqual(["".join(item.itertext()) for item in tip.findall("./dd/div[@class='program-key']/span")],
-                         ["This run (live)", "Past run"])
         compile_phase, test_phase = tip.findall("./dd/section[@class='program-phase']")
         self.assertEqual(compile_phase.findtext("div/h2"), "Compile")
         self.assertEqual(test_phase.findtext("div/h2"), "Test")
         fields = [(cell.text, tip[index + 1].text) for index, cell in enumerate(tip) if cell.tag == "dt"]
         self.assertIn(("Elapsed", "8s"), fields)
-        self.assertIn(("Axis", "scaled to past run"), fields)
         self.assertEqual(compile_phase.findtext("./div[@class='program-times']/span[3]"), "12s")
+        self.assertEqual(test_phase.findtext("./div[@class='program-times']/span[2]"), "past time")
         self.assertEqual(test_phase.findtext("./div[@class='program-times']/span[3]"), "10s")
         self.assertEqual(len(compile_phase.findall("./svg/polyline[@class='program-past-line']")), 2)
         self.assertEqual(len(compile_phase.findall("./svg/rect[@class='program-crate']")), 1)
@@ -1565,9 +1565,22 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertIn("7.0 GiB peak", list(compile_phase.itertext()))
         self.assertIn("5.0 GiB reserved", list(compile_phase.itertext()))
         self.assertIn("3.0 GiB reserved", list(test_phase.itertext()))
-        self.assertEqual([chart.get("x1") for chart in tip.findall(".//line[@class='program-marker']")],
-                         ["238", "144.4"])
-        self.assertEqual(fields[-3:], [("Live sample", "2.0 GiB"), ("Past peak", "2.0 GiB"), ("Past >½ reserve", "0s")])
+        self.assertEqual(test_phase.findtext("div[@class='program-heading']/span"), "62 of 100 tests · 62%")
+        self.assertIsNone(compile_phase.find("div[@class='program-heading']/span"))
+        self.assertIsNone(compile_phase.find("./svg/line[@class='program-marker']"))
+        marker = test_phase.find("./svg/line[@class='program-marker']")
+        trace = test_phase.find("./svg/polyline[@class='program-live-line']")
+        assert marker is not None and trace is not None
+        self.assertAlmostEqual(float(marker.get("x1", "nan")), 149.08)
+        self.assertEqual(marker.get("x1"), marker.get("x2"))
+        self.assertEqual(trace.get("points", "").split()[-1].split(",")[0], "149.08")
+        self.assertEqual(test_phase.findtext("./svg/text[@class='live program-percent']"), "62%")
+        self.assertFalse({"Axis", "Testing"} & {label for label, _ in fields})
+        self.assertNotIn("This run (live)", "".join(tip.itertext()))
+        self.assertIn(("Last compile memory reading", "4.0 GiB"), fields)
+        self.assertIn(("Past time compiling hana as the final crate", "4s"), fields)
+        self.assertEqual(fields[-3:], [("Live sample", "2.0 GiB"), ("Past peak", "2.0 GiB"),
+                                      ("Past time above half the reserve", "0s")])
         self.assertFalse(tip.findall(".//dl"))
         unavailable = {**row, "used": {"kind": "RunUseUnavailable", "reason": "memory.stat is missing"}}
         html = self.page_expression("buildsTooltipHtml('row:hana', data)",
@@ -1582,9 +1595,22 @@ document.querySelector('#result').textContent = JSON.stringify({
 
     def test_program_memory_test_before_start_uses_the_past_reserve(self) -> None:
         row = program_memory_row(program_memory_fixture(started=False))
+        row["progress"] = {"kind": "RowProgress", "phase": "building", "unit": "units",
+                           "done": 408, "total": 1020, "percent": 40}
         html = self.page_expression("buildsTooltipHtml('row:hana', data)", {"walk": [row]}, walk=True)
         tip = ElementTree.fromstring(str(html))
-        test_phase = tip.findall(".//section[@class='program-phase']")[1]
+        compile_phase, test_phase = tip.findall(".//section[@class='program-phase']")
+        self.assertEqual(compile_phase.findtext("div[@class='program-heading']/span"), "408 of 1020 units · 40%")
+        self.assertEqual(compile_phase.findtext("./div[@class='program-times']/span[2]"), "past time")
+        self.assertEqual(compile_phase.findtext("./div[@class='program-times']/span[3]"), "12s")
+        marker = compile_phase.find("./svg/line[@class='program-marker']")
+        trace = compile_phase.find("./svg/polyline[@class='program-live-line']")
+        assert marker is not None and trace is not None
+        self.assertAlmostEqual(float(marker.get("x1", "nan")), 97.6)
+        self.assertEqual(trace.get("points", "").split()[-1].split(",")[0], "97.60")
+        self.assertEqual(compile_phase.findtext("./svg/text[@class='live program-percent']"), "40%")
+        self.assertIsNone(test_phase.find("div[@class='program-heading']/span"))
+        self.assertIsNone(test_phase.find("./svg/line[@class='program-marker']"))
         self.assertIn("not started", list(tip.itertext()))
         self.assertIn("4.0 GiB reserved", list(test_phase.itertext()))
         fields = [(cell.text, tip[index + 1].text) for index, cell in enumerate(tip) if cell.tag == "dt"]
@@ -1605,6 +1631,8 @@ document.querySelector('#result').textContent = JSON.stringify({
     def test_open_program_memory_tooltip_updates_with_the_next_reading(self) -> None:
         before = program_memory_row(program_memory_fixture(started=False))
         after = program_memory_row(program_memory_fixture(started=True))
+        after["progress"] = {"kind": "RowProgress", "phase": "testing", "unit": "tests",
+                             "done": 7, "total": 10, "percent": 70}
         source = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         restore = source[source.index("function restoreReportView("):source.index("function render(d)")]
         expression = """(() => {
@@ -1643,6 +1671,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertNotIn("not started", refreshed)
         test_phase = ElementTree.fromstring(refreshed).findall(".//section[@class='program-phase']")[1]
         self.assertIsNotNone(test_phase.find("./svg/polyline[@class='program-live-line']"))
+        self.assertEqual(test_phase.findtext("./svg/text[@class='live program-percent']"), "70%")
         self.assertEqual(key, "row:hana")
         for stage, (top, bottom) in zip(("initial", "refreshed", "reopened"), positions, strict=True):
             with self.subTest(stage=stage):
