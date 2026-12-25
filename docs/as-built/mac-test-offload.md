@@ -329,7 +329,7 @@ When someone else ends the hold, the command tells the holder and its producer. 
 - **The message.** The block sends one free message with key `mac-free-<since>`. A staff holder receives it through the fixed staff ID. A holder outside staff uses the recorded session socket or given key. The message states which work ended and that the block remains active. A send.py exit status of 0 or 1 counts as delivery.
 - Every `gh` call is bounded by `gh_timeout_s`; the send and the session lookup by 30 s (`MAC_TEST_MESSAGE_TIMEOUT_S`). An empty `ci_repo` turns every `gh` call off.
 - `/build:mac` accepts `block <why> hours N`, `unblock`, `status`, and `audit`.
-  `/build:status [--probe]` reads coordination state and checks reach only when requested.
+  `/build:status [--probe]` reads coordination state and, on natedev, the live build queue, and checks reach only when requested.
   `mac_test.py status` calls `full_settle`, which can lift expiry, restore CI, and send pending messages.
 
 ### The claim watcher (`mac_test.py watch-claim`)
