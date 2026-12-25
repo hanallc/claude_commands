@@ -648,6 +648,7 @@ class MacSweepProofTests(unittest.TestCase):
                     _ = write_config_fixture(conf.path("build_folders"), f"removal.mode={mode}\n")
                     with (mock.patch.object(sweep, "sys", SimpleNamespace(platform="darwin", stdout=io.StringIO())),
                           mock.patch.object(build_folders, "build_root", return_value=root),
+                          mock.patch.object(type(sweep.IDLE_COPY_RULE), "proved", return_value=True),
                           mock.patch.object(sweep, "finished_worktree_rows", return_value=[]),
                           mock.patch.object(finished_output, "finished_build_folders",
                                             return_value=finished_output.FinishedBuildFolders()) as assess,

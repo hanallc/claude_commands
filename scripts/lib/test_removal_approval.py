@@ -140,10 +140,9 @@ class FirstRunTests(unittest.TestCase):
                 self.assertIn("/build/proof/gone/work\t", out)
 
     def test_the_list_line_tells_a_measured_size_from_a_row_that_was_not_measured(self) -> None:
-        """A size of 0 is a measured size for an empty scratch folder. For a copy, it means that nothing measured the row."""
+        """A size of 0 is a measured size for an empty scratch folder. For a retired build, nothing measured the row."""
         scratch, retired = tmp_sweep.ENDED_SCRATCH_REASON, finished_output.RETIRED_BUILD_REASON
-        copy, stage = "saved numbered copy removal", sweep.BERTH_STAGE_REASON
-        berth = finished_output.FINISHED_BERTH_REASON
+        berth, stage = finished_output.FINISHED_BERTH_REASON, sweep.BERTH_STAGE_REASON
         cases: tuple[tuple[RemovalKind, tuple[tuple[str, int], ...], str], ...] = (
             (RemovalKind.SCRATCH, ((scratch, 0), (scratch, 0)), "2 rows, 0.00 GiB"),
             (RemovalKind.SCRATCH, ((scratch, 0), (scratch, 2**30)), "2 rows, 1.00 GiB"),
@@ -151,7 +150,6 @@ class FirstRunTests(unittest.TestCase):
             (RemovalKind.RETIRED_UNIT_BUILD, ((retired, 2**30), (retired, 0), (retired, 2**31)),
              "3 rows, 3.00 GiB, 1 rows not measured"),
             (RemovalKind.RETIRED_UNIT_BUILD, ((retired, 2**30), (retired, 2**31)), "2 rows, 3.00 GiB"),
-            (RemovalKind.IDLE_COPY, ((copy, 0), ("expired build folder", 0)), "2 rows, size not measured"),
             (RemovalKind.CARGO_BERTH_OUTPUT, ((berth, 2**30), (stage, 0)), "2 rows, 1.00 GiB, 1 rows not measured"),
         )
         for kind, sizes, total in cases:
@@ -166,6 +164,19 @@ class FirstRunTests(unittest.TestCase):
                 self.assertEqual(out.splitlines()[-1], f"{kind.words}: {total} ({kind.value} {mark})")
                 self.assertEqual(out.count("\tnot measured\t"),
                                  0 if kind is RemovalKind.SCRATCH else sum(size == 0 for _, size in sizes))
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_first_run_measures_each_idle_copy(self) -> None:
+        kept, gone = self.lists.parent / "build/unit/1", self.lists.parent / "build/unit/2"
+        (kept / "target").mkdir(parents=True)
+        _ = (kept / "target/data").write_bytes(os.urandom(11 * 2**20))
+        write_full_report(self.lists / "sweep-1a.jsonl", [
+            row(str(kept), "expired build folder", 0), row(str(gone), "saved numbered copy removal", 0)])
+        code, out = self.first_run("idle-copy")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{kept}\t0.01 GiB\texpired build folder\n", out)
+        self.assertIn(f"{gone}\t0.00 GiB\tsaved numbered copy removal\n", out)
+        self.assertIn("\ntotal: 2 rows, 0.01 GiB\n", out)
 
     def test_the_newest_full_list_is_read(self) -> None:
         older, newer = self.lists / "sweep-1.jsonl", self.lists / "sweep-2.jsonl"
@@ -285,7 +296,7 @@ class ApproveTests(unittest.TestCase):
         self.assertFalse(self.place.folder.exists())
 
     def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
-        for kind in ("build-output", "idle-worktree-output", "cargo-berth-output"):
+        for kind in ("build-output", "idle-worktree-output", "cargo-berth-output", "idle-copy"):
             with self.subTest(kind=kind):
                 status, out = self.approve(kind)
                 self.assertEqual(status, 1)

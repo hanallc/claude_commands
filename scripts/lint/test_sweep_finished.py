@@ -39,7 +39,7 @@ from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.direct import verify_target
 from scripts.lib import checkout_safety, equal_changes, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
-from scripts.lib import judged_outputs, removal_approval, scratch, session_folder, target_leftovers
+from scripts.lib import judged_outputs, removal_approval, removal_proof, scratch, session_folder, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import (
@@ -3002,6 +3002,25 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
     def records(self) -> str:
         return "".join(path.read_text() for path in (self.root / "buildlog").rglob("*.jsonl"))
+
+    @unittest.skipUnless(sys.platform == "linux", "the lists of this kind are on natedev")
+    def test_an_idle_copy_goes_only_with_the_proof_of_three_lists(self) -> None:
+        path, rule = self.idle_copy(1), sweep.IDLE_COPY_RULE
+        with mock.patch.object(sweep, "IDLE_COPY_RULE",
+                               removal_proof.RemovalProof(rule.rule, rule.record, rule.reasons)):
+            _, printed = self.run_sweep("remove")
+            self.assertIn(f"kept for a manual removal list: {path} (sweep, expired build folder)", printed)
+            self.assertTrue(path.is_dir())
+            lists: list[str] = []
+            for _index in range(removal_proof.PROOF_RUNS):
+                _ = self.run_sweep("report")
+                report = sweep.newest_report()
+                assert report is not None
+                lists.append(str(report))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(sweep.prove_main(["idle-copy", *lists]), 0)
+            _, printed = self.run_sweep("remove")
+            self.assertFalse(path.exists(), printed)
 
     def test_adoption_during_child_lease_scan_keeps_copy(self) -> None:
         path = self.idle_copy(1)
@@ -6203,7 +6222,8 @@ class ExpiredFolderProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-expired-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
-        sandbox.write_proof(sweep.IDLE_WORKTREE_OUTPUT_RULE.record)
+        for rule in (sweep.IDLE_WORKTREE_OUTPUT_RULE, sweep.IDLE_COPY_RULE):
+            sandbox.write_proof(rule.record)
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
