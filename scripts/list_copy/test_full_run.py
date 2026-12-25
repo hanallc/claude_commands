@@ -23,8 +23,10 @@ from scripts.list_copy.validation_actions import PRODUCER
 from scripts.list_copy.validation_list import FIRST
 from scripts.list_copy.validation_report import EMPTY_FULL_RUN, EMPTY_LIST_REPORT, FullRun, ListReport
 from scripts.list_copy.validation_result import OperationResult, compare, write_report
+from scripts.production import staff
 from scripts.production.followers import FOLLOW_SOURCE
 from scripts.production.list_records import FieldChange, ItemChange, ItemState
+from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_cutover_plan import BLOCKED, MOMENT
 from scripts.production.test_step_events import START, WORKING
 
@@ -98,6 +100,12 @@ class FullRunTests(unittest.TestCase):
             {"number": 1, "title": WORKING.title, "time": shown_time(MOMENT, labeled=True)},
             {"number": 2, "title": WORKING.title, "time": ""}, {"number": 3, "title": "", "time": ""}])
 
+    def test_the_producer_of_an_item_gives_its_name(self) -> None:
+        members = staff.StaffSnapshot((OTHER,))
+        self.assertEqual(full_run.producer_name(replace(WORKING, producer=OTHER.id), members), OTHER.name)
+        self.assertEqual(full_run.producer_name(replace(WORKING, producer=RUNNER.id), members), "")
+        self.assertEqual(full_run.producer_name(None, members), "")
+
     def test_a_test_role_item_or_clock_is_found(self) -> None:
         clock = Path(self.enterContext(tempfile.TemporaryDirectory())) / "clock-offset"
         self.assertEqual(full_run.find_test_records([WORKING], ["happy"], clock), [])
@@ -132,7 +140,7 @@ class FullRunTests(unittest.TestCase):
               patch.object(full_run, "copy_owner_reviews", failed_reviews),
               patch.object(box, "same_start", side_effect=RuntimeError("Git failed.")),
               patch.object(full_run, "cutover_parts", parts)):
-            self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", approved=None, changes=None,
+            self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", approved=None,
                                            cutover_only=False, stays=[7]), 1)
         self.assertEqual(started, ["abc", "The marks are missing.", "7"])
         self.assertEqual(list_failures(folder / "report"), ["The List operations did not end correctly: Git failed."])
@@ -249,6 +257,16 @@ class FullRunTests(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertIn("<li>The check of the state of each change.</li>", (folder / "report.html").read_text(encoding="utf-8"))
 
+    def test_a_failure_before_the_copy_keeps_the_check_of_the_changes(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "changes.json"
+        _ = path.write_text("The result", encoding="utf-8")
+        with (patch.object(manifest, "read"), patch.object(cancellation, "exit_on_signal", nullcontext),
+              patch.object(list_copy, "fresh_copy", side_effect=RuntimeError("The disk is full.")),
+              self.assertRaisesRegex(RuntimeError, "The disk is full.")):
+            _ = list_copy.main(["full", "--report", str(folder), "--changes", str(path)])
+        self.assertEqual(path.read_text(encoding="utf-8"), "The result")
+
     def test_a_compare_saves_the_differences(self) -> None:
         same = [operation("rules.1"), operation("rules.2")]
         changed = [operation("rules.1", "Old title"), operation("rules.3")]
@@ -277,7 +295,7 @@ class FullRunTests(unittest.TestCase):
               patch.object(full_run, "copy_owner_reviews", failed_reviews),
               patch.object(SealedCopy, "command", return_value=["box"]),
               patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("box", 1))):
-            self.assertEqual(full_run.full(copy, folder / "report", approved=None, changes=None, cutover_only=True, stays=[]), 1)
+            self.assertEqual(full_run.full(copy, folder / "report", approved=None, cutover_only=True, stays=[]), 1)
         for name in ("full.json", OUTBOX.name, "report.html"):
             self.assertTrue((folder / "report" / name).is_file(), name)
 
@@ -306,7 +324,7 @@ class FullRunTests(unittest.TestCase):
                       patch.object(full_run, "copy_owner_reviews", failed_reviews),
                       patch.object(SealedCopy, "command", return_value=["box"]),
                       patch.object(subprocess, "run", side_effect=[end])):
-                    self.assertEqual(full_run.full(copy, folder / "report", approved=None, changes=None, cutover_only=True, stays=[]), 1)
+                    self.assertEqual(full_run.full(copy, folder / "report", approved=None, cutover_only=True, stays=[]), 1)
                 saved = cast(FullRun, json.loads((folder / "report/full.json").read_text(encoding="utf-8")))
                 self.assertEqual([row for part in saved["parts"] for row in part["failures"]], expected)
                 page = (folder / "report/report.html").read_text(encoding="utf-8")

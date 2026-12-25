@@ -144,10 +144,13 @@ There is no compare without `--approved`, with `--cutover-only`, or if part (a) 
 An absent approved report stops the command with an error before it removes a file.
 A damaged approved report gives no compare. The error goes to stderr and stops no part.
 `report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal.
-`--changes <file>` names the JSON result of the check of the changes. Another command writes it before the run. That command compares the shown state of each change with the view before the changes moved to the new store.
-The command `full` reads the file before it removes a file, and saves it as `changes.json` in the report folder. An absent file stops the command with an error.
+`--changes <file>` names the JSON result of the check of the changes. The command `/session/sneezy/change-move-check/check_changes_view.py --json <file>` writes it. That command compares the shown state of each change with the view before the changes moved to the new store.
+Run that command directly before `full`. Continue only after its exit code 0 or 1, because another exit code leaves an older file.
+The keys of the file are `time`, `total`, `total_before`, `different`, `permitted`, `after_move` and `classes`. Each class has `class`, `count`, `permitted` and `examples`.
+The command `full` reads the file before it removes a file, and saves it as `changes.json` in the report folder. It saves the file before it makes the copy. An absent file, or a file that is not UTF-8, stops the command with an error before it removes a file.
 All differences are one failure on the page. A number of changes that is not equal to the number before the move is one more failure.
-The page shows the time of the check. A file without `total_before` or `time` is a damaged file.
+The page shows the time of the check. A file is damaged if a key is absent, a count is not a whole number of 0 or more, or a total is 0.
+It is also damaged if the time has no zone, or if the counts of the classes do not add up to `different` and `permitted`.
 Permitted differences, and differences on items that changed after the move, are not a failure.
 The check does not change the exit code of `full`.
 Without the check, or with a damaged file, the page names the check as a missing result and is not ready for Go.
@@ -185,6 +188,7 @@ Other files of an owner can be missing in the copy. The `owner_mapping.py` outpu
 
 The limit of step 2, "End the actions that run now", is `drain_limit_seconds`. No other step of the stop has a fixed limit. The run gives only the measured time of these steps.
 `full.json` holds the results of parts (b) to (e). The run writes it after each part.
+Its key `producer` is the name of the producer of item 1103. The page tells the user to give the Go to that producer.
 The folder also gets `report.json`, the cutover `report.md` and `plan.json`, the outbox, the pictures and the recording.
 The recording shows the item page of part (d) at each step. A failed picture or recording does not stop a part.
 An error that ends part (a) is a failure row in `report.json` with the operation name `list_operations`, so the page shows it.

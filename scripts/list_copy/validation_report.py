@@ -76,6 +76,7 @@ class FullRun(TypedDict):
     watched: list[WatchedItem]       # item 2592
     owner_moves: list[OwnerMove]
     stays: list[StayingFault]
+    producer: str            # the producer that gets the Go; empty: not known
     pictures: list[Picture]
     recording: str           # file name; empty: no recording
     recording_failure: str
@@ -201,7 +202,7 @@ EMPTY_FULL_RUN = FullRun(
     revision="", started="", ended="",
     parts=[PartResult(key=key, state="not run", seconds=None, failures=[]) for key in PARTS],
     stop=[StopStep(step=step, name="Name missing", limit_seconds=None, measured_seconds=None) for step in range(2, 8)],
-    restore_seconds=None, change_counts={}, lost_blocked=[], watched=[], owner_moves=[], stays=[], pictures=[],
+    restore_seconds=None, change_counts={}, lost_blocked=[], watched=[], owner_moves=[], stays=[], producer="", pictures=[],
     recording="", recording_failure="", outbox="",
 )
 EMPTY_CHANGE_CHECK = ChangeCheck(time="", total=0, total_before=0, different=0, permitted=0, after_move=0, classes=[])
@@ -257,8 +258,8 @@ def _load[Saved](path: Path, empty: Saved, show: Callable[[Saved], str]) -> Save
         return empty
     try:
         saved = cast(Saved, json.loads(path.read_text(encoding="utf-8")))
-        _ = show(saved)
-    except (LookupError, TypeError, ValueError, AttributeError):
+        _ = show(saved).encode("utf-8")
+    except (LookupError, TypeError, ValueError, AttributeError, OverflowError):
         return empty
     return saved
 
@@ -418,7 +419,7 @@ def _change_problems(check: ChangeCheck) -> list[Problem]:
     total, before, different = check["total"], check["total_before"], check["different"]
     failures: list[str] = []
     if total != before:
-        failures.append(f"The test found {plural(total, 'change')}, but the view before the move has {before}.")
+        failures.append(f"The check found {plural(total, 'change')}, but the view before the move has {before}.")
     if different > 0:
         failures.append(f"The state of the changes has {plural(different, 'difference')} from the view before the move.")
     return [Problem(failure, "", "The state of each change") for failure in failures]
@@ -525,9 +526,10 @@ def _stays(full: FullRun) -> str:
     return _section("Faults that stay after Go", _card(content))
 
 
-def _answer() -> str:
+def _answer(full: FullRun) -> str:
+    name = full["producer"]
     return _section("Your answer", _card(
-        _text("Tell simone Go or No in the simone tab."),
+        _text(f"Tell {name} Go or No in the {name} tab." if name else "Tell the producer Go or No."),
         _text("If you say No, nothing changes. The List continues as it is now.")))
 
 
@@ -639,16 +641,38 @@ def _change_states(check: ChangeCheck) -> str:
     if check is EMPTY_CHANGE_CHECK:
         return _group(title, _card(_text("There is no result of this check.")))
     problems = _change_problems(check)
-    result = "".join(_text(problem.fault, "bad") for problem in problems) or _text("No change shows a wrong state.")
+    result = "".join(_text(problem.fault, "bad") for problem in problems) or _text("The check found no failure.")
     others = "".join(_text(f"{words}: {count}. They are not a failure.") for words, count in (
         ("Permitted differences", check["permitted"]),
         ("Differences on items that changed after the move", check["after_move"])) if count > 0)
     classes = _table({"Class": 46, "Count": 10, "Result": 14, "Examples": 30}, (
-        (html.escape(row["class"]), str(row["count"]), "Permitted" if row["permitted"] else "Different", _list(row["examples"]))
+        (html.escape(row["class"]), html.escape(str(row["count"])), "Permitted" if row["permitted"] else "Different", _list(row["examples"]))
         for row in check["classes"])) if check["classes"] else ""
     return _group(title, _card(
-        _text(f"The test compared the shown state of {plural(check['total'], 'change')} with the view before the move."),
+        _text(f"The check compared the shown state of {plural(check['total'], 'change')} with the view before the move."),
         _text(f"Time of the check: {_time(check['time'])}."), result, others, classes), failed=bool(problems))
+
+
+def _checked_states(check: ChangeCheck) -> str:
+    """Render the group. Raise an error for a file that is not a correct result of the check."""
+    if not isinstance(cast(object, check["classes"]), list):
+        raise TypeError("The classes are not a list.")
+    counts: list[object] = [check["total"], check["total_before"], check["different"], check["permitted"], check["after_move"],
+                            *(row["count"] for row in check["classes"])]
+    if any(isinstance(count, bool) or not isinstance(count, int) or count < 0 for count in counts):
+        raise ValueError("A count is not a whole number of 0 or more.")
+    if not check["total"] or not check["total_before"]:
+        raise ValueError("The check compared no changes.")
+    marks: list[object] = [row["permitted"] for row in check["classes"]]
+    if not all(isinstance(mark, bool) for mark in marks):
+        raise ValueError("A class does not show if it is permitted.")
+    permitted = sum(row["count"] for row in check["classes"] if row["permitted"])
+    different = sum(row["count"] for row in check["classes"] if not row["permitted"])
+    if (different, permitted) != (check["different"], check["permitted"]):
+        raise ValueError("The counts of the classes do not add up.")
+    if datetime.fromisoformat(check["time"]).utcoffset() is None:
+        raise ValueError("The time has no zone.")
+    return _change_states(check)
 
 
 def _owner_moves(full: FullRun) -> str:
@@ -788,7 +812,7 @@ def _content(folder: Path, report: ListReport, full: FullRun, check: ChangeCheck
     missing = [*lost, *_missing_files(folder, full), *missing_outbox, *_missing_results(report, full),
                *_missing_measurements(full)]
     first = "".join((_heading(report, full, problems, missing), _failures(problems, missing), _go(full), _stays(full),
-                     _answer()))
+                     _answer(full)))
     details = "".join((
         _stop_steps(full), _restore(full), _parts(report, full), _refusals(report), _changes(full), _lost_blocked(full),
         _watched(full), _change_states(check), _owner_moves(full), _operations(report), _pictures(folder, full),
@@ -802,7 +826,7 @@ def write_page(folder: Path) -> Path:
     lists, others, changes = folder / "report.json", folder / "full.json", folder / "changes.json"
     report = _load(lists, EMPTY_LIST_REPORT, lambda saved: _content(folder, saved, EMPTY_FULL_RUN))
     full = _load(others, EMPTY_FULL_RUN, lambda saved: _content(folder, EMPTY_LIST_REPORT, saved))
-    check = _load(changes, EMPTY_CHANGE_CHECK, _change_states)
+    check = _load(changes, EMPTY_CHANGE_CHECK, _checked_states)
     lost: list[str] = []
     if report is EMPTY_LIST_REPORT:
         lost.append(_lost_file(lists, "It has the results of part 1."))

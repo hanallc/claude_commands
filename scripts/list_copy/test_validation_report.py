@@ -52,7 +52,7 @@ def full_run() -> FullRun:
                                   marked_by_run=1, made=[6301, 6302])],
         "pictures": [Picture(file="studio.png", caption="The Studio page")],
         "stays": [StayingFault(number=6316, title="A fault", time="Dec 28 18:00 +07")],
-        "restore_seconds": 95, "recording": "recording.mp4", "outbox": "outbox.jsonl",
+        "producer": "simone", "restore_seconds": 95, "recording": "recording.mp4", "outbox": "outbox.jsonl",
     }
 
 
@@ -411,6 +411,13 @@ class ReportPageTests(unittest.TestCase):
         self.assertIn(NO_COMPARE, first)
         self.assertNotIn("<details", first)
 
+    def test_the_answer_names_the_producer_of_the_run(self) -> None:
+        for name, words in (("a<b", "Tell a&lt;b Go or No in the a&lt;b tab."), ("", "Tell the producer Go or No.")):
+            with self.subTest(name=name):
+                page = self.page({**full_run(), "producer": name})
+                self.assertIn(f"<p>{words}</p>", self.section(page, "Your answer"))
+                self.assertIn(READY, page)
+
     def test_line_below_the_verdict_gives_the_counts_only_if_the_run_is_ready(self) -> None:
         write_report(self.folder, REVISION, [passed(name) for name in BUILT[:3]], expected=3)
         path = self.folder / "report.json"
@@ -461,11 +468,11 @@ class ReportPageTests(unittest.TestCase):
         path = self.folder / "changes.json"
         row = "<td>{}</td><td>{}</td><td>{}</td><td><ul><li>sdlc/C291 on L1009</li></ul></td>"
         for check, failure, words in (
-                (change_check(), "", ("No change shows a wrong state.",)),
+                (change_check(), "", ("The check found no failure.",)),
                 (change_check(different=1), "The state of the changes has 1 difference from the view before the move.",
                  (row.format("open to closed", 1, "Different"),)),
                 (change_check(different=926), "The state of the changes has 926 differences from the view before the move.", ()),
-                (change_check(before=7025), "The test found 7024 changes, but the view before the move has 7025.", ()),
+                (change_check(before=7025), "The check found 7024 changes, but the view before the move has 7025.", ()),
                 (change_check(permitted=3, after_move=2), "",
                  ("Permitted differences: 3. They are not a failure.", row.format("closed to open", 3, "Permitted"),
                   "Differences on items that changed after the move: 2. They are not a failure."))):
@@ -477,22 +484,38 @@ class ReportPageTests(unittest.TestCase):
                 self.assertIn(failure, self.section(page, "Failures"))
                 self.assertEqual(f"<details open><summary><h3>{title}</h3>" in page, bool(failure))
                 group = self.section(page, title)
-                self.assertEqual("No change shows a wrong state." in group, not failure)
+                self.assertEqual("The check found no failure." in group, not failure)
                 time = shown_time(datetime.fromisoformat(check["time"]), labeled=True)
                 for text in ("the shown state of 7024 changes with the view before the move.",
                              f"Time of the check: {time}.", failure, *words):
                     self.assertIn(text, group)
-        for key in ("total_before", "time"):
-            with self.subTest(absent=key):
-                _ = path.write_text(json.dumps({name: value for name, value in change_check().items() if name != key}),
-                                    encoding="utf-8")
-                self.assertIn("The file changes.json is damaged. It has the check of the state of each change.",
-                              self.section(self.page(full_run()), "Missing results"))
         path.unlink()
         page = self.page(full_run())
         self.assertIn("Not ready for Go: 0 failures, 1 missing result.", page)
         self.assertIn("<li>The check of the state of each change.</li>", self.section(page, "Missing results"))
         self.assertIn("There is no result of this check.", self.section(page, title))
+
+    def test_a_bad_check_of_the_changes_is_a_missing_result(self) -> None:
+        good: dict[str, object] = {**change_check(different=5, permitted=3)}
+        wrong, permitted = change_check(different=5, permitted=3)["classes"]
+        bad: list[dict[str, object]] = [
+            {name: value for name, value in good.items() if name != absent} for absent in good]
+        changed: list[dict[str, object]] = [
+            {"total": 0, "total_before": 0}, {"total": 0}, {"total_before": 0}, {"total": None, "total_before": None},
+            {"total": "7024", "total_before": "7024"}, {"after_move": -1}, {"after_move": True}, {"after_move": 1.5},
+            {"different": float("nan")}, {"different": 0}, {"permitted": 0}, {"different": 0, "permitted": 0, "classes": None},
+            {"different": 0, "permitted": 0, "classes": {}}, {"classes": [{**wrong, "count": "5"}, permitted]},
+            {"classes": [wrong, {**permitted, "permitted": "true"}]}, {"classes": [{**wrong, "class": chr(0xD800)}, permitted]},
+            {"time": ""}, {"time": None}, {"time": "yesterday"}, {"time": "2026-12-24T01:40:00"},
+            {"time": "0001-01-01T00:00:00+14:00"}]
+        bad.extend({**good, **values} for values in changed)
+        for check in bad:
+            with self.subTest(check=check):
+                _ = (self.folder / "changes.json").write_text(json.dumps(check), encoding="utf-8")
+                page = self.page(full_run())
+                self.assertIn("Not ready for Go: 0 failures, 1 missing result.", page)
+                self.assertIn("The file changes.json is damaged. It has the check of the state of each change.",
+                              self.section(page, "Missing results"))
 
     def test_tool_part_is_not_in_the_main_line(self) -> None:
         tool = "the_list.py update ended with 1: stderr: the_list: "

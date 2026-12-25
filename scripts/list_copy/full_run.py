@@ -243,16 +243,10 @@ def add_end_failure(folder: Path) -> None:
             write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def full(copy: SealedCopy, folder: Path, *, approved: str | None, changes: str | None, cutover_only: bool,
-         stays: Sequence[int]) -> int:
-    """Run all parts, or only parts (b) to (e). Write the page, also after a failure.
-
-    The run does not use the text of the check of the changes. It saves the text for the page.
-    """
+def full(copy: SealedCopy, folder: Path, *, approved: str | None, cutover_only: bool, stays: Sequence[int]) -> int:
+    """Run all parts, or only parts (b) to (e). Write the page, also after a failure."""
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
     folder.mkdir(parents=True, exist_ok=True)
-    if changes is not None:
-        write_text_atomic(folder / "changes.json", changes)
     try:
         listed = cutover_only or list_operations(copy, folder, approved)
         # The second copy must not get these files. They are not part of the List operations.
@@ -308,6 +302,12 @@ def staying_faults(numbers: Iterable[int], items: Mapping[int, ListItem]) -> lis
     """Give the known faults that the move does not repair. An empty text shows a missing result."""
     return [{"number": number, "title": item.title if item else "", "time": shown_eta(item.eta) if item else ""}
             for number in numbers for item in (items.get(number),)]
+
+
+def producer_name(item: ListItem | None, members: staff.StaffSnapshot) -> str:
+    """Give the name of the producer of an item. Give an empty text if the staff does not hold it."""
+    row = members.by_id(item.producer) if item else None
+    return row.name if row else ""
 
 
 def state_cause(item: ListItem) -> str:
@@ -725,6 +725,8 @@ class BoxRun:
         self.original = content()
         with continue_after("The run did not read the faults that stay"):
             self.data["stays"] = staying_faults(self.stays, records())
+        with continue_after("The run did not read the producer that gets the Go"):
+            self.data["producer"] = producer_name(records().get(OWNER_ITEM), staff.local_snapshot())
         try:
             self.part("recovery", self.recovery)
             self.part("cutover", self.cutover)
