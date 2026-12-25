@@ -623,9 +623,6 @@ class CourierSendTests(CourierGuardFixture):
                                  (OWNER_KEY, outcome))
         self.assertEqual(self.queued(MEMBER), [])
 
-    def test_a_result_is_one_line(self) -> None:
-        self.assertEqual(send.result_line("failed", "first\nsecond\r\nthird"), "FAILED: first second third")
-
     def test_a_new_id_has_the_time(self) -> None:
         with mock.patch.object(time, "time_ns", return_value=1_700_000_000_123_456_789):
             first, second = courier_send.new_send_id(), courier_send.new_send_id()

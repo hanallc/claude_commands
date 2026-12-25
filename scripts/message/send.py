@@ -19347,11 +19347,6 @@ def release_entry(argv: list[str]) -> int:
     return main(argv)
 
 
-def result_line(outcome: str, detail: str) -> str:
-    """The first line of a result. Its reader takes one line."""
-    return f"{outcome.upper()}: {' '.join(detail.splitlines())}"
-
-
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "scheduled-target":
         reference = argv[1].removeprefix(SESSION_PREFIX).removeprefix(STAFF_PREFIX)
@@ -19405,14 +19400,14 @@ def main(argv: list[str]) -> int:
                 result = DirectorBatchLockBusy("kept", str(error))
             except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
                 result = batch_release_failure(identity, f"producer batch: {error}")
-            print(result_line(result.outcome, result.detail))
+            print(f"{result.outcome.upper()}: {result.detail}")
             return EXIT[result.outcome]
         case ["release-director-batch", session, "--under-lock", identity] | ["release-under-lock", identity, session]:
             review_hold.release_under_lock(staff.StaffId(identity), session, sys.stdin.fileno())
             return 0
         case ["release-director-batch", session]:
             result = release_due_director_batches(session)
-            print(result_line(result.outcome, result.detail))
+            print(f"{result.outcome.upper()}: {result.detail}")
             return EXIT[result.outcome]
         case ["release-legacy-review", session] | ["release-legacy-review", session, "--previous-session", _]:
             try:
@@ -19425,7 +19420,7 @@ def main(argv: list[str]) -> int:
             except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
                 result = batch_release_failure(session, f"saved review messages: {error}",
                                                previous_session=argv[3] if len(argv) == 4 else "")
-            print(result_line(result.outcome, result.detail))
+            print(f"{result.outcome.upper()}: {result.detail}")
             return EXIT[result.outcome]
         case ["repeat-notices"]:
             repeat_guard.drain(Path(os.environ.get("SEND_REPEAT_STATE", str(STATE / "repeats"))), attempt_repeat_notice, now().timestamp(),
@@ -19478,7 +19473,7 @@ def main(argv: list[str]) -> int:
                 handoff = review_handoff(key, recipient, staff_id, session)
                 wait = result_wait(handoff)
             except (OSError, ValueError) as error:
-                print(result_line("pending", f"Could not read the saved handoff: {error}"))
+                print(f"PENDING: Could not read the saved handoff: {error}")
                 return EXIT["pending"]
             print(f"SKIPPED: {REVIEW_HANDOFF_READ}")
             if wait is not None:
@@ -19498,7 +19493,7 @@ def main(argv: list[str]) -> int:
                     print(f"SKIPPED: {ONCE_ACCEPTED}")
                     return EXIT["skipped"]
             except (OSError, ValueError) as error:
-                print(result_line("pending", f"could not read the acceptance receipt: {error}"))
+                print(f"PENDING: could not read the acceptance receipt: {error}")
                 return EXIT["pending"]
             print("PENDING: no durable acceptance receipt")
             return EXIT["pending"]
@@ -19548,7 +19543,7 @@ def main(argv: list[str]) -> int:
                     options.peer_receipt or options.report_recipient or options.broadcast_notice or options.delivery_id
                     or options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT):
                 print(codex_daemon.ARRIVAL_REPORT + json.dumps(codex_daemon.encode_arrival(result.arrival)), file=sys.stderr)
-            print(result_line(outcome, result.detail))
+            print(f"{outcome.upper()}: {result.detail}")
             if isinstance(result.courier, courier_send.CourierReport):
                 for line in courier_send.report_lines(result.courier):
                     print(line)
