@@ -7,14 +7,15 @@ except FileNotFoundError:
     pass
 
 import argparse
+import hashlib
 import json
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from scripts.direct import plan_history, plan_sequence
 from scripts.lib import atomic_file, conf, file_lock
@@ -23,8 +24,8 @@ from scripts.production import item_refs, list_records, owner_mapping, owner_wor
 from scripts.production import the_list, unit_queue, unit_queue_list, unit_queue_map
 from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
 from scripts.production.owner_mapping import (
-    AddOnKeep, AddToPlan, Entry, FoundQuestion, MakePlan, NewItem, NewProposal, NotMoved, NotReviewed, OwnerMapping,
-    RemovalQuestion, Result, Source, StyleTeamItem, UseItem,
+    AddOnKeep, AddToPlan, Entry, FoundQuestion, MakePlan, NateApproval, NewItem, NewProposal, NotMoved, NotReviewed,
+    OwnerMapping, RemovalQuestion, Result, Source, StyleTeamItem, UseItem,
 )
 from scripts.style import style_item, style_ledger
 
@@ -66,6 +67,8 @@ class MoveReport:
     entries: tuple[EntryReport, ...]
     differences: tuple[str, ...]
     documents: tuple[Path, ...]
+    # The revision of the text that the move wrote to each document.
+    written: dict[str, str]
 
 
 def report_path(owner: staff.StaffId) -> Path:
@@ -74,6 +77,21 @@ def report_path(owner: staff.StaffId) -> Path:
 
 def _document(entry: Entry) -> Path:
     return entry.path.with_name(entry.path.stem + "-list.md")
+
+
+def _takes_lines(path: Path) -> bool:
+    """Tell if the move can add lines to this document of a Plan."""
+    if not path.is_file():
+        return False
+    text = path.read_text()
+    sequence = plan_sequence.read(text)
+    return not (sequence.unread_lines or plan_sequence.order_problems(sequence) or plan_history.pending_phase_sections(text))
+
+
+def _answer(owner: staff.StaffRow, approval: NateApproval) -> str:
+    """Keep the exact words of nate in one log line."""
+    words = json.dumps(approval.words, ensure_ascii=False)
+    return f"nate answered the check of the plan of {owner.name} at {approval.said.isoformat()}: {words}"
 
 
 _LABEL: dict[type[Result], str] = {
@@ -156,7 +174,17 @@ class Transfer:
                 else:
                     self.plans[result.plan] += (key,)
                     self.lines[key] = result.plan
-        self.documents: tuple[Path, ...] = tuple(_document(self.entries[key]) for key in self.plans)
+        self.paths: dict[str, Path] = {key: _document(self.entries[key]) for key in self.plans}
+        sources = {self.entries[key].path for key in self.plans}
+        shared: dict[int, Path] = {}
+        for key, result in self.results.items():
+            if isinstance(result, MakePlan) and result.container is not None:
+                saved = plan_document.document(self.item(result.container))
+                if isinstance(saved, Path) and saved.resolve() not in sources:
+                    self.paths[key] = saved.resolve()
+                self.paths[key] = shared.setdefault(result.container, self.paths[key])
+        self.documents: tuple[Path, ...] = tuple(dict.fromkeys(self.paths.values()))
+        self.written: dict[str, str] = {}
         self.bodies: dict[str, str] = {}
         self.heads: dict[str, str] = {}
         self.unmarked: set[str] = {row.entry.key for row in mapping.reviewed if row.entry.source is Source.QUEUE
@@ -192,14 +220,52 @@ class Transfer:
                 return key
         return NoTarget.UNAVAILABLE
 
+    def _befores(self, key: str) -> tuple[int | str, ...]:
+        """Give the work before a line after the move. New work has only its entry key."""
+        result = self.results[key]
+        if not isinstance(result, (NewItem, UseItem)):
+            return ()
+        wait = (*result.wait.items, *(self.numbers.get(link, link) for link in result.wait.entries))
+        if isinstance(result, NewItem):
+            return wait
+        item = self.item(key)
+        saved = the_list.after_numbers(item)
+        # The move adds no link to ended work, and no open link to a Working Task.
+        fixed = item.state in ENDED or (item.state is ItemState.WORKING and list_records.item_type(item) is ItemType.TASK)
+        return saved if fixed else (*saved, *wait)
+
+    def _line_problems(self) -> Iterator[tuple[Entry, str]]:
+        """Find each entry that its document cannot take as the next line."""
+        for path in self.documents:
+            lines = plan_sequence.read(path.read_text()).lines if _takes_lines(path) else ()
+            present: set[int | str] = {line.number for line in lines if line.number is not None}
+            waiting: dict[int | str, str] = {before: line.title for line in lines for before in line.after
+                                             if isinstance(before, int)}
+            for key in (key for plan, keys in self.plans.items() if self.paths[plan] == path for key in keys):
+                entry = self.entries[key]
+                place = self.numbers.get(key, key)
+                if place in present:
+                    yield entry, f"L{place} is already a line of {path}. Choose another item or drop this entry."
+                elif place in waiting:
+                    yield entry, (f'The line "{waiting[place]}" waits for this work but comes before it in {path}. '
+                                  + "Remove that wait or correct the order.")
+                present.add(place)
+                waiting.update(dict.fromkeys(self._befores(key), entry.words))
+
     def review(self) -> NeedsReview | None:
         missing: list[tuple[Entry, str]] = []
+        new: set[Path] = set()
         for key, result in self.results.items():
             entry = self.entries[key]
             if isinstance(result, MakePlan):
                 if result.container is not None and self.item(result.container).state in ENDED:
                     missing.append((entry, "Choose an open item for this plan."))
-                path = _document(entry)
+                path = self.paths[key]
+                if path != _document(entry):
+                    if path not in new and not _takes_lines(path):
+                        missing.append((entry, f"Correct the document of L{result.container}. {path} cannot take more lines."))
+                    continue
+                new.add(path)
                 if path.exists() or path.is_symlink():
                     missing.append((entry, f"Choose another plan path. {path} already exists."))
             if key in self.unmarked or isinstance(result, NotReviewed):
@@ -216,6 +282,7 @@ class Transfer:
                     missing.append((entry, "Choose an item for this question."))
                 else:
                     self.targets[key] = target
+        missing.extend(self._line_problems())
         return NeedsReview(tuple(missing)) if missing else None
 
     def _prepare(self) -> None:
@@ -320,7 +387,7 @@ class Transfer:
             plan = self.item(key)
             if list_records.item_type(plan) is not ItemType.PLAN:
                 active = tuple(line.number for line in lines if line.state not in ENDED)
-                plan = the_list.make_plan(self.keeper, plan.id, active, f"owner-move-{key}")
+                plan = the_list.make_plan(self.keeper, plan.id, active, f"owner-move-{key}", made_by=SOURCE)
                 if plan.state is not ItemState.QUEUED:
                     plan = the_list.update(self.keeper, plan.id, {"state": ItemState.QUEUED}, source=SOURCE)
             elif plan.state is ItemState.NEW:
@@ -329,11 +396,21 @@ class Transfer:
             item = self.item(line)
             if item.state not in ENDED and item.part_of != plan.number:
                 _ = the_list.update(self.keeper, item.id, {"part_of": plan.number}, source=SOURCE)
-        self._document(key, plan)
+        revision = self._document(key, plan)
+        answer = (_answer(self.owner, result.approved) if result.approved is not None
+                  else the_list.NotRecorded.NO_ANSWER)
+        _ = the_list.record_plan_move(self.keeper, plan.id, revision, answer, source=SOURCE)
         self.reports[key] = report
 
-    def _document(self, key: str, plan: ListItem) -> None:
+    def _document(self, key: str, plan: ListItem) -> str | the_list.NotRecorded:
+        """Write the lines. Return the new revision if no earlier text waits for a press of nate."""
+        path = self.paths[key]
+        earlier = plan_sequence.read(path.read_text()) if path.exists() else None
         parts = [self.heads[key]]
+        if earlier is not None:
+            if not re.match(r" {0,3}#{1,3}[ \t]", self.heads[key]):
+                parts.insert(0, f"# {self.entries[key].words}")
+            parts.insert(0, earlier.text.rstrip())
         for line in self.plans[key]:
             item = self.item(line)
             owner = self.members.page_name(item.owner, str(item.owner))
@@ -342,14 +419,23 @@ class Transfer:
             parts.extend((self.bodies[line], self._extra(line)))
         text = "\n\n".join(filter(None, parts)) + "\n"
         sequence = plan_sequence.read(text)
-        numbers = tuple(self.numbers[line] for line in self.plans[key])
+        numbers = (*(earlier.numbers if earlier else ()), *(self.numbers[line] for line in self.plans[key]))
         problems = plan_sequence.order_problems(sequence)
-        path = _document(self.entries[key])
         if sequence.numbers != numbers or sequence.unread_lines or problems:
             raise ValueError(f"Check the lines of {path}. Expected {numbers}. {sequence.unread_lines} {problems}")
-        if not atomic_file.create_text_atomic(path, text):
-            raise FileExistsError(path)
-        _ = plan_document.save_document(self.keeper, plan.id, path, "")
+        if earlier is not None:
+            atomic_file.write_text_atomic(path, text)
+            waits = plan_document.awaits_press(plan, earlier.revision)
+        else:
+            replaced = plan_document.document(plan)
+            # A Plan without a settled revision never had a press to wait for.
+            waits = (isinstance(replaced, Path) and bool(plan_document.settled_revisions(plan))
+                     and plan_document.awaits_press(plan, plan_sequence.read(replaced.read_text()).revision))
+            if not atomic_file.create_text_atomic(path, text):
+                raise FileExistsError(path)
+            _ = plan_document.save_document(self.keeper, plan.id, path, "")
+        self.written[str(path)] = sequence.revision
+        return the_list.NotRecorded.STILL_WAITS if waits else sequence.revision
 
     def _question(self, key: str) -> None:
         entry, result = self.entries[key], self.results[key]
@@ -485,7 +571,7 @@ def run(owner: staff.StaffRow) -> MoveReport | NeedsReview | AlreadyMoved:
             stop.start_check()
             move.check()
             report = MoveReport(owner.id, tuple(move.reports[key] for key in move.entries),
-                                _differences(saved, current), move.documents)
+                                _differences(saved, current), move.documents, move.written)
             _publish(report)
             stop.switch()
             return report
@@ -500,6 +586,28 @@ class Destination(TypedDict):
 
 class ReportData(TypedDict):
     entries: list[Destination]
+    written: NotRequired[dict[str, str]]
+
+
+def _report_data(owner: staff.StaffId) -> ReportData:
+    return cast(ReportData, json.loads(report_path(owner).with_suffix(".json").read_text()))
+
+
+def _keep_edits(owner: staff.StaffId, stop: list_stop.ListStop) -> None:
+    """Copy each document that differs from the text of the move, because the restore replaces it."""
+    # Only a switched move has its own report. Without it, copy each document.
+    switched = stop.record.state is admission.StopState.SWITCHED
+    written = _report_data(owner).get("written", {}) if switched else {}
+    for path in stop.files_to_restore():
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        revision = hashlib.sha256(data).hexdigest()
+        if revision != written.get(str(path)):
+            # The revision in the name keeps the copy of an earlier restore that did not end.
+            copy = report_path(owner).with_name(f"{owner}-{path.stem}-{revision[:12]}{path.suffix}")
+            atomic_file.write_bytes_atomic(copy, data)
+            print(f"The present text of {path} is in {copy}.", flush=True)
 
 
 @admission.admitted
@@ -507,7 +615,7 @@ def answer(owner: staff.StaffRow, key: str, text: str) -> str:
     number: int | None = None
     question = ""
     if unit_queue_map.moved(owner.id):
-        data = cast(ReportData, json.loads(report_path(owner.id).with_suffix(".json").read_text()))
+        data = _report_data(owner.id)
         entry = next((row for row in data["entries"] if row["entry"]["key"] == key), None)
         if entry is None:
             raise ValueError(f"The report has no entry {key}.")
@@ -586,6 +694,7 @@ def main(arguments: list[str]) -> int:
                 if args.command == "release":
                     stop.release()
                 else:
+                    _keep_edits(owner.id, stop)
                     stop.recover()
         return 0
     except (OSError, ValueError, list_records.ListError) as error:

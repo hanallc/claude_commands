@@ -3348,7 +3348,7 @@ def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepSt
 
 @admitted
 def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_records.PlanApproved) -> ListItem:
-    """Record the approval once. Keep the Plan state and unread mark."""
+    """Record the approval once. Keep the Plan state and unread mark. The press replaces the revision of an owner move."""
     store = item_store(keeper)
     with store.locked():
         item = list_records.load(keeper, identity)
@@ -3357,8 +3357,36 @@ def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_recor
                 if entry.what == event:
                     return item
                 break
-        changed = replace(item, log=(*item.log, ItemChange(now(), event, PAGE_SOURCE)))
+        details = item.record_details
+        if "moved_revision" in (plan := details.get("plan", {})):
+            details = {**details, "plan": {name: value for name, value in plan.items() if name != "moved_revision"}}
+        changed = replace(item, record_details=details, log=(*item.log, ItemChange(now(), event, PAGE_SOURCE)))
         _save(store, changed)
+        return changed
+
+
+class NotRecorded(Enum):
+    """The reason why an owner move leaves a value out of the Plan."""
+
+    STILL_WAITS = "the earlier text still waits for a press"
+    NO_ANSWER = "nate gave no answer"
+
+
+@admitted
+def record_plan_move(keeper: staff.StaffId, identity: str, revision: str | NotRecorded, answer: str | NotRecorded, *,
+                     source: str) -> ListItem:
+    """Save the document revision that an owner move wrote and the answer of nate."""
+    store = item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, identity)
+        changed = item
+        if isinstance(revision, str):
+            plan = {**item.record_details.get("plan", {}), "moved_revision": revision}
+            changed = replace(changed, record_details={**item.record_details, "plan": plan})
+        if isinstance(answer, str):
+            changed = replace(changed, log=(*item.log, ItemChange(now(), answer, source)))
+        if changed != item:
+            _save(store, changed)
         return changed
 
 
@@ -10926,13 +10954,14 @@ def turn_targets(item: ListItem) -> tuple[ItemType, ...]:
 
 
 def turn_into(keeper: staff.StaffId, identity: str, target: ItemType, request: str, *,
-              assignment: TaskAssignment | WorkItemAssignment = WorkItemAssignment.KEEP) -> ListItem:
+              assignment: TaskAssignment | WorkItemAssignment = WorkItemAssignment.KEEP,
+              source: str = PAGE_SOURCE) -> ListItem:
     _require_question_model(keeper)
     if isinstance(assignment, TaskAssignment) and assignment.request != request:
         raise ListError("The Task assignment needs the same request as Turn into.")
     assignee = assignment.assignee if isinstance(assignment, TaskAssignment) else ""
     page = PageRequest("turn-into/" + request_id(request), "turn-into", target.value, assignee)
-    item = _convert_item(keeper, identity, target, page, PAGE_SOURCE, assignment)
+    item = _convert_item(keeper, identity, target, page, source, assignment)
     if item.state is not ItemState.QUEUED:
         notices = feedback_requests(item)
         former = notices.get(request + "-former" if target is ItemType.TASK else request)
@@ -10946,9 +10975,10 @@ def turn_into(keeper: staff.StaffId, identity: str, target: ItemType, request: s
 
 
 @admitted
-def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], request: str) -> ListItem:
+def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], request: str, *,
+              made_by: str = PAGE_SOURCE) -> ListItem:
     """Record completion with the request after all items name the Plan."""
-    plan = turn_into(keeper, identity, ItemType.PLAN, request)
+    plan = turn_into(keeper, identity, ItemType.PLAN, request, source=made_by)
     if not items:
         return plan
     store = item_store(keeper)
@@ -11055,7 +11085,8 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
             request = kind.request.removeprefix("turn-into/")
             if isinstance(assignment, TaskAssignment):
                 request += "-former"
-            words = f"nate changed {identity} to a {item_type.value}. You no longer own this item."
+            author = "nate" if source == PAGE_SOURCE else f"The {source.lower()}"
+            words = f"{author} changed {identity} to a {item_type.value}. You no longer own this item."
             notice = PageFeedback(request, words, action="action-words", recipient=before.owner,
                                   origin=PageNoticeOrigin.STUDIO, carries_action_words=True, form_words=words)
             former = (ItemChange(moment, notice, PAGE_SOURCE),)
@@ -11092,7 +11123,8 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
     with (_studio_refusal(keeper, identity, source == PAGE_SOURCE) as refusal,
           _lock_question_for_conversion(keeper, identity) as question_source):
         move = QuestionMove.TURN_INTO if isinstance(kind, PageRequest) else QuestionMove.MAKE_WORK_ITEM
-        page = kind if isinstance(kind, PageRequest) else NoPageRequest.ABSENT
+        # A page request in the log records an action of nate. A tool that makes the change leaves none.
+        page = kind if isinstance(kind, PageRequest) and source == PAGE_SOURCE else NoPageRequest.ABSENT
         return _change(keeper, identity, edit, event, source, page_action=page,
                        unread=False, question_move=move, refusal=refusal, follow=notify).item
 
