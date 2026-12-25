@@ -54,6 +54,7 @@ from scripts.review_links import (
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page, unapplied_saves,
     test_review_page,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner, calling_as_owner
 from scripts.lib.user_zone import user_zone
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.feature_log import feature_log
@@ -288,8 +289,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(pending["text"], words)
 
         answer = "Yes, it fits."
-        self.assertTrue(change_page.answer_item(key, answer, first_id, restarted))
-        self.assertFalse(change_page.answer_item(key, answer, first_id, restarted))
+        self.assertTrue(answer_as_owner(key, answer, first_id, restarted))
+        self.assertFalse(answer_as_owner(key, answer, first_id, restarted))
         record = update_registration.read_question_record(first.page.review_list)
         self.assertNotIn("followup", record.item)
         self.assertEqual(restarted.slots(source, source.rows[0]).question,
@@ -392,10 +393,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                      "--row", "C1", "--question", question.question_id, "--text", "Use the wide layout."]
         keeper = record_store.list_keeper(conf.read("console"), staff.snapshot())
         assert keeper is not None
-        with patch.object(the_list, "_save", side_effect=OSError("The List write failed.")):
+        with calling_as_owner("page-owner/C1", case.root):
+            with patch.object(the_list, "_save", side_effect=OSError("The List write failed.")):
+                self.assertEqual(change_page.main(arguments), 0)
+            self.assertEqual(the_list.records(keeper.id), [])
             self.assertEqual(change_page.main(arguments), 0)
-        self.assertEqual(the_list.records(keeper.id), [])
-        self.assertEqual(change_page.main(arguments), 0)
         item, = the_list.records(keeper.id)
         exchange, = item.filed_exchanges
         self.assertEqual(exchange.exchange_id, "question:" + question.question_id)
@@ -415,7 +417,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         saved = status.save_question_answer(page, "C1", question.question_id, words, author=keeper.id)
         self.assertIsInstance(saved, datetime)
         self.assertEqual(the_list.records(keeper.id), [])
-        self.assertFalse(change_page.answer_item("page-owner/C1", words, question.question_id, status))
+        self.assertFalse(answer_as_owner("page-owner/C1", words, question.question_id, status))
         item, = the_list.records(keeper.id)
         exchange, = item.filed_exchanges
         self.assertEqual((exchange.exchange_id, exchange.question), ("question:" + question.question_id, "Which layout?"))
@@ -2215,7 +2217,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         assert isinstance(request, change_page.MessageDelivery)
         pending = case.status.slots(request.page, request.row).question
         assert isinstance(pending, change_page.OpenQuestion)
-        _ = change_page.answer_item('page-owner/C2', 'The check passed.', pending.question_id, case.status)
+        _ = answer_as_owner('page-owner/C2', 'The check passed.', pending.question_id, case.status)
         path = case.question_path(other)
         _ = path.write_text(path.read_text().replace('registration: {', 'registration: {bad'))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)

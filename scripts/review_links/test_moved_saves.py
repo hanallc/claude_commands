@@ -2467,7 +2467,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         both = replace(thread, messages=tuple(replace(message, request="") if message.id == ask.message.id else message
                                               for message in thread.messages))
         reply = Message("message/reply", keeper, "The low one.", moment, ask.message.id, "reply", ConversationAction.REPLY)
-        one = [(identity, "Which height?", the_list.QuestionReminder.OWNER)]
+        one = [(identity, "Which height?", the_list.QuestionReminder.FIRST)]
 
         def orders(headers: dict[str, dict[str, str]]) -> list[tuple[str, str, the_list.QuestionReminder]]:
             return [(item.id, question.words, reminder)

@@ -432,12 +432,19 @@ class ProposalIssueTests(unittest.TestCase):
         issue = Issue(self.issue, frontmatter(self.issue))
         self.assertEqual(proposal_issue.review_log(issue)[-1].words, "Answer: Use the new layout.")
 
-        scoped, _ = proposal_issue.set_fields(VAULT_ISSUE, {"review_submission": "{}"}, self.issue)
-        _ = self.issue.write_text(scoped)
-        with self.assertRaisesRegex(record_store.SubmissionError, "Use the answer command of the List item"):
+        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), ())
+        text, _ = proposal_issue.set_fields(VAULT_ISSUE, {"review_submission": json.dumps(new_item_dialog.stored_submission(details))}, self.issue)
+        _ = self.issue.write_text(text)
+        _ = proposal_issue.number([self.issue], today)
+        scoped = self.issue.read_text()
+        with self.assertRaisesRegex(record_store.SubmissionError, "This command cannot answer a New item"):
             _ = proposal_issue.record_review(self.issue, "Answer: Use the new layout.", NoMark(), today,
                                              submission_reply=native)
         self.assertEqual(self.issue.read_text(), scoped)
+        # Only an answer reads the reply proof, so a damaged proof does not stop another log line.
+        with mock.patch.object(reply_proofs, "read", side_effect=OSError("damaged proof")):
+            self.assertTrue(proposal_issue.record_review(self.issue, "Declined: Keep the old layout.", NoMark(), today))
+        self.assertIn("Declined: Keep the old layout.", self.issue.read_text())
 
     def test_number_refuses_a_draft_then_numbers_the_revision(self) -> None:
         draft = VAULT_ISSUE + "\nRead /tmp/proof.txt.\n"

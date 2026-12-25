@@ -45,6 +45,7 @@ from scripts.review_links import (answer_sources, change_browser, change_page, n
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.statusline import rebuild_row
@@ -1965,7 +1966,7 @@ window.fixtureRefreshList=async()=>{
                              row: str, words: str) -> None:
         request = status.slots(page, row).question
         assert isinstance(request, change_page.OpenQuestion)
-        self.assertTrue(change_page.answer_item('sdlc/' + row, words, request.question_id, status))
+        self.assertTrue(answer_as_owner('sdlc/' + row, words, request.question_id, status))
 
     def save_linked_change_request(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
                                    row: str, outcome: Literal['question', 'validate'], words: str) -> None:

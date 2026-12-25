@@ -1662,6 +1662,7 @@ Both `/new_item` and the New item window send the reply command to the owner of 
 The CLI and browser return the filing receipt. The answer command is not private: each agent of the route can run it.
 A Question, Proposal, Investigation or Bug on the List has the `the_list.py answer` command.
 A New item with no List item has the `change_page.py answer-question` command with its full key.
+An answer command of another record type refuses a New item. The refusal names the command that can answer it.
 The two commands use one check: an agent on the route of the New item can answer, and the first answer stays.
 The saved author is the agent that ran the command, not the owner of the item. No command needs a token.
 The command finds its agent from the session ID in its environment (`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`) and the staff row of that session.
@@ -1887,6 +1888,7 @@ An answer without a filed List item returns the Review item to Open.
 An answer with a filed List item returns to that item.
 For linked cards, owners use `the_list.py answer L<number> --keeper <keeper> --question <id> --text "<answer>"`.
 For earlier requests and unlinked cards, owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"`.
+For a change, this command and its `--production` form refuse an agent that has no part in the change. The refusal gives the words back. The saved author is the agent that ran the command. See "These agents can answer a question on a change" in `docs/as-built/the-list.md`.
 The Console text check runs before the answer is saved.
 
 For native replies, the model reads the draft outside the delivery lock.

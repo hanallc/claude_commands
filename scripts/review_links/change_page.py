@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -5421,12 +5421,29 @@ def _answer_with_staff_copy(save: Callable[[], bool]) -> bool:
         return save()
 
 
-def answer_new_item(key: str, words: str, named: str = "") -> bool:
-    """Save the answer of the calling agent, with the same check as the List answer command."""
-    members = staff.snapshot()
+def _calling_agent(members: staff.StaffSnapshot) -> staff.StaffRow:
     caller = members.by_current_session(staff.caller_identity())
     if caller is None:
         raise list_records.NotAnAnswerer("The current session has no staff row.")
+    return caller
+
+
+def _change_author(row: Mapping[str, str], item: ReviewItem | None) -> staff.StaffId:
+    """Return the calling agent when it can answer a question on this change."""
+    from scripts.review_links import review_items
+
+    members = staff.snapshot()
+    caller = _calling_agent(members)
+    asked = (item.owner, *item.source.validators) if item is not None and isinstance(item.source, review_items.ChangeSource) else ()
+    cast(Callable[[Mapping[str, str], tuple[staff.StaffId, ...], staff.StaffRow, staff.StaffSnapshot], None],
+         import_module("scripts.production.the_list").require_change_answerer)(row, asked, caller, members)
+    return caller.id
+
+
+def answer_new_item(key: str, words: str, named: str = "") -> bool:
+    """Save the answer of the calling agent, with the same check as the List answer command."""
+    members = staff.snapshot()
+    caller = _calling_agent(members)
     save = cast(Callable[[str, str, staff.StaffRow, staff.StaffSnapshot, str], bool],
                 import_module("scripts.production.the_list").answer_sent_item)
     try:
@@ -5435,7 +5452,7 @@ def answer_new_item(key: str, words: str, named: str = "") -> bool:
         raise question_record.AnswerRefused(str(error)) from error
 
 
-def _new_item_answer_commands(key: str, question: str, machine: str) -> tuple[str, ...]:
+def new_item_answer_commands(key: str, question: str = "", machine: str = "") -> tuple[str, ...]:
     """Return the commands that can save the words of a refused answer. Only the machine of the item can read it."""
     same = (reply_command(key, question, machine),)
     if machine and machine != remote.local_machine():
@@ -5547,7 +5564,7 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
     if isinstance(source,review_items.ChangeSource):
         assert isinstance(source.assignment.production,Path)
         page = ReviewPage(source.path,source.assignment.production,(source.row['#'],),'')
-        return _save_and_file_change_reply(status, page, source.row['#'], question_id, words, item.owner)
+        return _save_and_file_change_reply(status, page, source.row['#'], question_id, words, _change_author(source.row, item))
     raise question_record.AnswerRefused('this item cannot receive an answer')
 
 
@@ -5630,13 +5647,13 @@ def _local_main(arguments: list[str]) -> int:
             shown = change_review.row_display_id(target.path, target.row)
             page = ReviewPage(target.path, change_review.production_doc(cast(str, args.production)), (target.row,), "")
             status = DeliveryStatus(review_link.review_root())
-            from scripts.review_links import review_items
-
-            author = NO_SAVED_CHANGE_ANSWERER
-            with review_items.after_store_write(str(page.review_list)):
+            item: ReviewItem | None = None
+            # The row alone can prove the caller, so an unreadable Review item does not stop the answer.
+            try:
                 item = _change_answer_item(status, page, page.rows[0], staff.snapshot())
-                if item is not None:
-                    author = item.owner
+            except (OSError, ValueError, change_review.ChangeReviewError) as error:
+                print(f"change page: The Review item cannot be read: {error}", file=sys.stderr)
+            author = _change_author(answer_row(page, page.rows[0]), item)
             changed = _save_and_file_change_reply(status, page, page.rows[0], cast(str, args.question), words, author)
         except new_item_answer.AnswerNotOnList as error:
             print(f"change page: {error}", file=sys.stderr)
@@ -5646,8 +5663,8 @@ def _local_main(arguments: list[str]) -> int:
             print(f"change page: {error}", file=sys.stderr)
             if scoped:
                 print(new_item_answer.refused_answer(
-                    cast(str, args.text), _new_item_answer_commands(key, named, cast(str, args.machine))), file=sys.stderr)
-            elif isinstance(error, (update_registration.RegistrationFailure, staff.StaffRefused)):
+                    cast(str, args.text), new_item_answer_commands(key, named, cast(str, args.machine))), file=sys.stderr)
+            elif isinstance(error, (update_registration.RegistrationFailure, staff.StaffRefused, list_records.NotAnAnswerer)):
                 print(new_item_answer.refused_answer(cast(str, args.text), (reply_command(key, named),) if key else None),
                       file=sys.stderr)
             return 1

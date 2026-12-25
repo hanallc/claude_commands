@@ -860,8 +860,8 @@ class TheListTests(unittest.TestCase):
             with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: detail_cache_bytes='<missing>'"):
                 _ = list_records.load(MORTY.id, item.id)
 
-    def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
-        """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
+    def test_unanswered_question_orders_the_agent_on_the_page_then_the_producer(self) -> None:
+        """The agent on the page gets an urgent order first. The producer wait starts at that order."""
         item = self.add("Answer nate")
         asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?")
         store = list_records.item_store(MORTY.id)
@@ -880,11 +880,12 @@ class TheListTests(unittest.TestCase):
             self.assertTrue(once_key)
             sent.append((recipient.id, urgent))
 
-        # The first run comes after both waits, as for an old question: only the owner gets an order.
+        # The question has no saved recipient, so the page names the List producer.
+        # The first run comes after both waits, as for an old question: only the first agent gets an order.
         first = owner_wait + producer_wait + 30
-        owner, both = [(RUNNER.id, True)], [(RUNNER.id, True), (BOB.id, True)]
+        one, both = [(MORTY.id, True)], [(MORTY.id, True), (BOB.id, True)]
         with patch.object(the_list, "_send_assignment_notice", side_effect=record):
-            for minutes, expected in ((owner_wait - 1, []), (first, owner), (first + producer_wait - 1, owner),
+            for minutes, expected in ((owner_wait - 1, []), (first, one), (first + producer_wait - 1, one),
                                       (first + producer_wait, both), (first + 3 * producer_wait, both)):
                 with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                     the_list.remind_unanswered_questions(store, members)
@@ -900,15 +901,45 @@ class TheListTests(unittest.TestCase):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [])
 
+    def test_each_agent_with_a_part_in_a_change_can_answer_it(self) -> None:
+        self.assertEqual(staff.snapshot().by_id(OTHER.id), OTHER)
+        slot = "14ea165c"
+        asked = list_exchange.Message(f"runner/C11/{slot}", list_exchange.Nate.USER, "Which layout?", START,
+                                      recipient=OTHER.id, source_slot=slot)
+        answer = list_exchange.Message(f"{asked.id}/reply", OTHER.id, "The wide one.", START, asked.id,
+                                       action=list_exchange.ConversationAction.REPLY)
+        answered = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, asked.id,
+                                              list_exchange.ConversationTurn.NATE, (asked, answer))
+        base = replace(self.add("Check the change"), producer=BOB.id)
+        cells = {"Producer": OWNER.id, "Production": RUNNER.id, "Item": base.id}
+        for role, item, checkers, row, caller in (
+                ("assignee", replace(base, owner=OTHER.id), (), cells, OTHER),
+                ("item producer", replace(base, producer=OTHER.id), (), cells, OTHER),
+                ("saved recipient of an answered question", replace(base, conversation=answered), (), cells, OTHER),
+                ("checker", base, (OTHER.id,), cells, OTHER),
+                ("unit", base, (), {**cells, "Producer": OTHER.id}, OTHER),
+                ("showrunner", base, (), {**cells, "Production": OTHER.id}, OTHER),
+                ("List producer", base, (), {**cells, "Producer": ""}, MORTY),
+                ("mapped producer of a change with no item", base, (), {**cells, "Item": ""}, OTHER),
+                ("none", base, (), cells, OTHER)):
+            with (self.subTest(role=role), patch.object(list_records, "load", return_value=item),
+                  patch.object(producer_map, "producer_for", return_value=producer_map.MappedProducer(OTHER, RUNNER))):
+                if role == "none":
+                    with self.assertRaisesRegex(list_records.NotAnAnswerer, "can answer this change"):
+                        the_list.require_change_answerer(row, checkers, caller, staff.snapshot())
+                else:
+                    the_list.require_change_answerer(row, checkers, caller, staff.snapshot())
+
     def test_each_agent_that_gets_an_order_can_answer_with_its_command(self) -> None:
         store, members = list_records.item_store(MORTY.id), staff.snapshot()
-        # RUNNER owns the item. The first order goes to the recipient, or to the owner when the recipient is the keeper.
-        for recipient, agents in ((OTHER, (OTHER, BOB)), (MORTY, (RUNNER, BOB))):
-            for answerer in agents:
-                with self.subTest(recipient=recipient.name, answerer=answerer.name):
+        # The first order goes to the recipient that the page names. RUNNER owns the item, so RUNNER can also answer.
+        for recipient, producer, agents in ((OTHER, BOB, (OTHER, BOB)), (MORTY, BOB, (MORTY, BOB)),
+                                            (MORTY, MORTY, (MORTY, RUNNER))):
+            for answerer in dict.fromkeys((*agents, RUNNER)):
+                with self.subTest(recipient=recipient.name, producer=producer.name, answerer=answerer.name):
                     item = self.add("Answer nate")
                     asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?", recipient=recipient.id)
-                    the_list.save_item(store, replace(item, producer=BOB.id, questions=(asked,)))
+                    the_list.save_item(store, replace(item, producer=producer.id, questions=(asked,)))
                     texts: dict[staff.StaffId, str] = {}
 
                     def record(target: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
@@ -921,7 +952,7 @@ class TheListTests(unittest.TestCase):
                             with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                                 the_list.remind_unanswered_questions(store, members)
                     self.assertEqual(list(texts), [agent.id for agent in agents])
-                    command = texts[answerer.id].splitlines()[1].replace("<your answer>", "It ran out of disk.")
+                    command = texts.get(answerer.id, texts[recipient.id]).splitlines()[1].replace("<your answer>", "It ran out of disk.")
                     _, _, *args = shlex.split(command)
                     with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
                         self.assertEqual(self.command(*args), (0, f"answered {item.id}\n", ""))
@@ -981,7 +1012,7 @@ class TheListTests(unittest.TestCase):
         moment = START + timedelta(minutes=owner_wait)
         due = the_list.due_question_reminders(store, moment)
         self.assertEqual([(question, reminder) for _, question, reminder in due],
-                         [(naive, the_list.QuestionReminder.OWNER)])
+                         [(naive, the_list.QuestionReminder.FIRST)])
         self.assertEqual(the_list.due_question_reminders(store, moment - timedelta(minutes=1)), [])
         current = list_records.load(MORTY.id, item.id)
         the_list._save(store, replace(current, parked_until=moment + timedelta(days=1)))  # pyright: ignore[reportPrivateUsage]
@@ -1004,7 +1035,7 @@ class TheListTests(unittest.TestCase):
             {"handed_at": START.isoformat(), "question": question | ({"kind": kind} if kind else {})}))
         return item
 
-    def test_unanswered_question_on_a_change_orders_the_unit_then_the_producer(self) -> None:
+    def test_unanswered_question_on_a_change_orders_the_producer_then_the_unit(self) -> None:
         item = self.change_question()
         store = list_records.item_store(MORTY.id)
         members = staff.snapshot()
@@ -1019,10 +1050,10 @@ class TheListTests(unittest.TestCase):
             sent.append(recipient.id)
 
         with patch.object(the_list, "_send_assignment_notice", side_effect=record):
-            for minutes, expected in ((owner_wait - 1, []), (owner_wait, [OWNER.id]),
-                                      (owner_wait + producer_wait - 1, [OWNER.id]),
-                                      (owner_wait + producer_wait, [OWNER.id, BOB.id]),
-                                      (owner_wait + 3 * producer_wait, [OWNER.id, BOB.id])):
+            for minutes, expected in ((owner_wait - 1, []), (owner_wait, [BOB.id]),
+                                      (owner_wait + producer_wait - 1, [BOB.id]),
+                                      (owner_wait + producer_wait, [BOB.id, OWNER.id]),
+                                      (owner_wait + 3 * producer_wait, [BOB.id, OWNER.id])):
                 with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                     the_list.remind_unanswered_questions(store, members)
                 self.assertEqual(sent, expected, minutes)
@@ -1033,7 +1064,17 @@ class TheListTests(unittest.TestCase):
             list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
             with patch.object(the_list, "now", return_value=START + timedelta(days=1)):
                 the_list.remind_unanswered_questions(store, members)
-            self.assertEqual(sent, [OWNER.id, BOB.id])
+            self.assertEqual(sent, [BOB.id, OWNER.id])
+
+    def test_question_on_a_change_with_one_agent_for_both_orders_sends_one_order(self) -> None:
+        item = self.change_question()
+        store = list_records.item_store(MORTY.id)
+        the_list.save_item(store, replace(list_records.load(MORTY.id, item.id), producer=OWNER.id))
+        with patch.object(the_list, "_send_assignment_notice") as send:
+            for minutes in (10, 20, 60):
+                with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                    the_list.remind_unanswered_questions(store, staff.snapshot())
+        self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in send.call_args_list], [OWNER.id])
 
     def test_question_on_a_change_of_a_gone_unit_goes_to_its_showrunner(self) -> None:
         _ = self.change_question()
@@ -1043,11 +1084,11 @@ class TheListTests(unittest.TestCase):
         retired = replace(OWNER, worktree=staff.RemovedWorktree(local_machine(), self.root))
         others = tuple(row for row in members.rows if row.id != OWNER.id)
         moment = START + timedelta(hours=1)
-        for name, rows, owner in (("active", members.rows, OWNER.id), ("exited", (*others, exited), RUNNER.id),
-                                  ("retired", (*others, retired), RUNNER.id), ("removed", others, RUNNER.id)):
+        for name, rows, unit in (("active", members.rows, OWNER.id), ("exited", (*others, exited), RUNNER.id),
+                                 ("retired", (*others, retired), RUNNER.id), ("removed", others, RUNNER.id)):
             with self.subTest(name=name):
                 orders = the_list.due_change_question_orders(store, replace(members, rows=rows), moment)
-                self.assertEqual([order.owner for order in orders], [owner])
+                self.assertEqual([(order.first, order.second) for order in orders], [(BOB.id, unit)])
 
     def test_question_on_a_change_with_no_readable_item_gets_both_orders(self) -> None:
         store = list_records.item_store(MORTY.id)
@@ -1077,7 +1118,7 @@ class TheListTests(unittest.TestCase):
                     for minutes in (10, 20, 60):
                         with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                             the_list.remind_unanswered_questions(store, members)
-                self.assertEqual([target for target, _, _ in sent], [OWNER.id, producer])
+                self.assertEqual([target for target, _, _ in sent], [producer, OWNER.id])
                 self.assertEqual(sorted(path.name for path in receipts.iterdir()),
                                  [f"{subject}-14ea165c-owner", f"{subject}-14ea165c-producer"])
                 self.assertEqual("L999" in errors.getvalue(), cell == "L999")
@@ -1108,7 +1149,7 @@ class TheListTests(unittest.TestCase):
                 with (fault, redirect_stderr(errors), patch.object(the_list, "now", return_value=moment),
                       patch.object(the_list, "_send_assignment_notice", side_effect=record)):
                     the_list.remind_unanswered_questions(store, staff.snapshot())
-                self.assertEqual(sent, [RUNNER.id])
+                self.assertEqual(sent, [MORTY.id])
                 self.assertIn("the_list: changes: question reminder: ", errors.getvalue())
 
     def test_question_on_a_change_with_no_readable_time_sends_both_orders_once(self) -> None:
@@ -1136,9 +1177,9 @@ class TheListTests(unittest.TestCase):
                         os.utime(delivery)
                         with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                             the_list.remind_unanswered_questions(store, staff.snapshot())
-                self.assertEqual(sent, [(OWNER.id, 0), (BOB.id, 10)])
+                self.assertEqual(sent, [(BOB.id, 0), (OWNER.id, 10)])
 
-    def test_question_on_a_change_with_no_owner_at_work_sends_one_order_to_the_producer(self) -> None:
+    def test_question_on_a_change_with_no_unit_at_work_sends_one_order_to_the_producer(self) -> None:
         _ = self.change_question()
         store = list_records.item_store(MORTY.id)
         members = staff.snapshot()
@@ -1153,7 +1194,7 @@ class TheListTests(unittest.TestCase):
 
                 def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
                            sent: list[tuple[staff.StaffId, int]] = sent) -> None:
-                    self.assertTrue(urgent and once_key.endswith(f"-producer:{recipient.id}"), once_key)
+                    self.assertTrue(urgent and once_key.endswith(f"-owner:{recipient.id}:{recipient.id}"), once_key)
                     self.assertIn(", and it has no answer. ", text)
                     sent.append((recipient.id, minutes))
 
@@ -1162,8 +1203,9 @@ class TheListTests(unittest.TestCase):
                     for minutes in (9, 10, 12, 20, 60):
                         with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                             the_list.remind_unanswered_questions(store, replace(members, rows=rows))
-                    # A later owner gets no second order.
-                    self.assertEqual(the_list.due_change_question_orders(store, members, START + timedelta(days=1)), [])
+                    # A unit that is at work again gets the second order.
+                    order, = the_list.due_change_question_orders(store, members, START + timedelta(days=1))
+                    self.assertEqual((order.reminder, order.second), (the_list.QuestionReminder.SECOND, OWNER.id))
                 self.assertEqual(sent, [(producer, 10)])
 
     def test_question_on_a_change_with_a_verdict_gets_no_order(self) -> None:

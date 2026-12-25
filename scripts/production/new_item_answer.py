@@ -37,6 +37,15 @@ def refused_answer(words: str, commands: tuple[str, ...] | None = None) -> str:
     return "The answer is not saved. " + returned_words(words, commands)
 
 
+def other_command(key: str) -> str:
+    """Say that a command cannot answer a New item, and name each command that can."""
+    commands = cast(Callable[[str], tuple[str, ...]],
+                    import_module("scripts.review_links.change_page").new_item_answer_commands)(key)
+    if not commands:
+        return "This command cannot answer a New item. No question waits for this answer."
+    return "\n".join(("This command cannot answer a New item. The agent that has the item answers with:", *commands))
+
+
 class AnswerNotOnList(OSError):
     """The answer is in its own record, but the write to the List failed. The same command finishes the write."""
 

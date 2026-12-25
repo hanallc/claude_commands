@@ -289,14 +289,25 @@ It uses the producer when available and the List producer otherwise.
 Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List producer.
 Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
-The saved recipient, the List producer and each agent that can get an order for the question can answer from the List command. The command refuses each other agent.
+These agents can answer a question on a List item: the saved recipient, the assignee of the item, the producer of the item and the List producer. The command refuses each other agent.
+These agents can answer a question on a change:
+
+- each saved recipient of a question on a change of the same List item
+- the unit in the Producer cell, its showrunner and its producer
+- the agent that has the change on its card
+- each agent that nate asked to check the change
+- the assignee and the producer of its List item
+- the List producer
+
+Each command for an answer on a change uses this check. The saved author is the agent that ran the command.
 
 A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and a question on an open change. What nate sent from New item goes along its route: a question, a Bug, an Investigation and a Proposal use the same agents, the same times, the same retry and the same Late mark. The points below about a question from New item apply to all four kinds.
 
-- The owner gets the first order after `question_answer.owner_minutes`.
-- The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
-- For a change, the owner is the unit in the Producer cell. If that unit is retired or exited, its showrunner gets the order.
-- For a change with no owner at work, the producer gets the only order, at the time of the first order. If the producer is not at work, the List producer gets it.
+- The first order goes to the agent that the page names, after `question_answer.owner_minutes`. This agent is the saved recipient of the question.
+- The second order goes `question_answer.producer_minutes` after the first one. For a question on a List item, the producer of the item gets it. If the producer had the first order, the assignee of the item gets the second one.
+- For a change, the first order goes to the saved recipient. If there is no saved recipient, or if it is not at work, the producer of the List item gets the first order. If that producer is not at work, the List producer gets it.
+- For a change, the second order goes to the unit in the Producer cell, because that unit knows the change. If the unit is retired or exited, its showrunner gets the order.
+- For a change, there is only the first order when both orders have the same agent, or when no unit is at work.
 - The wait on a change starts at the hand-over time of the question. Each new question has this time. If the time is absent or bad, the question is old: the first order goes at once and its text shows no time.
 - For a question from New item, the first agent of the route gets one order after `question_answer.owner_minutes`. After `question_answer.producer_minutes` more with no answer, the question goes on to the next agent of the route. Each later agent also has `question_answer.producer_minutes`. The last agent keeps the question.
 - A question from New item goes on at once when its present agent is not available: the agent has no place on the route, or two checks find its session stopped. A session that natedev cannot check counts as live. An agent that left the staff has no place on the route.
@@ -311,11 +322,11 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - The orders for a Bug, an Investigation or a Proposal stop when an agent took the item. An agent took it when it has a first answer, or when its state is not New. A Proposal that has a decision gets no order. An item that nate did not request gets no order. A follow-up on a report gives no order. A report gets no order when nate asked a List question on its card, because that question replaces the report and gets its own orders.
 - The order names the kind. For a Bug, an Investigation or a Proposal it also says how to answer: with the result or a decision, and with no receipt. It says that the first answer ends the wait, and that the state Working or Queued takes the item. The first message of these kinds has the same text before its command when the report is on the List (`_REPORT_ANSWER_GUIDE`). The copy to the assignee also has it when the copy has the command. A question, a follow-up on a report and a report with no List item do not have this text. A report with no List item has no state to set.
 - A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
-- A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
+- A change with no List item, or with an item that cannot be read, still gets both orders. The first one then goes to the producer of the unit in the producer map, else to the List producer.
 - A fault in the change read does not stop the orders for List items. A damaged conversation stops only the orders of its own item.
-- `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order for a question on a List item or a change. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.
+- `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order for a question on a List item or a change. The name with `owner` is for the first order, and the name with `producer` is for the second order. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.
 - `.question-reminders/<item>-<question id>-route` records a question from New item: the time when the wait of its present agent started, `late` or `waiting`, and the agents of the question in order. While the order to the present agent is not delivered, a second line has the reason for the order. If this file is absent, the job makes it from the owner, producer and next-agent receipts of the question. The owner receipt is for the order to the producer that nate sent the question to. If the job cannot read this file, or its time is in the future, the job does the same. With no such receipts, the question starts its route again. The key of an order names the question and the agent, so `send.py` drops a second copy of an order that it delivered. If the job cannot write a file of the question, it reports the fault and sends the order that is due. The question cannot go further along its route, and the item cannot start to show Late, until the job can write the file.
-- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. The job then reads each open question on a change from that conversation. An answer, a cancel or a verdict ends its orders. A parked item gets none. A close of the item gives each of its open changes a verdict, and that ends their questions. A question that still waits on a change of a Closed item keeps its orders. The job copies the receipts also when the change has no owner at work. If a change had no item in its table, its receipts have the change key. The job copies them to the name of the item, so no second order comes.
+- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. The job then reads each open question on a change from that conversation. An answer, a cancel or a verdict ends its orders. A parked item gets none. A close of the item gives each of its open changes a verdict, and that ends their questions. A question that still waits on a change of a Closed item keeps its orders. The job copies the receipts also when the change has no unit at work. If a change had no item in its table, its receipts have the change key. The job copies them to the name of the item, so no second order comes.
 
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.

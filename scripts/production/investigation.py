@@ -1087,7 +1087,7 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
             raise InvestigationError("The selected investigation changed.")
     else:
         if isinstance(item.submission, new_item_dialog.ReviewSubmission):
-            raise InvestigationError("Use the answer command of the List item.")
+            raise InvestigationError(new_item_answer.other_command(item.submission_scope))
         original = path if new_records.list_path(path) else store.path(identity)
         delivery = change_routing.delivery_path(change_routing.review_root(), original, identity)
         question = change_routing.delivery_slots(delivery).question

@@ -47,6 +47,7 @@ from scripts.review_links import (
     decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
     review_later, review_submissions,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.review_links.refusal_answer_index import RefusalAnswerSending
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results, source_retry_results
 from scripts.review_links.test_review_submissions import PNG
@@ -2985,7 +2986,7 @@ function installCardTransport(view){
                     assert isinstance(saved.delivery, change_page.MessageDelivery)
                     request = self.status.slots(saved.delivery.page, saved.delivery.row).question
                     assert isinstance(request, change_page.OpenQuestion)
-                    _ = change_page.answer_item(key, 'The new check passes.', request.question_id, self.status)
+                    _ = answer_as_owner(key, 'The new check passes.', request.question_id, self.status)
                     refreshed = review_page.build_snapshot(self.root)
                     self.assertEqual(refreshed.records[key].state, review_items.ReviewState.OPEN)
                     self.assert_studio_report(refreshed, key,

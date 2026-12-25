@@ -2912,9 +2912,41 @@ class ReviewSubmissionTests(unittest.TestCase):
                     except SystemExit as error:
                         result = error.code
                 self.assertEqual(result, 2)
-                self.assertIn('needs to reply' if action == 'answer' else 'sent Question', output.getvalue())
+                expected = {'answer': 'needs to reply', 'withdraw': 'sent Question',
+                            'reply': change_page.new_item_answer_commands(sent.key)[0]}
+                self.assertIn(expected[action], output.getvalue())
                 self.assertEqual(sent.path.read_bytes(), saved)
                 self.assertEqual(ordinary.path.read_bytes(), ordinary_before)
+
+    def test_an_old_answer_command_names_the_command_that_answers_a_new_item_off_the_list(self) -> None:
+        words = 'The repair is ready.'
+
+        def old_answer(saved: submissions.SavedSubmission) -> None:
+            if saved.kind is submissions.SubmissionKind.QUESTION:
+                record = next(record for record in self.questions() if record.path == saved.path)
+                update_registration.prepare_reply_record(record, words, OWNER, identities=self.identities)()
+            elif saved.kind is submissions.SubmissionKind.PROPOSAL:
+                _ = proposal_issue.record_review(saved.path, 'Answer: ' + words, review_events.NoMark(),
+                                                 date(2026, 11, 25), submission_reply=proposal_issue.NoProposalSubmissionReply())
+            else:
+                _ = investigation.answer(OWNER, saved.id, words)
+
+        for kind in (submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.INVESTIGATION,
+                     submissions.SubmissionKind.BUG, submissions.SubmissionKind.PROPOSAL):
+            with self.subTest(kind=kind):
+                saved = submissions.submit(request(kind))
+                self.assertIsNone(submissions.list_place(saved.key))
+                before = saved.path.read_bytes()
+                with self.assertRaises((record_store.SubmissionError, update_registration.RegistrationFailure,
+                                        list_destination.InvestigationError)) as refused:
+                    old_answer(saved)
+                self.assertEqual(saved.path.read_bytes(), before)
+                command = next(line for line in str(refused.exception).splitlines() if ' answer-question ' in line)
+                self.assertIn(saved.key, command)
+                arguments = shlex.split(command)[2:]
+                arguments[-1] = words
+                self.assertEqual(self.run_as_owner(arguments), 0)
+                self.assertIn(words, saved.path.read_text())
 
     def test_f014_migration_preserves_the_ordinary_question_with_the_same_title(self) -> None:
         scope = read_production(OWNER, self.members)

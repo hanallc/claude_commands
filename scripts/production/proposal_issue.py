@@ -38,7 +38,7 @@ from scripts.console_text import check as console_text
 from scripts.lib import atomic_file, urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production.issues import PROPOSAL_TAG, Issue, frontmatter, header_fields, issue_text_header
-from scripts.production import list_exchange, list_records, list_settings, new_records, record_store, staff, unit_names
+from scripts.production import list_exchange, list_records, list_settings, new_item_answer, new_records, record_store, staff, unit_names
 from scripts.review_links import new_item_dialog, reply_proofs, review_events
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewLog, ReviewMark, StoredReviewLog
 
@@ -211,6 +211,11 @@ def _submission_reply_is_repeat(issue: Issue, key: new_item_dialog.ScopedSubmiss
     return repeated
 
 
+def _submission_key(issue: Issue, origin: new_item_dialog.ReviewSubmission) -> str:
+    return new_item_dialog.submission_key(new_item_dialog.SubmissionKind.PROPOSAL, proposal_owner(issue),
+                                          submission_identity(issue), origin.request_id)
+
+
 def _require_no_later_question(issue: Issue, origin: new_item_dialog.ReviewSubmission) -> None:
     """Refuse a reply to a Proposal when a List question on its card replaces it."""
     if on_list(issue.path):
@@ -218,8 +223,7 @@ def _require_no_later_question(issue: Issue, origin: new_item_dialog.ReviewSubmi
     else:
         find_place = cast(Callable[[str], tuple[staff.StaffId, str] | None],
                           import_module("scripts.review_links.review_submissions").list_place)
-        place = find_place(new_item_dialog.submission_key(
-            new_item_dialog.SubmissionKind.PROPOSAL, proposal_owner(issue), submission_identity(issue), origin.request_id))
+        place = find_place(_submission_key(issue, origin))
         if place is None:
             return
         item = list_records.load(*place)
@@ -265,9 +269,10 @@ def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, 
             if issue != submission_reply.selected:
                 raise record_store.SubmissionError("The selected Proposal changed.")
         lines_to_append = (words,) if isinstance(words, str) else words
-        if not isinstance(submission_reply, ProposalSubmissionReply) and issue.value("review_submission") and any(
-                line.startswith("Answer: ") for line in lines_to_append):
-            raise record_store.SubmissionError("Use the answer command of the List item.")
+        if (not isinstance(submission_reply, ProposalSubmissionReply)
+                and any(line.startswith("Answer: ") for line in lines_to_append)
+                and isinstance(origin := review_submission(issue), new_item_dialog.ReviewSubmission)):
+            raise record_store.SubmissionError(new_item_answer.other_command(_submission_key(issue, origin)))
         events = before
         for line in lines_to_append:
             events = review_events.append(events, ReviewLog(datetime.now(timezone.utc), who, line))

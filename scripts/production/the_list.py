@@ -7653,9 +7653,12 @@ def remind_late_producers(store: record_store.NumberedRecords, members: staff.St
 
 
 class QuestionReminder(StrEnum):
-    """The two orders for a question of nate with no answer (List 2495). A New item question uses QuestionHolders."""
-    OWNER = "owner"
-    PRODUCER = "producer"
+    """The two orders for a question of nate with no answer (List 2495). A New item question uses QuestionHolders.
+
+    The values are in the names of saved receipts, so they do not change.
+    """
+    FIRST = "owner"
+    SECOND = "producer"
 
 
 # A read of a record, of the staff or of a question registration can fail with each of these.
@@ -7959,21 +7962,20 @@ def _question_reminder_due(subject: str, question: question_record.Question, rec
                            moment: datetime) -> QuestionReminder | None:
     """Return the next order that is due, or None.
 
-    The owner order comes first. The producer wait starts at the owner order's receipt,
-    so the owner always gets its full wait.
+    The second wait starts at the receipt of the first order, so the first agent always gets its full wait.
     """
-    owner_minutes, producer_minutes = question_wait_minutes()
-    owner_sent = _question_order_sent(_question_receipt(receipts, subject, question.question_id, QuestionReminder.OWNER))
-    if owner_sent is None:
+    first_minutes, second_minutes = question_wait_minutes()
+    first_sent = _question_order_sent(_question_receipt(receipts, subject, question.question_id, QuestionReminder.FIRST))
+    if first_sent is None:
         start = _stored_moment(question.asked_at)
-        if start is None or moment < start + timedelta(minutes=owner_minutes):
+        if start is None or moment < start + timedelta(minutes=first_minutes):
             return None
-        return QuestionReminder.OWNER
-    if _question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER).exists():
+        return QuestionReminder.FIRST
+    if _question_receipt(receipts, subject, question.question_id, QuestionReminder.SECOND).exists():
         return None
-    if moment < owner_sent + timedelta(minutes=producer_minutes):
+    if moment < first_sent + timedelta(minutes=second_minutes):
         return None
-    return QuestionReminder.PRODUCER
+    return QuestionReminder.SECOND
 
 
 _LATE_QUESTION = "late"
@@ -8079,14 +8081,14 @@ def _nate_answered(item: ListItem, native: NativeQuestion) -> datetime | None:
 def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
     """Tell if a question of nate waits too long.
 
-    A List question is Late after its producer order (List 2495). A New item question is Late when it went on
+    A List question is Late after its second order (List 2495). A New item question is Late when it went on
     because of no answer, or when the wait of its present agent ended. It is not Late while an agent waits for nate.
     """
     if item.state is ItemState.CLOSED:
         return False
     receipts = _question_receipts(folder(keeper))
     from_new_item = item.waiting_question_ids or waiting_new_item_ids(item)
-    return (any(_question_receipt(receipts, item.id, identity, QuestionReminder.PRODUCER).exists()
+    return (any(_question_receipt(receipts, item.id, identity, QuestionReminder.SECOND).exists()
                 for identity in open_question_ids(item))
             or any(_native_question_late(_holders_path(receipts, item.id, identity), item) for identity in from_new_item))
 
@@ -8165,11 +8167,15 @@ def _present_agent(item: ListItem, native: NativeQuestion, keeper: staff.StaffId
 
 def _question_agents(item: ListItem, question: question_record.Question, keeper: staff.StaffId
                      ) -> tuple[staff.StaffId, staff.StaffId]:
-    """Return the agents of the first and the second order for a List question. Each of them can answer it."""
-    owner = question.recipient_id(keeper)
-    if owner == keeper and not isinstance(item.owner, UnassignedOwner):
-        owner = item.owner
-    return owner, item.producer or keeper
+    """Return the agents of the first and the second order for a List question.
+
+    The page names the first one. The second one is the producer of the item. If that is the first agent,
+    the assignee of the item gets the second order.
+    """
+    first, second = question.recipient_id(keeper), item.producer or keeper
+    if second == first and not isinstance(item.owner, UnassignedOwner):
+        second = item.owner
+    return first, second
 
 
 @dataclass(frozen=True)
@@ -8179,8 +8185,8 @@ class QuestionOrder:
     place: str
     question: question_record.Question
     reminder: QuestionReminder
-    owner: staff.StaffId | None
-    producer: staff.StaffId
+    first: staff.StaffId
+    second: staff.StaffId
     answer_command: str
 
 
@@ -8199,17 +8205,17 @@ def _question_order_text(place: str, question: question_record.Question, waited:
 
 def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.StaffSnapshot) -> None:
     """Send the order, then save its receipt."""
-    owner = members.by_id(order.owner) if order.owner is not None else None
-    target = owner if order.reminder is QuestionReminder.OWNER else members.by_id(order.producer)
+    first = members.by_id(order.first)
+    target = first if order.reminder is QuestionReminder.FIRST else members.by_id(order.second)
     if target is None:
         return
     receipt = _question_receipt(receipts, order.subject, order.question.question_id, order.reminder)
-    waited = ("it has no answer" if order.reminder is QuestionReminder.OWNER or order.owner is None
-              else f"it still has no answer from {owner.name if owner is not None else 'its owner'}")
+    waited = ("it has no answer" if order.reminder is QuestionReminder.FIRST
+              else f"it still has no answer from {first.name if first is not None else 'the first agent'}")
     text = _question_order_text(order.place, order.question, waited, order.answer_command)
     saved = now().isoformat()
-    # Two orders of one question can go to two agents. The key names the agent and the owner of the wait.
-    key = ":".join(("list-question-late", receipt.name, target.id, *([order.owner] if order.owner is not None else [])))
+    # Two orders of one question can go to two agents. The key names the agent and the first agent.
+    key = ":".join(("list-question-late", receipt.name, target.id, order.first))
     _ = _send_assignment_notice(target, text, urgent=True, once_key=key)
     receipts.mkdir(mode=0o700, exist_ok=True)
     write_text_atomic(receipt, saved + "\n", new_file_mode=0o600)
@@ -8675,35 +8681,58 @@ def answer_native_question(keeper: staff.StaffId, item: ListItem, native: Native
     return not saved.repeated
 
 
-def _change_question_owner(row: Mapping[str, str], members: staff.StaffSnapshot) -> staff.StaffId | None:
+def _change_question_unit(row: Mapping[str, str], members: staff.StaffSnapshot) -> staff.StaffId | None:
     """Return the unit of the change. A retired or exited unit gives its place to its showrunner."""
     unit = staff.StaffId(row.get("Producer", ""))
     chain = (*investigation.owner_chain(unit, members), staff.StaffId(row.get("Production", "")))
     return next((identity for identity in chain if _at_work(identity, members)), None)
 
 
-def _change_question_producer(item: ListItem | None, owner: staff.StaffId | None, members: staff.StaffSnapshot,
+def _change_question_producer(item: ListItem | None, unit: staff.StaffId | None, members: staff.StaffSnapshot,
                               keeper: staff.StaffId) -> staff.StaffId:
-    """Return the producer of the List item, else of the owner in the producer map, else the List producer.
+    """Return the producer of the List item, else of the unit in the producer map, else the List producer.
 
     A producer that is not at work gives its place to the List producer.
     """
     from scripts.production import producer_map
     producer = item.producer if item is not None else ""
-    if item is None and owner is not None:
-        mapped = producer_map.producer_for(owner, members)
+    if item is None and unit is not None:
+        mapped = producer_map.producer_for(unit, members)
         producer = mapped.producer.id if isinstance(mapped, producer_map.MappedProducer) else ""
     return producer if producer and _at_work(producer, members) else keeper
 
 
+def require_change_answerer(row: Mapping[str, str], asked: tuple[staff.StaffId, ...], answerer: staff.StaffRow,
+                            members: staff.StaffSnapshot) -> None:
+    """Let each agent that has the change, its List item or an order for its question answer. Refuse each other agent."""
+    listed = record_store.list_keeper(conf.read_or_repository("console"), members)
+    keeper = listed.id if listed is not None else staff.StaffId("")
+    item: ListItem | None = None
+    # An unreadable item must not stop an answer.
+    with suppress(ListError, ValueError, OSError):
+        item = list_records.load(keeper, row["Item"]) if keeper and row.get("Item") else None
+    unit = staff.StaffId(row.get("Producer", ""))
+    # An agent can repeat its answer command after the answer, so an answered question also counts.
+    messages = item.conversation.messages if item is not None and item.conversation else ()
+    recipients = [message.recipient for message in messages if message.source_slot and message.recipient]
+    identities = dict.fromkeys((
+        *asked, *recipients, *investigation.owner_chain(unit, members), staff.StaffId(row.get("Production", "")),
+        *((item.owner, item.producer) if item is not None else ()),
+        _change_question_producer(item, _change_question_unit(row, members), members, keeper), keeper))
+    answerers = tuple(member for identity in identities if (member := members.by_id(staff.StaffId(identity))) is not None)
+    _require_answerer(answerers, answerer, "change")
+
+
 def change_question_order(store: record_store.NumberedRecords, key: str, item_id: str,
-                          question: question_record.Question, owner: staff.StaffId | None, members: staff.StaffSnapshot,
+                          question: question_record.Question, unit: staff.StaffId | None, members: staff.StaffSnapshot,
                           moment: datetime) -> QuestionOrder | None:
     """Return the order that is due for one open question on a change, or None.
 
+    The first order goes to the agent that the page names. The second order goes to the unit of the change.
+
     The receipt has the number of the List item of the change, so a move of the change sends no second order.
     A change with no item uses its own key. A missing or unreadable item never stops the order.
-    With no owner at work, the producer gets the only order, at the time of the first order.
+    With no unit at work, or with one agent for both orders, only the first order goes.
     A new question always has its time. With no readable time the question is old, and its first order is due now.
     """
     item: ListItem | None = None
@@ -8717,14 +8746,16 @@ def change_question_order(store: record_store.NumberedRecords, key: str, item_id
     subject = item_id or key.replace("/", "-")
     receipts = _question_receipts(store.folder())
     reminder = _question_reminder_due(subject, _timed_question(question), receipts, moment)
-    if reminder is None or _question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER).exists():
+    if reminder is None or _question_receipt(receipts, subject, question.question_id, QuestionReminder.SECOND).exists():
         return None
-    if owner is None or not _at_work(owner, members):
-        owner, reminder = None, QuestionReminder.PRODUCER
+    producer = _change_question_producer(item, unit, members, store.owner)
+    asked = question.recipient_id(producer)
+    first = asked if _at_work(asked, members) else producer
+    if reminder is QuestionReminder.SECOND and unit in (None, first):
+        return None
     reply_command = cast(Callable[[str, str], str], import_module("scripts.review_links.change_page").reply_command)
     place = f"change {key}" + (f" (List item {item.number})" if item is not None else "")
-    return QuestionOrder(subject, place, question, reminder, owner,
-                         _change_question_producer(item, owner, members, store.owner), reply_command(key, question.question_id))
+    return QuestionOrder(subject, place, question, reminder, first, unit or first, reply_command(key, question.question_id))
 
 
 def _delivery_question_order(store: record_store.NumberedRecords, key: str, row: Mapping[str, str], delivery: Path,
@@ -8738,7 +8769,7 @@ def _delivery_question_order(store: record_store.NumberedRecords, key: str, row:
         return None
     handed_at = review_items.delivery_time(fields, "handed_at")
     question = question_record.Question(asked.question_id, handed_at.isoformat() if handed_at is not None else "", asked.text)
-    return change_question_order(store, key, row.get("Item", ""), question, _change_question_owner(row, members),
+    return change_question_order(store, key, row.get("Item", ""), question, _change_question_unit(row, members),
                                  members, moment)
 
 
@@ -8766,9 +8797,9 @@ def _moved_change_question_orders(store: record_store.NumberedRecords, members: 
                 continue
             item = list_records.load(store.owner, identity)
             for key, question in item_changes.open_questions(item):
-                owner = _change_question_owner(item_changes.cells(item, key), members)
+                unit = _change_question_unit(item_changes.cells(item, key), members)
                 _keep_change_receipts(_question_receipts(store.folder()), key, item.id, question)
-                if order := change_question_order(store, key, item.id, question, owner, members, moment):
+                if order := change_question_order(store, key, item.id, question, unit, members, moment):
                     due.append(order)
         except (ListError, ValueError, OSError) as error:
             print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
@@ -8822,16 +8853,16 @@ def _send_question_orders(orders: Iterable[QuestionOrder], receipts: Path, membe
 
 def _item_question_order(item: ListItem, waiting: question_record.Question, reminder: QuestionReminder,
                          keeper: staff.StaffId) -> QuestionOrder:
-    owner, producer = _question_agents(item, waiting, keeper)
-    return QuestionOrder(item.id, f"List item {item.number}", waiting, reminder, owner, producer,
+    first, second = _question_agents(item, waiting, keeper)
+    return QuestionOrder(item.id, f"List item {item.number}", waiting, reminder, first, second,
                          question_answer_command(keeper, item.id, waiting.question_id))
 
 
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
     """Send the urgent orders for a question of nate with no answer, on a List item or on a change (List 2495).
 
-    The owner gets an order after the first wait. The producer gets one after the second wait,
-    measured from the owner order. A receipt file keeps each order to one send.
+    The agent that the page names gets an order after the first wait. The second agent gets one after the
+    second wait, measured from the first order. A receipt file keeps each order to one send.
     What nate sent from New item goes along its route instead.
     A fault in the change read never stops the orders of the List items.
     """
@@ -14596,7 +14627,7 @@ class ListQuestionStore:
         if question is None or question.answer is not None:
             raise ActionChanged("This item has no open question with that id.")
         answerer = self.answerer
-        allowed = (self.keeper, question.recipient_id(self.keeper), *_question_agents(current, question, self.keeper))
+        allowed = (self.keeper, current.owner, *_question_agents(current, question, self.keeper))
         if answerer is NoQuestionAnswerer.ABSENT or answerer.member.id not in (*allowed, answerer.list_keeper):
             raise question_record.AnswerRefused("Only the question recipient, the item producer or the List producer can answer.")
         return answerer

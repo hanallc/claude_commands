@@ -32,6 +32,7 @@ from scripts.review_links import (
     new_item_dialog, page_frame, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -213,15 +214,15 @@ class ListPageTests(ListPageFixture):
             status = change_page.DeliveryStatus(status.root)
             self.assertEqual(status.slots(page, "C2").question, question)
             with patch.object(change_review, "record_review_log", side_effect=OSError("stop after answer")):
-                self.assertTrue(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+                self.assertTrue(answer_as_owner(keys[1], "The first.", question.question_id, status))
             interrupted = list_records.load(MORTY.id, item.id)
             self.assertNotIn("Answer: The first.", item_changes.cells(interrupted, keys[1])["Review log"])
             status = change_page.DeliveryStatus(status.root)
-            self.assertFalse(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+            self.assertFalse(answer_as_owner(keys[1], "The first.", question.question_id, status))
             saved = list_records.load(MORTY.id, item.id)
             events = review_events.decode(item_changes.cells(saved, keys[1])["Review log"])
             self.assertEqual([event.words for event in events if event.words.startswith("Answer:")], ["Answer: The first."])
-            self.assertFalse(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+            self.assertFalse(answer_as_owner(keys[1], "The first.", question.question_id, status))
             change_page.recover_pending(status)
             self.assertFalse(status.slots(page, "C1").validation_requested)
             self.assertEqual(send.call_count, 2)

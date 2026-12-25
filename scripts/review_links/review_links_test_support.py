@@ -72,6 +72,7 @@ from scripts.review_links import (
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     pasted_image, settings_page, studio_page, staff_names,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
@@ -3834,7 +3835,7 @@ class ReviewPageFixture(unittest.TestCase):
         pending = self.status.slots(delivery.page, delivery.row).question
         assert isinstance(pending, change_page.OpenQuestion)
         with patch.object(answer_sources, 'file_saved_review'):
-            self.assertTrue(change_page.answer_item(key, 'The check passed.', pending.question_id, self.status))
+            self.assertTrue(answer_as_owner(key, 'The check passed.', pending.question_id, self.status))
         return key
 
     def check_not_saved_list(self, steps: str, *, card_key: str = '', listing: bytes | None = None) -> None:
@@ -4670,7 +4671,7 @@ STEPS
                     if kind == review_items.ReviewType.QUESTION and wait == 'question' and action == 'question':
                         assert isinstance(delivery, change_page.MessageDelivery)
                         request = case.status.slots(delivery.page, delivery.row).question
-                        self.assertTrue(change_page.answer_item(key, 'An old answer.', old_id, case.status))
+                        self.assertTrue(answer_as_owner(key, 'An old answer.', old_id, case.status))
                         after = next(item for item in review_items.read(case.root) if item.key == key)
                         assert isinstance(after.source, review_items.QuestionSource)
                         self.assertEqual(after.state, review_items.ReviewState.WAITING)
@@ -4681,7 +4682,7 @@ STEPS
                     elif wait in ('question', 'native'):
                         record_before = updated
                         with self.assertRaises((ValueError, update_registration.RegistrationFailure)):
-                            _ = change_page.answer_item(key, 'An old answer.', old_id, case.status)
+                            _ = answer_as_owner(key, 'An old answer.', old_id, case.status)
                         after = next(item for item in review_items.read(case.root) if item.key == key)
                         self.assertEqual(after, record_before)
                     if action == 'question':
@@ -4691,7 +4692,7 @@ STEPS
                         assert isinstance(request, change_page.OpenQuestion)
                         self.assertNotEqual(request.question_id, old_id)
                         self.assertIn('--question '+request.question_id, delivery.message)
-                        _ = change_page.answer_item(key, 'The new case passes.', request.question_id, case.status)
+                        _ = answer_as_owner(key, 'The new case passes.', request.question_id, case.status)
                         self.assertEqual(next(item.state for item in review_items.read(case.root) if item.key == key),
                                          review_items.ReviewState.OPEN)
                 finally:

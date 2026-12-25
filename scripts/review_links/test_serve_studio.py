@@ -13,6 +13,7 @@ from scripts.review_links import (
     review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_cache, studio_page,
     test_review_page,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 import base64
@@ -4042,7 +4043,7 @@ return [new URL(location.href).searchParams.get('page'),
         self.assertIsInstance(question, change_page.OpenQuestion)
         assert isinstance(question, change_page.OpenQuestion)
         self.assertEqual(question.question_id, asked.question_id)
-        self.assertTrue(change_page.answer_item(key, 'The layout changed.', asked.question_id, recovered))
+        self.assertTrue(answer_as_owner(key, 'The layout changed.', asked.question_id, recovered))
 
     def test_review_reports_whether_each_action_saved_words(self) -> None:
         case = self.review_fixture(changes=2)
@@ -4055,7 +4056,7 @@ return [new URL(location.href).searchParams.get('page'),
         pending = case.status.slots(delivery.page, delivery.row).question
         assert isinstance(pending, change_page.OpenQuestion)
         with patch.object(answer_sources, 'file_saved_review'):
-            self.assertTrue(change_page.answer_item(change, 'The check passed.', pending.question_id, case.status))
+            self.assertTrue(answer_as_owner(change, 'The check passed.', pending.question_id, case.status))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         with (patch.object(self.server, 'review_cache', cache),
@@ -6202,7 +6203,7 @@ return [new URL(location.href).searchParams.get('page'),
                         record, reply, record.owner, identities=update_registration.QuestionStaff.read(),
                         question_id=question.question_id)()
                 else:
-                    self.assertTrue(change_page.answer_item(key, reply, question.question_id, case.status))
+                    self.assertTrue(answer_as_owner(key, reply, question.question_id, case.status))
                 saved = list_records.load(row.keeper, row.item.id)
                 assert saved.conversation is not None
                 self.assertEqual([message.words for message in saved.conversation.messages][-2:], [words, reply])

@@ -196,7 +196,8 @@ def open_questions(item: ListItem) -> Iterator[tuple[str, question_record.Questi
     """Read each waiting question as the reminder job takes it. A question with no saved time has an empty time."""
     for key, message in waiting_questions(item):
         asked = message.time.isoformat() if isinstance(message.time, datetime) else ""
-        yield key, question_record.Question(message.source_slot, asked, message.words)
+        recipient = message.recipient or question_record.DefaultQuestionRecipient.PAGE
+        yield key, question_record.Question(message.source_slot, asked, message.words, recipient=recipient)
 
 
 @dataclass(frozen=True)

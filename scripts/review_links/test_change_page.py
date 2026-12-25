@@ -57,6 +57,7 @@ from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
 from scripts.review_links import answer_sources, list_page, staff_names
 from scripts.review_links import new_item_dialog, question_path, question_record, review_actions, review_items, review_page, review_submissions, send_hold
+from scripts.review_links.change_answer_test_support import calling_as
 from scripts.review_links.old_reply_test_support import save_old_proof
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
@@ -630,7 +631,7 @@ class ChangePageTests(unittest.TestCase):
         arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
                      "--row", "C1", "--question", question.question_id, "--text"]
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}),
-              rewriting_reader("The window stays open.")):
+              calling_as(self.showrunner_id), rewriting_reader("The window stays open.")):
             self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
             saved = status.slots(self.page, "C1").question
             self.assertEqual(saved, change_page.AnsweredQuestion(
@@ -725,10 +726,60 @@ class ChangePageTests(unittest.TestCase):
         arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
                      "--row", "C1", "--question", question.question_id, "--text"]
         first = "The page changes."
-        with patch.object(review, "review_question", return_value=review.QuestionReviewFailed(first, ("Name the change.",))):
+        with (calling_as(self.showrunner_id),
+              patch.object(review, "review_question", return_value=review.QuestionReviewFailed(first, ("Name the change.",)))):
             self.assertEqual(change_page.main([*arguments, first]), 0)
         self.assertEqual(status.slots(self.page, "C1").question,
                          change_page.AnsweredQuestion(question.question_id, question.text, first))
+
+    def test_an_answer_on_a_change_has_the_name_of_the_agent_that_ran_the_command(self) -> None:
+        outsider = fixture_member("producer", name="outsider")
+        status = change_page.DeliveryStatus(self.root)
+        words = "The wide layout fits."
+        for row, target in (("C1", ["--item", "page-owner/C1"]),
+                            ("C2", ["--production", "page-owner", "--list", str(self.review_list), "--row", "C2"])):
+            with self.subTest(row=row):
+                question = status.ask(self.page, row, "Which layout fits?")
+                assert isinstance(question, change_page.QuestionDelivery)
+                command = ["answer-question", *target, "--question", question.question_id, "--text", words]
+                waiting, table = status.slots(self.page, row).question, self.review_list.read_bytes()
+                for session, reason in ((outsider.current_session, "can answer this change."),
+                                        ("", "The current session has no staff row.")):
+                    errors = StringIO()
+                    with (patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": ""}),
+                          redirect_stderr(errors)):
+                        self.assertEqual(change_page.main(command), 1)
+                    self.assertIn(reason, errors.getvalue())
+                    self.assertIn(words, errors.getvalue())
+                    self.assertEqual((status.slots(self.page, row).question, self.review_list.read_bytes()), (waiting, table))
+                with calling_as(self.unit.id):
+                    self.assertEqual(change_page.main(command), 0)
+                cells = next(cells for cells in change_review.review_rows(self.review_list) if cells["#"] == row)
+                event = review_events.decode(cells["Review log"])[-1]
+                self.assertEqual((event.who, event.words), (self.unit.id, "Answer: " + words))
+                saved = next(item for item in review_items.read(self.root) if item.key == f"page-owner/{row}")
+                assert isinstance(saved.source, review_items.ChangeSource)
+                self.assertEqual(saved.source.answered_by, self.unit.id)
+
+    def test_an_unreadable_review_item_does_not_stop_an_answer_on_a_change(self) -> None:
+        question = change_page.DeliveryStatus(self.root).ask(self.page, "C2", "Which layout fits?")
+        assert isinstance(question, change_page.QuestionDelivery)
+        words = "The wide layout fits."
+        command = ["answer-question", "--production", "page-owner", "--list", str(self.review_list), "--row", "C2",
+                   "--question", question.question_id, "--text", words]
+        table = self.review_list.read_bytes()
+        for caller, code in ((fixture_member("producer", name="outsider").id, 1), (self.unit.id, 0)):
+            errors = StringIO()
+            with (self.subTest(code=code), calling_as(caller), redirect_stderr(errors),
+                  patch.object(change_page, "_change_answer_item", side_effect=ValueError("damaged item"))):
+                self.assertEqual(change_page.main(command), code)
+                self.assertIn("The Review item cannot be read: damaged item", errors.getvalue())
+                if code:
+                    self.assertIn("can answer this change.", errors.getvalue())
+                    self.assertIn(words, errors.getvalue())
+                    self.assertEqual(self.review_list.read_bytes(), table)
+        cells = next(cells for cells in change_review.review_rows(self.review_list) if cells["#"] == "C2")
+        self.assertEqual(review_events.decode(cells["Review log"])[-1].who, self.unit.id)
 
     def test_native_review_replies_release_the_delivery_lock_and_recheck_the_question(self) -> None:
         from scripts.production import investigation
@@ -1839,7 +1890,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertTrue(any("C2" in notice for notice in snapshot.notices))
         reply = "The first check passed."
         with patch.object(review, "review_question", return_value=review.QuestionAccepted(reply)):
-            self.assertTrue(change_page.answer_item("page-owner/C1", reply, request.question_id, status))
+            with calling_as(self.showrunner_id):
+                self.assertTrue(change_page.answer_item("page-owner/C1", reply, request.question_id, status))
         self.assertIn(reply, self.review_list.read_text())
         self.assertIn(broken, self.review_list.read_text())
 
@@ -2048,12 +2100,14 @@ class ChangePageTests(unittest.TestCase):
         answer = '  \n1. First\n\n2.  Second | <result>\n  '
         arguments = ['answer-question', '--production', 'page-owner', '--list', str(self.review_list),
                      '--row', 'C1', '--question', question.question_id, '--text', answer]
-        self.assertEqual(change_page.main(arguments), 0)
+        with calling_as(self.showrunner_id):
+            self.assertEqual(change_page.main(arguments), 0)
         saved = status.slots(self.page, 'C1').question
         self.assertEqual(saved, change_page.AnsweredQuestion(question.question_id, question.text, answer.strip()))
         record = status.path(self.page, 'C1')
         before, modified = record.read_bytes(), record.stat().st_mtime_ns
-        self.assertEqual(change_page.main(arguments), 0)
+        with calling_as(self.showrunner_id):
+            self.assertEqual(change_page.main(arguments), 0)
         self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), (before, modified))
         self.assertIn('<h2>Answer</h2><ol><li>First</li></ol><ol start="2"><li> Second | &lt;result&gt;</li></ol>',
                       change_page.render(self.page, status).decode())
@@ -3625,13 +3679,15 @@ class ChangePageTests(unittest.TestCase):
         return forms.rows[key] | {"row": key, "outcome": outcome, "feedback": feedback}
 
     def answer_question(self, text: str, row: str = "C1", *, question_id: str = "",
-                        in_process: bool = False) -> subprocess.CompletedProcess[str]:
+                        in_process: bool = False,
+                        caller: staff.StaffId | None = None) -> subprocess.CompletedProcess[str]:
         if not question_id:
             question = change_page.DeliveryStatus(self.root).slots(self.page, row).question
             question_id = question.question_id if not isinstance(question, change_page.NoQuestion) else "unknown"
-        return self.command(change_page, change_page.main,
-                            ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
-                             "--row", row, "--question", question_id, "--text", text], in_process=in_process)
+        with calling_as(caller or self.showrunner_id):
+            return self.command(change_page, change_page.main,
+                                ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
+                                 "--row", row, "--question", question_id, "--text", text], in_process=in_process)
 
     def file_user_question(self, text: str = "Choose the layout", *, asker: staff.StaffRow | None = None,
                            question: str = "Which layout gives each review card enough space for its controls?\n"
@@ -5272,7 +5328,8 @@ class ChangePageTests(unittest.TestCase):
         question = status.ask(self.page, "C1", "Which groups?")
         assert isinstance(question, change_page.QuestionDelivery)
         for identity in ("sdlc/C1", "page-owner/C1"):
-            result = self.answer_question("All groups.", identity, question_id=question.question_id)
+            result = self.answer_question("All groups.", identity, question_id=question.question_id,
+                                          caller=runner.id)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("sdlc/C1", result.stdout)
         slots = status.slots(self.page, "C1")

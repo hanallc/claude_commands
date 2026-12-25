@@ -3545,7 +3545,7 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
     with select_question(production, selector, action, identities, only_open=only_open) as selected:
         if isinstance(selected, QuestionRecord) and "review_submission" in selected.item:
             if action == "reply":
-                raise RegistrationFailure(action, "Use the answer command of the List item for a sent Question.")
+                raise RegistrationFailure(action, new_item_answer.other_command(open_item_key(selected)))
             if action not in ("answer", "mark-important"):
                 raise RegistrationFailure(action, "This command cannot change a sent Question. Use Review.")
             scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
@@ -3965,7 +3965,7 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
         raise RegistrationFailure("reply", f"{record.owner}/{identity or record.path.name}: no longer open")
     delivery = change_routing.delivery_path(change_routing.review_root(), current.path, current.path.stem)
     if "review_submission" in current.item:
-        raise RegistrationFailure("reply", "Use the answer command of the List item.")
+        raise RegistrationFailure("reply", new_item_answer.other_command(open_item_key(current)))
     exchange = change_routing.delivery_slots(delivery).question
     if question_id and list_question_path(current.path):
         conversation = list_records.load_question_item(current.path).conversation

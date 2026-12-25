@@ -22,6 +22,7 @@ from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, list_page, review_actions, review_items, review_page, test_review_page
 from scripts.review_links import question_record
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.review_links.browser_test_support import firefox_until_complete
 from scripts.review_links.page_frame import STUDIO_PAGE_PATH
 
@@ -209,7 +210,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     self.assertIn('superseded', scope.log.read_text().casefold())
                     before = updated.source.record.path.read_bytes()
                     with self.assertRaises((ValueError, update_registration.RegistrationFailure)):
-                        _ = change_page.answer_item(key, 'The old case passes.', '', case.status)
+                        _ = answer_as_owner(key, 'The old case passes.', '', case.status)
                     self.assertEqual(updated.source.record.path.read_bytes(), before)
                 finally:
                     case.doCleanups()
@@ -339,11 +340,11 @@ class ReviewRepairsTests(unittest.TestCase):
                         question = case.status.slots(page, page.rows[0]).question
                     identity = question.question_id if isinstance(question, change_page.OpenQuestion) else ''
                     if isinstance(item.source, review_items.ChangeSource):
-                        _ = change_page.answer_item(key,'The owner checked the next case.',identity,case.status)
+                        _ = answer_as_owner(key,'The owner checked the next case.',identity,case.status)
                     else:
                         # Keep the legacy Review card when the List cannot accept the answer.
                         with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
-                            _ = change_page.answer_item(key,'The owner checked the next case.',identity,case.status)
+                            _ = answer_as_owner(key,'The owner checked the next case.',identity,case.status)
                 if self.path in ('/problem', '/passed'):
                     row, verdict = ('C1', 'not works: The spacing differs.') if self.path == '/problem' else ('C2', 'works')
                     page = change_page.ReviewPage(case.fixture.review_list, case.fixture.production, (row,), '')
