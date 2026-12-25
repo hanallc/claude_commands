@@ -32,7 +32,9 @@ The higher step can take the place in that pass.
 The queue keeps each step's other eligibility results.
 A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
 A waiting Mac route or Mac pin also holds the Mac place for one probe after a blocked, backoff or unreachable result.
-A `macos` fact request keeps its refusal and holds no place.
+A step with the `macos` fact holds the Mac place in the same way while the Mac must answer after a lost run.
+For a blocked, backoff or unreachable result, such a step keeps its refusal and holds no place.
+A blocked reading that is older than the end of the block gives no refusal: the queue asks for a new reading.
 On the Mac, the oldest waiter decides: its probe answer ends the hold, and a younger waiter cannot start a new hold.
 A free probe that finishes during the pass gives the older step the place in that pass.
 The remote claim checks the place again before the step starts.
@@ -108,9 +110,14 @@ The hand-made command stream combines output and diagnostics and uses one stream
 `mac_queue_run.py` checks the Mac block for each kind (`shot`, `install`, `probe` and `run`) before placement, before remote preparation, and before the remote command.
 Each kind uses the holding unit's session for the block check, so workers of that unit can start a run during its block.
 A `run` also uses that session for the placement request; a `shot`, `install` or `probe` uses its own session (`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`).
-A run that waits for another session's block prints one line with the holder and reason.
+A run that waits for another session's block prints `waiting for mac: the Mac is blocked` one time.
+It checks each `waiting_pass_seconds` with shell builtins only, and reads the block again when the block record changes or the block expires.
 A run whose block record cannot be read waits, and prints one line with the record path.
-The run returns any placement before it waits for the block to clear.
+A call keeps one queue episode from its start to its end.
+The run returns any granted place with `claim-failed` before it waits for the block to clear, so its request stays in the queue.
+This failed claim also ends a producer's machine permission that is past its end time.
+While the queue answers busy, the run prints each changed answer one time.
+It asks again when its episode line changes, or after half of `estimate_refresh_seconds`.
 The wait can lift an expired block through the Mac block expiry procedure.
 The watcher retries a failed CI restore without blocking queue work.
 `--no-wait` reports the block or the unreadable record and exits with status 78.
@@ -785,6 +792,8 @@ Its saved-result key includes `--run-ignored only`.
 A producer's Mac permission makes `test [<package>[,<package>...]]` run only on the Mac. The permission's words appear only in the first routing line.
 A busy Mac waits in `waiting_mac`. The wait uses a Bash sleep and the current target reservation checks.
 Each poll reads the runner result again. A Mac that does not answer also waits. All other declines refuse the call with exit 2 and name the cause.
+Before the grant, the queue keeps the step while the Mac is absent or blocked. The log says `waiting for mac: the Mac does not answer` or `waiting for mac: the Mac is blocked`, one time for each cause.
+In that wait the episode line is `waiting mac`, so the run asks the queue again only when the line changes or after half of `estimate_refresh_seconds`.
 A retry backoff does not refuse at once. `build_targets.py probe-backoff --target mac` probes the Mac one time.
 A successful probe clears failures that predate the probe.
 After a failed probe, the call waits and asks again.

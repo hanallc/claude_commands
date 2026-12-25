@@ -197,6 +197,38 @@ placement_once || status=$?
                                 env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_refused_mac_lint_step_leaves_the_queue(self) -> None:
+        verify = Path(__file__).with_name("verify.sh")
+        script = shell_functions(verify, "placement_once") + r'''
+set -eu
+unset PINNED_TARGET
+HOLD_WAIT_DIR=$PWD DOC_REPO_TOP=$PWD BUILDLOG_DIR=$PWD
+BUILDLOG_MEM_ADMIT_SCRIPT=admission-client
+PKG=sample CMD=lint PLACEMENT_SOURCE_KEY=source PLACEMENT_SESSION=session
+PLACEMENT_EPISODE=lint-episode PLACEMENT_SINCE=123 PLACEMENT_OWNER_PID=4567
+PLACEMENT_ASSIGNMENT_FILE=$PWD/assignment PLACEMENT_GRANT_FILE=$PWD/grant
+PLACEMENT_COMMAND=(cargo clippy)
+STEP_FORCE_MAC=1 LINT_LEFT_QUEUE_STATUS=79
+verify_helper() {
+    if [[ "$2" == cancel-placement ]]; then printf '%s\n' "$*" >> "$PWD/cancelled"; return 0; fi
+    printf 'refused\tblocked\n'
+    return 2
+}
+placement_failed() { :; }
+status=0
+placement_once 2>/dev/null || status=$?
+printf 'status %s\n' "$status"
+cat "$PWD/cancelled"
+'''
+        for fix_pass, status, reason in (("1", 79, "the Mac refused the fix pass"), ("0", 2, "the Mac refused the lint step")):
+            with self.subTest(fix_pass=fix_pass):
+                (self.fixture.root / "cancelled").unlink(missing_ok=True)
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=self.fixture.root,
+                                        env={"PATH": os.environ["PATH"], "LINT_MAC_FIX": fix_pass}, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.stdout, f"status {status}\nadmission-client cancel-placement "
+                                 + f"--episode lint-episode --pid 4567 --reason {reason}\n")
+
     def test_only_a_refused_replacement_fails_the_check(self) -> None:
         verify = Path(__file__).with_name("verify.sh")
         script = shell_functions(verify, "placement_once", "placement_failed") + r'''
