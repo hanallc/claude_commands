@@ -773,10 +773,14 @@ class SweepTests(SweepCase):
         git("init", "-q", "-b", "main", cwd=path)
         _ = write_config_fixture(conf.path("build_folders"), f"roots.workspace={workspace}\n")
         row = sweep.FinishedWorktree(self.output_root / "source", path.parent, path)
+        worktrees.write_record(worktrees.new_record(path, "landed", row.source, "", "unit", "main"))
         failure = "cannot remove worktree: Permission denied"
         with (build_folders.independent_publications(),
               mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
               mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
+              mock.patch.object(finished_worktrees, "check_finish",
+                                return_value=finished_worktrees.CheckedFinish(staff.StaffSnapshot(()))),
+              mock.patch.object(worktrees, "head_branch_change", return_value=""),
               mock.patch.object(worktrees, "git", return_value=subprocess.CompletedProcess([], 1, "", failure)),
               mock.patch.object(sweep, "send_sweep_keep") as send):
             for expected in (0, 1):
