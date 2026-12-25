@@ -1938,6 +1938,31 @@ if "scripts.mac_test.offload" in sys.modules:
                 self.assertTrue(command.startswith(
                     f"{offload_folder_record.CALLER_WAIT_ENVIRONMENT}={config.unreachable_wait_s} "), command)
 
+    def test_time_limit_before_the_folder_confirmation_is_a_lost_link(self) -> None:
+        config = eligibility.read_config(self.root / "mac_test.conf")
+        request = offload.OffloadRequest(self.root, "hana", "silent", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        # A complete wrong line is an answer of the holder, so it is no lost link.
+        cases: tuple[tuple[bytes, type[Exception], str], ...] = (
+            (b"", offload.MacFolderReceiptUnavailable, "confirmation timed out"),
+            (b"build_folder_conf", offload.MacFolderReceiptUnavailable, "confirmation timed out"),
+            (b"wrong\n", ValueError, "did not confirm the build folder lease"))
+        for confirmation, failure, reason in cases:
+            with self.subTest(confirmation=confirmation):
+                controller = offload.ProcessController()
+                controller.claim_identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+                read_descriptor, write_descriptor = os.pipe()
+                with os.fdopen(read_descriptor, "rb") as replies:
+                    with os.fdopen(write_descriptor, "wb") as writer:
+                        _ = writer.write(b"build_folder=" + json.dumps(str(self.checkout)).encode() + b"\n" + confirmation)
+                    # The output ended, but the process did not end in the time limit.
+                    holder = SimpleNamespace(stdin=io.BytesIO(), stdout=replies, kill=mock.Mock(),
+                                             wait=mock.Mock(side_effect=[subprocess.TimeoutExpired("ssh", 1), 1]))
+                    with (mock.patch.object(subprocess, "Popen", return_value=nullcontext(holder)),
+                          self.assertRaisesRegex(failure, reason),
+                          offload.remote_fixed_folder(controller, config, request, eligibility.KnownRepository("hana"))):
+                        self.fail("the runner used an unconfirmed folder")
+
     def test_fixed_holder_reserves_the_checkout_before_the_legacy_lease(self) -> None:
         names = build_folders.path_change_names((self.checkout,))
         self.assertEqual(len(names), 1)

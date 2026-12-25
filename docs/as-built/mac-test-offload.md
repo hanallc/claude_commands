@@ -718,8 +718,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The build log calls of the step do not get the name, so they cannot change the answer.
   The gate writes `started` before it starts the program. When the program ends, `with_gate_report` changes this word to `passed` or `failed`.
   The gate writes `refused` when it refuses because of the placement. The words `failed` and `refused` stay for the rest of the step.
-  A failed link is one of three results of the placement check: no answer in the time limit, status 255 of ssh, or status 2 with the text `admission service unavailable`.
-  Each other status of the check is a refusal.
+  A failed link is one of three results of the placement check: no answer in the time limit, status 255 of ssh, or status 2 with the record `unreachable`.
+  The status client prints this record only when the admission service gives no answer: no socket, a refused connection, or the time limit.
+  Each other result of the check is a refusal. An invalid status answer and an unusable memory configuration are refusals.
   After a failed link, the gate writes `link_failed` when no command of the step started.
   It writes `link_failed_after_start` when each earlier command ended with success.
   In every other case it writes `refused`: a command failed, its end is not known, or the file is missing.
@@ -737,6 +738,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The claim watcher releases a kept claim, and the queue can place the step before that.
   - The clear order got no reply, or the gate link failed and the claim is released: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
   - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
+  When the link of the gate failed after an earlier Cargo command ended with success, the run prints this sentence in place of the two: `mac_test: the link to the Mac failed before the next Cargo command of the step started. The step runs again from its start.`
 - A lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
 - The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
   `stream_mac_run` requires the matching key for a native verdict.

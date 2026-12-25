@@ -55,10 +55,12 @@ if mode == "race":
             answer.with_name(answer.name + ".timeout").write_text("timeout")
 if mode == "broken":
     print("not a tab record")
-elif mode in ("unreachable", "silent-failure"):
+elif mode in ("unreachable", "service-refusal", "silent-failure"):
     if mode == "unreachable":
-        print("memory admission check failed (no socket); step refused", file=sys.stderr)
+        print("\\t".join(("unreachable", "-", "-", "-", "-", "-")))
         print("admission service unavailable: no socket", file=sys.stderr)
+    elif mode == "service-refusal":
+        print("admission service unavailable: invalid placement status answer", file=sys.stderr)
     raise SystemExit(2)
 else:
     state, target, reason, status = {
@@ -215,6 +217,8 @@ class CargoGateTests(unittest.TestCase):
             ("slow", "no answer in 1s"), ("broken", "invalid placement answer"),
             ("unknown", "placement not found" + route),
             ("unreachable", "placement check failed with status 2: admission service unavailable: no socket"),
+            ("service-refusal", "placement check failed with status 2: "
+             + "admission service unavailable: invalid placement status answer"),
             ("silent-failure", "placement check failed with status 2"))]
         cases += [("SSH_CONNECTION", value, "current", "no placement" + route) for value in
                   ("episode/a;touch injected", "e$(id)/a", "episode/a/b", "episode/a b")]
@@ -254,8 +258,8 @@ class CargoGateTests(unittest.TestCase):
         self.check_gate_report("unreachable", 125, "link_failed", earlier="link_failed")
 
     def test_another_failure_of_the_check_is_a_refusal(self) -> None:
-        # Status 2 without the reason of the service client also means wrong arguments.
-        for mode in ("silent-failure", "status-2", "status-3", "status-127"):
+        # Status 2 without the `unreachable` record means a refusal or wrong arguments.
+        for mode in ("service-refusal", "silent-failure", "status-2", "status-3", "status-127"):
             self.check_gate_report(mode, 125, "refused")
 
     def test_a_refusal_about_the_placement_reports_no_lost_link(self) -> None:

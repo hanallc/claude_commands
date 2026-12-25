@@ -2459,9 +2459,14 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                         raise MacFolderReceiptUnavailable("the remote build folder confirmation timed out") from error
                 if confirmation not in (folder_record.FOLDER_CONFIRMED,
                                         folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT):
-                    if (not confirmation.endswith(b"\n")
-                            and holder_link_failed(holder.wait(timeout=max(0, deadline - time.monotonic())), holder_errors)):
-                        raise MacFolderReceiptUnavailable("SSH exited 255 before the build folder confirmation")
+                    if not confirmation.endswith(b"\n"):
+                        # The runner sends no command before the confirmation, so a time limit is a lost link.
+                        try:
+                            status = holder.wait(timeout=max(0, deadline - time.monotonic()))
+                        except subprocess.TimeoutExpired as error:
+                            raise MacFolderReceiptUnavailable("the remote build folder confirmation timed out") from error
+                        if holder_link_failed(status, holder_errors):
+                            raise MacFolderReceiptUnavailable("SSH exited 255 before the build folder confirmation")
                     raise ValueError("the remote host did not confirm the build folder lease")
                 # An old holder reads each byte as an order.
                 signs = (caller_signs_of_life(holder.stdin)
@@ -5289,8 +5294,11 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     # No command of the step runs on the Mac: it did not start, or each started Cargo command ended.
     nothing_runs = process_refusal or earlier_program or never_started(result, controller.attempt_evidence.execution)
     if nothing_runs and (process_refusal or not isinstance(controller.mac_restart, MacAttemptRestarted)):
-        if earlier_program and isinstance(released, ClaimReleaseUnconfirmed):
-            print(f"mac_test: {released.reason}", file=sys.stderr, flush=True)
+        if earlier_program:
+            if isinstance(released, ClaimReleaseUnconfirmed):
+                print(f"mac_test: {released.reason}", file=sys.stderr, flush=True)
+            print(f"mac_test: the link to the {machine_label(request.target)} failed before the next Cargo command of the step started. "
+                  + "The step runs again from its start.", file=sys.stderr, flush=True)
         if not release_ready or isinstance(released, ClaimReleaseUnconfirmed):
             return keep_refused_claim(controller, request, result, started)
         if isinstance(result, MacGateLinkFailed) and not earlier_program:

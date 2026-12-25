@@ -108,8 +108,9 @@ if (( agent_call )); then
             (( ! timer_fired )) || refuse_link "no answer in ${limit}s"
             (( check_status > 1 )) || refuse 'invalid placement answer' ''
             failure="placement check failed with status $check_status${error_text:+: ${error_text##*$newline}}"
-            # 255 is the SSH status of a lost link. Status 2 also covers wrong arguments, so the text must name the service.
-            if (( check_status == 255 )) || [[ $check_status == 2 && $error_text == *'admission service unavailable: '* ]]; then
+            # 255 is the SSH status of a lost link. Status 2 also covers a refusal and wrong arguments,
+            # so only the `unreachable` record of the client names a service that gave no answer.
+            if (( check_status == 255 )) || [[ $check_status == 2 && $answer_text == $'unreachable\t-\t-\t-\t-\t-' ]]; then
                 refuse_link "$failure"
             fi
             refuse "$failure" ''

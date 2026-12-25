@@ -60,6 +60,8 @@ from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, commit_co
 WAIT = wait_reply(records.NeedsMemory(), 1, "head", "free memory")
 EXPIRED = wait_reply(records.EstimateExpired(1), 1, "head", "estimate expired")
 GRANTED = admitted_reply("stem", GIB, "new-source", "stem.max", "stem.wave")
+# The Mac cargo gate reads this exact record as a lost link.
+UNREACHABLE_STATUS = "unreachable\t-\t-\t-\t-\t-\n"
 
 
 class PrivateSocketSelector(DefaultSelector):
@@ -510,7 +512,7 @@ print("placement image", flush=True)
                 {"ADMISSION_SOCKET": str(fixture.socket_dir / "missing.sock")}), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(client.main(["placement-status", "--episode", "episode-a", "--attempt", "attempt-a"]), 2)
-            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(output.getvalue(), UNREACHABLE_STATUS)
             self.assertIn("admission service unavailable: no socket", errors.getvalue())
 
     def test_cancel_placement_cli_removes_the_queued_episode(self) -> None:
@@ -3521,12 +3523,41 @@ print("placement image", flush=True)
                 else:
                     self.assertEqual(result, 2)
                     self.assertEqual(errors.getvalue(), f"admission service unavailable: {reason}\n")
-                    self.assertEqual(output.getvalue(), "")
+                    self.assertEqual(output.getvalue(), UNREACHABLE_STATUS)
                     self.assertEqual(fixture.clock.monotonic(), 0)
                     self.assertFalse(transport.requests)
                 self.assertEqual(len(transport.attempts), 1)
                 self.assertFalse(fixture.clock.sleeps)
                 self.doCleanups()
+
+    def placement_status_output(self, fixture: AdmissionFixture, *exchanges: Exchange) -> tuple[str, str]:
+        """Run placement-status to its failure. Return its record and its last error line."""
+        _ = self.use_transport(fixture, *exchanges)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(client.main(["placement-status", "--episode", "episode-a", "--attempt", "attempt-a"]), 2)
+        return output.getvalue(), errors.getvalue().splitlines()[-1]
+
+    def test_placement_status_marks_a_service_without_an_answer(self) -> None:
+        cases = (("time limit", (Exchange(TimeoutError()),)),
+                 ("closed connection", (Exchange(b""), Exchange(TimeoutError()))))
+        for name, exchanges in cases:
+            with self.subTest(case=name), AdmissionFixture() as fixture:
+                fixture.configure(unreachable_limit_seconds=0.3, silence_seconds=5)
+                self.assertEqual(self.placement_status_output(fixture, *exchanges), (
+                    UNREACHABLE_STATUS, "admission service unavailable: build queue unreachable for 0.3 s"))
+                self.doCleanups()
+
+    def test_placement_status_does_not_mark_a_refusal(self) -> None:
+        for reply, reason in ((wire.Ok(), "invalid placement status answer"),
+                              (wire.Refused("fixture refusal"), "fixture refusal")):
+            with self.subTest(reason=reason), AdmissionFixture() as fixture:
+                self.assertEqual(self.placement_status_output(fixture, Exchange(reply_bytes(reply))),
+                                 ("", f"admission service unavailable: {reason}"))
+                self.doCleanups()
+        with AdmissionFixture() as fixture, mock.patch.object(
+                records, "read_memory_config", side_effect=conf.Unusable("fixture configuration")):
+            self.assertEqual(self.placement_status_output(fixture),
+                             ("", "admission service unavailable: fixture configuration"))
 
     def test_a_hung_service_refuses_a_placement_status_query_once_without_token_words(self) -> None:
         # The gate prints its own refusal line; a query holds no step and no cargo token.

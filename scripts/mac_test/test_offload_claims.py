@@ -34,6 +34,9 @@ from scripts.mac_test.offload_test_support import (
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test.offload_command_test_support import MacCommandFixture, RUN_SUBPROCESS
 
+LATER_LINK_FAILURE = ("mac_test: the link to the Mac failed before the next Cargo command of the step started. "
+                      + "The step runs again from its start.\n")
+
 
 class OffloadCommandTests(MacCommandFixture):
     def test_term_during_source_transfer_keeps_the_claim_for_a_live_receiver(self) -> None:
@@ -165,10 +168,12 @@ class OffloadCommandTests(MacCommandFixture):
         result = self.check_failed_gate_link("link_failed")
         self.assertIn("mac_test: the link to the Mac failed before a command started. "
                       + "The Mac frees its build folder by itself.\n", result.stderr)
+        self.assertNotIn(LATER_LINK_FAILURE, result.stderr)
         self.assertFalse(self.claim_file.exists())
 
     def test_failed_gate_link_after_a_program_does_not_say_that_none_started(self) -> None:
         result = self.check_failed_gate_link("link_failed_after_start")
+        self.assertEqual(result.stderr.count(LATER_LINK_FAILURE), 1)
         self.assertNotIn("before a command started", result.stderr)
         self.assertNotIn("no command started", result.stderr)
         self.assertFalse(self.claim_file.exists())
@@ -186,6 +191,7 @@ class OffloadCommandTests(MacCommandFixture):
               mock.patch.object(admission_client, "report_execution") as report_execution):
             result = self.check_failed_gate_link("link_failed_after_start")
         self.assertIn("mac_test: the provider did not confirm exact release: ", result.stderr)
+        self.assertEqual(result.stderr.count(LATER_LINK_FAILURE), 1)
         self.assertNotIn("no command started", result.stderr)
         self.assertTrue(self.claim_file.exists())
         report = cast(wire.ExecutionReport, report_execution.call_args.args[0])
