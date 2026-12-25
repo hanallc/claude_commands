@@ -22,8 +22,7 @@ from unittest import mock
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, write_process_tree
-from scripts.build_queue import admission_protocol as wire
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.test_verify_admission_signals import PLACEMENT_WAIT
 from scripts.direct.verify_token_wait_test_support import VERIFY
@@ -31,8 +30,9 @@ from scripts.direct.wait_for_test_state import wait_for_file, wait_for_pid
 from scripts.direct.verify_hold_wait_test_support import (
     VerifyHoldWaitFixture,
     WaitObservation,
+    install_release_check,
     read_cycle_file,
-    wait_for_verify_state,
+    wait_for_hold,
 )
 
 
@@ -74,13 +74,8 @@ def full_output_pipe() -> Generator[int]:
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def install_release_check(self, source: str) -> None:
-        """Replace the check that runs in each wait between two requests. Call this before verify.sh starts."""
-        check = self.fixture.root / "release-check.py"
-        _ = check.write_text(source)
-        state = self.fixture.runner_state
-        self.fixture.environment.update(VERIFY_LOCAL_RELEASE_WAIT_SCRIPT=str(check),
-                                        TEST_WAIT_EPISODE=str(state / "hold-episode"),
-                                        TEST_WAIT_READY=str(state / "hold-ready"))
+        install_release_check(self.fixture.environment, self.fixture.root / "release-check.py",
+                              self.fixture.runner_state, source)
 
     def install_request_hold(self) -> None:
         """Add the hold to the private placement client. Call this before verify.sh starts."""
@@ -92,31 +87,8 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.install_release_check("")
 
     def wait_for_hold(self, process: ManagedProcess[str]) -> None:
-        """Keep Verify in wait.sh with its traps set until a signal comes. Call this after the wait announcement.
-
-        Verify and wait.sh replace each other with exec. Bash has no traps for about 5 ms during each exec, so a
-        stop signal in that gap ends Verify with no cleanup. The product still has this gap.
-
-        wait.sh sets its traps before it opens the start gate of its child, and it waits for the end of that child.
-        The hold runs in the child. Thus the ready file proves that the exec is complete and that no other can start.
-        """
-        episode = Path(self.fixture.environment["TEST_WAIT_EPISODE"])
-        ready = Path(self.fixture.environment["TEST_WAIT_READY"])
-
-        def name_waiting_episode(reply: wire.Reply) -> wire.Reply:
-            if isinstance(reply, wire.PlacementWait):
-                _ = episode.write_text(reply.episode)
-            return reply
-
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
-        admission.server.reply_filter = name_waiting_episode
-        try:
-            wait_for_verify_state(ready.exists, self.fixture.runner_state, process, "the hold started")
-        except TimeoutError:
-            write_process_tree("verify signal hold")
-            self.fail(f"The hold did not start for the verify.sh shell {process.pid}. " + (
-                f"The service told episode {episode.read_text()} to wait, but no program held it." if episode.exists()
-                else "The service sent no wait reply after the wait announcement."))
+        wait_for_hold(admission, self.fixture.environment, process, process.pid)
 
     def hold_request(self, process: ManagedProcess[str]) -> int:
         """Hold a placement request in the Verify helper. Return the PID of the helper."""
