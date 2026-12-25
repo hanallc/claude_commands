@@ -714,8 +714,10 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
 
 
 # List 2710: a caller waits for its placement with no Python process alive between checks.
-# wait.sh runs "queue_place.py place-once" at each check, and a status other than 0 ends its wait.
+# At each check, wait.sh sources queue_place_step.sh, which runs "queue_place.py place-once" when a new ask can help.
+# A status other than 0 ends the wait.
 WAIT_SCRIPT = Path(__file__).resolve().parents[1] / "lib/wait.sh"
+PLACE_STEP_SCRIPT = Path(__file__).resolve().with_name("queue_place_step.sh")
 PLACE_ONCE_PLACED = 10
 PLACE_ONCE_LEFT = 75
 PLACE_ONCE_REFUSED = 2
@@ -765,9 +767,16 @@ def placement_wait_command(files: PlaceOnceFiles, request: wire.PlacementRequest
     atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
     for path in (files.notice, files.outage, files.stopped, files.refusal):
         path.unlink(missing_ok=True)
+    config = admission_records.read_memory_config()
+    # The service keeps this line only for an episode with a safe file name.
+    line_file = (str(store.root() / "admission/episodes" / request.episode)
+                 if store.EPISODE_FILE_NAME.fullmatch(request.episode) else "")
+    # As in verify.sh, half of the refresh time keeps the client known to the service.
+    step = ["source", str(PLACE_STEP_SCRIPT), line_file, str(files.outage),
+            str(config.policy.timing.estimate_refresh_seconds // 2)]
     place = [sys.executable, str(Path(__file__).resolve()), "place-once", *files.words(), "--cancel-reason", cancel_reason]
-    return ["bash", str(WAIT_SCRIPT), "--interval", f"{admission_records.read_memory_config().waiting_pass_seconds:g}",
-            "--step", shlex.join([*place, *(["--team-hint"] if team_hint else [])]),
+    return ["bash", str(WAIT_SCRIPT), "--interval", f"{config.waiting_pass_seconds:g}",
+            "--step", shlex.join([*step, *place, *(["--team-hint"] if team_hint else [])]),
             "--on-stop", shlex.join([*place, "--stop"]), "--finish", finish]
 
 
@@ -780,13 +789,22 @@ def read_placement_end(files: PlaceOnceFiles, wait_end: str) -> PlacementEnd:
     return admission_client.LeftQueue()
 
 
-def _placement_expired(answer: wire.PlacementWait) -> bool:
+def _placement_expired(request: wire.PlacementRequest, answer: wire.PlacementWait) -> bool:
+    """True when only a new estimate moves the request on.
+
+    Behind the head, the reply does not name an estimate that is older than the build history. The episode line
+    then stays "waiting", and each check would ask again.
+    """
     if not isinstance(answer.wait, wire.Wait):
         return False
     cause = answer.wait.reason
     if isinstance(cause, admission_records.HeadAdmissionStatus):
         cause = cause.cause
-    return isinstance(cause, admission_records.EstimateExpired)
+    if isinstance(cause, admission_records.EstimateExpired):
+        return True
+    profile = request.profile
+    return (isinstance(profile, admission_records.StepProfile) and profile.step == "build"
+            and profile.build_history_generation != admission_client.build_history_generation())
 
 
 def _cancel_once(request: wire.PlacementRequest, reason: str) -> None:
@@ -794,6 +812,17 @@ def _cancel_once(request: wire.PlacementRequest, reason: str) -> None:
         _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner, reason))
     except wire.AdmissionUnavailable as error:
         print(f"placement cancel failed: {error.reason}", file=sys.stderr, flush=True)
+
+
+def _ask_once(files: PlaceOnceFiles, request: wire.PlacementRequest) -> PlacementEnd | wire.PlacementWait:
+    """Send the request, and send it again with a new estimate while only that moves it on."""
+    answer = admission_client.acquire_placement(request)
+    while (isinstance(answer, wire.PlacementWait) and isinstance(request.local, wire.LocalAdmissionContext)
+           and _placement_expired(request, answer)):
+        request = refreshed_placement(request, request.local)
+        atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+        answer = admission_client.acquire_placement(request)
+    return answer
 
 
 def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = False, stop: bool = False) -> int:
@@ -820,12 +849,7 @@ def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = F
     since, noticed = (float(outage[0]), float(outage[1])) if len(outage) == 2 else (None, None)
     try:
         with admission_client.outage_hand_off(since, noticed), output.placement_wait():
-            answer = admission_client.acquire_placement(request)
-            while (isinstance(answer, wire.PlacementWait) and _placement_expired(answer)
-                   and isinstance(request.local, wire.LocalAdmissionContext)):
-                request = refreshed_placement(request, request.local)
-                atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
-                answer = admission_client.acquire_placement(request)
+            answer = admission_client.or_left_queue(lambda: _ask_once(files, request))
             files.outage.unlink(missing_ok=True)
             if isinstance(answer, wire.PlacementWait):
                 output.placement_notices(answer, placement_events=False)
@@ -1352,7 +1376,7 @@ def shell_route(argv: Sequence[str]) -> bool:
 def wait_for_grant_in_shell(argv: Sequence[str], repo: Path, pass_fds: Sequence[int]) -> None:
     """Replace this process with wait.sh until the queue grants the place of argv (List 2710 phase 5).
 
-    wait.sh runs place-once at each check, so no Python process stays during the wait. At the end it runs
+    wait.sh runs place-once when a new ask can help, so no Python process stays during the wait. At the end it runs
     queue_place.py --place-resume, which starts the program as wait_in_shell does. Return with nothing sent
     when the shell wait cannot run; the caller then waits in Python.
     """

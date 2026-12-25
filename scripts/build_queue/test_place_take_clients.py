@@ -120,8 +120,10 @@ class ReplacedClientTests(unittest.TestCase):
 
     def test_replace_refusal_prints_once_with_or_without_a_pin(self) -> None:
         reason = "--replace 11:22 names no waiting run of unit queue in fixture; this run did not enter the line"
-        for pinned in (False, True):
-            with self.subTest(pinned=pinned), AdmissionFixture() as fixture:
+        # A step that needs macos gets no mark for this refusal, so a held lint cannot hide it.
+        for flags in ([], ["--needs", "macos"], ["--pinned-refusals"]):
+            pinned = "--pinned-refusals" in flags
+            with self.subTest(flags=flags), AdmissionFixture() as fixture:
                 answer_with(fixture, Exchange(reply_bytes(wire.Refused(reason))))
                 request = placement_request(fixture)
 
@@ -130,8 +132,7 @@ class ReplacedClientTests(unittest.TestCase):
 
                 with mock.patch.object(client, "_place_step", side_effect=place), redirect_stderr(io.StringIO()) as errors, \
                      redirect_stdout(io.StringIO()) as output:
-                    status = client.main(["place-step", "--since", "1", "--assignment-file", "/nonexistent/a",
-                                          *(["--pinned-refusals"] if pinned else [])])
+                    status = client.main(["place-step", "--since", "1", "--assignment-file", "/nonexistent/a", *flags])
                 self.assertEqual(status, 2)
                 self.assertEqual(errors.getvalue(), "" if pinned else reason + "\n")
                 self.assertEqual(output.getvalue(), f"refused\t{reason}\n" if pinned else "")
@@ -144,12 +145,15 @@ class ReplacedClientTests(unittest.TestCase):
             self.assertEqual(refused.exception.reason, NAMED_REASON)
             self.assertEqual(errors.getvalue(), NAMED_REASON + "\n")
         arguments = ["place-step", "--since", "1", "--assignment-file", "/nonexistent/assignment.json"]
-        for pinned, output_text in ((False, ""), (True, f"refused\t{NAMED_REASON}\n")):
-            with self.subTest(pinned=pinned), \
+        # A step that needs macos gets the reason as a mark, so its caller can tell it from a refused replacement.
+        for flags, output_text in (([], ""), (["--needs", "linux-only"], ""),
+                                   (["--needs", "macos"], f"refused\t{NAMED_REASON}\n"),
+                                   (["--pinned-refusals"], f"refused\t{NAMED_REASON}\n")):
+            with self.subTest(flags=flags), \
                  mock.patch.dict(os.environ, {client.RESERVED_STEP_ENV: ""}), \
                  mock.patch.object(client, "_place_step", side_effect=client.NamedMachinesRefused(NAMED_REASON)), \
                  redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
-                status = client.main([*arguments, *(["--pinned-refusals"] if pinned else [])])
+                status = client.main([*arguments, *flags])
             self.assertEqual(status, 2)
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual(output.getvalue(), output_text)

@@ -605,8 +605,9 @@ PLACEMENT_ALERT = 58
 NO_CLIENT_ALERT = 67
 MAC_RETURN_ALERT = 76
 MAC_RETURN_TITLE = "Mac available with build queue turned off"
-# A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
-# has stopped (List 1188). The factor is a rule of this code, not a value to tune.
+# A live placement client asks again when its episode line or a hold changes, and at the latest after half of the
+# estimate refresh time. A client silent for two estimate refresh times has stopped (List 1188).
+# The factor is a rule of this code, not a value to tune.
 NO_CLIENT_REFRESH_TIMES = 2
 
 
@@ -1818,8 +1819,6 @@ class _GitConfigFacts:
     rewrites: list[tuple[str, str]] = field(default_factory=list)
 
 
-# An episode id that can name a file in admission/episodes: no path separator, and no "." or ".." name.
-_EPISODE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
 
 
@@ -2846,6 +2845,32 @@ def _final_mac_busy(destination: placement.PlacementDestination, outcome: placem
     return destination.provider == "mac" and outcome == placement.AttemptCancelled("busy")
 
 
+# The bare episode line (_write_episode_files): only a new ask moves the run on, so its client asks again soon.
+_ASK_AGAIN = "waiting"
+
+
+def episode_wait_line(request: wire.PlacementRequest, reply: wire.PlacementWait) -> str:
+    """Name the kind of a wait for its episode line; "" for a short passing reason, whose line stays as it is.
+
+    A line with a kind promises that the service changes the line when the kind changes, or when the run must ask.
+    An expired estimate needs a new ask. The estimate of a fresh test expires after some seconds, so only an ask
+    renews it while no queue order holds that test.
+    """
+    wait = reply.wait
+    if isinstance(wait, wire.PlacementResourceWait):
+        return f"{_ASK_AGAIN} {wait.resource}"
+    if not isinstance(wait, wire.Wait):
+        return ""
+    cause = wait.reason.cause if isinstance(wait.reason, records.HeadAdmissionStatus) else wait.reason
+    fresh = isinstance(request.local, wire.LocalAdmissionContext) and request.local.fresh_test
+    held = isinstance(wait.snapshot.decision.order_hold, records.HeldBehindHead)
+    if isinstance(cause, records.EstimateExpired) or fresh and not held:
+        return _ASK_AGAIN
+    if isinstance(cause, records.PASSING_CAUSES):
+        return ""
+    return f"{_ASK_AGAIN} memory"
+
+
 def _matches_retained_claim(destination: placement.PlacementDestination, claim: placement.ProviderClaimReference) -> bool:
     from scripts.mac_test.mac_test import scopes_overlap
 
@@ -3467,6 +3492,8 @@ class AdmissionServer:
         self.current_assignments: dict[str, str] = {}
         # The line last written to admission/episodes/<episode>; None until the first persist reads the folder.
         self.episode_lines: dict[str, str] | None = None
+        # The line that the last pass gave each episode; "" keeps the line of a wait as it is.
+        self.episode_waits: dict[str, str] = {}
         self.mac_outages: dict[str, MacOutageFence] = {}
         self.mac_linux_state: MacLinuxStateReady | MacLinuxStateUnavailable = MacLinuxStateUnavailable(
             "The Mac Linux state root setup has not run.")
@@ -3962,28 +3989,34 @@ class AdmissionServer:
     def _write_episode_files(self) -> None:
         """Keep one line in admission/episodes/<episode> for each placement request (L3203).
 
-        A verify waiter watches its own file, so it wakes only when its episode changes, not at each state.json write.
-        The line is "waiting", "assigned <provider> <target>", or "available <provider> <target>" while it may start.
+        A verify waiter compares the line of its own file, so a change wakes only the run of that episode.
+        The line is one of these:
+        - "waiting <kind>": the service changes this line when the kind changes or the run must ask (episode_wait_line)
+        - "waiting": only a new ask moves the run on, or no pass named the wait yet
+        - "assigned <provider> <target>", or "available <provider> <target>" while the attempt may start
         A file is replaced only when its line changes. The file of an ended episode is removed.
         The first call removes every file it does not know, so a file from an earlier run does not stay.
+        That call keeps the line of a wait from before a load, so a load wakes no waiter.
         """
-        lines: dict[str, str] = {}
-        for episode in self.placement_requests:
-            if _EPISODE_FILE_NAME.fullmatch(episode) is None:
-                continue
-            saved = self.assignments.get(self.current_assignments.get(episode, ""))
-            if saved is None or not isinstance(saved.state, placement.CurrentAssignment):
-                lines[episode] = "waiting\n"
-                continue
-            destination = saved.assignment.destination
-            word = "available" if isinstance(saved.permission, placement.PermissionAvailable) else "assigned"
-            lines[episode] = f"{word} {destination.provider} {destination.target}\n"
         folder = self.state_dir / "episodes"
         written = self.episode_lines
         if written is None:
             self.writes.require(folder)
             folder.mkdir(exist_ok=True)
-            written = {path.name: "" for path in folder.iterdir()}
+            written = {path.name: path.read_text(errors="replace") for path in folder.iterdir()}
+        lines: dict[str, str] = {}
+        for episode in self.placement_requests:
+            if store.EPISODE_FILE_NAME.fullmatch(episode) is None:
+                continue
+            saved = self.assignments.get(self.current_assignments.get(episode, ""))
+            if saved is None or not isinstance(saved.state, placement.CurrentAssignment):
+                last = written.get(episode, "").strip()
+                kept = last if last.startswith(_ASK_AGAIN) else _ASK_AGAIN
+                lines[episode] = f"{self.episode_waits.get(episode, '') or kept}\n"
+                continue
+            destination = saved.assignment.destination
+            word = "available" if isinstance(saved.permission, placement.PermissionAvailable) else "assigned"
+            lines[episode] = f"{word} {destination.provider} {destination.target}\n"
         for episode in written.keys() - lines.keys():
             (folder / episode).unlink(missing_ok=True)
         for episode, line in lines.items():
@@ -5685,6 +5718,8 @@ class AdmissionServer:
             for episode, record in list(self.reservations.items()):
                 if self._end_if_finished(episode, record):
                     self._prune_places()
+            # No pass names a wait now, so each run asks again after the short time.
+            self.episode_waits = dict.fromkeys(self.placement_requests, _ASK_AGAIN)
             self.persist()
             self._retry_guest_cleanup_actions()
             self.view_file.waiting = self.queue_file.waiting = None
@@ -6511,6 +6546,8 @@ class AdmissionServer:
         self.published = published
         if placement_keys is not None:
             published.placement_waits = self._publish_placement_waits(placement_keys)
+            if not self.stopped:
+                self._write_episode_files()
         assert isinstance(self.configuration, gate.UsableAdmissionConfiguration)
         config = self.configuration.config
         written_at = self.clock.now()
@@ -6531,7 +6568,9 @@ class AdmissionServer:
         return config.waiting_pass_seconds if isinstance(config, records.MemoryConfig) else 0.0
 
     def _publish_placement_waits(self, keys: PlacementEvidenceKeys) -> dict[str, PublishedPlacementWait]:
+        """Keep the wait reply of each waiting placement, and the line of its episode file."""
         waits: dict[str, PublishedPlacementWait] = {}
+        self.episode_waits = dict.fromkeys(self.placement_requests, _ASK_AGAIN)
         for episode, request in self.placement_requests.items():
             saved_digest = self.placement_request_digests.get(episode)
             digest = bytes.fromhex(saved_digest) if saved_digest is not None else None
@@ -6541,6 +6580,10 @@ class AdmissionServer:
                 self.local_hold_holders.get(episode, placement.ResourceHolderUnknown()), keys)
             if isinstance(reply, wire.PlacementWait):
                 waits[episode] = PublishedPlacementWait(self.input_event_count, digest, reply)
+                waiter = self.waiters.get(episode)
+                # Only an ask renews the estimate of a build step after a new build history, also behind the head.
+                if waiter is None or not self._build_estimate_expired(waiter.request):
+                    self.episode_waits[episode] = episode_wait_line(request, reply)
         return waits
 
     def _took_places(self) -> dict[str, str]:
