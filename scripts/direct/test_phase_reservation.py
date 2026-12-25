@@ -537,15 +537,19 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(requests[0][2:4], ["--target", "fixture-integration"])
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
 
-    def test_the_target_is_the_branch_of_the_merge_checkout_of_another_production(self) -> None:
-        # List 6314: production A merges into the integration worktree of production B.
-        from scripts.lib import berth_board
-
+    def production_document(self) -> tuple[Path, str]:
+        """A document whose merge checkout is on production-b, and its text. The branch production-a also exists."""
         for branch in ("production-a", "production-b"):
             _ = self.git(self.main, "worktree", "add", "-q", "-b", branch, str(self.case / f"{branch}-folder"))
         doc = self.main / "reservation-production.md"
-        _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{self.case / 'production-b-folder'}`\n")
+        text = f"- **{MERGE_CHECKOUT_FIELD}:** `{self.case / 'production-b-folder'}`\n"
+        _ = doc.write_text(text)
         _ = fixture_member("showrunner", name="reservation", doc=staff.LiveDoc("natedev", doc))
+        return doc, text
+
+    def assert_claim_and_release_target(self, branch: str) -> None:
+        from scripts.lib import berth_board
+
         phase, = phase_reservation.open_phases(self.session)
         _ = phase_reservation.enroll(phase.directory, "1", "board_ready")
         _ = (phase.directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
@@ -556,8 +560,36 @@ class WorktreeAttributionTests(unittest.TestCase):
             target = phase_reservation._phase_target(self.first, phase, "")  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(self.claim("1", self.first), (0, ""))
         command = cast(list[str], request.call_args.args[-1])
-        self.assertEqual(command[2:4], ["--target", "production-b"])
-        self.assertEqual(target, "production-b")
+        self.assertEqual(command[2:4], ["--target", branch])
+        self.assertEqual(target, branch)
+
+    def test_the_target_is_the_branch_of_the_merge_checkout_of_another_production(self) -> None:
+        # List 6314: production A merges into the integration worktree of production B.
+        _ = self.production_document()
+        self.assert_claim_and_release_target("production-b")
+
+    def test_the_target_is_the_branch_point_of_a_child_production(self) -> None:
+        # List 6314: the parent merges the units of the child production into its own branch.
+        doc, text = self.production_document()
+        _ = doc.write_text(text + "- **Branch point:** `refs/heads/production-a` — the parent merges the units\n")
+        self.assert_claim_and_release_target("production-a")
+
+    def test_the_branch_point_does_not_change_other_targets(self) -> None:
+        doc, text = self.production_document()
+        other = self.case / "other-repository"
+        _ = self.git(self.main, "clone", "-q", "--branch", "production-a", str(self.main), str(other))
+        _ = self.git(self.main, "tag", "only-a-tag")
+        phase, = phase_reservation.open_phases(self.session)
+        for name, fields, root, expected in (
+            ("style production", "- **Kind:** style\n- **Branch point:** production-a\n", self.first, "production-b"),
+            ("no local branch", "- **Branch point:** only-a-tag\n", self.first, "production-b"),
+            ("empty line", "- **Branch point:**\n", self.first, "production-b"),
+            ("different repository", "- **Branch point:** production-a\n", other, ""),
+        ):
+            with self.subTest(name):
+                _ = doc.write_text(text + fields)
+                target = phase_reservation._production_target(root, phase.directory)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(target, expected)
 
     def claim_after_default_answer(self, holders: list[str], response: dict[str, object], *,
                                    exit_code: int, held: str = "", order: tuple[str, ...] = (),

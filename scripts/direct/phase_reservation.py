@@ -3311,7 +3311,7 @@ def _phase_target(root: Path, phase: OpenPhase, recorded: str) -> str:
     """The branch that this phase merges into, or empty when no source names one.
 
     The recorded reservation names it, also after its release. Then the reservations that this worktree holds
-    name it when they agree. A phase with no reservation uses the merge branch of its production.
+    name it when they agree. A phase with no reservation uses the claim target of its production.
     The text is empty when the board is not available: a reservation can name another branch.
     """
     board = berth_board.read_board(root)
@@ -3324,7 +3324,7 @@ def _phase_target(root: Path, phase: OpenPhase, recorded: str) -> str:
 
 
 def _recorded_target(root: Path, directory: Path, recorded: str, board: berth_board.Board) -> str:
-    """The branch that the recorded reservation names, or the merge branch of the unit's production.
+    """The branch that the recorded reservation names, or the claim target of the unit's production.
 
     `root` can be a surviving checkout of other work, so the reservations that it holds name no target here.
     """
@@ -3673,7 +3673,26 @@ def _uses_explicit_claim(phase: OpenPhase, key: str, owner: staff.StaffRow | Non
     return key in _allocated_work_names(_unit_work_names(unit))
 
 
+def _parent_merge_branch(root: Path, lines: list[str]) -> str:
+    """The branch of a parent that merges the units of this child production.
+
+    The text is empty for a style production, and when "Branch point" names no local branch.
+    """
+    from scripts.production.production_doc import FieldPresent, cell_value, optional_field
+
+    if optional_field(lines, "Kind") == FieldPresent("style"):
+        return ""
+    branch_point = optional_field(lines, "Branch point")
+    branch = cell_value(branch_point.text).removeprefix("refs/heads/") if isinstance(branch_point, FieldPresent) else ""
+    if not branch:
+        return ""
+    local = subprocess.run(["git", "-C", str(root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                           capture_output=True, check=False, stdin=subprocess.DEVNULL)
+    return "" if local.returncode else branch
+
+
 def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot) -> list[str]:
+    """The Berth arguments that name the branch that receives the unit's work, or none when Berth selects it."""
     from scripts.production import production_doc, session_staff
 
     if isinstance(unit.parent, staff.StaffRoot):
@@ -3688,7 +3707,7 @@ def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot)
         edited = _git_common_directory(root)
         target = _git_common_directory(merge.folder)
         if not (edited.returncode or target.returncode) and edited.stdout == target.stdout:
-            return ["--target", merge.branch]
+            return ["--target", _parent_merge_branch(root, lines) or merge.branch]
     except (OSError, ValueError, production_doc.Refusal):
         pass
     return []
