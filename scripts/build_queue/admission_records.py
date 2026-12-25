@@ -38,6 +38,7 @@ from scripts.lib import conf, copy_record
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.run_number import NO_RUN_NUMBER, NoRunNumber, RunNumber
 from scripts.lib.process_stat import PROC_ROOT, process_fields
 from scripts.agents.staff_record import StaffId
 from scripts.production import hold_words
@@ -1958,6 +1959,8 @@ class HeldPlace:
     # The caller of the failed run: the same lookups that find a waiting step find its kept place.
     session_id: str = field(default="", kw_only=True)
     folder: str = field(default="", kw_only=True)
+    # withdraw names the place by the number of the failed run.
+    number: RunNumber | NoRunNumber = field(default=NO_RUN_NUMBER, kw_only=True)
 
 
 def kept_id(place: HeldPlace) -> str:

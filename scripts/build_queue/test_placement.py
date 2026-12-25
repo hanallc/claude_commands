@@ -61,6 +61,7 @@ from scripts.production import staff
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start, user_zone
+from scripts.lib.run_number import RunNumber
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_mac_block, write_guest_launch, write_guest_no_start_proof, write_guest_proof
@@ -864,14 +865,18 @@ class AwsGatePlacementTests(unittest.TestCase):
 
     def test_a_run_that_replaces_a_waiting_aws_run_starts_in_its_place(self) -> None:
         """The new run starts before a run that asked after the old run, and the old run leaves the line."""
+        from scripts.build_queue.test_place_take import run_number, show_number
+
         with (PlacementFixture() as fixture, mock.patch.dict(
                 os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
             fixture.configure_cloud_lanes(1)
 
-            def unit_gate(unit: str, *replaces: wire.RunIdentity) -> tuple[wire.PlacementRequest, wire.Reply]:
+            def unit_gate(unit: str, *replaces: RunNumber) -> tuple[wire.PlacementRequest, wire.Reply]:
                 fixture.clock.advance(10)
                 request = aws_gate_request(fixture)
-                request = replace(request, run=fixture.run_owner(), identity=replace(
+                run = fixture.run_owner()
+                show_number(fixture, run, run_number(run))
+                request = replace(request, run=run, identity=replace(
                     request.identity, unit=unit, job=StepJob("test-affected"), replaces=replaces))
                 _ = read_aws_gate_evidence(fixture, request)
                 reply, = fixture.server.handle_request(request)
@@ -884,7 +889,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             between, waits = unit_gate("other")
             self.assertIsInstance(waits, wire.PlacementWait)
             assert isinstance(old.run, wire.RunIdentity)
-            new, waits = unit_gate("queue", old.run)
+            new, waits = unit_gate("queue", run_number(old.run))
             self.assertIsInstance(waits, wire.PlacementWait)
             self.assertNotIn(old.episode, fixture.server.placement_requests)
 

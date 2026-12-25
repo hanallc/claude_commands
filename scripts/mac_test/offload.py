@@ -5802,7 +5802,7 @@ def main() -> int:
     except Exception as error:
         from scripts.build_queue import admission_client
 
-        # The client printed the service's refusal of the --replace run ids, but not the line of a replaced run.
+        # The client printed the service's refusal of the --replace run numbers, but not the line of a replaced run.
         left_line = isinstance(error, (admission_client.RunReplaced, admission_client.ReplacementRefused))
         if sys.stderr is not None:
             # A broken stderr does not change the status or the records.

@@ -21,10 +21,10 @@ from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_records as records, first_step, placement
-from scripts.build_queue.admission_wire import RunIdentity
 from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.build_targets import gate_targets as gate_target_rules
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
+from scripts.lib.run_number import RunNumber
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import build_folders, conf, copy_record, scratch, session_call, folder_publication
 from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
@@ -96,8 +96,8 @@ class DetachRunTests(unittest.TestCase):
         self.assertTrue(arguments[separator + 2].endswith("scripts/copies/copies.py"))
         self.assertEqual(arguments[separator + 3:], ["run", "--commit", "abc", "--", "gate.py"])
 
-    def test_detach_keeps_replacement_ids_only_in_the_command(self) -> None:
-        options = ("--replace", "11:22", "--replace", "33:44")
+    def test_detach_keeps_replacement_numbers_only_in_the_command(self) -> None:
+        options = ("--replace", "20261225T082204-11-96dd", "--replace", "20261225T082204-33-96dd")
         result, started, _ = self.detach({}, options=options)
         self.assertEqual(result, 0)
         arguments = cast(list[str], started.call_args.args[0])
@@ -1089,21 +1089,21 @@ class RunCopyTests(unittest.TestCase):
                 handoff.assert_called_once()
                 self.assertEqual(result, 0)
 
-    def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id(self) -> None:
+    def test_replace_gives_each_run_number_to_the_first_step_and_refuses_another_form(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
         command = ["python3", "scripts/production/gate.py", "--affected"]
-        replaced: list[tuple[RunIdentity, ...]] = []
+        replaced: list[tuple[RunNumber, ...]] = []
         run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
         admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
 
         @contextmanager
-        def command_copy(*_: object, replaces: tuple[RunIdentity, ...], **_options: object
+        def command_copy(*_: object, replaces: tuple[RunNumber, ...], **_options: object
                          ) -> Generator[copies.AdmittedCommandCopy]:
             replaced.append(replaces)
             yield copies.AdmittedCommandCopy(tree, admitted)
 
-        cases = ((("--replace", "11:22", "--replace", "33:44"), command, ""),
-                 (("--replace", "11",), command, "--replace 11 is not a run id"))
+        cases = ((("--replace", "20261225T082204-11-96dd", "--replace", "20261225T082204-33-96dd"), command, ""),
+                 (("--replace", "11:22"), command, "--replace 11:22 is not a run number. Use the number in the start message"))
         for options, run_command, refusal in cases:
             with self.subTest(options=options, command=run_command[0]), redirect_stderr(io.StringIO()) as errors, \
                  mock.patch.object(copies, "caller_owner", return_value="fixture"), \
@@ -1116,11 +1116,11 @@ class RunCopyTests(unittest.TestCase):
                 self.assertIn(refusal, errors.getvalue())
             else:
                 self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
-        self.assertEqual(replaced, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
+        self.assertEqual(replaced, [(RunNumber("20261225T082204-11-96dd"), RunNumber("20261225T082204-33-96dd"))])
 
-    def test_replace_passes_both_ids_to_verify(self) -> None:
+    def test_replace_passes_both_numbers_to_verify(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        options = ["--replace", "11:22", "--replace", "33:44"]
+        options = ["--replace", "20261225T082204-11-96dd", "--replace", "20261225T082204-33-96dd"]
         command = ["verify.sh", "check"]
         with (redirect_stderr(io.StringIO()) as errors,
               mock.patch.object(copies, "caller_owner", return_value="fixture"),

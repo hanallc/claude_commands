@@ -689,35 +689,42 @@ Older run records use empty defaults for the queue row ID and repository name.
 ### Waiting runs of one unit
 
 A unit can have several waiting runs in one repository.
-Use the run id `pid:start` from `BUILDLOG_RUN`.
+The start message of a detached run shows the run number, for example `20261225T082204-1464073-96dd`.
+Only this number names a run in `--replace` and `queue_place.py withdraw`. A staff ID after the number changes nothing.
+A run in an open shell has no start message, so it has no number. No command can name it in `--replace` or `withdraw`.
+`scripts/lib/run_number.py` owns the form. It reads the number of a process from the command scope in its cgroup.
+The service reads the number when the run enters the line, and keeps it with the run place and the kept place.
 Without `--replace`, a new run replaces no waiting run.
 
-1. Add `--replace <run id>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
+1. Add `--replace <run number>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
 2. Repeat the option for each run to replace.
 
-Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
-For another command, such as `cargo nextest run`, `copies.py run` keeps the ids in a file in the private folder of the run.
+Verify sends the numbers with its first placement request, including when it starts through `copies.py run` or detaches.
+For another command, such as `cargo nextest run`, `copies.py run` keeps the numbers in a file in the private folder of the run.
 `pending_replacement.py` owns this file, and `step_request` reads it.
-Each request of the same run sends the ids until the first grant of the run. That grant removes the file.
-The service ignores the ids of a run that has its place, so a repeated request changes nothing.
+Each request of the same run sends the numbers until the first grant of the run. That grant removes the file.
+The service ignores the numbers of a run that has its place, so a repeated request changes nothing.
 A refusal keeps the file, so a later step of the refused run gets the same refusal.
-Later steps of a run with a grant, and a program with its own run id, send no ids.
-A nested `copies.py run` with no `--replace` is part of the same run and can use the ids.
+Later steps of a run with a grant, and a program with its own run identity, send no numbers.
+A nested `copies.py run` with no `--replace` is part of the same run and can use the numbers.
 If the command passes and no step of it got a grant, the run ends with `copies: --replace had no effect: this run took no place in the build queue`.
 On a host with no `/proc`, `copies.py run` refuses `--replace` for such a command before it makes the copy.
 
-With `--replace`, such a command also has a run id in `BUILDLOG_RUN`. This id has four more effects:
+With `--replace`, such a command also has a run identity (`pid:start`) in `BUILDLOG_RUN`. This identity has four more effects:
 
 - The service can keep the run's slot between its steps.
 - `memory_gate.sh` does not declare the plan 1/1 for the command.
-- The build log rows have the run id.
+- The build log rows have the run identity.
 - If the command runs `verify.sh` two times, the first call ends the step plan of the run, so the second call keeps no slot between its steps.
 
-The ids do not change the command match, the build key or the saved result.
+The numbers do not change the command match, the build key or the saved result.
 The option works in each line, the AWS line included.
 
-Each named run must wait in the same unit and repository.
-If any id fails this check, the service refuses the new run before it enters the line.
+Each number must name exactly one waiting run of the same unit and repository.
+If any number fails this check, the service refuses the new run before it enters the line.
+The runs of one detached command share its number. While one of them has a grant, `--replace` and `withdraw` refuse the number.
+After the started run of the command ends, the number names the run that still waits, and both commands take it.
+If the started run failed and keeps its place while another run of the command waits, `withdraw` refuses the number until that place ends.
 A refused Cargo step or direct Mac run prints the reason of the service one time and ends with status 2.
 A direct Mac run with `--replace` sends its local part, because the service gives a place only to a request with one.
 The `macos` fact keeps the run off this machine.
@@ -729,15 +736,22 @@ Each old run ends with `Replaced: a newer run of <unit> took the place of this r
 
 At the first wait, the copies client reads the queue view once.
 It shows the total number of waiting steps and the other waiting runs of the unit in the repository.
-Each entry gives the run id, job, place and the message `Submit with --replace <run id> to keep place <N>.`
-The withdraw command follows.
+Each entry gives the run number, job, place and the message `Submit with --replace <run number> to keep place <N>.`
+An entry has no such message in these cases:
 
-Use `queue_place.py withdraw <run id>` to remove a waiting run or a kept place of your unit.
+- Its run has no number.
+- Two of these runs have the same number.
+- A running step of another run has the number.
+
+The withdraw command follows when at least one entry has a run number.
+
+Use `queue_place.py withdraw <run number>` to remove a waiting run or a kept place of your unit.
 The command sends a `RunWithdrawRequest` with the service account.
 A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
-For a kept place, use the id of the failed run.
+For a kept place, use the number of the failed run.
 The service records the unit and command when it removes the place.
 The service refuses a run of another unit, a run with a grant or an ended run without a kept place.
+It also refuses a number that names more than one waiting run or kept place of the unit.
 
 A failed run keeps its place for the next run with the same unit, repository and job kind.
 If several runs match, only the oldest takes the place.
