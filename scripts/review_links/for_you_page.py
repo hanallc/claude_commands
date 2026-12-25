@@ -624,7 +624,7 @@ async function followGoDelivery(path,data,check,notice,itemName,buttonName){
   do{
    const response=await heldFetch(path,{method:'POST',body,keepalive:false,allowUndo:false,itemName,buttonName,
     requestTimeoutSeconds:listRequestSeconds()});
-   if(!response.ok) return;
+   if(!response.ok){notice('The sender has not confirmed delivery.',false);return;}
    result=await response.json();
   }while(result.words_delivery==='pending');
   if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
@@ -672,6 +672,8 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
  // The rows of these items that a good read could not read again.
  const answered=new WeakSet();
  let count=0,reading=null,applied=0;
+ // The failed delivery that the notice shows: its text, and the request that reads its result again.
+ let undelivered=null;
  const waitingPresses=createWaitingPresses({resolve:itemKey,changed:ended=>{
   drawCards();
   if(ended) void Promise.resolve(reading).then(refresh);
@@ -815,9 +817,30 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   drawCards();
   if(fresh) for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
  }
+ // The server sends a failed answer again, so remove its text after it arrives. Keep each other message.
+ async function clearDelivered(){
+  const failure=undelivered;
+  if(!failure || notice.hidden || notice.textContent!==failure.text) return;
+  undelivered=null;
+  let response,result;
+  try{
+   // This read is no press of nate, so it does not go through the save outbox.
+   response=await fetch(failure.path,{method:'POST',body:failure.body,signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
+   result=await response.json();
+  }catch{
+   // The next refresh reads the result again.
+  }
+  // The server refuses each later read too, so the text stays.
+  if(response?.status===400) return;
+  if(result?.words_delivery!=='delivered') undelivered ??= failure;
+  else if(!undelivered && notice.textContent===failure.text){
+   notice.hidden=true;notice.textContent='';drawCards();
+  }
+ }
  function refresh(){
   reading ??= (async()=>{
    const started=performance.now();
+   void clearDelivered();
    try{
     const response=await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
     if(!response.ok) throw new Error('The actions could not be read.');
@@ -951,6 +974,10 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    report(failure,'Not sent: '+reason);
   },(message,failed)=>{
    report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   // An answer that did not apply has no delivery.
+   const body=new URLSearchParams(data);
+   body.set('delivery-mode','status');
+   undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body};
    drawCards();
   },card.querySelector('h2').textContent,form.querySelector('button').textContent);
   pending.delete(key);

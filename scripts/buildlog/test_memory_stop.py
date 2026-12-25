@@ -19,6 +19,7 @@ from scripts.build_queue import head_stall
 from scripts.build_queue.loan_starts import last_kill
 from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, memory_stop, sample, store
 from scripts.herdr import herdr
+from scripts.lib import journal_files
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib.python_startup import runtime_test_proof
 from scripts.production import duty_alert, staff
@@ -76,8 +77,8 @@ class MemoryStopTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
         _ = self.enterContext(mock.patch.object(admission_alerts, "run_admission_sender", side_effect=self.run_sender))
-        _ = self.enterContext(mock.patch.object(memory_stop, "MACHINE_ID", self.root / "machine-id"))
-        _ = self.enterContext(mock.patch.object(memory_stop, "JOURNAL_ROOTS", (self.root / "journal",)))
+        _ = self.enterContext(mock.patch.object(journal_files, "MACHINE_ID", self.root / "machine-id"))
+        _ = self.enterContext(mock.patch.object(journal_files, "JOURNAL_ROOTS", (self.root / "journal",)))
         self.add_journal("old", START - 1, "An earlier journal entry.")
 
     def run_command(self, command: list[str], *, input: str = "", **_options: object) -> subprocess.CompletedProcess[str]:
@@ -124,6 +125,7 @@ class MemoryStopTests(unittest.TestCase):
         path = self.root / "journal/fixture-machine/system.journal"
         path.parent.mkdir(parents=True)
         path.touch()
+        (path.parent / "system@1.journal").touch()
         return path
 
     def check_sample(self) -> None:
@@ -388,8 +390,8 @@ class MemoryStopTests(unittest.TestCase):
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
         self.check_sample()
-        self.assertEqual(len(self.journal_reads), 1)
-        self.assertIn(f"--file={path}", self.journal_reads[0])
+        self.assertEqual([[word for word in read if word.startswith("--file=")] for read in self.journal_reads],
+                         [[f"--file={path}"]])
         self.assert_notice("Kernel global OOM killed cargo")
         self.assertEqual(self.cursor.read_text().strip(), "stop")
 

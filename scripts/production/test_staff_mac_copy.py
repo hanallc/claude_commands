@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import io
 import os
+import pwd
 import shutil
 import signal
 import socket
@@ -21,7 +22,7 @@ from scripts.lib import peer_reach
 from scripts.lib.process_group import signal_descendant
 from scripts.agents import remote
 from scripts.mac_test.mac_ssh_test_support import answer, printed
-from scripts.production import staff
+from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
 copy_to_mac = cast(Callable[..., None], getattr(staff, "_copy_to_mac"))
@@ -116,7 +117,7 @@ class MacCopyTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.runner = CopyRunner()
-        _ = self.enterContext(mock.patch.object(staff, "_build_courier_index"))
+        _ = self.enterContext(mock.patch.object(courier_index, "refresh"))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", self.runner.launch))
         _ = self.enterContext(mock.patch.object(subprocess, "run", self.runner.send))
 
@@ -214,11 +215,15 @@ class MacCopyTests(StaffTestCase):
         record = home / ".local/state/staff/staff.json"
         record.parent.mkdir(parents=True)
         _ = record.write_text('{"rows": []}\n')
+        # A cargo-courier of this machine must not run. The system folders have the tools of the command.
+        login = pwd.getpwuid(os.getuid()).pw_dir
+        path = os.pathsep.join(folder for folder in os.get_exec_path() if not Path(folder).is_relative_to(login))
+        self.assertIsNone(shutil.which("cargo-courier", path=path))
 
         def receive(payload: str) -> subprocess.CompletedProcess[str]:
             with mock.patch.object(subprocess, "Popen", START_PROCESS):
                 return START_RUN(["sh", "-c", command], input=payload, capture_output=True, text=True, check=False,
-                                 env={**os.environ, "HOME": str(home)})
+                                 env={**os.environ, "HOME": str(home), "PATH": path})
 
         cut = receive('{"rows": [{"kind": "showrunner", "na')
         self.assertEqual(cut.stdout, printed(1))
