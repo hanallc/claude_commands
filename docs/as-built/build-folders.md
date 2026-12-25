@@ -6,10 +6,15 @@ All cleanup tools keep `roots.archive` and its contents, even when a repository 
 
 Verify checks Cargo output placement before it runs Cargo metadata or starts a build.
 Verify keeps an existing target under the configured build root, including worktree output links and numbered copy targets.
+For a task clone, the default output is `<clone>/target`, also when the clone is directly in the build root. `copy_record.is_build_clone` proves the clone.
+The output goes when the clone goes. Verify makes no `.verify` folder for a task clone.
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
 Verify uses the repository name `verify` when it cannot use the Git origin name.
 The allocation records the Verify process and updates the use stamp.
-The output follows the existing sweep rule for expired output.
+On natedev, the sweep uses the rule for unused build output ("Unused Verify output" below).
+For the build folder of a worktree or a main checkout, Verify makes a missing `.lint-sweep-used` stamp and refreshes an existing one. It holds the shared build folder lock and makes a missing lock file. If another process holds the lock, Verify prints one line on stderr and waits with no time limit, as Cargo does for its own lock. If the lock file changes during the wait, Verify tries one more time.
+Verify makes no lock and no stamp when `.git` is in the output folder or in its parent, because they would change that checkout (`build_folders.in_source_checkout`). It does not refresh an existing stamp there.
+A stamp that Verify makes is empty. Only the folder check of the Cargo front writes the checkout path in a stamp, as proof of the assignment. Verify keeps an existing text.
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
@@ -83,8 +88,10 @@ Item 191 B3 will keep the Mac claim at the unreachable bound until the guest pro
 | Worktree | `~/worktrees/<repo>/<unit>/<short-name>` | `target` links to the worktree output. |
 | Worktree output | `/build/<repo>/<unit>/<short-name>` | The folder holds intermediate and final output. |
 | Numbered copy | `/build/<repo>/<unit>/<number>` | The copy holds the fixed source and a real `target` folder. |
+| Task clone | `/build/<repo>/<unit>/<word>-<suffix>` | The clone holds its source and a real `target` folder. |
 | Fixed repository folder | `~/build/<repo>/<machine>` | The folder holds the source and a real `target` folder. |
 | Main output | `/build/<repo>/main` | Local main checkouts link `target` here. The Hana guest creates no main checkout `target` link. |
+| Source folder of a copy run | `/build/claude/main/copies-source`, `copies-source-2` and so on | The folder holds the frozen source, not Cargo output. |
 | CI | `/build/<repo>/ci/<number>` | Each number has a runner folder that also holds the runner's home. |
 
 The main checkouts stay at `~/rust/<repo>` and `~/.claude`. A `main_checkout.<repo>` setting in `build_folders.conf` selects another main checkout, with a `.<machine>` override: `nixos` is at `/etc/nixos` on natedev and at `~/nixos` on the Mac. Only a lower-case repo word with no dot can have the setting. `worktrees.py migrate` also scans each configured main checkout whose origin gives its repo word. The repo word is the last part of the Git origin path without the `.git` suffix. The local alias for `claude_commands` is `claude`. The path has no showrunner component.
@@ -93,7 +100,18 @@ The Hana guest stores its shell cache under `<build root>/hana/main/shells`.
 The Mac Linux guest stores its affected-module fact cache under `<build root>/claude/main/gate/affected-module-facts.sqlite` and holds the main output lease during use.
 The guest copies the cache through the default gate state folder in the run. It skips the cache when `GATE_STATE_DIR` is set.
 Each numbered copy uses its own real `target` directory.
+A task clone has the path form of a worktree output. Its task record (`.scratch.json`) makes the difference.
+`copy_record.is_build_clone` reads that record, and the record must name the exact path.
+A clone counts as no finished worktree output, and only its task or its owner ends it.
+A unit rename leaves the clone in place. It also leaves a folder with `.git` at its top, with or without a record.
+A clone and a worktree cannot take the same name: each one refuses the name of the other.
+A clone from a unit uses the unit's current name. A clone without an owner uses the unit word `.clone`.
+The repo word is the upstream name, also for a source with a local origin. A source without a usable origin uses the repo word `clones`.
+An older clone directly in `/build` has the owner in its name (`clone-<owner>.<word>-<suffix>`) or no owner. The same commands list and remove it.
+`copies.py run` puts its source folder beside the `test-runs` folder of the main output.
+It waits up to `locks.probe_wait_seconds` while another program holds the main output name. A checkout change waits with the same limit.
 Each `r*` test run folder lives in `test-runs` in the checkout's build output, for example `/build/claude/main/test-runs` for `~/.claude` on natedev; a checkout without a model output uses `$TMPDIR/test-runs` (see `merge-gate-and-test-speed.md`).
+A style test with a repository or ledger fixture also makes one `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm` (`scripts/style/fixture_storage_test_support.py`).
 
 The unit word names the unit. Use a unit word for only one active unit. A new unit can reuse a retired unit's word. The folder rules reserve `main` and `ci`.
 
@@ -326,6 +344,8 @@ The Cargo front reads `folders.check` in `config/build_folders.conf`. The settin
 
 A real worktree `target` stays in place. `report` warns and lets Cargo run when the folder check finds a legacy or unassigned checkout, a real worktree `target`, or mismatched Cargo paths. `enforce` refuses the same calls. `report` records each such call as a `folder_check` row in the build log, with the reason and the folder, so the count of calls that `enforce` would refuse is known. Both modes refuse a repair that fails. The ordinary check skips `cargo install`, calls in an existing build scope, and nested calls that inherit the check marker.
 
+A Cargo call in an existing build scope starts no Python and uses no queue. When its `target` link names the assigned folder, the shell makes a missing stamp under the shared build folder lock. That stamp is empty. The shell also refreshes an existing stamp. If the stamp has other text, or if the Git configuration is newer than a stamp that names the checkout, the shell empties the stamp. The time is then the time of this use, and the old proof is gone. The shell first makes a missing lock file and a missing output folder. A Cargo configuration file or a Cargo argument does not stop these steps. The shared lock stays until Cargo and each child process that inherited the lock end. When another process holds the exclusive lock, the shell makes nothing, but it refreshes an existing stamp without the lock. The sweep reads the stamp again directly before it renames an unused output, after its last walk of the folder. If a build used the output meanwhile, the sweep keeps it. A very short time stays between this read and the rename: a use in that time does not stop the removal. The shell makes and refreshes no stamp when `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` selects another folder, or when `.git` is in the output folder or in its parent. Outside a build scope, an empty stamp starts the folder check, which writes a new proof.
+
 A full `cargo clean` for an assigned worktree or linked main checkout empties its output folder and frees the disk space. It keeps the folder and the `target` link. The front takes the folder and Cargo output locks before deletion. A narrower clean or a clean in a numbered copy uses Cargo's own clean command.
 
 The Cargo seed is absent. The first test build of a new Hana worktree takes about 3.5 minutes more without it. The shared `sccache` stays warm.
@@ -346,7 +366,16 @@ Only the `copies-source` snapshot of `copies.py` uses it, so the run ends withou
 On other platforms and in test runs, the caller removes the folder in its own process.
 `RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
 
-On Linux, the full unused-folder sweep checks unfinished removals in the build root and one folder below it.
+On Linux, the full unused-folder sweep checks unfinished removals in the build root, in each repository folder, in each unit folder and in `/build/claude/main`.
+It looks in no other `main` folder and in no `ci` folder. It also looks in no unit folder of the form `p-<suffix>` (a temporary build).
+`.verify` is the only unit folder with a name that starts with a dot in which it looks.
+In `/build/claude/main`, it completes the stopped removal of a source folder. The Git data of the source does not keep the stage.
+In a unit folder, it completes a stopped removal of worktree output. In `.verify`, it completes a stopped removal of a Verify output.
+The removal of a numbered copy completes the stage of that copy.
+In a unit folder, the stage of a task clone gets the same Git check. With Git data it stays, and its own removal (`scratch.finish_removal`) completes it. Without Git data, the sweep completes it.
+A stage in a unit folder that holds `tmp/cargo-berth-templates` and no other Git data is of the kind `cargo-berth-output` (the rule is below). It waits for the approval and the proof record of that kind.
+In `.verify`, that place is no exception, so Git data there keeps the stage.
+A stage in a unit folder with other Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 It lists each ready stage before it removes anything.
 In remove mode, it checks each stage again under its lock and completes one removal at a time.
 A stop request leaves the remaining stages for the next sweep.
@@ -357,6 +386,10 @@ If the folder is gone, the same lock and lease checks protect removal of its met
 The sweep never creates a missing lease for these stages.
 An empty stage lease protects that stage only.
 The sweep records the folder size when it removes the folder.
+A remover deletes the lease and then the lock of its own stage after the stage folder is gone. It holds the lock for both deletes.
+A stage that stays keeps both files, so a later removal can use them.
+If the disk has no space for the lock mark, the remover deletes the empty lock and keeps the folder at its own name.
+If the remover stops before it marks the lock, or gets a refusal for the lock, the empty lock stays. Recovery refuses an empty lock.
 If metadata cleanup fails, the sweep reports the reason and returns an error.
 A later sweep can remove the metadata without a second removal record.
 
@@ -381,9 +414,19 @@ The checks for leases, locks, mounts, keep files, staff homes, borrowers and pro
 A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
 Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
 The list and the dry run show the commit count and the proposed ref.
-Before removal, the sweep saves the tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
+Before the first removal, the sweep saves each tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
 It checks the ref and all reachable objects. It checks HEAD, the checkout and the retirement again under the removal locks.
 The copy stays if any check or the save fails.
+After the saves, the sweep sends one message to each producer with all its commits. Then it removes the folders.
+The message gives the folder, the unit, each full commit ID and first line, the repository, the ref and a Git command that makes a branch.
+The retirement record names the showrunner of the unit. `producer_map.producer_for` gives the producer of that showrunner.
+The holder of the `kept-branches` duty gets the message if the record has no showrunner or no live producer is on record.
+Exit 0 of the sender accepts the message, also when the sender keeps it for a batch.
+Exit 1 accepts the message only if the output confirms `QUEUED`. Another result or a timeout is a failure.
+If the message fails, its folders stay and the sweep prints the reason. The next sweep sends it again. The other folders continue.
+The sweep removes a copy only if HEAD is still the commit that the message named.
+If HEAD changed, the copy stays with that reason. If the commit has no valid record, the reason is "no message names its commit".
+A list-only run saves no commit and sends no message about commits.
 A separate Git store, a shallow repository or an alternate object store prevents this save.
 The sweep keeps unknown files. It releases unused lock and lease records and removes empty unit folders.
 Only a full sweep can delete a retirement record.
@@ -440,7 +483,13 @@ A lease marked `removing` stays a pending removal record, because its Git direct
 
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
-`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
+`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps folders that have no stamp, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
+A sweep of all managed repositories on Linux with `removal.mode=remove` gives a stamp to each worktree or main output that has none (`scripts/lint/first_marks.py`). It does this after the worktrees step and before it judges a build folder. It gives none to a Verify output. A dry run, a report run and a sweep of one repository give none.
+The sweep makes no lock and no stamp when `.git` is in the output folder or in its parent.
+The time of this first stamp is the end of the last build step that the build log index records for the folder or a path in it. A step can also record the `target` link of a checkout. That step counts only for the folder that the link names now. The time of the folder, its `.rustc_info.json`, `debug` or `release` replaces it when it is newer.
+A folder that no build step names gets no stamp and stays. The sweep never replaces a stamp. It skips a folder whose build folder lock or Cargo lock is held.
+A Cargo call in a build scope that starts before the sweep makes the first stamp, while the sweep holds the lock, does not refresh it. The next Verify or Cargo call refreshes it.
+The sweep updates and reads the index only when a folder has no stamp. Code that cannot update the index gives no stamp.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
 After a successful push to `main` through `land_main.push_to_origin`, the helper checks the effective push URLs of `origin`.
 It uses the repository name in each push URL to find the configured main checkout.
@@ -450,20 +499,28 @@ All other URLs must match exactly.
 The helper also checks pushes from standalone clones and pushes to `main` when the default branch has another name.
 Retirement submits the same repository sweep after it confirms the primary checkout is gone.
 Low build disk is one more trigger. After each measurement, `buildlog disk` calls `sweep.start_low_disk_sweep`. When the free space of the build root is under `sweep_build_floor_gib.<host>`, it starts the sweep of all managed repositories (`output_sweep_request.submit_low_disk_sweep`). The sweep lock keeps a second sweep from running. `LowDiskTriggerProofTests` proves in bubblewrap that the trigger runs the same sweep and that the sweep removes only what its list names.
-Both triggers assess the repository's build folders and registered worktrees.
+Both triggers assess the repository's registered worktrees and build folders.
+Each sweep judges and ends the finished worktrees first, before it judges a build folder. So a push to main ends its finished worktrees at once.
+A sweep of one repository that finds the sweep lock held stops. The worktrees of that push then wait for the next sweep.
 The borrower check can read Git metadata outside the repository.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
-Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `unused-folders.lock` in the lint sweep state folder. A second sweep prints one line and stops before its first check. A run started from the command line reads each later module from the commit that was installed at its start. So a new version of the code does not change the checks of a run.
+Only one unused-folder sweep runs at a time. Each run that reads build folders, except `--dry-run`, holds `unused-folders.lock` in the lint sweep state folder. A second sweep of one repository prints one line and stops before its first check. A second whole-disk sweep waits up to `disk_cleanup.lock_wait_seconds` (`lint.conf`) for the lock. It stops if the lock stays held.
+A sweep that starts in a natedev build hold prints one line and stops before it reads a build folder. This rule covers the timer sweep, the sweep after a push or a retirement, the low-disk sweep and the daily sweep. A full disk makes no exception. A `--dry-run` starts in a hold too.
+A whole-disk sweep checks the hold again when it gets the lock. A sweep that already reads folders continues when a hold starts.
+The sweep saves no request. The timer starts a sweep of all managed repositories each two hours. The first timer sweep after the hold covers the folders of each sweep that did not start. It does not do the full judgment of the daily sweep (`--judge-all`). That judgment waits for the next daily sweep outside a hold.
+A hold of only the Mac does not stop the sweep.
+A run started from the command line reads each later module from the commit that was installed at its start. So a new version of the code does not change the checks of a run.
 A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
-The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
+The nightly sweep (`--all-machines`) sweeps only natedev, with all managed repositories.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 Each sweep, including a report run, sends at most one message to the `build-folder-sweep-alerts` duty holder.
 The message lists new kept folders and their reasons in path order.
 The sweep records each folder identity and reason type in `~/.local/state/removal-lists/sweep-keeps`.
 After the sender accepts the message, the sweep skips that combination until the folder clears or the reason changes.
-Before it creates a rescue ref, the sweep writes a pending notice in `~/.local/state/removal-lists/sweep-rescues`.
-Each message includes all pending copies with verified refs. Each entry gives the folder, unit, commit IDs, titles and a Git branch command.
-The holder asks the producer whether to use or drop each copy.
+Before it creates a rescue ref, the sweep writes a pending record in `~/.local/state/removal-lists/sweep-rescues`.
+The record keeps the address that accepted the message about the commit, so a later sweep does not send that commit again.
+If the sweep cannot save that address, it prints "cannot mark" with the record and the reason. The accepted message still permits the removal.
+The sweep removes the record when the folder is gone.
 The sweep retries a failed send. The message key covers all entries.
 If the list exceeds the message limit, the sweep saves the full list beside the failure markers.
 The message gives the remaining count and the file path.
@@ -473,19 +530,43 @@ A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
 The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
+For a finished worktree, an origin that gives no answer, a refused deletion on origin and other commits on the origin branch are such failures.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
+These checks (`build_copies.assess_unused_build_folder`) leave out the borrower check. Each removal of a numbered copy does the borrower check.
+For a copy that holds Git objects, the borrower check reads each folder below `/session` (`scratch.temporary_repositories`). One process keeps the answer for `git_timeout_seconds` (`copies.conf`). While the kind `idle-copy` has no approval, the last step does not do this search. With the approval, the sweep removes the copies, and the removal does the search.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
-A worktree that exists keeps its output, because the next phase of the unit builds there.
-An expired output of a worktree that exists gets the Git checks of the finished-worktree rule (`checkout_safety.checkout_keep_reason`). A worktree with commits outside `origin/main`, changes or kept ignored files keeps its output, and the sweep prints the reason.
-An expired folder that a process uses stays through the shared process scan. `ExpiredFolderProofTests` proves both cases in bubblewrap, in report and remove modes.
+An open worktree is a real folder with `.git` at that place. A task clone is never such an output, also when an open worktree has the same unit and short name. On Linux, the sweep lists its output when no build used it for `folders.unused_days` (`build_folders.unused_output_worktrees` accepts the folder form, and `finished_output.unused_output_keep` holds the complete check, List 6356).
+Without test repositories of cargo-berth, the row has the reason `unused output of an open worktree` and the kind `idle-worktree-output`. Only the output goes. The worktree, its commits and its changed files stay.
+A commit outside `origin/main` or a changed file does not keep the output. An active staff home does not keep it. Cargo makes the output again at the next build.
+These checks run when the sweep lists the output and again before the removal, under the folder locks:
+
+1. The use mark `.lint-sweep-used` is a regular file and is older than the cutoff. No other time counts. In remove mode, the sweep first gives a mark to each output that has none (`first_marks`), with the time of its last build record. The sweep can miss a build without a record. The loss is that one build output.
+2. No `<name>.keep` file is beside the output.
+3. Each top name is a name that a build tool here makes: the names of `cargo_output.CARGO_TARGET_DIRS`, `CARGO_TARGET_FILES` and `CARGO_PROFILES`, `test-runs`, a folder with a `.cargo-lock` file, or a target triple. A folder is a target triple only when it has a Cargo profile folder and all its own top names are known. In a target triple, a folder with a Cargo lock or `.fingerprint` is also a profile folder. An output with another name stays, and the sweep puts it on the manual list.
+4. No program that builds (`cargo`, `rustc`, `rustdoc`, `clippy-driver`, `verify.sh`, `cargo-nextest`, `mend`) works in the worktree. If the process table is unreadable, all outputs of worktrees stay. The check does not see a program of another user, or a sandbox that has another path for the worktree. A shell or an agent session in the worktree does not keep the output.
+5. The checks of each whole build folder pass: no lease, Cargo lock, rustdoc lock, build hold, waiting or running step, or process uses the output. If the queue view is absent, unreadable or old, the output stays. The output has no mount, no Git metadata and no bare Git repository. Test repositories of cargo-berth are the one exception, as the next paragraph tells.
+
+The tests of cargo-berth make Git repositories in `<output>/tmp/cargo-berth-templates` (`removal_guard.TEST_REPOSITORIES`).
+On Linux, Git data at exactly that place does not keep an unused output of an open worktree or an output whose worktree is gone. Each level must be a real folder, not a link. Git data at each other place still keeps the output.
+Such an output has its own reason (`finished_output.BERTH_REASONS`) and is of the kind `cargo-berth-output`. All other checks stay the same.
+The removal checks the same again under the locks. The release of a worktree, the sweep of retired units and a removal by hand still keep such an output.
+
+The sweep assesses the unused outputs of open worktrees and of Verify last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in a random order and removes each one before it assesses the next one.
+The rows go on the one list of the sweep, which the sweep publishes again. At a stop request, the sweep prints the number of outputs that it did not assess. The rows on the list stay valid.
+
+The scan prints the processes that it cannot read. They keep no folder.
+On the Mac, an unused output of an open worktree gets the Git checks of the finished-worktree rule (`checkout_safety.checkout_keep_reason`) and goes on the manual list.
+If the sweep stops during a removal, the next sweep completes it. A stage of the kind `cargo-berth-output` first waits for its approval and its proof record.
+After a removal, the `target` link of the worktree names no folder. The Cargo wrapper and `verify_temp.py restore-output` make the folder again before a build.
+`IdleOutputProofTests` in `scripts/lint/test_idle_output_bwrap.py` proves this rule in bubblewrap. `ExpiredFolderProofTests` proves both modes with a numbered copy in use.
 For each output that stays whole, the sweep lists the target folder parts that no later build reads (`target_leftovers`, L2828):
 
 1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
 2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
-3. Kind 3: each incremental crate folder whose newest mtime is older than the sweep cutoff (`folders.unused_days`), and each `build/<package>/<hash>` unit that is also older and that Cargo must build again in any case (`target_leftovers.must_build_again`, L6129).
+3. Kind 3: each incremental crate folder whose newest mtime is older than the sweep cutoff (`folders.unused_days`), and each `build/<package>/<hash>` unit that is also older and that Cargo must build again in any case (`target_units.must_build_again`, L6129).
    The newest crate folder of each crate name and the newest unit of each package stay, also when old.
    The crate name is the crate folder name without its last `-<hash>`. A kind 3 crate folder gets no kind 2 rows.
    Cargo does not change a unit that a build uses again, so an old unit can be a part of the last build.
@@ -494,6 +575,13 @@ For each output that stays whole, the sweep lists the target folder parts that n
    A unit with no record stays. A record that the sweep cannot read keeps each unit of the profile.
    The first unit of a chain of dependencies has no dependency that can be gone, so it stays until the whole folder goes.
    In a folder where no dependency is gone, no old unit goes.
+
+`scripts/lib/target_units.py` is the one source of the unit rule. `target_leftovers` imports it. The CI runner accounts start this file alone, so it imports only the Python standard library.
+`target_units.unused_units` makes passes until a pass finds no more: a unit that needs a unit of an earlier pass is also of no use. The sweep makes one pass in each run.
+`unused_units` selects the newest unit of each package before the first pass, and that unit stays. A link in place of the host profile folder, in the build folders or in the records, or a folder that it cannot read, keeps each unit of the profile.
+`target_units.held_unused_units` is a `with` block. It holds each Cargo lock file that exists in the profile folders at its start, until the block ends. A build that needs one of them waits. A lock that it cannot take gives `TargetBusy` and no list.
+A target that cannot be read raises `OSError`. A profile folder that cannot be read is not in the list.
+`python3 target_units.py list <target> --unused-days N` prints the units and removes nothing. It frees the locks before it prints, and it measures the size of the complete target with no lock.
 
 A held Cargo lock keeps the parts of its profile with no notice.
 Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
@@ -509,33 +597,66 @@ The sweep works output by output (`sweep.sweep_output_parts`, L2901):
 4. Print one line: `sweep parts of <output>: N listed (G GiB), M removed (G GiB), longest Cargo lock hold X s; kept n: <reason>`.
 
 The next output is judged only after this. A run cut in the middle leaves no removal without its list row.
+An output with no change since a judgment that listed nothing is skipped (`scripts/lib/judged_outputs.py`, List 2901).
+The record is in `judged-outputs.json` in the lint sweep state folder. It names no part and permits no removal.
+
+- The record holds a digest of the folder times (`target_leftovers.folder_times`): each profile folder, its `deps`, `.fingerprint`, `build` and `incremental` folders, each package folder and each crate folder. They are read before the judgment, so a build during the judgment makes the record differ.
+- The record also holds the change time of the member that becomes older than the cutoff first. When it is older, the output is judged again.
+- A missing, damaged or older record means a full judgment. A failed read, a held Cargo lock, a stop signal or a listed part makes no record.
+- A build that writes only into a unit that exists can stay hidden from the folder times. The daily sweep (`--all-machines`, which runs `--unused-folders --judge-all`) ignores the records and writes them new. Such a change waits for the next daily sweep that starts outside a natedev build hold.
+- A full sweep keeps only the records of its outputs. `--dry-run` reads and writes no record.
+- The line `sweep parts: N of M outputs have no change since their last judgment` gives the count.
+
 An output whose owner is not the sweep user is not judged; its line is `sweep parts of <output>: not judged, owned by <user>`.
 The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner user owns them, and the sweep user can only read them.
 A held publication name or a `PermissionError` holds for each part of the output (`sweep.ends_output`).
 The first one ends the removal of the output, and the line ends with `stopped at row k of N: <cause>`.
 No line is printed for each row, and the output gets one failure notice.
-The parts step runs last, after whole outputs, finished worktrees, ended sessions and idle copies, because its backlog has no fixed end.
+The worktrees step runs first. The parts step runs after whole outputs, ended sessions and idle copies, because its backlog has no fixed end. Only the unused outputs of open worktrees and of Verify come after it.
 SIGTERM (`sweep.stop_on_signal`) asks the sweep to stop. The part in work finishes and gets its build-log record.
 No further row, worktree or copy starts. The sweep prints `stopped by a signal after N outputs`, publishes the list and its notices, and returns.
 The sweep prints each line when it is made, so the journal time of each line is its real time.
-The last line gives the seconds of each step: `sweep steps: judge X s, outputs X s, worktrees X s, sessions X s, copies X s, parts X s`.
+The last line gives the seconds of each step: `sweep steps: judge X s, worktrees X s, first marks X s, outputs X s, retired units X s, stages X s, sessions X s, copies X s, parts X s, unused outputs X s`. The judge time is for the build folders. A step that does not run has no entry.
 `OldUnitProofTests` proves the held name, the refused write and the stop signal in bubblewrap.
 In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
-Under the locks one walk checks the fingerprint and gives the part rule its newest mtime, then the part is removed.
+Before the locks one walk checks the fingerprint and gives the part rule its newest mtime, because these reads can take many seconds on a slow disk. An output in use gets no such read.
+Before the rule and again under the locks it reads the change times that the rule uses (`target_leftovers.member_times`). A difference keeps the part for the next run. Then the part is removed.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
 A finished build folder, an idle build folder, a kind 1 row and a kind 2 row are of the removal kind `build-output`.
 The sweep removes such a row only with nate's approval of `build-output` and the proof record `build-output-removal-proof.json` (`sweep.BUILD_OUTPUT_RULE`).
 With the approval but without the proof record, the row stays with `old build output waits for the build-output proof record`.
 `BuildOutputProofTests` proves in bubblewrap that only the listed rows go. A folder in use, a changed folder and a row of another reason stay.
+An unused output of an open worktree is of the kind `idle-worktree-output`. It has its own approval and its own proof record `idle-worktree-output-removal-proof.json` (`sweep.IDLE_WORKTREE_OUTPUT_RULE`). The approval of `build-output` does not cover it.
+A worktree output with test repositories of cargo-berth is of the kind `cargo-berth-output`. It has its own approval and its own proof record `cargo-berth-output-removal-proof.json` (`sweep.CARGO_BERTH_OUTPUT_RULE`). No other approval covers it.
+
+Unused Verify output:
+
+An unused Verify output has the same rule, reason, kind, approval and proof record as the unused output of an open worktree. Only these points differ:
+
+- The form is `<build root>/<repo>/.verify/w-<hash>` (`removal_guard.Form.VERIFY`). The hash has exactly 64 lower case hex digits.
+- `<repo>` is an approved repository or `verify`, the name that Verify uses without a Git origin name. No other form accepts `verify`.
+- `removal.path_templates.natedev` in `config/build_folders.conf` must name the form. Without that entry, or when the repository is not approved, the folder stays and goes on the manual list.
+- The output records no checkout. Thus the rule does not look for an open worktree or for a program that builds in one. The owner check and the other checks apply.
+- The sweep gives the output no first mark, so an output without a mark stays.
+- A folder stays while the process that its lease names is alive, or when the sweep cannot read that owner (`finished_output.verify_owner_use`). The sweep checks this under the folder lock, before it lists the folder and before it removes the folder. A folder with no lease file has no owner check.
+- A row with this form and another reason stays with `the folder form does not fit the reason of the row`.
+- The removal also removes the lock and the lease beside the folder (`sweep.release_verify_pair`). When the next sweep completes a stopped removal, these two files stay, and the next Verify call for the checkout uses them.
+- The sweep lists no part of a Verify output, so the kinds `build-output` and `old-unit` remove nothing in `.verify`. The guard refuses each such part.
+- Git data in `tmp/cargo-berth-templates` also keeps the folder. No row of the kind `cargo-berth-output` names a Verify output.
+- The empty `.verify` folder stays.
+- On the Mac, a Verify output is one of the repository build outputs of the Mac sweep, of the kind `mac`.
+- `VerifyOutputProofTests` proves in bubblewrap the age, the use mark, the owner, the approval, the proof record, the Git data, the removal of the side files, and that no part goes. `IdleOutputProofTests` proves the completion of a stopped removal.
+- `FinishedFolderTests` proves the config entry, the approved repository, the reason of the row, and the checks under the folder lock.
+
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
 Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.
 With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
 `sweep.remove_old_unit` uses the part lock form: it takes the Cargo locks of the profile, not the output lease.
 A merge copy holds its lease for most of each day, so a kind 3 part under the lease form would never go.
-Cargo selects units and crate folders only under its locks, and the rule runs again under them.
+Cargo selects units and crate folders only under its locks. The rule runs again before the lock, because its reads can take many seconds on a slow disk, and a build waits for the lock.
 Before the lock it checks that no process of this user uses a path in the part. The process scan runs once for each profile in one removal list run (`sweep.profile_uses`, about 0.35 s on natedev).
-Under the locks it checks the rule and the fingerprint again, then removes the part. The line of the output gives the longest Cargo lock hold.
+Before the rule and again under the locks it reads the change times of the part, its siblings and the Cargo record folders (`target_leftovers.member_times`). A difference keeps the part for the next run. Then it removes the part. The line of the output gives the longest Cargo lock hold.
 `OldUnitProofTests` proves report mode, remove mode without the record, and remove mode with the record while the output lease is held. A held Cargo lock keeps its profile.
 It also proves the order: each row is listed before its removal, and the second output is judged after each part of the first output is gone.
 A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
@@ -561,9 +682,10 @@ The removal guard must accept the path. The sweep takes the folder locks without
 2. A process holds a Cargo lock of a build tree in the folder. `/proc/locks` hides a holder in another process namespace, so the sweep tries each lock.
 3. A process runs from, works in or maps a file in the folder. One `/proc` scan serves all finished folders.
 4. A build hold, a Mac claim or a live temporary entry uses the folder.
-5. A waiting build step in the published queue view builds in the folder, in a child or in a parent. An unreadable view keeps every folder. No view means that nothing waits.
+5. A waiting or running build step in the published queue view builds in the folder, in a child or in a parent. An absent or unreadable view, or a view older than its `fresh_until` time, keeps every folder. The Mac does not use this check.
+   A step that arrives and is admitted between two view writes can be absent for about 2 seconds; the Cargo lock, folder lease and process scan still apply.
 
-Without `--dry-run`, the sweep writes each free finished folder to a removal list with the reason `finished build folder` and a fingerprint.
+Without `--dry-run`, the sweep writes each free finished folder to a removal list with a fingerprint. Without test repositories of cargo-berth, the reason is `finished build folder`.
 `removal.mode` in `config/build_folders.conf` sets what happens next. The default `report` removes nothing.
 With `remove`, the sweep applies the published list through `removal_guard.remove_list`. The published list is the record, and it exists before the first removal.
 Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.
@@ -597,6 +719,7 @@ A worktree is finished when all of these are true:
    No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
+   The sweep only: an unchanged copy of the [settings template](worktrees.md#settings-template-copy) does not keep it.
 3. No process has its working folder in it.
    On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
    The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
@@ -608,16 +731,39 @@ A worktree is finished when all of these are true:
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
-In removal mode, the sweep requests normal release of the checkout's Berth reservations under the checkout lock.
-A refusal keeps the worktree and prints the reason.
+In `remove` mode, the sweep ends each one with `finished_worktrees.finish`, the function of `worktrees.py finish`. It never uses `--discard`.
+Four parts go, in this order: the checkout, the build folder, the branch on origin and the local branch. The worktree record goes last.
+All checks of [Finish](worktrees.md#finish) apply, for example a free build folder and each branch tip on `origin/main`. A failed check before the checkout removal keeps all four parts.
+A worktree without a record from `worktrees.py make` stays, and the sweep prints the reason.
+The sweep ends only the branch that the record names. A worktree with a detached HEAD, or with HEAD on another branch, stays with the reason.
+`worktrees.py finish` by hand can end a clean checkout on another branch when the tips of that branch are on main. It refuses a detached HEAD.
+A worktree outside the publication roots stays.
+Each Git command that reads origin for the sweep has the time limit `git_timeout_seconds` in `copies.conf`. The deletion on origin has a limit of 30 seconds.
+A read that reaches the limit is an origin that gives no answer. The sweep then prints one line for each other finished worktree of that repository, and leaves it for the next sweep.
+This rule also covers the marked ends. Another failed read stops only its own worktree.
+The check of another machine reads only the home worktree of a unit. A second worktree on that machine does not keep the branch on origin. Its pushed commits are on main, so no pushed commit is lost.
 Both modes print `kept <worktree>: <reason>` for each worktree that stays, for example a merge checkpoint's gate checkout.
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
-In `remove` mode, the sweep checks the worktree again, then holds its `<worktree>.lock` file through `git worktree remove`.
+The sweep checks the rule above again before `finish` reads origin, and again under the publication names of the checkout (`sweep.WorktreeEndCheck`).
+Under the `<worktree>.lock` file it checks the open work and HEAD again, and requests normal release of the checkout's Berth reservations.
+A refusal keeps the worktree and prints the reason. After the release, it takes the move lock and checks HEAD and the ignored files one more time. Then it runs `git worktree remove`, which refuses a changed worktree. It does not wait for the move lock.
+If another worktree command holds the move lock, the checkout stays until the next sweep, without its reservations.
+The sweep holds the worktree lock through the removal.
 If a process takes that lock after the check, the sweep keeps the worktree.
 A checkout with no lock file gets one, so a process that opens the lock later waits for the removal.
 `worktrees.py finish` uses the same gate checkout and lock checks, and it holds the lock through its removal.
-Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
-The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
+Before the checkout goes, the sweep writes a marker with its path in `worktree-ends` in the lint sweep state folder.
+If a stop or a failure leaves the build folder or a branch, the next sweep reads the marker and ends the parts that are left.
+When all parts are gone, the sweep removes the marker. An absent checkout without a marker does not continue by the sweep.
+A sweep removes the marker of a checkout that Git still registers. A `--dry-run` keeps each marker.
+If Git removed only a part of a checkout, the marker stays. Each sweep prints the reason and records a failure, so the second one sends a notice. A person removes the rest, and the next sweep ends the other parts.
+If Git stops after its first deletions and still registers the checkout, the sweep records a failure and removes the marker. The next sweep keeps the worktree for its uncommitted changes and sends a notice. All branches stay.
+A marked worktree with an unreadable record also records a failure at each sweep.
+If the sweep cannot tell if Git registers the checkout, it keeps the marker, prints the read error and records a failure.
+Directly after the checkout removal, the build log records the checkout with its size and the cause `finished worktree`. The build folder gets its own row with its size.
+Then `finish` deletes `<worktree>.lease.json` and `<worktree>.lock`, also when Git gave an error or a later part stays.
+If a stop or a held lock leaves these two files, the next end of the worktree deletes them just before its record.
+`FinishedWorktreePartsProofTests` proves in bubblewrap that all four parts go, that each kept case keeps all four, and that a sweep continues after a stop.
 
 Task and expired folder checks ignore tracking branches from file remotes that depend on storage inside the folder.
 The checks follow Git directories, symbolic links and alternate object stores.
@@ -633,7 +779,16 @@ The same sweep reads the session root (`scripts/lint/session_sweep.py`, List 282
 It does not read a dot name, `claude-<uid>` (`tmp_sweep`) or `run` (`unit_runs`).
 
 Claude starts share publication holds on `.holds`, `.id` and `.lock`.
-Each start holds its candidate folder names exclusively while it checks the session registry.
+Each start reads its candidate names in order without a hold. It skips a name that the record or the files show as taken.
+At the first name whose record it could take, it reads the session registry one time for this walk.
+It skips a name only when this read proves that the recorded session runs.
+It holds each other name exclusively, one name at a time. If the name has a record, it tries the folder lock under this hold.
+A busy folder lock needs no more registry reads. With a free lock, the start reads the registry again and checks the recorded session.
+If that read finds an unreadable registry record, the start reads the registry one more time for that session.
+It then takes the root lock and the folder lock. If the name is no longer free, it releases all and tries the next name.
+Thus the count of open files at a start does not grow with the count of used names.
+For a session without a usable index link, the session mover (`scripts/lib/session_move.py`) holds each candidate name at the same time, through the first name with no prior claim.
+Until the migration of legacy records ends, each hold also includes the legacy names.
 The launcher keeps a folder if its session runs or the launcher cannot confirm that the session ended.
 The root lock protects the final selection, the records and the index.
 Claude inherits the folder lock and uses `<session folder>/unit/tmp` as `TMPDIR`.
@@ -696,8 +851,11 @@ After the tests are on main and three report runs in a row passed, `scripts/lint
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
 `sweep.py prove build-output <list> <list> <list>` writes `build-output-removal-proof.json` the same way. Each list must hold a `build-output` row.
+`sweep.py prove idle-worktree-output <list> <list> <list>` writes `idle-worktree-output-removal-proof.json` the same way. Each list must hold an `idle-worktree-output` row.
+`sweep.py prove cargo-berth-output <list> <list> <list>` writes `cargo-berth-output-removal-proof.json` the same way. Each list must hold a `cargo-berth-output` row.
 `sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
+A run was successful when its line in `~/.local/state/lint-sweep/tmp-sweep-summary.jsonl` has an end time and no `failed` entry.
 `sweep.py prove retired-unit-run <list> <list> <list>` writes `retired-unit-run-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain a retired unit run row.
 A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.
@@ -804,18 +962,25 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 
 ### nate's approval of each kind
 
-A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
-The kinds are `build-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
+A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
+The kinds are `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
-The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
+The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
-An agent has no sudo, so an agent cannot write a record. The check reads only the record, so a sudo command or a session record of nate's word can write it.
-Without a valid record, remove mode keeps each row of the kind and prints `<kind> (<words>) waits for nate's approval: <path> is missing or not valid`.
+The root record is a lock that no agent can open: an agent has no sudo, so an agent cannot write it.
+Without a valid approval, remove mode keeps each row of the kind and prints `<kind> (<words>) waits for nate's approval: <path> is missing or not valid`.
+The path is the root record. For a yes record that does not count, the text also gives the path of the yes record and the reason.
+The sweep reads the approval again before each row.
 The worktree, session and Mac sweeps print `... sweep: report only. <that text>.` and remove nothing of the kind.
-Inside a user namespace root cannot be checked. There the record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
-The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
+Inside a user namespace root cannot be checked. There the root record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
+The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and does not read them.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
-The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
+For `finished-worktree`, it also prints the build folder with its size and the branch below each checkout, or the reason that the worktree stays.
+The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
+Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
+`A yes also covers later rows of this kind.` and `<kind words>: <n> rows, <x.xx> GiB (<kind> <first 12 characters of the digest>)`.
+The text in brackets is the list mark. `outside` has no report yet.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
@@ -853,16 +1018,67 @@ Its name must match a full session id under a project folder or the session temp
 The folder must stay idle for `tmp_sweep.task_idle_seconds` (seven days by default).
 A running session or a staff row with that `current_session` keeps it, even if the staff member paused or exited.
 Unreadable records, worker use, process use, a top-level `KEEP`, unsaved Git work and separate bare repositories also keep it.
+A path into the folder in an issue, a note or a List record keeps it. The reason names the file: `a note names a path in this folder: <file>`.
+A path has the session id as one component, also when the path is cut to `<id>/scratchpad/...`. The id alone keeps nothing.
+Quotes, `*`, a backslash or a brace list can be between the id and the slash. The id can have upper case letters.
+`scripts/lint/scratch_references.py` reads each file under `vault_root` (`issue_score.conf`) except `.git`, and the records of the List.
+In the vault, it reads a linked file and skips a linked folder and a broken link. A link in a List folder keeps every session folder.
+A missing root, an unreadable file or folder, or a damaged List item keeps every session folder. The reason names the file.
+A sweep reads the files once, when the first folder qualifies. Before each removal, it reads the changed files again.
+A name that the sweep read one time stays for that run, also when the note moves or changes.
+The sweep does not see a path that a file gets after that check, an id that is cut short, a path to a parent folder, or text in a compressed file.
+It also does not find UTF-16 text, a double percent code (`%252F`), an HTML or JSON character code of the slash, or an id across two lines.
+A brace list hides an id more than 256 bytes from its slash. Backticks or brackets between the id and both slashes also hide it.
+It can miss a note that moves during the first read.
+The List folder of one owner that is missing from the start of the sweep is no fault, if another owner has a List folder.
+The Mac has no List records, so a sweep there keeps every session folder.
 Use three clean tmp sweep lists for `sweep.py prove scratch`.
 Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
 The sweep checks the folder and permission again under the locks. It records the size and cause `ended session scratch` in the build log.
 The sweep only lists other temporary entries and `dataclass-code` rows. The latter have no proof record.
-nate writes a record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal.
+A kind gets no new class of row after nate approves it. `sweep.row_kind` maps a fixed set of reasons to each kind.
+A row of another reason has no kind and stays: `kept <path>: the reason '<reason>' is in no approved kind`.
+
+#### nate's typed yes
+
+1. The producer runs `sweep.py first-run <kind>` and asks nate for a yes in its tab. One text holds the question and the last two lines of `first-run`, for each kind. It is the last text before the yes.
+2. nate types yes in that tab.
+3. The producer runs `sweep.py approve --words "<nate's exact words>" <kind>=<list> [<kind>=<list> ...]` without sudo.
+
+One yes approves each kind that the command names. If one kind fails, the command records no kind and prints the reason.
+If a save fails, the command also removes the older yes record of each kind up to the kind that failed. It gives no notice for this.
+Each `<list>` is a file in `~/.local/state/removal-lists`, and each kind needs its proof record and at least one row.
+The session is the caller. `--session <id>` names another session.
+The command writes `~/.local/state/removal-yes/<kind>.json` (`scripts/production/removal_yes.py`).
+The yes record holds `kind`, `words`, `time`, `session`, `producer`, `transcript_bytes`, `report`, `first_run_sha256` and the list `rows`.
+The record alone approves nothing. The command and each later removal check use these rules. The command reads the whole transcript. A later check reads the saved part first:
+
+1. The digest of the rows equals `first_run_sha256`.
+2. The transcript is in the project folder of a producer's worktree. The transcript of a unit, a showrunner or a subagent does not count.
+3. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate. A peer message, a hook text, a pasted block, a script line and a tool result do not count.
+4. The words are a plain yes. The first word is `yes`, `ok`, `okay`, `approve` or `approved`. Each other word is in `removal_yes.OTHER_WORDS`: `for`, `sure`, `to`, `all`, `that's`, `thats`, `it's`, `fine`, `good`, `please`, `delete`, `remove`, `them`, `it`, `go`, `ahead`, `recommended`, `thanks`. Case, dots, commas and brackets do not count. All other text is no yes, also `yes?`, an emoji or the name of a kind. The command prints the words that are not permitted, and the producer asks nate again for a plain yes.
+5. The last text of the producer before the yes shows the list mark of each kind. A text is one text block. The time gives the order, then the place in the file. The time of a prompt from the queue is the time when nate typed it, from its `enqueue` row. With no such row, nate must type the yes again. A text that is empty or only `—` does not count. The text must be after nate's turn before the yes. A command, a pasted block and a prompt with no line in the prompt record are also turns. If a mark is absent, the producer shows the list line of each kind again in one text and asks again.
+
+A process checks each record one time. It reads only the `transcript_bytes` part, and the whole transcript only if that part does not prove the yes.
+The yes record stops a fault and a wrong record. A program that types into the producer's terminal can forge a yes. Only the root record stops that.
+If the check of a yes record fails, the kind stays off. The sweep prints the kind and the reason and sends the producer one notice for each new fault.
+The file `~/.local/state/removal-yes/<kind>.told` holds the reason of the last notice. The sweep removes it when the fault ends, so a fault that comes back gives a new notice.
+If the sweep cannot read the producer from the record, the holder of the `build-folder-sweep-alerts` duty gets the notice.
+
+`sweep.py stop <kind> [<kind> ...]` switches off kinds. It writes the time to `~/.local/state/removal-yes/<kind>.stop`.
+Run it on the machine of the kind: the Mac for `mac`, natedev for each other kind. `outside` is permitted on both.
+If one kind is of the other machine, the command names that machine and writes no file.
+A running sweep reads the stop file before each row. A root record with no `approved_at` time is older than each stop.
+A newer yes or a newer sudo approval starts the kind again. An unreadable stop file keeps the kind off.
+A stopped kind gives no notice. A yes record that is damaged after the stop gives one.
+The kind `mac` accepts only the root record, so only the sudo command starts it again.
+
+#### The root record
+
+nate writes a root record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal, or at a Mac terminal for `mac`.
 It refuses without root, without `SUDO_USER`, or without a terminal. It reads the removal lists and proof records of `SUDO_USER`.
 It shows the rule, the proof record and the first-run list with totals. A kind with a missing proof record cannot be approved.
 nate types `yes` and then his words. The record holds them, the digest, the report path and the time.
-A kind gets no new class of row after nate approves it. `sweep.row_kind` maps a fixed set of reasons to each kind.
-A row of another reason has no kind and stays: `kept <path>: the reason '<reason>' is in no approved kind`.
 
 ## Cleanup of places outside the model
 

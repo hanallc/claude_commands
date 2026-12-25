@@ -243,6 +243,37 @@ class SendTests(SendFixture):
             with self.subTest(code=code, output=output):
                 self.assertIsInstance(send_result.send_outcome(code, output), send_result.UnconfirmedSendOutcome)
 
+    def test_courier_result_gives_its_id_state_and_action(self) -> None:
+        output = ("KEPT: saved for later\nSEND_HANDOFF: batch\nSEND_ID: 0199\nSEND_STATE: saved\n"
+                  "SEND_ACTION: Do not send again.\nbody\n")
+        self.assertEqual(send_result.parse_outcome(output), send_result.OutcomeHeader(
+            "kept", "saved for later", "body", send_result.HandoffWait.BATCH, "", "0199",
+            send_result.SendState.SAVED, "Do not send again."))
+        self.assertEqual(send_result.parse_outcome("KEPT: saved\nbody\n"), send_result.OutcomeHeader(
+            "kept", "saved", "body", None, "", "", send_result.NoSendState(), ""))
+
+    def test_each_header_permits_only_its_courier_states(self) -> None:
+        permitted = {("SENT", 0, "confirmed"), ("KEPT", 0, "saved"), ("KEPT", 0, "submitted"),
+                     ("PENDING", 5, "uncertain"), ("PENDING", 5, "unknown"), ("PENDING", 5, "a-later-word"),
+                     ("FAILED", 3, "failed")}
+        for header, code in (("SENT", 0), ("KEPT", 0), ("PENDING", 5), ("FAILED", 3), ("REFUSED", 2), ("HELD", 4), ("SKIPPED", 0)):
+            for state in (*send_result.SendState, "a-later-word"):
+                with self.subTest(header=header, state=state):
+                    output = f"{header}: fixture\nSEND_STATE: {state}\n"
+                    confirmed = isinstance(send_result.send_outcome(code, output), send_result.ConfirmedSendOutcome)
+                    self.assertEqual(confirmed, (header, code, state) in permitted)
+                    self.assertEqual(send_result.handed_over(code, output), confirmed and header in ("SENT", "KEPT"))
+                    self.assertEqual(send_result.received(code, output), confirmed and state == "confirmed")
+
+    def test_a_kept_result_waits_unless_the_recipient_program_has_it(self) -> None:
+        for lines, wait in (("", send_result.HandoffWait.HELD), ("SEND_STATE: saved\n", send_result.HandoffWait.HELD),
+                            ("SEND_HANDOFF: resume\nSEND_STATE: saved\n", send_result.HandoffWait.RESUME),
+                            ("SEND_ID: 0199\nSEND_STATE: submitted\n", None)):
+            with self.subTest(lines=lines):
+                parsed = send_result.parse_outcome(f"KEPT: fixture\n{lines}")
+                assert isinstance(parsed, send_result.OutcomeHeader)
+                self.assertIs(send_result.handoff_wait(parsed), wait)
+
     def test_send_outcome_does_not_confirm_an_interrupted_process(self) -> None:
         for code in (None, -9, -15):
             with self.subTest(code=code):
@@ -285,9 +316,10 @@ class SendTests(SendFixture):
             code = send.main(first)
         self.assertEqual(code, 0)
         self.assertEqual(output.getvalue().splitlines(), ["SKIPPED: one copy waits", "SEND_HANDOFF: resume"])
-        self.assertTrue(send_result.delivered_or_kept(code, output.getvalue()))
-        self.assertFalse(send_result.delivered_or_kept(0, "SKIPPED: one copy waits"))
-        self.assertFalse(send_result.delivered_or_kept(5, "PENDING: transport active"))
+        for accepted in (send_result.handed_over, send_result.received):
+            self.assertTrue(accepted(code, output.getvalue()))
+            self.assertFalse(accepted(0, "SKIPPED: one copy waits"))
+            self.assertFalse(accepted(5, "PENDING: transport active"))
         with redirect_stdout(io.StringIO()) as skipped:
             self.assertEqual(send.main([*args, "--repeat-minutes", "30", "--text", "Inside window."]), 0)
         self.assertTrue(skipped.getvalue().startswith("SKIPPED:"))
@@ -1282,6 +1314,32 @@ class SendTests(SendFixture):
         self.assertFalse(review_hold.has_producer_batch(hold))
         self.assertEqual(send.send(resume).outcome, "skipped")
         self.assertEqual(len(self.relayed), 1)
+
+    def test_continuation_of_a_codex_director_takes_the_mail_of_its_thread(self) -> None:
+        paused = replace(self.pause_recipient(), home=staff.SessionHome(self.root / ".codex2"))
+        send.enqueue(send.Message("codex:recipient", "impl", "", "Saved thread report.", None), "unavailable", send.now(),
+                     recipient=send.StableRecipient("codex:recipient"))
+        resume = self.resume_recipient(paused)
+        row = replace(daemon_session_row(self.daemon_owner(), "recipient", "Recipient"),
+                      reach=roster.Messageable("codex:recipient"), pane=HerdrPlace("fixture", "w1:p1"))
+        (self.root / "sessions/recipient.json").unlink()
+        prompts: list[str] = []
+
+        def prompt(_place: HerdrPlace, text: str, *, target: str, timeout: float) -> None:
+            self.assertEqual(target, "recipient")
+            self.assertGreater(timeout, 0)
+            prompts.append(text)
+
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])),
+              mock.patch.object(send, "_prompt_pane", side_effect=prompt)):
+            result = send.send(resume)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        text, = prompts
+        self.assertIn("Continue where you stopped.", text)
+        assert resume.key is not None
+        saved = review_hold.PauseFiles(paused.id, resume.key).sealed_path
+        self.assertIn(review_hold.PAUSE_FILE_NOTICE + str(saved), text)
+        self.assertEqual(saved.read_text(encoding="utf-8").count("Saved thread report."), 1)
 
     def test_resume_report_names_an_unreadable_legacy_hold(self) -> None:
         row = self.pause_recipient()
@@ -3407,13 +3465,14 @@ class SendTests(SendFixture):
                 return cast(Callable[..., object], popen)(command, **options)
             stdout, stderr = cast(IO[bytes], options["stdout"]), cast(IO[bytes], options["stderr"])
             pass_fds = cast(tuple[int, ...], options["pass_fds"])
+            words = cast(IO[bytes], options["stdin"]).read().decode()
             to_owner = command[command.index("--key") + 1].endswith(":owner_start")
             if to_owner:
                 sends.owner_starts += 1
             else:
-                sends.producer_texts.append(command[command.index("--text") + 1])
+                sends.producer_texts.append(words)
             output, errors = io.StringIO(), io.StringIO()
-            with redirect_stdout(output), redirect_stderr(errors):
+            with redirect_stdout(output), redirect_stderr(errors), mock.patch.object(sys, "stdin", io.StringIO(words)):
                 status = 1 if to_owner and sends.owner_send_fails else send.main(["--here", *command[command.index(script) + 1:]])
             sizes = [stream.write(text.getvalue().encode()) for stream, text in ((stdout, output), (stderr, errors))]
             _ = os.write(pass_fds[0], f"{status} {sizes[0]} {sizes[1]}\n".encode())
@@ -3588,6 +3647,126 @@ class SendTests(SendFixture):
             self.assertEqual(check(4, "{}")[0], 1)
             self.assertEqual(check(6, saved)[0], 0)
 
+    @staticmethod
+    def after_owner_send(action: Callable[[], None]) -> AbstractContextManager[object]:
+        """Run the action after the sender of an owner instruction ends and before the List saves the result."""
+        send_notice = cast(Callable[..., list_records.NoticeState], getattr(the_list, "_send_scheduled_notice"))
+
+        def send_then_act(*arguments: object, **options: object) -> list_records.NoticeState:
+            result = send_notice(*arguments, **options)
+            if list_records.RunNotice.OWNER_START in arguments:
+                action()
+            return result
+
+        return mock.patch.object(the_list, "_send_scheduled_notice", side_effect=send_then_act)
+
+    def test_a_scheduled_start_stays_held_when_the_list_is_busy_at_the_save(self) -> None:
+        _ = self.pause_recipient()
+        at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
+        with self.scheduled_run(at, "morty") as (_, clock, sends):
+            records = send.STATE / "keys.json"
+            for minute, readable in ((5, True), (25, False)):
+                with self.subTest(readable=readable):
+                    start = at + timedelta(minutes=minute)
+                    clock.return_value = start
+                    item = self.scheduled_item(start, self.list_keeper())
+                    busy = Event()
+
+                    def take_list(path: Path, *, wait: bool = True,
+                                  busy: Event = busy) -> AbstractContextManager[file_lock.LockResult]:
+                        if busy.is_set():
+                            busy.clear()
+                            return nullcontext(file_lock.LockResult.BUSY)
+                        return file_lock.exclusive(path, wait=wait)
+
+                    with self.after_owner_send(busy.set), mock.patch.object(the_list, "exclusive", side_effect=take_list):
+                        the_list.fire_scheduled(timedelta(minutes=2))
+                    self.assertIn(list_records.ScheduledNotice(list_records.RunNotice.OWNER_START,
+                                                               list_records.NoticeState.SENDING), self.saved_run(item).notices)
+
+                    saved = records.read_text(encoding="utf-8")
+                    if not readable:
+                        _ = records.write_text("{", encoding="utf-8")
+                    clock.return_value = start + timedelta(minutes=2)
+                    with redirect_stderr(io.StringIO()):
+                        the_list.fire_scheduled(timedelta(minutes=2))
+                    _ = records.write_text(saved, encoding="utf-8")
+                    self.assertEqual(self.saved_run(item).confirmation,
+                                     list_records.AwaitingArrival(start + timedelta(minutes=17)))
+                    log = list_records.load(self.list_keeper(), item.id).log
+                    self.assertNotIn("uncertain for owner start", " ".join(str(entry.what) for entry in log))
+
+                    sends.producer_texts.clear()
+                    clock.return_value = start + timedelta(minutes=17)
+                    the_list.fire_scheduled(timedelta(minutes=2))
+                    self.assertIn(f"Scheduled List item {item.number} did not reach its owner yet.",
+                                  "\n".join(sends.producer_texts))
+
+    def test_a_failed_send_keeps_a_hold_that_has_no_local_claim_of_the_owner(self) -> None:
+        paused = self.pause_recipient()
+        at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
+        with self.scheduled_run(at, "morty") as (item, clock, sends):
+            held, records = self.saved_run(item).confirmation, send.STATE / "keys.json"
+            saved = records.read_text(encoding="utf-8")
+            # Only the owner's machine knows if the copy arrived. A queue to that machine leaves its own address here.
+            key, peer = f"list-run:{item.id}:{self.saved_run(item).key}:owner_start", "peer:" + "0" * 32
+            queued_to_peer = json.dumps({key: {"last": {peer: at.isoformat()}}})
+            claimed_and_queued = json.dumps({key: {"last": {"staff:owner": at.isoformat(), peer: at.isoformat()}}})
+            sends.owner_send_fails = True
+            send_notice = cast(Callable[..., list_records.NoticeState], getattr(the_list, "_send_scheduled_notice"))
+            instruction, report = list_records.RunNotice.OWNER_START, list_records.RunNotice.PRODUCER_HELD
+            sends.producer_texts.clear()
+            for minute, record, expected in ((2, "{}", [instruction]), (4, queued_to_peer, [instruction]),
+                                             (15, claimed_and_queued, [report, instruction])):
+                _ = records.write_text(record, encoding="utf-8")
+                clock.return_value = at + timedelta(minutes=minute)
+                with (redirect_stderr(io.StringIO()),
+                      mock.patch.object(the_list, "_send_scheduled_notice", side_effect=send_notice) as attempts):
+                    the_list.fire_scheduled(timedelta(minutes=2))
+                self.assertEqual([cast(tuple[object, ...], attempt.args)[2] for attempt in attempts.call_args_list], expected)
+                self.assertEqual(self.saved_run(item).confirmation, held)
+            late, = sends.producer_texts
+            self.assertIn("did not reach its owner yet", late)
+
+            sends.owner_send_fails = False
+            _ = records.write_text(saved, encoding="utf-8")
+            clock.return_value = at + timedelta(minutes=16)
+            self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+            clock.return_value = at + timedelta(minutes=17)
+            the_list.fire_scheduled(timedelta(minutes=2))
+            self.assertEqual(self.saved_run(item).confirmation, list_records.AwaitingConfirmation(at + timedelta(minutes=32)))
+
+    def test_an_owner_can_confirm_with_the_run_key_before_the_list_saves_the_send(self) -> None:
+        _ = self.pause_recipient()
+        at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
+        with self.scheduled_run(at, "morty"):
+            keeper, owner = self.list_keeper(), self.staff_rows["recipient"]
+            item = self.scheduled_item(at, keeper)
+
+            def confirm() -> None:
+                run = self.saved_run(item)
+                self.assertIs(run.confirmation, list_records.AwaitingInstruction.OWNER)
+                with self.assertRaisesRegex(list_records.ListError, "waiting for its owner instruction"):
+                    the_list.confirm_scheduled(keeper, item.id, owner)
+                the_list.confirm_scheduled(keeper, item.id, owner, run_key=run.key)
+
+            with self.after_owner_send(confirm):
+                the_list.fire_scheduled(timedelta(minutes=2))
+            saved = list_records.load(keeper, item.id)
+            self.assertEqual(saved.run_deliveries, ())
+            self.assertIn("Confirmed.", str(saved.log[-1].what))
+
+    def test_a_held_scheduled_start_sends_no_late_message_to_an_owner_who_is_the_producer(self) -> None:
+        at = self.producer_batch()
+        _ = self.pause_producer(at)
+        with self.scheduled_run(at) as (item, clock, sends):
+            held = list_records.AwaitingArrival(at + timedelta(minutes=15))
+            self.assertEqual(self.saved_run(item).confirmation, held)
+            clock.return_value = at + timedelta(minutes=16)
+            the_list.fire_scheduled(timedelta(minutes=2))
+            self.assertEqual(sends.producer_texts, [])
+            self.assertEqual(self.saved_run(item).confirmation, held)
+
     def test_closing_an_item_ends_its_held_scheduled_start(self) -> None:
         _ = self.pause_recipient()
         at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
@@ -3598,6 +3777,32 @@ class SendTests(SendFixture):
             the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(list_records.load(self.list_keeper(), item.id).run_deliveries, ())
             self.assertEqual(sends.producer_texts, [])
+
+    def test_closing_an_item_during_the_send_ends_its_scheduled_start(self) -> None:
+        _ = self.pause_recipient()
+        at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
+        with self.scheduled_run(at, "morty") as (first, clock, sends):
+            keeper = self.list_keeper()
+
+            def close(item: list_records.ListItem) -> None:
+                _ = the_list.close(keeper, item.id, "Complete.", source="morty")
+
+            close(first)
+            item = self.scheduled_item(at, keeper)
+            with self.after_owner_send(lambda: close(item)):
+                the_list.fire_scheduled(timedelta(minutes=2))
+            closed = list_records.load(keeper, item.id)
+            self.assertIs(closed.state, list_records.ItemState.CLOSED)
+            self.assertEqual(closed.run_deliveries, ())
+
+            starts = sends.owner_starts
+            sends.producer_texts.clear()
+            for minute in (2, 16):
+                clock.return_value = at + timedelta(minutes=minute)
+                the_list.fire_scheduled(timedelta(minutes=2))
+            self.assertEqual(sends.owner_starts, starts)
+            self.assertEqual(sends.producer_texts, [])
+            self.assertEqual(list_records.load(keeper, item.id).run_deliveries, ())
 
     def test_release_errors_log_kept_only_for_saved_groups(self) -> None:
         _ = self.producer_batch()
@@ -5023,6 +5228,7 @@ class SendTests(SendFixture):
 
     def test_worker_retries_two_busy_message_locks_before_timer_renewal(self) -> None:
         due = self.producer_batch() + timedelta(minutes=1)
+        _ = write_config_fixture(self.root / "config/send.conf", "release_state_wait_seconds=0.001")
         self.assertEqual(self.send_producer("Contended report.").outcome, "kept")
         timer, = FakeProducerTimers(self.root).active_callbacks()
         key = review_hold.BatchRecipientKey("recipient")
@@ -5038,7 +5244,8 @@ class SendTests(SendFixture):
 
             def unlock(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
                 nonlocal current
-                if path == shared and seconds > 0 and current < due + timedelta(seconds=3):
+                # The short wait under the conversation lock expires. The wait after the release is longer.
+                if path == shared and seconds > 1 and current < due + timedelta(seconds=3):
                     with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as available:
                         self.assertTrue(available)
                     self.assertGreaterEqual(seconds, 1.5)
@@ -5166,8 +5373,221 @@ class SendTests(SendFixture):
                 self.assertNotIn(owner, retries)
                 self.assertFalse(send.read_queue(send.queue_for(owner)))
 
+    def check_short_state_wait(self, step: str, release: Callable[[], send.Result]) -> None:
+        """Hold the message state lock at one step until the release waits under its conversation lock."""
+        shared = send.STATE / ".lock"
+        identity = self.staff_rows["recipient"].id
+        original = cast(Callable[..., object], getattr(send, step))
+        acquire = file_lock.exclusive_within
+        contended = False
+        waits: list[float] = []
+        with ExitStack() as holder:
+            def contend(*args: object, **options: object) -> object:
+                nonlocal contended
+                if not contended:
+                    contended = True
+                    self.assertIs(holder.enter_context(file_lock.exclusive(shared, wait=False)), file_lock.LockResult.ACQUIRED)
+                return original(*args, **options)
+
+            def unlock(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+                if path == shared and contended and not waits:
+                    with review_hold.try_pause_lock(identity) as available:
+                        self.assertFalse(available)
+                    waits.append(seconds)
+                    holder.close()
+                return acquire(path, seconds)
+
+            with (mock.patch.object(send, step, side_effect=contend),
+                  mock.patch.object(file_lock, "exclusive_within", side_effect=unlock)):
+                result = release()
+        self.assertEqual(result.outcome, "sent", result.detail)
+        wait, = waits
+        self.assertGreater(wait, 0)
+        self.assertLessEqual(wait, review_hold.release_state_wait_seconds())
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_due_director_release_waits_briefly_for_shared_state(self) -> None:
+        at = self.director_batch()
+        for index, step in enumerate(("director_batch_receipt", "new_queue_order")):
+            start = at + timedelta(hours=index)
+            with self.subTest(step=step), mock.patch.object(send, "now", return_value=start) as clock:
+                self.relayed.clear()
+                self.assertEqual(self.send_director(f"Report {index}.").outcome, "kept")
+                clock.return_value = start + timedelta(minutes=16)
+                self.check_short_state_wait(step, lambda: send.release_director_batch("recipient"))
+
+    def test_due_producer_release_waits_briefly_for_shared_state(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        for index, step in enumerate(("once_relay_status", "new_queue_order")):
+            start = at + timedelta(hours=index)
+            with self.subTest(step=step), mock.patch.object(send, "now", return_value=start) as clock:
+                self.relayed.clear()
+                self.assertEqual(self.send_producer(f"Report {index}.").outcome, "kept")
+                clock.return_value = start + timedelta(minutes=2)
+                self.check_short_state_wait(step, lambda: send.try_producer_batch(key, worker=True))
+
+    def test_repeated_releases_do_not_report_late_messages_again(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        busy = [*(review_hold.MessageStateBusy("the lock .lock is busy") for _ in range(3)),
+                review_hold.DirectorReleaseLockBusy("the batch lock is busy")]
+        with (mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+              mock.patch.object(review_hold, "batches_without_timers", return_value=[key]),
+              mock.patch.object(review_hold, "record_resumed_producer_batches", side_effect=busy) as attempts,
+              mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+              mock.patch.object(send, "report_overdue_messages") as report):
+            _ = send.release_waiting_batches()
+        self.assertEqual(attempts.call_count, 4)
+        # The first attempt and the worker after the last attempt report.
+        self.assertEqual(report.call_args_list, [mock.call(key), mock.call(key)])
+
+    def test_a_repeat_that_ends_at_its_deadline_reports_late_messages_and_renews_the_timer(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        # A connection error before the deadline ends the release with a kept result.
+        for end, renewed in (("deadline", True), ("connection", False)):
+            elapsed = 0.0
+            with (self.subTest(end=end),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=[key]),
+                  mock.patch.object(review_hold, "renew_release_timer") as renew,
+                  mock.patch.object(send, "report_overdue_messages") as report,
+                  mock.patch.object(review_hold, "record_resumed_producer_batches") as attempts):
+                def attempt(*_args: object, **_options: object) -> None:
+                    nonlocal elapsed
+                    if attempts.call_count == 1:
+                        raise review_hold.MessageStateBusy("the lock .lock is busy")
+                    if end == "connection":
+                        raise ConnectionError("fixture connection error")
+                    elapsed += operation_deadline.remaining()
+
+                attempts.side_effect = attempt
+                _ = send.release_waiting_batches()
+                self.assertEqual(attempts.call_count, 2)
+                self.assertEqual(report.call_args_list, [mock.call(key)] * (2 if renewed else 1))
+                self.assertEqual(renew.call_args_list, [mock.call(key)] if renewed else [])
+                self.assertEqual(self.relayed, [])
+
+    def test_each_caller_reports_late_messages_after_the_repeats_use_their_time(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        callers: dict[str, Callable[[], object]] = {
+            "worker scan": send.release_waiting_batches,
+            "inbox request": lambda: send.release_inbox_batch(key, ["release-producer-batch", key.value], ""),
+            "recovery": lambda: send.release_director_conversations(("recipient",), schedule=False),
+        }
+        for name, release in callers.items():
+            elapsed = 0.0
+            reported: list[tuple[review_hold.BatchRecipientKey, int]] = []
+
+            def contend(*_args: object, **_options: object) -> None:
+                nonlocal elapsed
+                elapsed += min(7.0, operation_deadline.remaining())
+                raise review_hold.MessageStateBusy("the lock .lock is busy")
+
+            with (self.subTest(caller=name),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=[key]),
+                  mock.patch.object(review_hold, "record_resumed_producer_batches", side_effect=contend) as attempts):
+                def report(target: review_hold.BatchRecipientKey) -> None:
+                    operation_deadline.check()
+                    reported.append((target, attempts.call_count))
+
+                with mock.patch.object(send, "report_overdue_messages", side_effect=report), send.recipient_release_budget():
+                    _ = release()
+                self.assertGreater(attempts.call_count, 2)
+                self.assertEqual(reported, [(key, 1), (key, attempts.call_count)])
+
+    def test_each_caller_reports_each_conversation_once_after_the_repeats(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        older, recipient = keys = [review_hold.BatchRecipientKey.director(session) for session in ("older", "recipient")]
+        for key in keys:
+            _ = review_hold.keep_producer_message(
+                key, review_hold.ReviewMessage("fixture", at.timestamp(), "Late report."),
+                urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=identity)
+
+        def request() -> None:
+            with send.recipient_release_budget():
+                send.release_inbox_batch(recipient, ["release-producer-batch", recipient.value], "")
+
+        def recover() -> None:
+            with send.recipient_release_budget():
+                _ = send.release_director_conversations(("older", "recipient"), schedule=False)
+
+        # Each entry names the conversation and the number of release attempts before its report.
+        # In the first two cases, the first conversation uses all the time of the repeats.
+        callers: dict[str, tuple[Callable[[], object], list[tuple[review_hold.BatchRecipientKey, int]]]] = {
+            "worker scan": (send.release_waiting_batches, [
+                (older, 1), (recipient, 2), (older, 3), (older, 4), (recipient, 5), (recipient, 6)]),
+            "inbox request": (request, [(older, 1), (recipient, 2), (older, 3), (recipient, 3)]),
+            "recovery": (recover, [(older, 1), (older, 3), (recipient, 4), (recipient, 5)]),
+        }
+        for name, (release, expected) in callers.items():
+            elapsed = 0.0
+            reported: list[tuple[review_hold.BatchRecipientKey, int]] = []
+            with (self.subTest(caller=name),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=keys),
+                  mock.patch.object(review_hold, "record_resumed_producer_batches") as attempts):
+                def contend(*_args: object, **_options: object) -> None:
+                    nonlocal elapsed
+                    remaining = operation_deadline.remaining()
+                    elapsed += remaining if attempts.call_count % 3 == 0 else min(0.5, remaining)
+                    raise review_hold.MessageStateBusy("the lock .lock is busy")
+
+                def report(target: review_hold.BatchRecipientKey) -> None:
+                    operation_deadline.check()
+                    reported.append((target, attempts.call_count))
+
+                attempts.side_effect = contend
+                with mock.patch.object(send, "report_overdue_messages", side_effect=report):
+                    _ = release()
+                self.assertEqual(reported, expected)
+
+    def test_urgent_send_does_not_wait_for_shared_state_during_a_marked_group_release(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Due report.").outcome, "kept")
+        identity = self.staff_rows["recipient"].id
+        conversation = review_hold.kept_marker(identity).with_suffix("")
+        shared = send.STATE / ".lock"
+        acquire = file_lock.exclusive_within
+        waits: list[float] = []
+
+        def watch(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+            if (path == shared and seconds > 0
+                    and file_lock.probe_existing_exclusive(conversation) is file_lock.LockAvailability.HELD):
+                waits.append(seconds)
+            return acquire(path, seconds)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+              mock.patch.object(review_hold, "_start_release")):
+            with review_hold.try_pause_lock(identity) as held:
+                self.assertTrue(held)
+                self.assertIsInstance(send.release_director_batch("recipient"), send.DirectorBatchLockBusy)
+            with mock.patch.object(file_lock, "exclusive_within", side_effect=watch):
+                self.assertEqual(self.send_director("Urgent word.", "--urgent").outcome, "sent")
+        self.assertEqual(waits, [])
+        group, urgent = self.relayed
+        self.assertIn("Due report.", group.text)
+        self.assertIn("Urgent word.", urgent.text)
+
     def test_producer_release_keeps_the_batch_when_queue_order_cannot_take_shared_state(self) -> None:
         at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "release_state_wait_seconds=0.001")
         self.assertEqual(self.send_producer("Retry this report.").outcome, "kept")
         key = review_hold.BatchRecipientKey("recipient")
         shared = send.STATE / ".lock"
@@ -7071,7 +7491,7 @@ class SendTests(SendFixture):
               mock.patch.object(process_stop, "own_scope_prefix", return_value=rejected),
               mock.patch.object(os, "dup2"), mock.patch.object(os, "execv") as fallback):
             fcntl.flock(lock, fcntl.LOCK_EX)
-            send.hand_over_release_worker(lock.fileno(), startup=("deliver-kept", "other"))
+            send.replace_release_worker(lock.fileno(), "deliver-kept", "other")
             self.assertEqual(fallback.call_args.args[1][-2:], ["deliver-kept", "other"])
             with mock.patch.object(send, "release_kept") as release:
                 _ = send.drain_release_requests(folder)

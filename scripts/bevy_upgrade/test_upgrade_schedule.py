@@ -96,11 +96,11 @@ class ScheduleTests(unittest.TestCase):
         with contextlib.nullcontext():
             self.assertTrue(upgrade_schedule.tell_showrunner(self.owner_id, "Two changes", "line one\nline two"))
         args = cast(list[str], json.loads((self.root / "send-calls").read_text()))
-        self.assertEqual(args, ["--to", f"session:{self.current_id}", "--from", "bevy-upgrade", "--key",
+        self.assertEqual(args, ["--to", f"staff:{self.owner_id}", "--from", "bevy-upgrade", "--key",
                                 f"bevy-upgrade-{self.owner_id}", "--summary", "Two changes", "--text", "line one\nline two"])
 
     def test_a_notice_kept_for_review_counts_as_accepted(self) -> None:
-        outcome = f"KEPT: session:{self.current_id} is in a review; delivered at its end"
+        outcome = f"KEPT: staff:{self.owner_id} is in a review; delivered at its end"
         with mock.patch.dict(os.environ, {"SEND_OUTCOME": outcome}):
             self.assertTrue(upgrade_schedule.tell_showrunner(self.owner_id, "changes", "body"))
 
@@ -128,7 +128,7 @@ class ScheduleTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             upgrade_schedule.retire_message(self.owner_id)
         args = cast(list[str], json.loads((self.root / "send-calls").read_text()))
-        self.assertEqual(args, ["retire", "--to", f"session:{self.current_id}", "--from", "bevy-upgrade",
+        self.assertEqual(args, ["retire", "--to", f"staff:{self.owner_id}", "--from", "bevy-upgrade",
                                 "--key", f"bevy-upgrade-{self.owner_id}"])
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "")
@@ -160,7 +160,7 @@ class ScheduleTests(unittest.TestCase):
             upgrade_schedule.retire_message(self.owner_id)
         scripts = Path(__file__).resolve().parents[1]
         runner.assert_called_once_with(
-            [str(scripts / "lib/py"), str(self.root / "send.py"), "retire", "--to", f"session:{self.current_id}",
+            [str(scripts / "lib/py"), str(self.root / "send.py"), "retire", "--to", f"staff:{self.owner_id}",
              "--from", "bevy-upgrade", "--key", f"bevy-upgrade-{self.owner_id}"],
             capture_output=True, text=True, check=False)
         self.assertEqual(stderr.getvalue(),

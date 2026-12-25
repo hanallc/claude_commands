@@ -19,6 +19,7 @@ from collections.abc import Generator
 from unittest import mock
 
 
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.copies.copies_test_support import copies_environment
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
@@ -183,6 +184,7 @@ class StylePlanFixture(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(fast_fixture_storage())
         fixture_parent = Path(tempfile.mkdtemp(prefix="style-plan-fixture-")).resolve()
         cls.addClassCleanup(shutil.rmtree, fixture_parent)
         environment = fixture_git_environment(fixture_parent)
@@ -196,6 +198,7 @@ class StylePlanFixture(unittest.TestCase):
         # Match setUp's isolated Git configuration while building the class template.
         with mock.patch.dict(os.environ, {"HOME": str(cls.template_repo.parent)}):
             _ = fixture.git("init", "-q", "--initial-branch=main")
+            _ = fixture.git("config", "core.fsync", "none")
             _ = fixture.git("config", "user.name", "Planner tests")
             _ = fixture.git("config", "user.email", "planner@example.invalid")
             fixture.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')

@@ -1325,7 +1325,9 @@ document.body.append(result);
                     _ = seen.write_bytes(original)
                     waits.stop()
                 _ = self.studio_evaluate("window.dispatchEvent(new Event('online'))")
-                self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
+                # The next case blocks the record again. This save must end first.
+                self.studio_wait("![...window.saveOutbox.active.values()].some(entry=>entry.path.includes('delivered-seen=1'))"
+                                 + f" && !{mark} && {notice}.hidden && !{notice}.textContent")
 
             def refresh_after_late_save(entry: list_records.ListItem) -> None:
                 deliver_on_open_page(entry, 7)
@@ -1634,7 +1636,7 @@ document.body.append(result);
                 list_page.deliver(delivery)
             if number == 17:
                 send.assert_called_once()
-                self.assertEqual(send.call_args.args[0], f"session:{moved.current_session}")
+                self.assertEqual(send.call_args.args[0], f"staff:{moved.id}")
                 self.assertEqual(list_records.load(MORTY.id, item.id).questions[0].recipient, DWIGHT.id)
             if number in (18, 19):
                 _ = the_list.update(MORTY.id, item.id, {"latest_status": "A new check passed."}, source="morty")
@@ -3614,7 +3616,7 @@ window.scheduleChecks=(async function*(){
  await flush();
  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
  await finishRowMotion();
- check(current().elements.words.value==='Keep this result.','Reopening keeps the words.');
+ check(current().elements.words.value==='','The saved words leave the box.');
  current().elements.words.value='Keep these newer words.';
  current().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  const retry=current().querySelector('[data-action-words-retries] button');
@@ -4905,7 +4907,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_shows_only_the_latest_hidden_remove_notice(self) -> None:
+    def test_browser_shows_each_hidden_remove_notice(self) -> None:
         _ = self.add("Test List action retries", number=1)
         _ = self.add("Second List item", number=2)
         self.browser_action_sequence('''
@@ -4920,15 +4922,15 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  const status=document.querySelector('[data-hidden-action-status]');
  const message=number=>'Item '+number+': Fixture refuses Remove';
  const shows=number=>!status.hidden && status.textContent.includes(message(number));
- check(!shows(1) && shows(2),'only the latest hidden notice appears above the table');
+ check(shows(1) && shows(2),'Each hidden notice appears above the table.');
  row.querySelector('.list-toggle').click();
- check(!shows(1) && shows(2),'opening row one preserves the latest notice');
+ check(!shows(1) && shows(2),'Opening row one hides only its notice.');
  check(form.querySelector('[data-send-status]').textContent==='Fixture refuses Remove',
   'row one shows its notice inline');
  row.querySelector('.list-toggle').click();
- check(!shows(1) && shows(2),'Closing row one does not restore the older notice.');
+ check(shows(1) && shows(2),'Closing row one shows its notice again.');
  second.querySelector('.list-toggle').click();
- check(status.hidden,'opening the latest failed row hides the notice above the table');
+ check(shows(1) && !shows(2),'Opening row two hides only its notice.');
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -4961,12 +4963,14 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  words.value='What changed?';words.dispatchEvent(new Event('input'));
  check(!ask?.disabled,'words enable Ask question');
  const question=submit('question');losePost();await flush();
+ await openItem();
  const feedback=submit('tell');losePost();await flush();
  check(question.id!==feedback.id,'Ask and Tell use different request IDs');
  const retry=submit('question');
  check(retry.id===question.id && retry.token===question.token,'an exact Ask retry keeps its signature');
  finishPost({item_state:'Working',parked:'false'});await flush();
- check(words.value==='' && ask.disabled,'a saved question clears the box');
+ await openItem();
+ check(form.elements.words.value==='' && form.querySelector('[value="question"]').disabled,'a saved question clears the box');
 ''', add_item=False)
 
         root = self.root / "reviews"
@@ -4984,9 +4988,9 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  refreshMarkup=AFTER_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
- const current=recordDetails(document.querySelector('[data-number="1"]')).querySelector('[data-feedback-form]');
+ const sent=form,current=await openItem();
  const ask=current.querySelector('[value="question"]');
- check(current!==form && current.querySelector('[value="tell"]').textContent==='Tell morty',
+ check(current!==sent && current.querySelector('[value="tell"]').textContent==='Tell morty',
        'The refreshed form names the new producer for Tell.');
  check(ask.getAttribute('aria-label')==='Ask question, '+name,
        'The exact Ask retry keeps the original receiver on its button.');
@@ -5027,7 +5031,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
         tomorrow = (NOW + timedelta(days=1)).isoformat()
         for action, changes in (("tell", {"words": "Keep this result."}), ("question", {"words": "Which check passed?"}),
                                 ("park", {"until": tomorrow}), ("top", {}), ("remove", {}),
-                                (list_page.ListTagAction.ADD, {"words": "build"})):
+                                (list_page.ListTagAction.ADD, {"words": "build", "change_read": ""})):
             with self.subTest(action=action):
                 item = self.add(f"Read the answer with {action}")
                 item = the_list.update(MORTY.id, item.id, {"latest_status": "The answer arrived."}, source="morty")
@@ -5851,7 +5855,8 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  check(!item.hidden && item.querySelector('[data-new-answer]') && chip('answered').dataset.filterCount==='1',
   'Answered shows the delivered item and the mark.');
  (await openRow(item)).querySelector('[value="read"]').click();
- await until(()=>chip('answered').dataset.filterCount==='0');
+ // The count changes at the press. The mark goes when the save ends.
+ await until(()=>chip('answered').dataset.filterCount==='0' && item.dataset.unreadAnswer==='false');
  check(item.hidden && !item.querySelector('[data-new-answer]'),'Mark read removes the row and the mark.');
  check(chip('delivered').dataset.filterCount==='1' && !chip('delivered').hidden,'Delivered counts the read item.');
 """)
@@ -5915,7 +5920,8 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  chip('answered').click();await paint();
  const detail=await openRow(item);
  detail.querySelector('[value="read"]').click();
- await until(()=>item.hidden && chip('needs-me').dataset.filterCount==='1');
+ // The row leaves at the press. The mark goes when the save ends.
+ await until(()=>item.hidden && chip('needs-me').dataset.filterCount==='1' && item.dataset.unreadAnswer==='false');
  check(!answer() && item.dataset.replyPill==='needs-me','Mark read clears the mark and keeps the open approval.');
 """)
 
@@ -6304,7 +6310,7 @@ document.body.append(result);
   row.querySelector('.list-state').textContent==='Working' &&
   row.querySelector('.list-state').nextElementSibling?.textContent==='Needs me',
   'The note appears below the state and mark.');
- check(changes.join()==='POST','The chip changes without a refresh.');
+ check(changes.join()==='POST,GET','The List reads its rows one time after the save.');
  check(count.textContent==='2 of 2 items shown · 1 need you','All counts the saved row.');
  const needsMe=document.getElementById('filter-show-needs-me');
  const staffChip=(name,id)=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value="staff:'+id+'"]');
@@ -6494,7 +6500,7 @@ document.body.append(result);
  form.elements.words.value='Close the duplicate.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  readback=(key,request)=>{
-  check(key===row.dataset.key && request===EXPECTED_REQUEST,'Readback asks for the second Remove receipt.');
+  check(key===row.dataset.key && request.startsWith(EXPECTED_REQUEST+'.'),'Readback asks for the second Remove receipt.');
   return SAVED_STATE;
  };
  submit('remove');losePost();await flush();

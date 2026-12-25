@@ -8,7 +8,6 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr
-from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -41,14 +40,43 @@ class CodeModeTests(unittest.TestCase):
     def write_transcript(self, *entries: dict[str, object]) -> None:
         _ = self.transcript.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
 
-    def test_only_a_marked_director_on_claude_needs_a_takeover(self) -> None:
-        self.write_transcript({"type": "repl-mode", "replMode": False})
-        row = staff.StaffRow(staff.StaffId("fixture"), "unit", "fixture", staff.STAFF_ROOT,
+    @staticmethod
+    def configuration(text: str) -> models_registry.LaunchModelConfiguration:
+        return models_registry.LaunchModelConfiguration(Path("models.conf"), text, registry_rows.configuration_rows(text))
+
+    def test_the_setting_of_the_role_decides_which_conversation_needs_a_takeover(self) -> None:
+        claude, codex = staff.SessionHome(self.home), staff.SessionHome(self.home / ".codex2")
+        switch, keep = code_mode.CodeModeSwitch(self.transcript), code_mode.ResumeConversation.CURRENT
+        marked = staff.CodeMode()
+        cases: tuple[tuple[str, staff.Kind, str, bool, staff.SessionHome, staff.CodeMode | staff.NoCodeMode,
+                           code_mode.CodeModeSwitch | code_mode.ResumeConversation], ...] = (
+            ("no value", "unit", "", False, claude, staff.NoCodeMode(), switch),
+            ("no value for a showrunner", "showrunner", "", False, claude, staff.NoCodeMode(), switch),
+            ("true", "unit", "unit=true", False, claude, staff.NoCodeMode(), switch),
+            ("already in Code Mode", "unit", "", True, claude, staff.NoCodeMode(), keep),
+            ("left Code Mode", "showrunner", "", True, claude, staff.NoCodeMode(), switch),
+            ("left Code Mode with a mark", "showrunner", "", True, claude, marked, switch),
+            ("false", "unit", "unit=false", False, claude, staff.NoCodeMode(), keep),
+            ("false for the other role", "unit", "showrunner=false", False, claude, staff.NoCodeMode(), switch),
+            ("false with a mark", "unit", "unit=false", False, claude, marked, switch),
+            ("codex", "unit", "", False, codex, staff.NoCodeMode(), keep),
+            ("producer", "producer", "", False, claude, staff.NoCodeMode(), keep),
+            ("session", "session", "", False, claude, staff.NoCodeMode(), keep),
+        )
+        for name, kind, setting, running, home, mark, expected in cases:
+            with self.subTest(name=name), patch.object(models_registry, "optional_launch_snapshot",
+                    return_value=self.configuration(f"[code_mode]\n{setting}\n")):
+                self.write_transcript({"type": "repl-mode", "replMode": running, "left": name.startswith("left")})
+                row = staff.StaffRow(staff.StaffId("fixture"), kind, "fixture", staff.STAFF_ROOT, home=home,
+                                     current_session=staff.StaffId(self.session), code_mode=mark)
+                self.assertEqual(code_mode.switch_for(row, home), expected)
+
+    def test_an_unavailable_transcript_keeps_the_conversation_and_stops_no_start(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixture"), "unit", "fixture", staff.STAFF_ROOT, home=staff.SessionHome(self.home),
                              current_session=staff.StaffId(self.session), code_mode=staff.CodeMode())
-        claude = staff.SessionHome(self.home)
-        self.assertEqual(code_mode.switch_for(replace(row, home=claude), claude), code_mode.CodeModeSwitch(self.transcript))
-        codex = staff.SessionHome(self.home / ".codex2")
-        self.assertEqual(code_mode.switch_for(replace(row, home=codex), codex), code_mode.ResumeConversation.CURRENT)
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(code_mode.switch_for(row, staff.SessionHome(self.home)), code_mode.ResumeConversation.CURRENT)
+        self.assertEqual(errors.getvalue(), f"anomaly: {self.session}: Code Mode transcript: no transcript\n")
 
     def test_agents_resume_keeps_the_codex_conversation_of_a_marked_showrunner(self) -> None:
         from scripts.agents.test_stop_resume import StopResumeTests
@@ -103,6 +131,10 @@ class CodeModeTests(unittest.TestCase):
                 self.assertIsInstance(code_mode.transcript_mode(self.transcript),
                                       staff.CodeMode if enabled else staff.NoCodeMode)
 
+    def test_a_conversation_that_left_code_mode_is_ordinary(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True}, {"type": "repl-mode", "replMode": True, "left": True})
+        self.assertIsInstance(code_mode.transcript_mode(self.transcript), staff.NoCodeMode)
+
     def test_last_repl_tool_selects_code_mode_without_a_mode_entry(self) -> None:
         self.write_transcript({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": "Read"},
@@ -119,6 +151,10 @@ class CodeModeTests(unittest.TestCase):
             {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}},
         )
         self.assertIsInstance(code_mode.transcript_mode(self.transcript), staff.NoCodeMode)
+
+    def test_an_incomplete_last_line_keeps_the_mode_of_the_conversation(self) -> None:
+        _ = self.transcript.write_text('{"type":"repl-mode","replMode":true}\n{"type":"repl-mode","repl', encoding="utf-8")
+        self.assertIsInstance(code_mode.transcript_mode(self.transcript), staff.CodeMode)
 
     def test_a_damaged_line_keeps_the_entries_around_it(self) -> None:
         for enabled in (True, False):
@@ -138,6 +174,32 @@ class CodeModeTests(unittest.TestCase):
         self.assertIsInstance(code_mode.resume_mode(row, self.session, {code_mode.CODE_MODE_ENV: "0"}),
                               staff.CodeMode)
 
+    def test_a_conversation_that_left_code_mode_starts_without_it(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True}, {"type": "repl-mode", "replMode": True, "left": True},
+                              {"type": "user"})
+        row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(self.session),
+                             code_mode=staff.CodeMode(), home=staff.SessionHome(self.home))
+        self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.NoCodeMode)
+        self.assertIsInstance(code_mode.resume_mode(None, self.session, {code_mode.CODE_MODE_ENV: "1"}, self.home),
+                              staff.NoCodeMode)
+
+    def test_an_unreadable_transcript_keeps_the_known_mode(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": True})
+        with (patch.object(code_mode, "transcript_lines_from_end", side_effect=PermissionError("fixture denied")),
+              redirect_stderr(io.StringIO()) as errors):
+            mode = code_mode.resume_mode(None, self.session, {code_mode.CODE_MODE_ENV: "1"}, self.home)
+        self.assertIsInstance(mode, staff.CodeMode)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+
+    def test_the_setting_of_the_role_never_changes_the_mode_of_a_kept_conversation(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": False})
+        row = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(self.session), home=staff.SessionHome(self.home))
+        with patch.object(models_registry, "optional_launch_snapshot", return_value=self.configuration("")):
+            self.assertIsInstance(code_mode.role_mode(row), staff.CodeMode)
+            self.assertIsInstance(code_mode.resume_mode(row, self.session, {}), staff.NoCodeMode)
+
     def test_saved_code_mode_key_wins_over_the_transcript(self) -> None:
         for saved, enabled in (("1", False), ("0", True)):
             with self.subTest(saved=saved):
@@ -147,7 +209,7 @@ class CodeModeTests(unittest.TestCase):
 
     def test_unreadable_transcript_reports_one_anomaly_and_selects_normal_mode(self) -> None:
         self.write_transcript({"type": "repl-mode", "replMode": True})
-        with (patch.object(code_mode, "transcript_lines", side_effect=PermissionError("fixture denied\nread")),
+        with (patch.object(code_mode, "transcript_lines_from_end", side_effect=PermissionError("fixture denied\nread")),
               redirect_stderr(io.StringIO()) as errors):
             mode = code_mode.resume_mode(None, self.session, {}, self.home)
         self.assertIsInstance(mode, staff.NoCodeMode)
@@ -155,16 +217,14 @@ class CodeModeTests(unittest.TestCase):
                          [f"anomaly: {self.session}: Code Mode transcript {self.transcript}: fixture denied read"])
 
     def test_start_mode_reads_the_role_row_and_refuses_a_wrong_row(self) -> None:
-        def configuration(text: str) -> models_registry.LaunchModelConfiguration:
-            return models_registry.LaunchModelConfiguration(self.home / "models.conf", text, registry_rows.configuration_rows(text))
-
-        rows = configuration("[code_mode]\nunit=true\nshowrunner=false\n")
+        rows = self.configuration("[code_mode]\nunit=true\nshowrunner=false\n")
         self.assertIsInstance(code_mode.start_mode("unit", rows), staff.CodeMode)
         self.assertIsInstance(code_mode.start_mode("showrunner", rows), staff.NoCodeMode)
-        self.assertIsInstance(code_mode.start_mode("unit", configuration("")), staff.NoCodeMode)
+        for role in code_mode.START_ROLES:
+            self.assertIsInstance(code_mode.start_mode(role, self.configuration("")), staff.CodeMode)
         for row in ("unit=yes", "units=true"):
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, r"\[code_mode\] units?: use"):
-                _ = code_mode.start_mode("unit", configuration(f"[code_mode]\n{row}\n"))
+                _ = code_mode.start_mode("unit", self.configuration(f"[code_mode]\n{row}\n"))
 
     def test_launch_environment_sets_and_removes_the_code_mode_key(self) -> None:
         environment = {"FIXTURE": "kept"}

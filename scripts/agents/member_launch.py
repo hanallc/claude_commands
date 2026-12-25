@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, NewType, NotRequired, Protocol, TypedDict, cast
 
 from scripts.accounts import moves, role_map
@@ -29,6 +31,7 @@ Family = Literal["claude", "codex"]
 DirectorRole = Literal["unit", "showrunner"]
 DOCUMENT_JOB_ENV = "DOCUMENT_JOB"
 UNIT_LAUNCH_INTENT_ENV = "UNIT_LAUNCH_INTENT_FILE"
+KEPT_LAUNCH_ENV = "STAFF_KEPT_LAUNCH_FILE"
 
 
 @dataclass(frozen=True)
@@ -205,6 +208,34 @@ def bound_unit_launch(environment: Mapping[str, str]) -> UnitLaunchIntent | NoUn
     if isinstance(intent, NoUnitLaunchIntent):
         raise LaunchConfigurationRefused("unit launch intent is missing")
     return intent
+
+
+@contextmanager
+def bind_kept_launch(launch: ConfiguredLaunch | None) -> Generator[dict[str, str]]:
+    """Give the pane program the settings of a saved start. The file ends with this start."""
+    if launch is None:
+        yield {}
+        return
+    with TemporaryDirectory(prefix="kept-launch-") as folder:
+        path = Path(folder) / "launch.json"
+        _ = path.write_text(json.dumps({"account": launch.account.label, "model": launch.model, "effort": launch.effort}),
+                            encoding="utf-8")
+        yield {KEPT_LAUNCH_ENV: str(path)}
+
+
+def take_kept_launch(environment: MutableMapping[str, str]) -> ConfiguredLaunch | None:
+    """Read the settings of a saved start. A later start in the same pane finds no file."""
+    supplied = environment.pop(KEPT_LAUNCH_ENV, "")
+    try:
+        fields = cast(dict[str, str], json.loads(Path(supplied).read_text(encoding="utf-8"))) if supplied else None
+    except FileNotFoundError:
+        fields = None
+    if fields is None:
+        return None
+    account = parse_account_label(fields["account"])
+    if not isinstance(account, NumberedAccountLabel):
+        raise LaunchConfigurationRefused("saved start: expected a numbered account")
+    return ConfiguredLaunch(account, ModelId(fields["model"]), Effort(fields["effort"]))
 
 
 @dataclass(frozen=True)
@@ -412,6 +443,11 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
                 raise LaunchConfigurationRefused("the bound unit launch names another staff owner")
             _ = role_map.read_authoritative_role_map().test.account(intent.account.tool, requested=intent.account.label)
             return intent.launch()
+        if (isinstance(intent, UnitLaunchIntent) and row.kind == "unit" and row.name == intent.name
+                and row.parent == staff.ReportsTo(staff.StaffId(intent.parent_id))):
+            # The intent has its family already. This is only the check of the duty.
+            _ = duty_family(row, intent.account.tool)
+            return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
         settings = staff_launch_settings(row, record, configuration, worker_family=worker_family,
@@ -428,6 +464,16 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
 
 
+def duty_family(row: staff.StaffRow, family: Family | Literal["assigned"]) -> Family | Literal["assigned"]:
+    """Keep the holder of a delivery duty on the family of the duty, also when its model row names the other family."""
+    for lock in staff.delivery_locks(row):
+        kept = staff.DELIVERY_FAMILY[lock.duty]
+        if family not in ("assigned", kept):
+            raise LaunchConfigurationRefused(lock.refusal)
+        family = kept
+    return family
+
+
 def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           configuration: models_registry.LaunchModelConfiguration, *,
                           worker_family: Family | Literal["assigned"] = "assigned",
@@ -435,6 +481,7 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           saved_settings: models_registry.LaunchSettings | NoSavedSettings | SavedLaunchOf | SavedLaunchRead =
                           SavedLaunchRead.CURRENT) -> models_registry.LaunchSettings:
     """Use the saved launch when a unit or a showrunner has no model for the program of its conversation."""
+    resume_family = duty_family(row, resume_family)
     try:
         return _configured_settings(row, record, configuration, worker_family=worker_family, resume_family=resume_family)
     except models_registry.MissingRoleModel:
@@ -447,6 +494,21 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
         if isinstance(saved_settings, NoSavedSettings) or saved_settings.kind != resume_family:
             raise
         return saved_settings
+
+
+def profile_or_saved_launch(resolve: Callable[[], models_registry.ResolvedProfile], row: staff.StaffRow | None,
+                            family: models_registry.ProfileFamily, key: str, revision: str) -> models_registry.ResolvedProfile:
+    """Use the saved launch of the row when the role has no model for the program of its conversation."""
+    try:
+        return resolve()
+    except models_registry.MissingRoleModel:
+        if row is None or family == "assigned":
+            raise
+        settings = saved_launch_settings(row, family)
+        if isinstance(settings, NoSavedSettings):
+            raise
+        return models_registry.ResolvedProfile(models_registry.role_profile(family, settings.model, settings.effort),
+                                               key, settings.model, revision, settings)
 
 
 def saved_launch_settings(row: staff.StaffRow, family: Family) -> models_registry.LaunchSettings | NoSavedSettings:
@@ -498,11 +560,12 @@ def _configured_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
     raise LaunchConfigurationRefused("the session has no configured role")
 
 
-def director_launch(role: DirectorRole, *, test_role: bool = False) -> ConfiguredLaunch:
-    """Read the role settings for a director before staff admission."""
+def director_launch(role: DirectorRole, *, test_role: bool = False,
+                    settings: models_registry.LaunchSettings | None = None) -> ConfiguredLaunch:
+    """Read the role settings for a director before staff admission. A caller can give the settings of the member."""
     try:
-        configuration = models_registry.current_launch_snapshot()
-        settings = director_launch_settings(role, configuration)
+        if settings is None:
+            settings = director_launch_settings(role, models_registry.current_launch_snapshot())
         tier = settings.service_tier
         if test_role:
             account = role_map.read_authoritative_role_map().test.account(settings.kind)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,7 @@ from scripts.agents.remote import local_machine
 from scripts.lib import conf, showrunner_state, testing_marker
 from scripts.lib.garbage_test_support import loop_objects
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import issues, record_store, staff, the_list
+from scripts.production import issues, production_names, record_store, staff, the_list
 from scripts.production.issues import Issue
 
 
@@ -138,9 +140,21 @@ class NumberedRecordsTests(unittest.TestCase):
         settings = directory / "config"
         _ = write_config_fixture(settings / "production.conf", "record_store.history_cache_entries=128\n")
         self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-                                                 "CONF_DIR": str(settings)}))
+                                                 "CONF_DIR": str(settings), "SHOWRUNNER_STATE_DIR": str(directory / "state")}))
         _ = self.git(directory, "init", "-b", "main")
         return directory / "production.md"
+
+    def logs_read(self, doc: Path, expected: set[Path], *, new_process: bool = False) -> int:
+        """Read the folders again and count the full log reads. A new process has no history in memory."""
+        if new_process:
+            record_store._history_cache.clear()  # pyright: ignore[reportPrivateUsage]
+        with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+            found = set(record_store.historical_issue_folders(doc, sources=record_store.DerivedSources()))
+        self.assertEqual(found, expected)
+        return sum("--follow" in str(call) for call in git.call_args_list)
+
+    def saved_histories(self) -> list[Path]:
+        return list((Path(os.environ["SHOWRUNNER_STATE_DIR"]) / "counts/folder-history").glob("*"))
 
     def git(self, directory: Path, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(directory), "-c", "user.name=Fixture",
@@ -152,6 +166,11 @@ class NumberedRecordsTests(unittest.TestCase):
         _ = self.git(doc.parent, "add", doc.name)
         _ = self.git(doc.parent, "commit", "-m", "Set the proposals folder.")
         return self.git(doc.parent, "rev-parse", "HEAD")
+
+    def commit_other_file(self, root: Path) -> None:
+        _ = (root / "other.md").write_text("Another file.\n")
+        _ = self.git(root, "add", "other.md")
+        _ = self.git(root, "commit", "-m", "Change another file.")
 
     def test_history_reuses_one_log_until_a_commit_changes(self) -> None:
         doc = self.git_history_fixture()
@@ -235,27 +254,182 @@ class NumberedRecordsTests(unittest.TestCase):
         first = self.commit_folder(doc, folder)
         self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
 
-        def logs_read(expected: set[Path]) -> int:
-            """Read the folders again and count the full log reads."""
-            with patch.object(subprocess, "run", wraps=subprocess.run) as git:
-                found = set(record_store.historical_issue_folders(doc, sources=record_store.DerivedSources()))
-            self.assertEqual(found, expected)
-            return sum("--follow" in str(call) for call in git.call_args_list)
-
         _ = self.git(root, "branch", "review")
-        self.assertEqual(logs_read({folder}), 0)
-        _ = (root / "other.md").write_text("Another file.\n")
-        _ = self.git(root, "add", "other.md")
-        _ = self.git(root, "commit", "-m", "Change another file.")
-        self.assertEqual(logs_read({folder}), 0)
+        self.assertEqual(self.logs_read(doc, {folder}), 0)
+        self.commit_other_file(root)
+        self.assertEqual(self.logs_read(doc, {folder}), 0)
         _ = self.git(root, "reset", "--hard", first)
-        self.assertEqual(logs_read({folder}), 0)
+        self.assertEqual(self.logs_read(doc, {folder}), 0)
         _ = self.git(root, "pack-refs", "--all")
-        self.assertEqual(logs_read({folder}), 0)
+        self.assertEqual(self.logs_read(doc, {folder}), 0)
         _ = self.commit_folder(doc, new)
-        self.assertEqual(logs_read({folder, new}), 1)
+        self.assertEqual(self.logs_read(doc, {folder, new}), 1)
         _ = self.git(root, "reset", "--hard", first)
-        self.assertEqual(logs_read({folder}), 1)
+        self.assertEqual(self.logs_read(doc, {folder}), 1)
+
+    def test_a_new_process_reads_the_log_only_for_a_document_change(self) -> None:
+        doc = self.git_history_fixture()
+        root = doc.parent
+        folder, new = root / "proposals", root / "new"
+        _ = self.commit_folder(doc, folder)
+        self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        with patch.object(record_store, "write_text_atomic", side_effect=AssertionError("Git read no log.")):
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 0)
+            self.commit_other_file(root)
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 0)
+            _ = self.git(root, "worktree", "add", "--detach", str(root / "linked"))
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 0)
+            _ = self.git(root, "worktree", "remove", str(root / "linked"))
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 0)
+        _ = self.git(root, "switch", "-c", "side")
+        _ = self.commit_folder(doc, new)
+        _ = self.git(root, "switch", "main")
+        self.assertEqual(self.logs_read(doc, {folder, new}, new_process=True), 1)
+
+    def test_a_merged_branch_that_changes_the_folder_back_is_read(self) -> None:
+        for new_process in (False, True):
+            with self.subTest(new_process=new_process):
+                doc = self.git_history_fixture()
+                root = doc.parent
+                folder, former = root / "proposals", root / "former"
+                _ = self.commit_folder(doc, folder)
+                self.assertEqual(self.logs_read(doc, {folder}), 1)
+                _ = self.git(root, "switch", "-c", "side")
+                _ = self.commit_folder(doc, former)
+                _ = self.commit_folder(doc, folder)
+                _ = self.git(root, "switch", "main")
+                self.commit_other_file(root)  # Git then ignores the side branch, unless it reads the full history.
+                _ = self.git(root, "merge", "--no-ff", "-m", "Merge the side branch.", "side")
+                # "git branch -D" also writes the Git configuration, which alone causes a log.
+                _ = self.git(root, "update-ref", "-d", "refs/heads/side")
+                self.assertEqual(self.logs_read(doc, {folder, former}, new_process=new_process), 1)
+
+    def test_a_merge_of_main_into_an_older_branch_needs_no_log(self) -> None:
+        for new_process in (False, True):
+            with self.subTest(new_process=new_process):
+                doc = self.git_history_fixture()
+                root = doc.parent
+                folder, new = root / "proposals", root / "new"
+                _ = self.commit_folder(doc, folder)
+                _ = self.git(root, "switch", "-c", "older")
+                self.commit_other_file(root)
+                _ = self.git(root, "switch", "main")
+                _ = self.commit_folder(doc, new)
+                self.assertEqual(self.logs_read(doc, {folder, new}), 1)
+                _ = self.git(root, "switch", "older")
+                _ = self.git(root, "merge", "--no-ff", "-m", "Merge main.", "main")
+                self.assertEqual(self.logs_read(doc, {folder, new}, new_process=new_process), 0)
+
+    def test_a_replaced_commit_is_read(self) -> None:
+        doc = self.git_history_fixture()
+        root = doc.parent
+        folder, new = root / "proposals", root / "new"
+        first = self.commit_folder(doc, folder)
+        _ = self.git(root, "switch", "-c", "side")
+        other = self.commit_folder(doc, new)
+        _ = self.git(root, "switch", "main")
+        refs = ("refs/heads/main",)
+
+        def folders() -> set[Path]:
+            return set(record_store.historical_issue_folders(doc, history_scope=refs))
+
+        self.assertEqual(folders(), {folder})
+        tree = self.git(root, "rev-parse", f"{other}^{{tree}}")
+        _ = self.git(root, "replace", first, self.git(root, "commit-tree", tree, "-m", "Replace the first commit."))
+        self.assertEqual(folders(), {new})
+
+    def test_only_another_git_program_makes_a_new_history(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        _ = self.commit_folder(doc, folder)
+        self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        programs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = f"{programs}{os.pathsep}{os.environ['PATH']}"
+        with patch.dict(os.environ, {"PATH": path, "GIT_EDITOR": "another-editor"}):
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 0)
+            self.assertEqual(len(self.saved_histories()), 1)
+            git = shutil.which("git")
+            assert git is not None
+            other = programs / "git"
+            _ = other.write_text(f'#!/bin/sh\nexec {shlex.quote(git)} "$@"\n')
+            other.chmod(0o755)
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        self.assertEqual(len(self.saved_histories()), 2)
+
+    def test_an_unusable_saved_history_asks_git(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        _ = self.commit_folder(doc, folder)
+        self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        saved, = self.saved_histories()
+        good = cast(dict[str, object], json.loads(saved.read_text()))
+        for name, text in (("damaged", "{"), ("another form", "[]"), ("old version", json.dumps({**good, "version": 0})),
+                           ("folders in another type", json.dumps({**good, "folders": str(folder)})),
+                           ("relative folder", json.dumps({**good, "folders": ["proposals"]})),
+                           ("no ref tips", json.dumps({**good, "tips": []})),
+                           ("unknown ref tips", json.dumps({**good, "tips": ["1" * 40]}))):
+            with self.subTest(name):
+                _ = saved.write_text(text)
+                self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+                self.assertEqual(json.loads(saved.read_text()), good)
+        with self.subTest("missing"):
+            saved.unlink()
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        with self.subTest("other environment"), patch.dict(os.environ, {"GIT_DIFF_OPTS": "--unified=1"}):
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        with self.subTest("other Git settings"):
+            _ = self.git(doc.parent, "config", "diff.renameLimit", "20")
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        with self.subTest("failed write"), patch.object(record_store, "write_text_atomic", side_effect=OSError("full")):
+            saved.unlink()
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+
+    def test_the_saved_histories_stay_at_the_limit(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        settings = Path(os.environ["CONF_DIR"]) / "production.conf"
+        docs = [doc.with_name(f"{name}.md") for name in ("first", "second", "third")]
+        for path in docs:
+            _ = self.commit_folder(path, folder)
+        _ = write_config_fixture(settings, "record_store.history_cache_entries=0\n")
+        self.assertEqual(self.logs_read(docs[0], {folder}), 1)
+        self.assertEqual(self.saved_histories(), [])
+        _ = write_config_fixture(settings, "record_store.history_cache_entries=2\n")
+        for age, path in enumerate(docs):
+            known = set(self.saved_histories())
+            self.assertEqual(self.logs_read(path, {folder}), 1)
+            added, = set(self.saved_histories()) - known
+            os.utime(added, (age, age))
+        self.assertEqual(len(self.saved_histories()), 2)
+        self.assertEqual([self.logs_read(path, {folder}, new_process=True) for path in reversed(docs)], [0, 0, 1])
+
+    def test_a_backup_is_read_again_only_after_a_commit_that_changes_the_document(self) -> None:
+        backup = self.git_history_fixture().parent
+        saved = backup / production_names.BACKUP_DOCUMENT_DIRECTORY / "production.md"
+        saved.parent.mkdir()
+        doc = backup.parent / "owner" / saved.name
+        old, new = backup / "old", backup / "new"
+        _ = self.commit_folder(saved, old)
+        _ = self.enterContext(patch.object(record_store, "production_backup_checkout", return_value=backup))
+        owner = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+
+        def logs_read(expected: set[Path]) -> tuple[int, int]:
+            """Read the folders and count the Git commands and the full log reads."""
+            with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+                found = record_store._backup_issue_folders(  # pyright: ignore[reportPrivateUsage]
+                    owner, doc, record_store.DerivedSources(), review_scan=False,
+                    history_scope=record_store.HistoryScope.ALL)
+            self.assertEqual(set(found), expected)
+            return git.call_count, sum("--follow" in str(call) for call in git.call_args_list)
+
+        self.assertEqual(logs_read({old})[1], 1)
+        self.assertEqual(logs_read({old}), (0, 0), "a backup with no change needs no Git command")
+        self.commit_other_file(backup)
+        self.assertEqual(logs_read({old})[1], 0)
+        _ = self.commit_folder(saved, new)
+        self.assertEqual(logs_read({old, new})[1], 1)
+        record_store._history_cache.clear()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(logs_read({old, new})[1], 0, "a new process uses the saved history")
 
     def test_live_history_ignores_a_checkpoint_move(self) -> None:
         home = self.git_history_fixture().parent

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -214,7 +215,9 @@ class LintVersionKeyTests(TreeWatchFixture):
 
     def test_test_keys_and_input_watches_skip_lint_tool_queries(self) -> None:
         metadata = json.dumps(self.metadata)
-        with mock.patch.object(tree_watch, "lint_tool_versions", side_effect=AssertionError("unexpected version query")):
+        settings = VERIFY.parents[2] / "config"
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(settings)}),
+              mock.patch.object(tree_watch, "lint_tool_versions", side_effect=AssertionError("unexpected version query"))):
             inputs = tree_watch.TreeInputs(["--package", "sample", "--", "test", "sample"], metadata)
             key, watched = inputs.keys()
             self.assertRegex(key, r"^[0-9a-f]{64}$")

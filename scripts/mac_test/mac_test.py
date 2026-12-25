@@ -1674,12 +1674,11 @@ def claim_host(run: RunRecord, config: MacTestConfig) -> str:
 
 @dataclass
 class KeptFenceHolds:
-    """When the watcher first saw each kept claim's start fence held, or missing, after its owner ended.
+    """When the watcher first saw each kept claim's start fence held after its owner ended.
 
     The watcher keeps these times in memory, so a watcher restart starts each wait again.
     """
     first_seen: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime]
-    fence_missing_since: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime] = field(default_factory=dict)
     # The last printed reason why each saved lost claim stays.
     lost_claim_reasons: dict[Path, str] = field(default_factory=dict)
 
@@ -1775,7 +1774,7 @@ def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...], hold
         try:
             with offload.mac_cleanup_lease(saved, run["remote_host"], paths.target, mirror_root=root):
                 result = release_exact_claims(paths, run["pid"], claim_state.claim_identity(run), "",
-                                              watched_claim=claim, watched_idle=True)
+                                              watched_claim=claim)
         except (OSError, ValueError, copies.CopyError) as error:
             result = ClaimReleaseRefused(str(error) or type(error).__name__)
         name = (f"claim_id={mirror_diagnostic_text(run['claim_id'], 64)} "
@@ -1966,37 +1965,26 @@ def apply_claim_activity(
             return True
         idle_release = (isinstance(activity, MacIdle) and claim_idle_expired(current, claim.path, config, now)
                         and ("remote_host" not in current or release_remote))
-    mirror_ended = False
-    owner_gone = False
+    mirror_ended = fence_missing = False
     if check_mirror:
-        owner = claim_owner(current)
-        missing_since = holds.fence_missing_since.get(owner)
-        # The start fence of an ended owner stays missing: no start can come, so the claim is released
-        # also while other runs use the Mac (L3119).
-        owner_gone = (missing_since is not None
-                      and now - missing_since >= timedelta(minutes=config.kept_run_cleanup_minutes))
         try:
             result = release_exact_claims(paths, current["pid"], claim_state.claim_identity(current), "",
-                                          watched_claim=claim, watched_idle=idle_release or owner_gone, restart=restart)
+                                          watched_claim=claim, restart=restart)
         except (OSError, ValueError) as error:
             result = ClaimReleaseRefused(str(error))
-        if isinstance(result, ClaimReleaseRefused) and result.fence_missing:
-            _ = holds.fence_missing_since.setdefault(owner, now)
-        else:
-            _ = holds.fence_missing_since.pop(owner, None)
         if isinstance(result, ClaimReleaseRefused):
             if restarted:
                 print(f"Mac claim restart cleanup kept the claim: {result.reason}", flush=True)
                 return True
             if not result.idle_only:
-                if not result.fence_missing:
-                    print(f"Mac claim mirror check kept the claim: {result.reason}", flush=True)
-                    end_kept_fence_holders(paths, config, claim.path, current, result.fence_holders, now, holds)
+                print(f"Mac claim mirror check kept the claim: {result.reason}", flush=True)
+                end_kept_fence_holders(paths, config, claim.path, current, result.fence_holders, now, holds)
                 return True
             check_mirror = False
         else:
             print_claim_release(result)
-            mirror_ended = not result.fence_missing
+            fence_missing = result.fence_missing
+            mirror_ended = not fence_missing
     if not check_mirror:
         if not idle_release:
             return True
@@ -2014,8 +2002,7 @@ def apply_claim_activity(
         quoted_host = "'" + current["remote_host"].replace("'", "'\"'\"'") + "'"
         remote_argument = f" --remote {quoted_host}"
     reason = ("the Mac restarted" if restarted else "the run left its mirror" if mirror_ended
-              else f"its run ended and left nothing on the Mac for {config.kept_run_cleanup_minutes:g} minutes"
-              if owner_gone and not idle_release
+              else "its run ended and left nothing on the Mac" if fence_missing
               else f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes")
     text = (
         f'Your Mac claim "{current["what"]}" '
@@ -2360,7 +2347,7 @@ def requested_showrunner(name: str) -> Showrunner:
     return NamedShowrunner(name) if name else NO_SHOWRUNNER
 
 
-def finished_claim(args: CliArguments, record: RunRecord, path: Path, *, adopted: bool = False) -> ClaimFinished:
+def finished_claim(args: CliArguments, record: RunRecord, path: Path) -> ClaimFinished:
     lines: list[str] = []
     if args.identity:
         identity = claim_state.claim_identity(record)
@@ -2369,12 +2356,10 @@ def finished_claim(args: CliArguments, record: RunRecord, path: Path, *, adopted
         lines.append("claim_fence=" + claim_state.claim_fence_scope_key(path, record))
         if "mac_repository" in record:
             lines.append("mac_repository=" + json.dumps(record["mac_repository"]))
-    _, mirror_number = claim_state.legacy_linux_claim_name(path)
-    slot = (f"slot: {mirror_number}",) if mirror_number != 1 else ()
     if "remote_host" in record and record.get("cleanup_pending"):
         leftovers = f"leftovers: {record['remote_host']}"
-        return ClaimFinished(13, (*lines, *slot, leftovers) if adopted else (*lines, leftovers, *slot))
-    return ClaimFinished(0, (*lines, *slot, "claimed") if adopted else (*lines, "claimed", *slot))
+        return ClaimFinished(13, (*lines, leftovers))
+    return ClaimFinished(0, (*lines, "claimed"))
 
 
 def take_over_kept_claim(args: CliArguments, claim: HeldClaim, kept: RemoteJobClaim,
@@ -2722,7 +2707,7 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if not cleanup_only:
         record["worktree"] = str(claim_worktree_path(record["worktree"]))
     write_json(claim.path, record)
-    return finished_claim(args, record, claim.path, adopted=True)
+    return finished_claim(args, record, claim.path)
 
 
 def command_claim_wait(args: CliArguments, paths: StatePaths, *, kind: str = "",
@@ -2886,7 +2871,6 @@ class FenceHolder:
 class ClaimReleaseRefused:
     """The reason explains why the claim release was refused."""
     reason: str
-    fence_missing: bool = False
     idle_only: bool = False
     # The processes that held the exact start fence when the watched check found it held.
     fence_holders: tuple[FenceHolder, ...] = ()
@@ -2975,7 +2959,7 @@ def release_exact_claims(
     provider_lock_held: bool = False, remote_work: EndStoppedWork | KeepRemoteWork = KEEP_REMOTE_WORK,
     finish_wait: bool = False,
     release_deadline: claim_state.ClaimReleaseDeadline | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
-    watched_claim: HeldClaim | None = None, watched_idle: bool = False,
+    watched_claim: HeldClaim | None = None,
     expected_owner: claim_state.ClaimProcessOwner | None = None,
     restart: offload.MacAttemptRestarted | claim_state.MacRestartNotConfirmed = claim_state.MAC_RESTART_NOT_CONFIRMED,
 ) -> ClaimsReleased | ClaimReleaseRefused:
@@ -3054,13 +3038,12 @@ def release_exact_claims(
                         fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key)
                                  .with_suffix(".lock") if fence_pending else None)
                         command = offload.leftover_check_script(
-                            offload.mac_cleanup_scope(saved), paths.target, 1, fence=fence,
+                            offload.mac_cleanup_scope(saved), paths.target, fence=fence,
                             mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS,
                             mirror_root=MacMirrorRoot(origin["mirror_root"]) if origin is not None else None)
                     else:
-                        _, slot = claim_state.legacy_linux_claim_name(path)
                         command = offload.leftover_check_script(
-                            remote_work.repository, paths.target, slot, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
+                            remote_work.repository, paths.target, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
                     command += "\n"
                 else:
                     command = ""
@@ -3123,11 +3106,11 @@ if actual != sys.argv[1]:
                     receipt = ["leftovers=0", "rc=0"]
                     fence_missing = (isinstance(observed.result, offload_folder_record.LeftoversEnded)
                                      and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
-                    if fence_missing:
-                        if not watched_idle and isinstance(restart, claim_state.MacRestartNotConfirmed):
-                            return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
-                    elif not isinstance(observed.result, offload_folder_record.LeftoversEnded) or lines != [
-                            identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
+                    # Without its fence no start can build, so a missing fence with no process in the mirror is settled.
+                    # The caller proves first that the owner ended or that its connection was lost.
+                    settled = fence_missing or (isinstance(observed.result, offload_folder_record.LeftoversEnded) and lines == [
+                        identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt])
+                    if not settled:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output),
                                                    plain_reason=plain_mirror_refusal(identity, observed))

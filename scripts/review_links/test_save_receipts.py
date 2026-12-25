@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -113,7 +114,7 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
         before = len(recipients) + questions.call_count
         test.assertEqual(before, messages)
         test.assertEqual(len(set(recipients)), len(recipients), recipients)
-        if kept_button:
+        if kept_button or path == go_ledger.GO_PATH:
             headers[send_hold.REQUEST_HEADER] = send_hold.new_hold_id()
         again = post(refusal)
         if kept_button:
@@ -129,7 +130,7 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
             test.assertEqual(notice.recipient, current.producer)
             producer = staff.snapshot().by_id(current.producer)
             assert producer is not None
-            test.assertEqual(recipients[-1], f"session:{producer.current_session}")
+            test.assertEqual(recipients[-1], f"staff:{producer.id}")
         else:
             test.assertEqual(len(recipients) + questions.call_count, messages)
         test.assertEqual(record(), first)
@@ -420,7 +421,7 @@ class ReceiptTests(ListPageFixture):
                 if interrupted:
                     _ = list_page.save_go_no(self.server.root, body)
                 _ = repeat(self, self.server, path, body, saved, messages=2 if go else 1,
-                           kept_button="" if words else ("Go" if go else "No"), pending=True,
+                           kept_button="" if go else "No", pending=True,
                            prior=Partly("owner-message") if interrupted else BEFORE_SAVE)
                 other = go_ledger.GO_NO_PATH if go else go_ledger.GO_PATH
                 self.assertEqual(save_receipts.check(other, {}, body.encode(), ""), NotDone())
@@ -430,9 +431,9 @@ class ReceiptTests(ListPageFixture):
                     with self.assertRaises(ValueError):
                         _ = list_page.save_go(self.server.root, self.server.root, body + "More", "localhost",
                                               go_id=send_hold.action_id(key))
-                    for mode in ("status", "retry"):
-                        _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
-                                   prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
+                for mode in ("status", "retry") if go else ("status",):
+                    _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
+                               prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
 
     def test_kept_receipt_checks_the_message(self) -> None:
         for mismatch in ("action", "words", "recipient"):
@@ -468,8 +469,18 @@ class ReceiptTests(ListPageFixture):
         go_id, _ = list_page.save_go(root, root, body, "localhost", go_id=send_hold.action_id(key))
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), key), Partly("owner-message"))
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), send_hold.new_hold_id()), NotDone())
-        with self.assertRaises(ValueError):
-            _ = list_page.save_go(root, root, body, "localhost", go_id=uuid4().hex)
+        self.assertEqual(list_page.save_go(root, root, body, "localhost", go_id=uuid4().hex)[0], go_id)
+        with self.assertRaisesRegex(the_list.ActionChanged, "Retry with the words saved"):
+            _ = list_page.save_go(root, root, body + "&words=Wait+for+the+tests", "localhost", go_id=uuid4().hex)
+        with self.assertRaisesRegex(the_list.ActionChanged, "no longer open"):
+            _ = list_page.save_go_no(root, body)
+        old = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push",
+                               why="The push needs Go.", config=False, requester=MORTY.id, source="morty")
+        the_list.withdraw_ask(MORTY.id, item.id, old.ask_id, "Done elsewhere.", caller=MORTY)
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(old.ask_id))
+        with self.assertRaisesRegex(the_list.ActionChanged, "no longer open"):
+            _ = list_page.save_go(root, root, urlencode(dict(id=item.id, keeper=str(MORTY.id), ask=old.ask_id, token=token,
+                                                             page=list_page.PAGE_PATH)), "localhost", go_id=uuid4().hex)
         with (patch.object(change_page, "send_message") as send,
               patch.object(the_list, "give_go", wraps=the_list.give_go) as answer):
             again, _ = list_page.save_go(root, root, body, "localhost", go_id=go_id)
@@ -611,6 +622,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                                                "test, worker", "test", "worker")
         actions = kill_action.KillActions(root, lambda _: {run.reference: target})
         with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideProcessSurvived(17))):
             offers, _ = actions.options(15)
@@ -1090,6 +1103,24 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
         self.assertEqual((notice.request, notice.state), (request, "sent"))
 
+    def test_expiry_ignores_a_temporary_receipt_that_goes_away_during_the_check(self) -> None:
+        attempts = serve.ReviewSaveAttempts(self.root / "expiry-attempts")
+        old = attempts.folder / "ab" / "old.tmp"
+        gone = attempts.folder / "ab" / "gone.tmp"
+        gone.parent.mkdir(parents=True)
+        for path in (old, gone):
+            _ = path.write_text("part")
+        status = Path.stat
+
+        def remove_then_stat(file: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return status(file, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, "stat", remove_then_stat):
+            attempts.expire(time.time() + 60, self.root / "expiry-holds")
+        self.assertEqual(list(attempts.folder.glob("??/*")), [])
+
     def test_review_validate(self) -> None:
         for outcome in ("validate", "feedback", "works", "not works"):
             with self.subTest(outcome=outcome):
@@ -1210,7 +1241,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         accounts = directory / "accounts.conf"
         targets = directory / "build_targets.conf"
         _ = accounts.write_text("github_unlock_days=2\n")
-        _ = targets.write_text("# one of: on, off\nenabled.mac-linux=on\nlanes.mac-linux.hana=1\n")
+        _ = targets.write_text("# whole: 0..\nlanes.mac-linux.hana=1\n")
 
         def publish(document: str, key: str, value: str, **_options: str) -> console_tune.Saved:
             _ = conf.path(document).write_text(f"{key}={value}\n")
@@ -1221,13 +1252,13 @@ class ServerReceiptTests(ReviewLinksServerFixture):
               patch.object(console_tune, "publish_build_limit", publish_fixture_limit),
               patch.object(console_tune, "publish_setting", publish)):
             for page, key, value, source in (("settings", "github_unlock_days", "7", accounts),
-                                             ("builds", "enabled.mac-linux", "off", targets)):
+                                             ("machines", "lanes.mac-linux.hana", "2", targets)):
                 with self.subTest(page=page):
                     fields = dict(page=page, key=key, value=value, token=self.server.new_item_token)
-                    if page == "builds":
-                        fields["shown_value"] = "on"
+                    if page == "machines":
+                        fields["shown_value"] = "1"
                     result = repeat(self, self.server, console_tune.PAGE_PATH, urlencode(fields), source.read_bytes,
-                                    refusal=409 if page == "builds" else 200)
+                                    refusal=409 if page == "machines" else 200)
                     self.assertEqual(result, Done({"state": "saved", "live_value": value}))
 
     def test_delete_picture_from_item(self) -> None:

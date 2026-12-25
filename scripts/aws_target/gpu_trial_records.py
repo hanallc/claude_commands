@@ -154,25 +154,15 @@ def _gpu_claim_needs_slot(record: claim_state.RunRecord) -> bool:
             and not assigned_gpu_cleanup_confirmed(record['claim_id'], holder_ended=True)))
 
 
-def live_gpu_claims(paths: claim_state.StatePaths, *, remove_ended: bool = True) -> tuple[claim_state.HeldClaim, ...]:
+def live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
     """Read claims that hold slots. Hold the claim lock during this check."""
     live: list[claim_state.HeldClaim] = []
     for held in claim_state.read_claims(paths):
         if _gpu_claim_needs_slot(held.record):
             live.append(held)
-        elif remove_ended:
+        else:
             held.path.unlink()
     return tuple(live)
-
-
-def read_live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
-    """Read GPU claims without creating or changing provider state."""
-    try:
-        _ = paths.directory.stat()
-    except FileNotFoundError:
-        return ()
-    with claim_state.shared_lock(paths.lock):
-        return live_gpu_claims(paths, remove_ended=False)
 
 
 def assigned_gpu_controller_lock(directory: Path, trial: str) -> Path:

@@ -290,6 +290,7 @@ class FolderFormTests(unittest.TestCase):
             copy_record.ROOT_ENV: str(self.root / "scratch"),
             copy_record.COPIES_ENV: str(self.root / "legacy-workspaces"),
             scratch.HOLDS_ENV: str(self.root / "holds.json"),
+            "BUILD_HOLD_DIR": str(self.root / "holders"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         })))
@@ -1728,6 +1729,28 @@ for path in (original, staged, original.parent, staged / "child"):
         prepare.assert_not_called()
         self.assertTrue(copy.path.is_dir())
         self.assertEqual((marker.read_bytes(), marker.stat().st_mtime_ns, lease.read_bytes(), lease.stat().st_mtime_ns), before)
+
+    def test_kept_copy_refuses_a_closed_inherited_number_that_its_lock_reuses(self) -> None:
+        copy = self.keep_test_copy()
+        with folders.copy_keep_file(copy.path).open() as marker:
+            stale = fcntl.fcntl(marker, fcntl.F_DUPFD, 200)
+        os.close(stale)
+        open_lock = build_folder_lock.open_lock
+        reused: list[int] = []
+
+        def reuse_number(path: Path, directory: int, *, create: bool, exclusive: bool = False) -> int:
+            descriptor = open_lock(path, directory, create=create, exclusive=exclusive)
+            if path != copy.path:
+                return descriptor
+            reused.append(os.dup2(descriptor, stale))
+            os.close(descriptor)
+            return stale
+
+        with (mock.patch.dict(os.environ, {folders.NUMBERED_COPY_LOCK_ENV: str(stale)}),
+              mock.patch.object(build_folder_lock, "open_lock", side_effect=reuse_number),
+              folders.numbered_copy_use_lease(copy.path) as use):
+            self.assertEqual(use, folders.NumberedCopyUseRefused(f"{copy.path}: no available numbered copy source"))
+        self.assertEqual(reused, [stale])
 
     def test_kept_copy_recheck_reports_a_process_in_the_checkout(self) -> None:
         from scripts.hana_instances import hana_instances
@@ -5687,12 +5710,12 @@ assert not loaded, loaded
         cases: list[tuple[folders.BuildFolderKind, str]] = [
             ("temporary", "hana-key/unit-proof-abcdef"), ("gate", "proof-abcdef"),
             ("standing", "hana-key/unit-gate"), ("editable", "hana-key-unit/proof"),
-            ("mirror", "hana-key/unit-s3"), ("target", "proof"),
+            ("target", "proof"),
         ]
         for kind, expected in cases:
             with self.subTest(kind=kind):
                 spec = folders.BuildFolderSpec(kind=kind, parent=self.root, suffix_length=6,
-                                                repository="hana-key", owner="unit", purpose="proof", number=3,
+                                                repository="hana-key", owner="unit", purpose="proof",
                                                 suffix="abcdef" if kind in ("temporary", "gate") else "")
                 self.assertEqual(folders.build_folder_path(spec), self.root / expected)
         with mock.patch.object(folders, "build_folder_path", wraps=folders.build_folder_path) as naming:
@@ -6966,6 +6989,40 @@ os._exit(0)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
             _ = (path / "output").write_text("x")
         self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+        open_lock, sleep, mark_lock = build_folder_lock.open_lock, time.sleep, build_folder_lock.mark_lock
+        probes: list[int] = []
+
+        def open_probed_stage(path: Path, directory: int, *, create: bool) -> int:
+            descriptor = open_lock(path, directory, create=create)
+            if create and path.name.startswith(".removing-"):
+                probes.append(open_lock(path, directory, create=False))
+                fcntl.flock(probes[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+
+        def end_probe(seconds: float) -> None:
+            while probes:
+                os.close(probes.pop())
+            sleep(seconds)
+
+        with (self.subTest(case="a probe holds the new stage lock"),
+              mock.patch.object(build_folder_lock, "open_lock", open_probed_stage),
+              mock.patch.object(time, "sleep", end_probe)):
+            with folders.tool_folder("fast-track"):
+                pass
+            self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+        def fill_disk(descriptor: int) -> None:
+            if any(os.path.samestat(os.fstat(descriptor), lock.stat()) for lock in self.root.glob(".removing-*.lock")):
+                raise OSError(errno.ENOSPC, "no space left")
+            mark_lock(descriptor)
+
+        with (self.subTest(case="the disk has no space for the stage mark"),
+              mock.patch.object(build_folder_lock, "mark_lock", fill_disk)):
+            with self.assertRaisesRegex(OSError, "no space left"), folders.tool_folder("fast-track") as path:
+                pass
+            self.assertTrue(path.is_dir())
+            self.assertEqual(list(self.root.glob(".removing-*")), [])
 
     def detached_tool_folder(self, systemd_run: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> Path:
         original = subprocess.run

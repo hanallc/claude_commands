@@ -167,7 +167,7 @@ For a Question filed outside Review, use `--item` when the title identifies one 
 If the command lists matching keys, select the intended Question and use its full `--key`.
 
 In a producer session, `/next question` reads the producer's question folder.
-The Review page sends an answer to the producer's current session.
+The Studio sends an answer to the producer's current session.
 To answer in chat, run `update_registration.py answer --production <producer name> --item "<its text>"`.
 Use its relay line to send the answer to the producer.
 

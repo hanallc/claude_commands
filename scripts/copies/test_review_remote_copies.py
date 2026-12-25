@@ -610,7 +610,7 @@ class RemoteEntryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "11111111-1111-4111-8111-111111111111"}):
             tree = copies.clone(self.source, "gate:local-removal", "clone", owner="alpha",
                                 repository="repository", session="clone-session", register_mirror=True)
-        self.assertEqual(tree.parent, copy_record.build_root())
+        self.assertEqual(tree.parent, copy_record.build_root() / "origin/alpha")
         mirror, = copies.owned_remote_mirrors("alpha")
         self.assertEqual(mirror.host, "localhost")
         root_link = self.root / "linked-build"
@@ -618,14 +618,14 @@ class RemoteEntryTests(unittest.TestCase):
         parent_link = self.root / "linked-parent"
         parent_link.symlink_to(build.parent, target_is_directory=True)
         outer = floor_claims.mirror_parent_lock_path(tree)
-        self.assertEqual(outer.parent, build)
+        self.assertEqual(outer.parent, build / "origin")
         # Hold only the outer lock so the sibling lock cannot cause the refusal.
         with outer.open("r+") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             for root in (build, root_link, parent_link / build.name):
                 with self.subTest(root=root):
                     write_private_build_roots(settings, root)
-                    alias = root / tree.name
+                    alias = root / "origin/alpha" / tree.name
                     self.assertEqual(floor_claims.mirror_parent_lock_path(alias), outer)
                     args = mirror_arguments(replace(mirror, path=str(alias)), "mirror-remove")
                     with self.assertRaises(copies.MirrorClaimRefused):
@@ -1065,39 +1065,27 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
                 return pid
         self.fail(f"The fixture did not report {label}")
 
-    def test_slot_shell_child_keeps_the_lease_after_both_parents_end(self) -> None:
+    def test_shell_child_keeps_the_lease_after_its_parents_end(self) -> None:
         self.mirror = self.root / ".local/state/build-target/mirror/repository"
         mirror = self.mirror_record()
         self.assertEqual(publish_mirror(mirror), 0)
-        tool_home = self.root / "slot-tools"
+        tool_home = self.root / "tools"
         lint = tool_home / ".claude/scripts/lint/lint"
         lint.parent.mkdir(parents=True)
         _ = lint.write_text("#!/bin/bash\n(cd /; exec sleep 600) &\nprintf 'SHELL %s\\n' \"$$\"\nprintf 'CHILD %s\\n' \"$!\"\nwait\n")
         lint.chmod(0o755)
-        program = '''
-import os
-import subprocess
-import sys
-from scripts.mac_test import linux_runner
-print('RUNNER', os.getpid(), flush=True)
-subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.execution_descriptors())
-'''
         command = [sys.executable, str(Path(copies.__file__)), "mirror-use", "--path", mirror.path,
                    "--owner", mirror.owner, "--repository", mirror.repository.name,
-                   "--session", mirror.session, "--", sys.executable, "-c", program, str(lint)]
+                   "--session", mirror.session, "--", "bash", str(lint)]
         owner = self.enterContext(launch_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         with ExitStack() as descriptors:
             try:
                 if owner.stdout is None:
                     self.fail("The owner has no output stream")
                 output = cast(TextIO, owner.stdout)
-                runner = self.reported_pid(output, "RUNNER")
                 shell = self.reported_pid(output, "SHELL")
                 child = self.reported_pid(output, "CHILD")
-                self.assertGreater(runner, 0)
                 self.assertGreater(child, 0)
-                runner_end = open_descendant_pidfd(runner)
-                _ = descriptors.callback(os.close, runner_end)
                 shell_end = open_descendant_pidfd(shell)
                 _ = descriptors.callback(os.close, shell_end)
                 child_end = open_descendant_pidfd(child)
@@ -1108,11 +1096,10 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
                         _ = owner.wait(timeout=TEST_HANG_GUARD_SECS)
                     except subprocess.TimeoutExpired:
                         self.fail(f"owner {owner.pid} did not exit after SIGTERM")
-                    for pid, descriptor in ((runner, runner_end), (shell, shell_end)):
-                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                        self.assertTrue(select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)[0],
-                                        f"process {pid} did not exit after SIGKILL")
-                    with self.assertRaisesRegex(copies.CopyError, "holder-session"):
+                    signal.pidfd_send_signal(shell_end, signal.SIGKILL)
+                    self.assertTrue(select.select([shell_end], [], [], TEST_HANG_GUARD_SECS)[0],
+                                    f"process {shell} did not exit after SIGKILL")
+                    with self.assertRaises(build_folders.PublicationNameHeld):
                         _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
                     self.assertTrue((self.mirror / ".copy-record.json").exists())
                 finally:
@@ -1215,7 +1202,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
                         repository: eligibility.KnownRepository) -> remote_copy_records.RemoteMirror:
             self.assertEqual(repository.name, "repository")
             self.assertEqual(selected.target, "mac")
-            return replace(self.mirror_record(selected.owner, self.mirror.parent / f"slot-{selected.slot}"),
+            return replace(self.mirror_record(selected.owner, self.mirror.parent / "slot-1"),
                            session=selected.holder_session)
 
         with (
@@ -1331,7 +1318,6 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
             adoption.assert_called_once()
             self.assertEqual(claim_state.read_claims(paths), ())
         self.assertIsInstance(result, offload.PassedOnMac)
-        self.assertEqual(controller.attempt_evidence.slot, 1)
         self.assertEqual(copies.owned_remote_mirrors("unused-owner"), [unused])
         self.assertEqual(copies.owned_remote_mirrors("new-owner"), [])
         self.assertEqual(json.loads((Path(unused.path) / ".copy-record.json").read_text())["owner"], unused.owner)

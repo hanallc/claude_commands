@@ -600,8 +600,8 @@ class TranscriptCursor:
             if accept_queue and queued_prompt(row, self.transcript.session_id, text):
                 return PromptSubmitted(at)
             if row.get("type") == "user" and not row.get("isMeta", False):
-                recorded = _turn_text(row)
-                matches = text == recorded if exact else _prompt_matches(text, recorded)
+                recorded = turn_text(row)
+                matches = text == recorded if exact else prompt_matches(text, recorded)
                 if matches:
                     return PromptSubmitted(at)
         return PromptNotSubmitted("no matching non-meta user turn after launch")
@@ -617,7 +617,7 @@ class TranscriptCursor:
             return 0
         rejected = re.compile(rf"Unknown command: {re.escape(command)}(?![\w:-])")
         return sum(1 for _, row in self.read_turns()
-                   if row.get("type") == "system" and rejected.match(_turn_text(row)))
+                   if row.get("type") == "system" and rejected.match(turn_text(row)))
 
 
 def _add_transcript_cursors(readers: dict[str, TranscriptCursor], reference: TranscriptCursor, ids: Iterable[str]) -> None:
@@ -630,7 +630,7 @@ def _slash_command(text: str) -> str:
     return text.split(maxsplit=1)[0] if text.startswith("/") and len(text) > 1 else ""
 
 
-def _turn_text(row: dict[str, object]) -> str:
+def turn_text(row: dict[str, object]) -> str:
     message = row.get("message", row)
     if not isinstance(message, dict):
         return ""
@@ -649,7 +649,7 @@ def _turn_text(row: dict[str, object]) -> str:
     return ""
 
 
-def _prompt_matches(text: str, recorded_text: str) -> bool:
+def prompt_matches(text: str, recorded_text: str) -> bool:
     if text in recorded_text:
         return True
     if text.startswith("/"):
@@ -1605,6 +1605,10 @@ class SubmitStarts:
 
 SUBMIT_UNPROVED = SubmitUnproved()
 
+# Linux refuses one command argument of 128 KiB. Herdr reads a socket request below 1 MiB.
+_ARGUMENT_BYTES = 128 * 1024
+_SOCKET_TEXT_BYTES = 1024 * 1024 - 4096
+
 
 class RestorePaneEvidenceRun(pane_reader.PaneEvidenceRun):
     """Retain classified uncertainty for the duration of a worker restore."""
@@ -1878,6 +1882,10 @@ def _agent_scope_helper(*arguments: str) -> list[str]:
     return [str(helper.with_name("py")), str(helper), *arguments]
 
 
+# The end of the text that zsh keeps when the pane encodes Ctrl-G in an extended key mode.
+DAMAGED_CTRL_G = ("3;5u", "103~")
+
+
 def _continuation_prompt(screen: str) -> bool:
     line = screen.rstrip().rpartition("\n")[2].strip()
     return re.fullmatch(r"(?:[a-z]+ )*[a-z]*>", line) is not None
@@ -1919,7 +1927,7 @@ class Herdr(pane_reader.HerdrReader):
                 return True
             title = self._terminal_title(pane, deadline)
             marker = secrets.token_hex(16)
-            reset = f"\x1b[<99u\x1b]2;{marker}\x07".encode()
+            reset = f"\x1b[<99u\x1b[>4;0m\x1b]2;{marker}\x07".encode()
             restore = b"\x1b]2;" + "".join(filter(str.isprintable, title)).encode() + b"\x07"
             fd = os.open(device, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
             try:
@@ -1948,7 +1956,7 @@ class Herdr(pane_reader.HerdrReader):
                     self._send_keys(pane, "ctrl+g")
                     failure = "no clean shell prompt after Ctrl-G"
                 screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
-                send_ctrl_g = screen.rstrip().endswith("3;5u")
+                send_ctrl_g = screen.rstrip().endswith(DAMAGED_CTRL_G)
                 if not send_ctrl_g and not _continuation_prompt(screen):
                     return
                 remaining = deadline - time.monotonic()
@@ -3995,10 +4003,20 @@ class Herdr(pane_reader.HerdrReader):
 
     def _prompt(self, pane: str, text: str, *,
                 proof: SubmitUnproved | SubmitStarts = SUBMIT_UNPROVED) -> None:
+        if len(text.encode()) >= _ARGUMENT_BYTES:
+            self._prompt_by_socket(pane, text, proof)
+            return
         arguments = ["agent", "prompt", pane, text]
         if isinstance(proof, SubmitStarts):
             arguments += ["--wait", "--until", "working", "--until", "blocked", "--timeout", str(proof.timeout_ms)]
         _ = self.run(*arguments)
+
+    def _prompt_by_socket(self, pane: str, text: str, proof: SubmitUnproved | SubmitStarts) -> None:
+        """Send a text that is too long for a command argument. Herdr types it whole and presses Enter once."""
+        if len(json.dumps(text)) > _SOCKET_TEXT_BYTES:
+            raise pane_reader.HerdrCommandNotStarted(f"{pane}: the message is longer than herdr accepts")
+        wait = {"until": ["working", "blocked"], "timeout_ms": proof.timeout_ms} if isinstance(proof, SubmitStarts) else None
+        _ = self.socket_request("agent.prompt", target=pane, text=text, wait=wait)
 
     def quit_agent(self, pane: str, terminal: str, target: str, timeout: float) -> None:
         """Quit the selected conversation and wait for its shell or pane closure."""

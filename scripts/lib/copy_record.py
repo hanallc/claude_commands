@@ -20,6 +20,8 @@ FORMER_COPIES_ROOT = Path("/tmp/claude/copies")
 COPIES_ENV = "SCRATCH_COPIES_ROOT"
 RECORD = ".scratch.json"
 TEMPORARY_GATE_RECORD = ".gate-copy.json"
+CLONE_DEPTHS = (1, 3)
+"""A task clone is <build>/<repo>/<unit>/<name>. An old clone is <build>/clone-<name>."""
 SNAPSHOT_ORIGIN = "snapshot-origin.json"
 """The binding that `copies.py run` writes beside the snapshot checkout of a request."""
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -129,8 +131,8 @@ def is_numbered_copy_path(path: Path) -> bool:
     return isinstance(numbered_copy_checkout(path), Path)
 
 
-def is_legacy_copy_slot(path: Path) -> bool:
-    """Check the exact slot for a caller that still writes legacy records."""
+def is_legacy_copy_path(path: Path) -> bool:
+    """Check the exact path for a caller that still writes legacy records."""
     return path.parent.parent == copies_root() and not is_numbered_copy_path(path)
 
 
@@ -159,21 +161,33 @@ def copy_folder(path: Path) -> Path | None:
 
 
 def is_build_clone(folder: Path, *, removal: Registered | None = None) -> bool:
-    """Check the task record of a direct child of the build root."""
-    if folder.parent != build_root() or folder.is_symlink():
-        return False
+    """Check the task record of a clone in a unit folder, or directly in the build root under an old name."""
+    return isinstance(build_clone_record(folder, removal=removal), Registered)
+
+
+def build_clone_record(folder: Path, *, removal: Registered | None = None) -> Registered | NotRegistered:
+    """Read the record that proves a task clone. The record must name this exact folder."""
+    build = build_root()
+    depth = len(folder.relative_to(build).parts) if folder.is_relative_to(build) else 0
+    # An old session folder in the build root has the same depth and its own rules.
+    if depth not in CLONE_DEPTHS or folder.is_relative_to(build / "session") or folder.is_symlink():
+        return NotRegistered()
     record = read_record(folder / RECORD)
     if isinstance(record, NotRegistered) and removal is not None:
         record = removal
-    return (isinstance(record, Registered) and record.fields.get("test_hana_clone") is True
-            and record.fields.get("clone_path") == str(folder))
+    if (not isinstance(record, Registered) or record.fields.get("test_hana_clone") is not True
+            or record.fields.get("clone_path") != str(folder)):
+        return NotRegistered()
+    return record
 
 
 def in_build_clone(path: Path) -> bool:
     """Check the clone and all paths inside it."""
     build = build_root()
-    return (path != build and path.is_relative_to(build)
-            and is_build_clone(build / path.relative_to(build).parts[0]))
+    if not path.is_relative_to(build):
+        return False
+    parts = path.relative_to(build).parts
+    return any(is_build_clone(build.joinpath(*parts[:depth])) for depth in CLONE_DEPTHS if len(parts) >= depth)
 
 
 def record_path(folder: Path) -> Path | None:

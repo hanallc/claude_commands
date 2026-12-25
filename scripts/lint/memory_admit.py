@@ -174,6 +174,7 @@ from scripts.build_queue.admission_records import (
     WaitingStep,
     WidthNotRecorded,
     WithinSlot,
+    can_compile_hana_tests,
     format_percent,
 )
 from scripts.build_queue.step_estimator import (
@@ -812,13 +813,29 @@ def test_phase_need(row: Mapping[str, object], host: str, now: datetime, root: P
                     config: MemoryConfig,
                     share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE
                     ) -> TestPhaseNeed | NoTestPhaseNeed:
-    """Freeze the history need and margin when the reservation need is written."""
+    """Freeze the history need and margin when the reservation need is written.
+
+    A release run reads only finished release rows. Without such a row, it uses the normal need with the release headroom.
+    """
+    path = history_path if history_path is not None else root / "admission/anon_peaks.jsonl"
+
+    def need(rows: Iterable[Mapping[str, object]]) -> TestPhaseNeed | NoTestPhaseNeed:
+        return test_phase_need_from_rows(rows, row, host, now, config.test_phase_margin, share_percent=share_percent)
+
+    if need(()) == NoTestPhaseNeed("no_width"):
+        return NoTestPhaseNeed("no_width")
     try:
-        path = history_path if history_path is not None else root / "admission/anon_peaks.jsonl"
-        return test_phase_need_from_rows(step_estimator.anonymous_history_rows(path), row, host, now, config.test_phase_margin,
-                                         share_percent=share_percent)
+        history = step_estimator.nextest_history(path, host, row.get("repo_identity"), now)
     except OSError:
         return NoTestPhaseNeed("no_history")
+    if row.get("cargo_profile") != "release":
+        return need(history["normal"])
+    release = need(history["release"])
+    if isinstance(release, TestPhaseNeed):
+        return release
+    normal = need(history["normal"])
+    return (replace(normal, bytes=step_estimator.release_need_bytes(normal.bytes, config))
+            if isinstance(normal, TestPhaseNeed) else normal)
 
 
 def test_phase_path(row: Reservation) -> Path | NoTestPhaseFile:
@@ -2087,11 +2104,20 @@ def progress_memory(row: Reservation, reading: MeasuredMemory, attributed: Attri
                     counter: progress.ProgressCounter | progress.NoCounter,
                     profile: progress.ProgressProfile | progress.NoMatchingProfile,
                     policy: AdmissionPolicy) -> ProgressAdjustedMemory:
-    """Use a profile only with a current attributed swap-backed reading."""
+    """Use a profile only with a current attributed swap-backed reading.
+
+    A Hana test step that can compile the full test build keeps its need while its counter shows a compile.
+    """
     full_need = reservation_need(row, reading)
-    window = (progress.window_peak(profile, counter, policy.progress_lookahead_percent)
-              if isinstance(attributed.use, AnonymousRunUse) else
-              progress.NoMatchingProfile("swap-backed use unavailable"))
+    if not isinstance(attributed.use, AnonymousRunUse):
+        window = progress.NoMatchingProfile("swap-backed use unavailable")
+    elif (isinstance(counter, progress.ProgressCounter) and counter.phase.startswith("build:")
+          and can_compile_hana_tests(row["repo"], row["step"], fresh=row.get("queue_waiter", {}).get("fresh_test", False))):
+        # A return to the compile phase ends the test-phase need.
+        full_need = row["need"]
+        window = progress.NoMatchingProfile("the step can still compile")
+    else:
+        window = progress.window_peak(profile, counter, policy.progress_lookahead_percent)
     need = full_need
     if isinstance(window, progress.WindowPeak):
         basis = read_need_basis(row.get("queue_waiter", {}).get("need_basis"))
@@ -2862,7 +2888,8 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                            package=row["package"] if "package" in row else PackageNotRecorded(),
                            job=row.get("job", GATE_JOB_NOT_RECORDED),
                            route=records.waiter_route(row), ci_runner=row.get("ci_runner", ""),
-                           ci_job_start=records.waiter_job_start(row), what=row.get("what", ""),
+                           ci_job_start=records.waiter_job_start(row),
+                           github_run=records.waiter_github_run(row), what=row.get("what", ""),
                            gate_targets=row.get("gate_targets"), item=row.get("item"))
         waiting.append(step)
         if isinstance(candidate, QueuedHead) and records.waiter_owner(row) == records.waiter_owner(candidate.waiter):
@@ -3123,6 +3150,8 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
                     history["status"] = intent["status"]
                 if "shape" in row:
                     history["shape"] = row["shape"]
+                if "cargo_profile" in row:
+                    history["cargo_profile"] = row["cargo_profile"]
                 for name in ("test_phase_peak_bytes", "test_phase_started_at", "test_phase_need", "test_phase_charge_use"):
                     if name in intent:
                         history[name] = cast(Mapping[str, object], intent)[name]
@@ -3242,6 +3271,7 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
                                    package=row["package"] if "package" in row else PackageNotRecorded(),
                                    job=row.get("job", GATE_JOB_NOT_RECORDED),
                                    ci_runner=waiter.get("ci_runner", ""),
+                                   github_run=waiter.get("github_run", records.GITHUB_RUN_NOT_RECORDED),
                                    route=(records.waiter_route(row["queue_waiter"]) if "queue_waiter" in row
                                           else ANY_ELIGIBLE_TARGET),
                                    what=waiter.get("what", ""), gate_targets=waiter.get("gate_targets"),

@@ -1,11 +1,11 @@
 """Keep a chained record of the prompts nate types (List 923).
 
 Each line holds the session id, the prompt sha256, the time, the source and the
-sha256 of the line before it. The UserPromptSubmit hook writes typed lines, and
-prompt_record writes queued and imported lines. A change to an old line breaks the
-chain. The record holds no prompt text. One file holds each month, and no part
-deletes a month file. behavior_request accepts a quote only when the record has a
-line for it.
+sha256 of the line before it. The UserPromptSubmit hook writes typed and script lines.
+prompt_record writes imported lines, and one line for each prompt from the queue of a
+busy session: queued, script or unproved. A change to an old line breaks the chain.
+The record holds no prompt text. One file holds each month, and no part deletes a month
+file. behavior_request accepts a quote only when the record has a line of nate for it.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Literal, TypedDict, cast
 
 from scripts.alerts import switch
 from scripts.lib import conf
@@ -42,9 +42,12 @@ CHECKED_NAME = ".checked.json"
 TAIL_BYTES = 4096
 KEYS = frozenset({"session_id", "prompt_sha256", "time", "previous", "source"})
 # Typed lines come from the prompt hook, queued lines from the conversation file, imported lines from the
-# one import at deploy, and console lines from a Go button press (List 232).
-SOURCES = frozenset({"typed", "queued", "imported", "console"})
-QUOTE_SOURCES = frozenset({"typed", "queued", "imported"})
+# one import at deploy, and console lines from a Go button press (List 232). A script line marks words that a
+# script typed. An unproved line marks a queued prompt that has no line of the prompt hook.
+type Source = Literal["typed", "queued", "script", "unproved", "imported", "console"]
+type HookSource = Literal["typed", "script"]
+SOURCES: frozenset[Source] = frozenset({"typed", "queued", "script", "unproved", "imported", "console"})
+QUOTE_SOURCES: frozenset[Source] = frozenset({"typed", "queued", "imported"})
 EXTRA_KEYS = {"imported": frozenset({"imported_at"}), "console": frozenset({"item", "action", "signature"})}
 
 
@@ -53,16 +56,16 @@ class Line(TypedDict):
     prompt_sha256: str
     time: str
     previous: str
-    source: str
+    source: Source
 
 
 @dataclass(frozen=True)
 class Entry:
-    """One prompt to record: the time is when nate gave the words, not when the line is written."""
+    """One prompt to record: the time is when the words were given, not when the line is written."""
     session_id: str
     prompt: str
     moment: datetime
-    source: str = "typed"
+    source: Source = "typed"
     imported_at: datetime | None = None
 
 
@@ -163,10 +166,36 @@ def writing(folder: Path | None = None) -> Generator[Callable[[Entry], None]]:
         yield write
 
 
-def append(session_id: str, prompt: str, moment: datetime, folder: Path | None = None) -> None:
-    """Append the line for one typed prompt under the record lock."""
+def append(session_id: str, prompt: str, moment: datetime, folder: Path | None = None,
+           source: Source = "typed") -> None:
+    """Append the line for one submitted prompt under the record lock."""
     with writing(folder) as write:
-        write(Entry(session_id, prompt, moment))
+        write(Entry(session_id, prompt, moment, source))
+
+
+def _moment(line: Line) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(line["time"])
+    except ValueError:
+        return None
+    return moment if moment.utcoffset() is not None else None
+
+
+def hook_source(folder: Path, session_id: str, prompt: str, since: datetime,
+                until: datetime) -> HookSource | None:
+    """Return the source that the prompt hook gave the first submission of this prompt in the period."""
+    wanted = digest(prompt)
+    found: list[tuple[datetime, HookSource]] = []
+    for path in month_files(folder):
+        # A line is written at or after its time, so only month files from that month on can hold it.
+        if path.stem < f"{since.astimezone(UTC):%Y-%m}":
+            continue
+        for raw in path.read_text(errors="replace").splitlines():
+            if (wanted in raw and (line := parse(raw)) is not None and line["session_id"] == session_id
+                    and line["source"] in ("typed", "script")
+                    and (moment := _moment(line)) is not None and since <= moment <= until):
+                found.append((moment, line["source"]))
+    return min(found)[1] if found else None
 
 
 def chain(folder: Path) -> tuple[list[Break], list[str]]:
@@ -237,11 +266,7 @@ class Index:
         for raw in text.splitlines():
             if (line := parse(raw)) is None or line["source"] not in QUOTE_SOURCES:
                 continue
-            try:
-                moment = datetime.fromisoformat(line["time"])
-            except ValueError:
-                continue
-            if moment.utcoffset() is not None:
+            if (moment := _moment(line)) is not None:
                 self.times[(line["session_id"], line["prompt_sha256"])].append(moment)
 
     def has(self, session_id: str, prompt: str, moment: datetime) -> bool:

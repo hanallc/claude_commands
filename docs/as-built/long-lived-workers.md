@@ -359,8 +359,9 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 
 The installer reports the `turn-end` handler as trusted.
 The shared Stop hook needs no worker launch option.
-Private Codex accounts install and trust the additional `role-stop` handler with `install --private-continuing-home PATH`.
-The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
+The `role-stop` handler applies the pause and continuation rules of a director. The shared `turn-end` handler records worker completion.
+In a live home, `role-stop` acts only for a live unit or a live showrunner.
+A private Codex home gets the form without this check, with `install --private-continuing-home PATH`.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
 Close that worker's pane. Its next assign starts a new process that has the hook.
@@ -767,6 +768,7 @@ The worker and the director have separate delivery states.
 The sender saves the need for a director copy before a read or a release can remove an expired result.
 An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
 The sender keeps the full result until the director accepts it.
+There is one exception. After the worker and the director both left the staff, a delivered notice can end the result.
 The director accepts a result on delivery or when the pause file or batch saves it.
 The pause file or batch then owns delivery.
 A queue entry, a worker read or a duty notice cannot confirm director delivery.
@@ -801,6 +803,7 @@ The peer uses the result context to skip the repeat guard for a director handoff
 An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
 The startup scan checks the worker copy count before it converts a result from the old queue format.
 The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
+It requests no delivery for a result with stopped tries.
 For an active pass, the duty reader receives the full message if the director cannot receive it.
 Director acceptance cancels a pending duty request. A duty error cannot stop a director retry.
 A result after a stop goes only to the director.
@@ -815,8 +818,31 @@ The scan preserves converted rows, claims and unknown records.
 
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
-It keeps the result if the staff record is incomplete or the retirement of the worker is open.
-`log.jsonl` gets one `removed` row for each removed result.
+If the worker and the director both left the staff, the timer also removes a result that no director accepted.
+First, the next try requests a notice for the holder of the message notices.
+The notice has the full text. If that text omits the exit status or the log path, the notice also has them.
+The result ends only after a recorded delivery of the notice to the holder or the alternate reader.
+A recorded delivery means that the transport accepted the notice, not that the session showed it. The same rule applies to the director.
+Each confirmed delivery sets `notice_delivered` on the key of the notice in `keys.json`.
+A queue read by the reader also sets it. If the keys are unreadable, no notice counts.
+These notices have no recorded delivery, so the result stays:
+- The notice is still in the queue.
+- A manual command retired the notice. No program sends that notice again.
+- The notice went to the pause file of a paused holder. The result stays also after the resume.
+- The delivery of the notice is uncertain, or Codex accepted it but its arrival is not sure.
+- The notice moved to the queue of the other machine.
+- The sender stopped before it recorded the delivery.
+
+After the notice request, the tries of the result stop.
+To find a result with stopped tries, look for `"tries_stopped": true` in the queue file of the worker, `queue/staff_<worker ID>.jsonl`.
+That row has the full text of the result.
+The tries start again when the worker or the director returns to the staff, or when the worker resumes.
+If the delivery of the notice is still uncertain at the copy limit, no later alert comes.
+A result without a saved director, a result after a stop and a result with a waiting director copy keep the usual tries.
+The timer removes no result if the staff record is incomplete, or if the retirement of the worker is open.
+A result that no director accepted also stays while the retirement of the director is open.
+`log.jsonl` gets one `removed` row for each removed result. That row has the text of the result.
+The row of the delivered notice in `log.jsonl` also has the exit status and the log path.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
 Restore opens a parked pane when the queue contains a matching result for a finished run.
@@ -920,8 +946,8 @@ The sender restores a parked worker through the usual result route.
 The waiter records the exit status of the leader.
 `finish` checks that the stopped group ended before it delivers the result.
 The folder reader finds pending stops by index and verifies their status in the run record.
-Readers accept `stop_pass_requested` and `run_stop_committed` as names for a committed run stop.
-Writers still use `stop_pass_requested` so older supervisors can read the stop.
+Writers save a committed run stop as `run_stop_committed`.
+Readers also accept `stop_pass_requested`, the name in saved records of older runs.
 
 ### Separate pass cancellation
 

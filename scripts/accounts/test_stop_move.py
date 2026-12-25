@@ -22,7 +22,7 @@ import unittest
 from typing import Self, cast, override
 from unittest.mock import Mock, patch
 
-from scripts.accounts import accounts, moves, role_map
+from scripts.accounts import accounts, move_faults, moves, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import inventory, pane_record, shutdown, stop_resume
 from scripts.agents.test_support import write_machine_config
@@ -102,6 +102,7 @@ class StopMoveTests(unittest.TestCase):
         _ = self.enterContext(patch.object(stop_resume, "_record_launches"))
         _ = self.enterContext(patch.object(stop_resume, "_retire_prompt"))
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
+        _ = self.enterContext(patch.object(move_faults, "send", return_value=True))
         _ = self.enterContext(patch.object(stop_resume, "_unit_restart_refusals", return_value={}))
         _ = self.enterContext(patch.object(stop_resume, "_stop_backend", return_value="claude"))
         _ = self.enterContext(patch.object(stop_resume, "_signal_process", side_effect=AssertionError("Unexpected signal.")))
@@ -721,7 +722,7 @@ class StopMoveTests(unittest.TestCase):
             pending, = saved
             self.assertEqual(moves.read_latest_request(identity), pending)
             self.assertEqual(moves.group_admission_target(batch, identity), TARGET)
-            accounts.recover_local_group_batches()
+            accounts.recover_local_group_batches("units")
             recovered = moves.read_latest_request(identity)
             assert isinstance(recovered, moves.LatestMoveRequest)
             self.assertEqual(recovered.target, TARGET)

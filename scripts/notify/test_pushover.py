@@ -243,6 +243,7 @@ class PushoverTests(unittest.TestCase):
         _ = write_config_fixture(folder / "notify.conf", "pushover.max_source_chars=80\n")
         _ = write_config_fixture(folder / "user_zone.conf")
         _ = write_config_fixture(folder / "send.conf")
+        _ = write_config_fixture(folder / "models.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
         binary = folder / "bin"
         binary.mkdir()
@@ -1737,7 +1738,7 @@ class PushoverTests(unittest.TestCase):
         def read(draft: review.Draft, revision: bool) -> review.ReviewOutcome:
             return REAL_REVIEW(draft, revision, runner=runner)
         with (mock.patch.object(review, "GUIDE", self.keys.parent),
-              mock.patch.object(review, "reviewer_environment", return_value=({}, "default")),
+              mock.patch.object(review, "reviewer_environment", return_value=({"CONF_DIR": os.environ["CONF_DIR"]}, "default")),
               mock.patch.object(review, "review", side_effect=read)):
             self.assertEqual(self.run_send(self.arguments(answerable=True)), (6, {}))
         with mock.patch.object(time, "time", return_value=time.time() + review.claim_stale_seconds() + 600):
@@ -2070,7 +2071,7 @@ class PushoverTests(unittest.TestCase):
             return 200, b'{"status":1}'
 
         with (mock.patch.object(review, "GUIDE", self.keys.parent),
-              mock.patch.object(review, "reviewer_environment", return_value=({}, "default")),
+              mock.patch.object(review, "reviewer_environment", return_value=({"CONF_DIR": os.environ["CONF_DIR"]}, "default")),
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed[0]),
               mock.patch.object(review, "review", side_effect=read),
               mock.patch.object(review, "review_timeout_seconds", return_value=90)):
