@@ -562,9 +562,10 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (13, "copy", 0), (13, "same", 0), (13, "held", 0), (13, "title", 1),
-            (12, "copy", 0), (12, "same", 0), (12, "keyless", 0), (12, "held", 1), (12, "title", 1),
-            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 0), (11, "parked", 0),
+            (14, "copy", 0), (14, "same", 0), (14, "title", 1),
+            (13, "copy", 0), (13, "same", 0), (13, "feedback", 0), (13, "title", 1), (13, "published change", 1),
+            (12, "copy", 0), (12, "same", 0), (12, "feedback", 1), (12, "keyless", 0), (12, "title", 1), (12, "published change", 1),
+            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 1), (11, "parked", 0),
             (11, "title", 1),
             (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
             (10, "feedback", 1), (10, "legacy", 1), (10, "parked", 1), (10, "old alert", 1), (10, "title", 1),
@@ -600,12 +601,6 @@ class TheListTests(unittest.TestCase):
                     with store.locked():
                         the_list.save_item(store, replace(item, state=ItemState.CLOSED, closed=START, closed_by="nate",
                                                           closing_words="Done.", log=(*item.log, queued)))
-                if change == "held":
-                    item = replace(item, report=list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C15", "Check this."),
-                                   record_details=new_records.decode('{"runner/C15": {"merge": "abcdef12"}}'))
-                    store = list_records.item_store(MORTY.id)
-                    with store.locked():
-                        the_list.save_item(store, item)
                 if change == "part_of":
                     store = list_records.item_store(MORTY.id)
                     with store.locked():
@@ -614,6 +609,12 @@ class TheListTests(unittest.TestCase):
                     for key in ("runner/C14", "runner/C13"):
                         _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
                     item = list_records.load(MORTY.id, item.id)
+                if change == "published change":
+                    published = list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C15", "The switch is blue.")
+                    item = replace(list_records.with_report(item, published), record_details={published.evidence_key: {}})
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
                 if change == "parked":
                     _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
                                         "needs_me_sentence": "Which date?"}, source=MORTY.name)
@@ -635,7 +636,7 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 13:
+                if version < 14:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     _ = cast(dict[str, str], data["studio_fields"]).pop("record_details", None)
@@ -682,14 +683,13 @@ class TheListTests(unittest.TestCase):
                         if change == "later_reports":
                             later, = row.studio.display.later_reports
                             self.assertEqual(later.evidence_key, "runner/C13")
-                        self.assertEqual(list_records.held_change_keys(row.studio.display),
-                                         ("runner/C15",) if change == "held" else ())
+                        self.assertEqual(list_records.held_change_keys(row.studio.display), list_records.held_change_keys(item))
                         self.assertEqual(scan.unindexed, bool(decodes))
                     self.assertEqual(decode.call_count, decodes)
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 13)
+                self.assertEqual(repaired["version"], 14)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":

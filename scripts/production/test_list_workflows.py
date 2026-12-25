@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import unittest
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import timedelta
 from typing import override
@@ -10,8 +11,10 @@ from unittest.mock import patch
 
 from scripts.agents import remote
 from scripts.production import list_records as r
-from scripts.production import list_settings, queue_order, repeat_rule, staff, test_the_list, the_list
+from scripts.production import list_settings, queue_order, record_store, repeat_rule, staff, test_the_list, the_list
 from scripts.review_links import change_page, decision_items, list_page, review_items, review_submissions
+from scripts.review_links.validation_log import ValidationLogStart
+from scripts.production.list_destination import ListDestination
 from scripts.production.list_records import ItemState, ItemType
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_the_list import MORTY, START
@@ -230,6 +233,38 @@ class WorkflowTests(unittest.TestCase):
                     queue_order.write(OTHER.id, (order[0], item.id, *order[1:]))
                 _ = the_list.update(KEEPER, item.id, {"owner": OTHER.id}, source="morty")
                 self.assertEqual(queue_order.read(OTHER.id), (*order, item.id))
+
+    def test_a_validation_report_puts_a_queued_item_last_for_its_new_owner(self) -> None:
+        def add(title: str, owner: staff.StaffId, *reviews: str) -> r.ListItem:
+            item = the_list.add(KEEPER, title, owner=owner, source="nate", changes={"item_type": ItemType.BUG})
+            the_list.save_item(r.item_store(KEEPER), replace(item, reviews=reviews))
+            return the_list.queue_item(KEEPER, item.id, top=False, source="morty")
+
+        key = f"{RUNNER.id}/C1"
+        report = r.ListReport(r.ReportKind.VALIDATION, key, "Check the switch.", validation_log=ValidationLogStart(3))
+        first, item, last = add("First", RUNNER.id), add("Moved", RUNNER.id, key), add("Last", RUNNER.id)
+        earlier = add("Earlier", OTHER.id)
+
+        def file() -> None:
+            destination = the_list.file_report(KEEPER, report, item.title, owner=OTHER.id, producer=item.producer,
+                                               unit=item.unit, source="nate via Review", retry=the_list.ReportRetry.UPDATE)
+            self.assertEqual(destination, ListDestination(KEEPER, item.number))
+
+        lock, list_locks = queue_order.locked, list[bool]()
+
+        def locked(owner: staff.StaffId) -> AbstractContextManager[None]:
+            list_locks.append(record_store.holds_list_lock())
+            return lock(owner)
+
+        with patch.object(queue_order, "locked", locked):
+            file()
+        self.assertEqual(r.load(KEEPER, item.id).owner, OTHER.id)
+        self.assertEqual(queue_order.read(OTHER.id), (earlier.id, item.id))
+        self.assertEqual(queue_order.read(RUNNER.id), (first.id, last.id))
+        self.assertEqual(list_locks, [False, False])
+        later = add("Later", OTHER.id)
+        file()
+        self.assertEqual(queue_order.read(OTHER.id), (earlier.id, item.id, later.id))
 
     def test_queue_error_and_retry(self) -> None:
         first = self.fixture.add(changes={"item_type": ItemType.TASK})

@@ -2825,9 +2825,13 @@ A question item has the type Question or comes from a saved question exchange (i
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
 1. Question holds items with an open question from an agent to nate, unless he waits for the answer to a later question.
-2. Answering holds items that wait for the producer's answer.
+2. Answering holds items that wait for the producer's answer. A saved Tell puts an item there before its delivery.
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
+A read answer does not keep an item in Answered. The item then shows under its state (List 6338).
+A Closed item has each answer from before its close as read, also when the log gets the answer line later.
+At equal times the log order decides. A later answer is unread.
+Mark read, a read of a linked Change and a picture answer do not read an answer line that the log gets later.
 The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its sort value unchanged.
 A search for New answer finds each row that shows it, also beside a reply pill.
@@ -3366,7 +3370,7 @@ Close the linked item or change a filter to dismiss the section.
 An open question adds a Producer answering note below the saved state.
 After Tell words reach their recipient, the row shows `<recipient> has your words since <time>` below the saved state.
 When the recipient left the staff, the row names the producer who has the words.
-The item is in the Answering chip, also when it is Blocked or Paused, and the Answering chip counts it.
+From the save of the words, the item is in the Answering chip, also when it is Blocked or Paused.
 The note and the chip end when a writer other than the Studio adds a log entry, or when the item closes.
 The saved recipient, the record keeper, or morty can answer an open question.
 The message supplies the command `the_list.py answer L<N> --keeper <keeper> --question <id> --text "<answer>"`.
@@ -3985,8 +3989,18 @@ All and Question for an agent question, and also Needs me for a second Studio qu
 This also applies to a Tell and to an answer. The words or the answered question then leave, and the row shows Answering.
 Words that the action does not send also keep the row. A row that stays keeps its counts until the save ends.
 
+- In Answered, these actions take the row out at the press: each form action, tag change, Go, question card,
+  verdict on a linked Change, title or description save, Sequence change and picture deletion (List 6338).
+  An open editor without a save keeps the row. The Undo of a title keeps the answer read.
+  The save reads the answers that the page showed, also those of linked Changes. A later answer stays unread.
+  The Go box in Needs me shows no linked Changes, so its Go and No read only the answers of the item.
+  A tag removal reads the answers when its Undo time ends. Undo brings the row back unread.
+  If the page closes before that Undo time ends, the answer stays unread.
+  Words in the row do not keep it in Answered. The draft stays saved.
+  Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
+  A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
-  The item stays in its place under each filter until the save result arrives. The priority button stays available.
+  The item stays in its place under each other filter until the save result arrives. The priority button stays available.
   Undo or a refused send restores the previous state and the words (List 5921).
 - Words for an item in Needs me hide the item in Needs me and Question if no other question keeps it. In All, the item stays,
   and its Needs me mark and the total stay until the save ends.
@@ -4409,6 +4423,7 @@ The request receipt lets the browser retry if it loses the response.
 The detail of an item starts with **Description**: the ask in more detail than the title.
 Until nate saves a description, it shows the report words, or else the words that filed the item.
 The report section then leaves out the report words, so they show once.
+The words of a published change show only in the change, not in the description or the report section.
 The box shows at most eight lines and scrolls for a longer description.
 An open item shows a pencil after the heading. Select it to edit the description in a text box.
 Select **Save** or press Ctrl+Enter to save. Press Escape or select **Cancel** to discard the edit.
@@ -5541,15 +5556,17 @@ The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
 The studio icon stays blue until a verdict ends the check.
 The Review card shows the question and answer between the Review log and **Your words**.
-A new question keeps the previous answer unread.
+A new question on a Change keeps the previous answer unread. The item moves to **Answering**.
 The open or closed List detail shows each unread reply before the folded Log.
 The unread reply block includes linked Change replies before you expand a Change.
 The **Answered** filter and **New answer** mark use the same unread replies as the block.
 **Mark read** clears replies through the newest reply time in the block.
 Replies with a later time stay unread.
 If the detail did not show an unread reply at or before that time, **Mark read** reloads the detail and clears no replies.
-Giving a Go keeps unread replies unread.
-**Mark read** saves the receipt of each linked Change in the item with the same List write. If the write fails, the replies stay unread.
+Giving a Go reads the answers of the item that the page showed.
+**Mark read** saves a receipt for each linked Change. The receipt has the time of the newest reply that the block showed.
+The item holds the receipt of a moved Change and saves it with the same List write. If the write fails, the replies stay unread.
+The review list holds the receipt of a Change that is not moved. That receipt saves before the List write and stays if the List write fails.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.
@@ -6156,7 +6173,7 @@ The toast stays clear for the first half of the time and then fades out. The bar
 Mockups, Review, and List usually hide the item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row stays in its place during the Tell Undo time.
+A Studio row stays in its place during the Tell Undo time, except in Answered.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
@@ -6295,6 +6312,29 @@ The outbox stores each request in localStorage under `console-save:<id>` before 
 All callers with the same ID share the entry and the promise of its reply.
 The outbox sends requests in each slot in order, including after a reload.
 With `replace:true`, a new request replaces an unsent request in the same slot.
+The saves of the item form of one List item share a group. **Top** and **Clear top** are in the group.
+A **Top** press while the form sends another save is not in the group. Tags, links and text edits are not in the group.
+A newer save looks for older saves of its group that have no final reply.
+These can be saves of another tab, saves of the page before a reload, or failed saves of the same window.
+Before the newer save leaves, the outbox sends each older save that has no hold.
+For an older save that has a hold, the outbox posts only `/send-hold/<id>/send`.
+This post ends the Undo time of the older save. A later press on that Undo shows `Too late to undo.` and the save text.
+A save whose Undo belongs to the same window keeps its Undo time.
+A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
+This is also true for a save of another tab or of an earlier page that this window already sends again.
+If that older save fails after the newer save left, the server can apply it after the newer save.
+If the hold file of a save is incomplete or a read of it fails, the server answers 503. This is a failure.
+If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
+If the older save then fails again, the newer save leaves.
+If the server gives no answer to an older save, the outbox reads `/console/health`.
+If that answer is OK, the server runs. The try then counts as a failure, and the newer save leaves after the fourth failure.
+If there is no OK answer, the server is down. The try does not count. The newer save waits and tries the older save again with the usual delays.
+The Mac answers this read itself. If natedev is silent for longer than the delay below, a page of the Mac can send the newer save first.
+Each older save and each health read has the limit `page_request_timeout_seconds`, now 15 seconds.
+While the server runs, one silent older save thus delays a newer save by about 68 seconds: four tries of 15 seconds and 8 seconds of delays.
+With slow health answers, this delay is at most 128 seconds. Each more older save that answers slowly can add 60 seconds.
+After an outage, the delays between the tries can be longer.
+The page shows the result of a newer press at once. Only the request waits.
 The page uses `onStored` to check storage before it clears the words.
 The entry contains the request ID, path, query, headers, body, item, button and first press time.
 The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.

@@ -1813,8 +1813,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         saving = "pendingChangeVerdicts.set(key,action);"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
         finish = "     form.syncSendLabels?.();\n    }\n    refreshAfterListSave(refresh);"
+        read_start = "if(saved || kept) void saveAnswerRead(itemKey,shownReplies,answer);"
+        read_end = "  answer.end(saved);\n  saving--;\n  refreshAfterListSave(true);"
         refresh_ready = "restorePictureDeletes();"
-        for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
+        for original in (refresh, loads, loaded, change_key, saving, unconfirmed, read_start, read_end, finish, refresh_ready):
             self.assertIn(original, list_page.SCRIPT)
         script = (list_page.SCRIPT
                   .replace(refresh, refresh.replace("void", "return"), 1)
@@ -1832,6 +1834,8 @@ document.addEventListener('click',()=>delete window.fixturePendingChange,true);
     if(action) fixtureUnconfirmedVerdict={key,action,view};
     showNotice(reason);
    },undone:showNotice,""", 1)
+                  .replace(read_start, "let answerRead;\n    " + read_start.replace("void ", "answerRead="), 1)
+                  .replace(read_end, read_end.replace("refreshAfterListSave", "await refreshAfterListSave"), 1)
                   .replace(finish, r"""     form.syncSendLabels?.();
     }
     const refreshed=refreshAfterListSave(refresh);
@@ -1839,7 +1843,8 @@ document.addEventListener('click',()=>delete window.fixturePendingChange,true);
      if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
      fixtureChange.dispatchEvent(new Event('fixture-change-finished'));
     };
-    if(fixtureChange) Promise.resolve(refreshed).then(()=>{
+    // The save of a read answer holds the first refresh and starts the next one.
+    if(fixtureChange) Promise.all([refreshed,answerRead]).then(()=>{
      const updated=recordDetails(view.openItem)?.querySelector('[data-studio-change="'+CSS.escape(key)+'"]');
      const loading=updated?.querySelector('[data-change-card][data-session]');
      if(loading) loading.addEventListener('fixture-change-loaded',finishChange,{once:true});
@@ -2882,11 +2887,16 @@ window.fixtureRefreshList=async()=>{
                                             "--text", "The check passed."]), 0)
 
     def answered_item(self, title: str) -> list_records.ListItem:
-        item = self.add(title)
+        return self.answer_question_on(self.add(title))
+
+    def ask_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(list_page.submit(self.root / "reviews", urlencode(self.fields(item, "question", words="Is it ready?"))))
-        self.answer_studio_question(item)
+        return list_records.load(MORTY.id, item.id)
+
+    def answer_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
+        self.answer_studio_question(self.ask_question_on(item))
         return list_records.load(MORTY.id, item.id)
 
     def held_action_steps(self, item: list_records.ListItem, action: str, words: str, before: str, show: str) -> list[str]:

@@ -138,9 +138,10 @@ def item_rows(item: ListItem) -> Iterator[tuple[str, dict[str, str]]]:
     if not item.record_details:
         return
     events = _events(item)
-    for report in list_records.change_reports(list_records.item_reports(item), item.record_details):
+    for report in list_records.item_reports(item):
         key = report.evidence_key
-        yield key, _row(item, report, cast(ChangeDetails, item.record_details[key]), events.get(key, {}))
+        if report.kind is ReportKind.CHANGE and key in item.record_details:
+            yield key, _row(item, report, cast(ChangeDetails, item.record_details[key]), events.get(key, {}))
 
 
 def cells(item: ListItem, key: str) -> dict[str, str]:
