@@ -402,8 +402,12 @@ Without that word, do this immediately before row 2:
 1. Run `git ls-remote origin refs/heads/main`. If it prints R, start row 2.
 2. If it prints another commit, wait until `git -C ~/.claude rev-parse HEAD` prints that commit. Set `NEW` to it.
 3. Run `git -C "$W" checkout --detach "$NEW"`. In `W`, run `scripts/lib/py "$REPORT/changed_files.py" "$R" "$NEW"`.
-4. If a file shows `LOADED` or `READ`, do not start row 2. Tell workqueue at once. The proof runs again on the new commit.
-   Set `R="$NEW"`. In `W`, start the proof with its command of row 1A and wait for exit 0.
+4. If a file shows `LOADED` or `READ`, do not start row 2. Send the changed files to workqueue at once. workqueue decides which runs start again:
+   - Only the proof, about 25 minutes.
+   - All five runs with the compare, about 75 minutes. This applies when a change touches what a List write saves or what an item page shows.
+
+   Set `R="$NEW"`. In `W`, start these runs with the rules and the commands of row 1A. Before each part, move its old report folder away with the `mv` command there.
+   Wait for exit 0. After all five runs, do the compare and the late notice check of this row again.
    Read the facts again. Both checkouts and both servers must show the new R. Then do these steps again from step 1.
 5. If each file shows `other`, set `R="$NEW"` and read the facts again. Both checkouts and both servers must show the new R. Then start row 2.
 
