@@ -4864,6 +4864,32 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIs(item.exchange_handoff, review_items.NoFiledReviewExchange.ABSENT)
         self.assertEqual(the_list.exchange_history(key), (saved,))
         self.assertEqual(receipt.read_bytes(), original)
+        _ = self.legacy_report(1, (note, reply), kind=investigation.InvestigationKind.INVESTIGATION)
+        row, = the_list.records(KEEPER.id)
+
+        # The turn stays with nate, so only the unread fact can change the queue.
+        conversation = list_exchange.Conversation(
+            list_exchange.ConversationOrigin.FROM_NATE, "first", list_exchange.ConversationTurn.NATE,
+            (list_exchange.Message("first", list_exchange.Nate.USER, "Which route?", START, recipient=OWNER.id),
+             list_exchange.Message("reply", OWNER.id, "Use the north route.", FIRST_REPLY, reply_to="first",
+                                   action=list_exchange.ConversationAction.REPLY)))
+        report = review_items.investigation_item(investigation.load(OWNER.id, "I1"), MEMBERS,
+                                                 investigation.review_record_path(OWNER.id, "I1"))
+
+        def check_unread(unread: bool, queue: question_path.Queue) -> None:
+            """Read the fact with the exchange words and without them, then give it to the Review."""
+            filed, plain = (the_list.read_review_handoff(KEEPER.id, row.id, user_zone(), exchange_keys=keys)
+                            for keys in ((key,), ()))
+            self.assertEqual((filed.item_has_unread_answer, plain.item_has_unread_answer), (unread, unread))
+            held = replace(filed, item=replace(filed.item, conversation=conversation))
+            current = answer_sources.apply_review_handoff(report, key, answer_sources.ReviewHandoffRows(exchanges=(held,)),
+                                                          user_zone(), MEMBERS, None)
+            self.assertEqual(current.list_turn, review_items.ListTurn(list_exchange.ConversationMembership.ANSWERED, unread))
+            self.assertIs(current.queue_at(SECOND_REPLY), queue)
+
+        check_unread(True, question_path.Queue.NEEDS_ME)
+        _ = the_list.mark_read(KEEPER.id, row.id, source=list_records.PAGE_SOURCE)
+        check_unread(False, question_path.Queue.DONE)
 
     def test_moved_question_does_not_block_next_reply(self) -> None:
         first_pair = (ReviewLog(SECOND_ASK, "nate", "question: How long?"),

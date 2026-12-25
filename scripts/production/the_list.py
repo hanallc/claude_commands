@@ -2547,9 +2547,10 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
 
 @dataclass(frozen=True)
 class ReviewHandoffRow(ScannedListRow):
-    """Keep the revision that supplied the report and exchange fields."""
+    """Keep the revision that supplied the report and exchange fields, and tell if a reply on the item is unread."""
 
     revision: record_store.FileStamp
+    item_has_unread_answer: bool
 
 
 def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
@@ -2573,6 +2574,7 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
                  or isinstance(projection.studio.display.conversation.turn, list_exchange.ConversationTurn))):
         revision = stamps[path]
         item = projection.studio.display
+        unread_answer = bool(projection.studio.facts["replies"])
         if all(exchange.source_key not in exchange_keys for exchange in item.filed_exchanges):
             descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             try:
@@ -2580,16 +2582,17 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
                     raise record_store.ReviewSourceRevisionChanged(str(saved))
             finally:
                 os.close(descriptor)
-            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=()), revision)
+            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=()), revision, unread_answer)
         if (exchanges := _read_current_exchanges(path, revision, exchange_keys)) is not None:
-            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges), revision)
+            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges), revision, unread_answer)
     revision = record_store.file_stamp(saved)
     item = _load(store, identity, zone, sources=sources, retain=False)
     if record_store.file_stamp(saved) != revision:
         raise record_store.ReviewSourceRevisionChanged(str(saved))
+    unread_answer = bool(unread_answer_ids(item))
     item = list_records.map_reports(item, lambda report: replace(report, words="-"))
     exchanges = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key in exchange_keys)
-    return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges, display_only=True), revision)
+    return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges, display_only=True), revision, unread_answer)
 
 
 def _read_current_exchanges(path: Path, revision: record_store.FileStamp, keys: Collection[str]

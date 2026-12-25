@@ -1874,9 +1874,11 @@ def review_keys_summary(keys: Sequence[str], reviews: Mapping[str, review_items.
     if not keys:
         return ""
     linked = [reviews[identity] for identity in keys if identity in reviews]
-    ready = [review for review in linked if review.queue_at(today) is question_path.Queue.NEEDS_ME]
-    waiting = [review for review in linked if review.state != review_items.ReviewState.DONE
-               and review.queue_at(today) is not question_path.Queue.NEEDS_ME]
+    # A closed item has no action for a Review whose List conversation is done, on this item or on another item.
+    active = [review for review in linked if not (closed and review.conversation_is_done)]
+    ready = [review for review in active if review.queue_at(today) is question_path.Queue.NEEDS_ME]
+    waiting = [review for review in active if review.state != review_items.ReviewState.DONE
+               and review.queue_at(today) not in (question_path.Queue.NEEDS_ME, question_path.Queue.DONE)]
     if ready:
         kind = "change" if all(review.type == review_items.ReviewType.CHANGE for review in ready) else "review"
         text = footer_counts.plural(len(ready), kind) + " for you"
@@ -3849,6 +3851,20 @@ def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateR
     return linked_review_rows(root, members, records, (item,), defer_missing=defer_missing, disk_cache=disk_cache)[0]
 
 
+def reviews_at_saved_turn(reviews: ReviewRecords, entry: ListRecord) -> ReviewRecords:
+    """Give the Reviews the turn and the unread state of the saved item. The Review records can be older than the save."""
+    if entry.item.conversation is None:
+        return reviews
+    turn = review_items.ListTurn(entry.item.conversation.membership(), bool(list_records.unread_answer_ids(entry.item)))
+
+    def on_item(review: review_items.ReviewItem) -> bool:
+        handoff = review.exchange_handoff
+        return (isinstance(handoff, review_items.FiledReviewExchange) and isinstance(handoff.list_turn, review_items.ListTurn)
+                and handoff.destination == entry.destination)
+
+    return {key: review.at_list_turn(turn) if on_item(review) else review for key, review in reviews.items()}
+
+
 def validation_result(report: list_records.ListReport, number: int, review: review_items.ReviewItem) -> str:
     if report.kind is list_records.ReportKind.VALIDATION and (
             problem := review_items.validation_problem(review, number, report.validation_log)):
@@ -5023,6 +5039,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
             print(f"review-links List links: {error}", file=sys.stderr)
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = linked_reviews(reading.root, members, review_records, item, defer_missing=True)
+        reviews = reviews_at_saved_turn(reviews, entry)
     changes_html = (render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
                                         frozenset(reply.change.key for reply in replies.linked), members, definition=definition)
                     if read_closed or has_detail else '')

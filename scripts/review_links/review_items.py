@@ -338,6 +338,7 @@ class ReviewState(StrEnum):
 
 REVIEW_TYPES = tuple(ReviewType)
 QUESTION_TYPES = (ReviewType.QUESTION, ReviewType.RESPONSE)
+DECISION_TYPES = (ReviewType.CHANGE, ReviewType.PROPOSAL, ReviewType.EFFICIENCY)
 INVESTIGATION_TYPES = (ReviewType.INVESTIGATION, ReviewType.BUG)
 REVIEW_STATES = tuple(ReviewState)
 PROPOSAL_STATE_FIELDS = frozenset(("status", "stage", "unit", "style_answer", "style_answer_words", "proposed_by", "production_id", "record_type",
@@ -578,6 +579,21 @@ class NoFiledReviewExchange(StrEnum):
     ABSENT = 'no exchange on the List'
 
 
+class NoListTurn(StrEnum):
+    ABSENT = 'no conversation on the List item'
+
+
+@dataclass(frozen=True)
+class ListTurn:
+    """The turn of the conversation on a List item, and if nate has an unread answer on that item."""
+    membership: list_exchange.ConversationMembership
+    item_has_unread_answer: bool
+
+
+class OwnReviewState(StrEnum):
+    UNCHANGED = 'the List did not change the state'
+
+
 @dataclass(frozen=True)
 class FiledReviewExchange:
     destination: list_destination.ListDestination
@@ -588,7 +604,7 @@ class FiledReviewExchange:
     filed_slot_id: str = ""
     filed_investigation_answer: bool = False
     filed_followup_indices: frozenset[int] = frozenset()
-    membership: list_exchange.ConversationMembership | None = None
+    list_turn: ListTurn | NoListTurn = NoListTurn.ABSENT
 
 
 @dataclass(frozen=True)
@@ -637,6 +653,8 @@ class ReviewItem:
     followup_log_copies: tuple[FollowupLogCopy, ...] = ()
     moved_report: list_destination.ListDestination | investigation.NoListDestination = investigation.NoListDestination.ABSENT
     question_answer_due: QuestionAnswerStatus | StaffAnswerDue = QuestionAnswerStatus.NO_ANSWER_DUE
+    # The state that a wait on the List replaced. It is not in the handoff, so a new handoff cannot remove it.
+    own_state: ReviewState | OwnReviewState = OwnReviewState.UNCHANGED
 
     def retry_change_ask(self) -> bool:
         return self.type == ReviewType.CHANGE and self.state == ReviewState.OPEN and self.actions == ('question',)
@@ -648,16 +666,56 @@ class ReviewItem:
     def hidden_until(self, now: datetime) -> bool:
         return self.queue_at(now) is question_path.Queue.LATER
 
-    def queue_at(self, now: datetime) -> question_path.Queue:
+    @property
+    def list_turn(self) -> ListTurn | NoListTurn:
         handoff = self.exchange_handoff
-        if isinstance(handoff, FiledReviewExchange) and handoff.membership is not None:
+        return handoff.list_turn if isinstance(handoff, FiledReviewExchange) else NoListTurn.ABSENT
+
+    def at_own_state(self) -> ReviewItem:
+        """Remove a wait that came from the List."""
+        if self.own_state is OwnReviewState.UNCHANGED:
+            return self
+        return replace(self, state=self.own_state, own_state=OwnReviewState.UNCHANGED)
+
+    def waiting_on_list(self) -> ReviewItem:
+        """Show a wait that comes from the List, and keep the own state of the Review."""
+        own = self.at_own_state().state
+        return replace(self, state=ReviewState.WAITING, own_state=own)
+
+    def at_list_turn(self, turn: ListTurn) -> ReviewItem:
+        """Give a filed Review the current turn of its List item. A turn that does not wait restores the Review state."""
+        handoff = self.exchange_handoff
+        if not isinstance(handoff, FiledReviewExchange):
+            return self
+        memberships = list_exchange.ConversationMembership
+        shown = self.waiting_on_list() if turn.membership is memberships.WAITING else self.at_own_state()
+        return replace(shown, exchange_handoff=replace(
+            handoff, list_turn=turn,
+            open_staff_question=handoff.open_staff_question and turn.membership is not memberships.CLOSED))
+
+    @property
+    def conversation_is_done(self) -> bool:
+        """Check if the List conversation needs nothing from nate. An answer can be only on the Review."""
+        turn = self.list_turn
+        if not isinstance(turn, ListTurn) or self.unread_answer:
+            return False
+        memberships = list_exchange.ConversationMembership
+        return (turn.membership is memberships.CLOSED
+                or turn.membership is memberships.ANSWERED and not turn.item_has_unread_answer)
+
+    def queue_at(self, now: datetime) -> question_path.Queue:
+        turn = self.list_turn
+        if isinstance(turn, ListTurn):
             if question_path.later_active(self.times.later, now):
                 return question_path.Queue.LATER
-            if handoff.membership is list_exchange.ConversationMembership.WAITING:
+            if turn.membership is list_exchange.ConversationMembership.WAITING:
                 return question_path.Queue.WAITING_FOR_ANSWER
-            if handoff.membership is list_exchange.ConversationMembership.CLOSED:
+            if not self.conversation_is_done:
+                return question_path.Queue.NEEDS_ME
+            # Only an open decision still needs nate.
+            if self.state is ReviewState.OPEN and self.type not in DECISION_TYPES:
                 return question_path.Queue.DONE
-            return question_path.Queue.NEEDS_ME
+            return QUEUE_BY_STATE[self.state]
         return question_path.queue(QUEUE_BY_STATE[self.state], unread_answer=self.unread_answer,
                                    later=question_path.later_active(self.times.later, now))
 

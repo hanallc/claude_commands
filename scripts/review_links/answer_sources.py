@@ -2887,6 +2887,8 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
                          zone: ZoneInfo, members: staff.StaffSnapshot, sources: list[Path] | None,
                          *, strict: bool = False) -> review_items.ReviewItem:
     """Verify the List exchanges and reports that can change one Review card."""
+    # A short refresh gives an item that already has a handoff.
+    item = item.at_own_state()
     handoff = review_items.NoFiledReviewExchange.ABSENT
     if rows.exchanges:
         with (nullcontext() if strict else review_items.after_store_write(item.key)):
@@ -2911,12 +2913,9 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
                     handoff = verifier.review_handoff(item, key, destination, confirmed_rows)
                     row = next(entry for entry in rows.exchanges if entry.destination == destination)
                     if isinstance(handoff, review_items.FiledReviewExchange) and row.item.conversation is not None:
-                        membership = row.item.conversation.membership()
-                        if membership is list_exchange.ConversationMembership.WAITING:
-                            item = replace(item, state=review_items.ReviewState.WAITING)
-                        handoff = replace(handoff, membership=membership, hides_card=True,
-                                          open_staff_question=handoff.open_staff_question
-                                          and membership is not list_exchange.ConversationMembership.CLOSED)
+                        item = replace(item, exchange_handoff=replace(handoff, hides_card=True)).at_list_turn(
+                            review_items.ListTurn(row.item.conversation.membership(), row.item_has_unread_answer))
+                        handoff = item.exchange_handoff
     if review_items.pending_list_move(item) is investigation.NoListMove.ABSENT:
         moved = _moved_report(item, rows.reports, handoff, sources, zone=zone, strict=strict)
     else:
@@ -2931,7 +2930,7 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
             questions = list_exchange.work_questions(row.item.questions, row.item.conversation, item.key)
             pending_question = next((q for q in reversed(questions) if q.answer is None), None)
             if pending_question is not None:
-                item = replace(item, state=review_items.ReviewState.WAITING, waiting_why=pending_question.words)
+                item = replace(item.waiting_on_list(), waiting_why=pending_question.words)
                 break
     if handoff == item.exchange_handoff and moved == item.moved_report:
         return item

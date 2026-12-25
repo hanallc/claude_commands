@@ -656,10 +656,27 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 OWNER.id, OWNER.id, "Check " + identity, state, times, (), (), source))
             return key
 
+        turns = list_exchange.ConversationMembership
+
+        def filed(identity: str, kind: review_items.ReviewType, membership: list_exchange.ConversationMembership, *,
+                  unread: bool = False, state: review_items.ReviewState = review_items.ReviewState.OPEN,
+                  later: bool = False, second_answer: bool = False) -> str:
+            """Add a Review whose conversation is on a List item. The second answer is only on the Review."""
+            key = change(identity, state, later=later)
+            handoff = review_items.FiledReviewExchange(list_destination.ListDestination(MORTY.id, 1), True, frozenset(),
+                                                       frozenset(), False, list_turn=review_items.ListTurn(membership, unread))
+            reviews[-1] = replace(reviews[-1], type=kind, exchange_handoff=handoff,
+                                  answer_time=NOW if second_answer else reviews[-1].answer_time)
+            return key
+
         question = investigation.write_record(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, question.id, "The cause is known.")
         answer = review_items.investigation_items(staff.snapshot())[0]
         waiting, done = review_items.ReviewState.WAITING, review_items.ReviewState.DONE
+        validating = review_items.ReviewState.VALIDATING
+        response, decision = review_items.ReviewType.RESPONSE, review_items.ReviewType.CHANGE
+        proposal, efficiency = review_items.ReviewType.PROPOSAL, review_items.ReviewType.EFFICIENCY
+        reviews_done = "Reviews done — decide: close, keep or park"
         cases = (
             ((change("C1"), change("C2")), "2 changes for you"),
             ((change("C3"), answer.key), "2 reviews for you"),
@@ -671,6 +688,29 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             ((), ""),
             ((change("C9", later=True),), "1 review waiting on others"),
             ((change("C10"), change("C11", waiting), change("C12", done)), "1 change for you"),
+            # A read answer ends the count. Each other open need stays (List 6448).
+            ((filed("C13", response, turns.ANSWERED, unread=True),), "1 review for you"),
+            ((filed("C14", response, turns.ANSWERED),), reviews_done),
+            ((filed("C15", review_items.ReviewType.QUESTION, turns.ANSWERED),), reviews_done),
+            ((filed("C16", review_items.ReviewType.INVESTIGATION, turns.ANSWERED),), reviews_done),
+            ((filed("C17", review_items.ReviewType.BUG, turns.ANSWERED),), reviews_done),
+            ((filed("C18", response, turns.ANSWERED), change("C19")), "1 change for you"),
+            ((filed("C20", decision, turns.ANSWERED),), "1 change for you"),
+            ((filed("C21", proposal, turns.ANSWERED),), "1 review for you"),
+            ((filed("C22", decision, turns.ANSWERED, state=done),), reviews_done),
+            ((filed("C23", response, turns.QUESTIONS),), "1 review for you"),
+            ((filed("C24", response, turns.WAITING, state=waiting),), "1 review waiting on others"),
+            # Mark read closes the turn. An open decision still needs nate.
+            ((filed("C25", decision, turns.CLOSED),), "1 change for you"),
+            ((filed("C26", proposal, turns.CLOSED),), "1 review for you"),
+            ((filed("C27", efficiency, turns.CLOSED),), "1 review for you"),
+            ((filed("C28", response, turns.CLOSED),), reviews_done),
+            ((filed("C29", response, turns.ANSWERED, second_answer=True),), "1 review for you"),
+            ((filed("C30", response, turns.CLOSED, second_answer=True),), "1 review for you"),
+            ((filed("C31", response, turns.ANSWERED, state=waiting),), "1 review waiting on others"),
+            ((filed("C32", decision, turns.ANSWERED, state=waiting),), "1 review waiting on others"),
+            ((filed("C33", decision, turns.ANSWERED, state=validating),), "1 review waiting on others"),
+            ((filed("C34", response, turns.ANSWERED, unread=True, later=True),), "1 review waiting on others"),
         )
         reviews.append(answer)
         by_key = {review.key: review for review in reviews}
@@ -725,6 +765,11 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                     self.assertIn(card, detail)
                     positions.append(detail.index(card))
                 self.assertEqual(positions, sorted(positions))
+        for identity, expected in (("C25", "Reviews done"), ("C26", "Reviews done"), ("C27", "Reviews done"),
+                                   ("C28", "Reviews done"), ("C30", "1 review for you"), ("C1", "1 change for you")):
+            with self.subTest(closed_item=identity):
+                summary = list_page.review_keys_summary(("sdlc/" + identity,), by_key, NOW, closed=True)
+                self.assertIn(f">{expected}</a>", summary)
         with patch.object(review_page, "read_requested_list_reviews", return_value=[
                 replace(review, state=review_items.ReviewState.DONE) for review in reviews]) as read:
             refreshed = self.render_card_fixture(root).decode()

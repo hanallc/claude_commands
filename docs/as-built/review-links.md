@@ -3017,8 +3017,16 @@ It stores no review states on the List record.
 The State cell shows “N changes for you” when every review that needs nate is a change.
 It shows “N reviews for you” for other review types or mixed types.
 Without a review for nate, unfinished reviews show “N reviews waiting on others”.
+When a List item holds the conversation of a review, the count uses the turn and the unread state of that item.
+A read answer ends the count for an open Question, Response, Investigation or Bug (List 6448).
+An open Change, Proposal or Efficiency still needs a decision, so it keeps its count after the read.
+An unread answer that is only on the review also keeps the count.
+When the conversation is closed, an unread answer on the item does not keep the count.
+A waiting or validating review counts as waiting on others after the read.
+When the List item is closed, a review whose List conversation is done has no count, also when that conversation is on another List item. A review with an unread answer on the review keeps its count.
+The reply to a save uses the turn and the unread state of the saved item, so the text changes without a page load.
 A count of 1 takes the singular, for example “1 change for you”.
-When every linked review is Done, it shows “Reviews done — decide: close, keep or park”. A closed item shows only “Reviews done”.
+When each linked review is Done or has a read answer and no open action, it shows “Reviews done — decide: close, keep or park”. A closed item shows only “Reviews done”.
 A Proposal whose file was removed counts as Done. Any other missing review shows “Linked review status unavailable”.
 A linked Proposal keeps its status after its author leaves the staff and after it closes (List 6137).
 The read opens a linked Proposal at the path in its key and searches no folder and no Git history.

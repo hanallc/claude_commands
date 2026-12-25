@@ -34,7 +34,7 @@ from scripts.message import review_hold, send as message_send, send_result, sess
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
-    change_review, change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
+    change_review, change_routing, delivery_state, investigation, list_destination, list_exchange, repeat_rule, session_pane, staff, the_list,
     unrouted_alert,
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
@@ -3128,6 +3128,68 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertFalse(list_records.unread_answer_ids(saved))
                 for rows in (*list_page.StudioRows, *list_page.StudioRows):
                     self.assertEqual(shown(item.number, rows), ("answering", False, "0"), ("delivered", rows))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_read_reply_removes_the_review_count(self) -> None:
+        """The save reply shows the read, also when the Review records are older than the read (List 6448)."""
+        root = self.root / "reviews"
+        report = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        _ = investigation.answer(OWNER.id, report.id, "The cause is known.")
+        native = next(entry for entry in review_items.investigation_items(staff.snapshot())
+                      if entry.key == review_items.investigation_record_key(report))
+        turns = list_exchange.ConversationMembership
+
+        def filed_review(item: list_records.ListItem) -> review_items.ReviewItem:
+            """File the answer on the item, as the Review records show it before the read."""
+            _ = the_list.link(MORTY.id, item.id, (native.key,), source="morty")
+            return replace(native, exchange_handoff=review_items.FiledReviewExchange(
+                list_destination.ListDestination(MORTY.id, item.number), True, frozenset(range(len(native.log))), frozenset(),
+                False, filed_investigation_answer=True, list_turn=review_items.ListTurn(turns.ANSWERED, True)))
+
+        # A park reads the answer and keeps the turn. Only the unread fact changes.
+        parked = self.answered_item("Find the cause later")
+        review = filed_review(parked)
+        parked = list_records.load(MORTY.id, parked.id)
+        _, state = list_page.save_action(root, urlencode(self.fields(parked, "park", until="delivered")),
+                                         include_detail=True, review_records={review.key: review})
+        assert state is not None
+        parked = list_records.load(MORTY.id, parked.id)
+        assert parked.conversation is not None
+        self.assertIs(parked.conversation.membership(), turns.ANSWERED)
+        self.assertIn("Reviews done", state.get("review_summary_html", ""))
+        # An old Waiting turn does not stay after the save.
+        waiting = review.at_list_turn(review_items.ListTurn(turns.WAITING, False))
+        self.assertIs(waiting.state, review_items.ReviewState.WAITING)
+        current = list_page.reviews_at_saved_turn({review.key: waiting}, list_page.ListRecord(MORTY.id, parked))
+        self.assertEqual(current, {review.key: review.at_list_turn(review_items.ListTurn(turns.ANSWERED, False))})
+
+        item = self.answered_item("Find the cause of the failed check")
+        review = filed_review(item)
+        old_records = {review.key: review}
+        markup = self.render_card_fixture(root, include_counts=False, review_records=old_records).decode()
+        self.assertIn("1 review for you", markup)
+
+        def save(action: str, words: str) -> list_page.SavedActionState:
+            current = list_records.load(MORTY.id, item.id)
+            _, state = list_page.save_action(root, urlencode(self.fields(current, action, words=words)),
+                                             include_detail=True, review_records=old_records)
+            assert state is not None
+            return state
+
+        read = save("read", "")
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+        self.assertIn("Reviews done", read.get("review_summary_html", ""))
+        self.assertNotIn("1 review for you", read.get("detail_html", ""))
+        reply = json.dumps(read).replace("</", "<\\/")
+        self.browser_action_sequence("const reply=" + reply + r""";
+ const summary=()=>row.querySelector('[data-list-review-summary]').textContent;
+ check(summary()==='1 review for you','The unread answer has a count: '+summary());
+ submit('read');finishPost(reply);await flush();
+ check(summary().startsWith('Reviews done'),'The save reply removes the count: '+summary());
+ check(pageReads===0,'The page does not load again.');
+""", add_item=False, reduced_motion=True, markup=markup, open_number=item.number)
+        asked = save("question", "Which log shows it?")
+        self.assertIn("1 review waiting on others", asked.get("review_summary_html", ""))
 
     def test_each_saved_action_reads_the_answer_that_the_page_showed(self) -> None:
         root = self.root / "reviews"

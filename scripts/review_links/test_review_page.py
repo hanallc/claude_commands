@@ -3011,6 +3011,46 @@ function installCardTransport(view){
             self.assertFalse(review_items.on_list(after.records[key]))
             self.assert_studio_report(after, key, page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': key}))
 
+    def test_open_proposal_is_for_you_after_the_short_refresh_of_an_ask_an_answer_and_a_read(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        proposal, _ = self.decisions()
+        path = Path(proposal.removeprefix('proposal/'))
+        asked = datetime(2026, 11, 2, 10, tzinfo=user_zone())
+        first = review_events.rows((
+            review_events.ReviewLog(asked, 'nate', 'question: What changed?'),
+            review_events.ReviewLog(asked + timedelta(hours=1), self.fixture.unit.id, 'Answer: The filter moved.')))
+        _ = path.write_text(path.read_text().replace('date_created: 2026-11-01', 'date_created: 2026-11-01\nreview_log:\n'
+                                                     + '\n'.join('  - ' + json.dumps(row) for row in first)))
+        number = the_list.add(keeper, 'Run fewer checks', owner=self.fixture.unit.id, source='test', changes={}).id
+        _ = the_list.link(keeper, number, (proposal,), source='test')
+        members = staff.snapshot()
+        filed = next(item for item in review_items.read(self.root, members=members) if item.key == proposal)
+        answer_sources.file_saved_review(filed, members, self.root)
+        self.assertEqual([exchange.source_key for exchange in list_records.load(keeper, number).filed_exchanges], [proposal])
+        row = list_records.folder(keeper) / f'{number}.md'
+        short = review_page.build_snapshot(self.root)
+
+        def check(step: str, text: str) -> None:
+            nonlocal short
+            short = review_page.refresh_list_handoffs(short, {row: review_page.source_stamp(row)}, review_root=self.root)
+            for build, snapshot in (('short refresh', short), ('full build', review_page.build_snapshot(self.root))):
+                with self.subTest(step=step, build=build):
+                    self.assertIn(text, list_page.review_keys_summary(
+                        (proposal,), snapshot.records, the_list.now(), closed=False))
+
+        ask = the_list.save_message(keeper, number, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words='Which checks?', request='ask-checks',
+            recipient=self.fixture.unit.id)
+        assert ask is not None
+        check('ask', '1 review waiting on others')
+        reply = the_list.save_message(keeper, number, sender=self.fixture.unit.id,
+            action=list_exchange.ConversationAction.REPLY, words='The slow checks.', request='reply-checks',
+            reply_to=ask.message.id)
+        assert reply is not None
+        check('answer', '1 review for you')
+        _ = the_list.mark_read(keeper, number, source=list_records.PAGE_SOURCE)
+        check('read', '1 review for you')
+
     def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
         unit = fixture_member("producer", name="ledger-owner")
