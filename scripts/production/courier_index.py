@@ -51,7 +51,8 @@ DUE_SCRIPT = 'due=$1 reason=$2; shift 2; "$@" && [ "$(cat "$due")" = "$reason" ]
 # The boot whose restore was due last.
 BOOT_STATE = "staff.courier.boot"
 COURIER_LOG = "staff.courier.log"
-# Each file in this folder names a mailbox that `mailbox_transfer.py rollback --take-mail` stops, and holds a `MailboxStop`.
+# Each file in this folder names a mailbox that `mailbox_transfer.py rollback --take-mail` stops, and holds a `MailboxStop`
+# and the staff ID of the member.
 COURIER_STOPPED = "staff.courier.stopped"
 # The names in the state root of cargo-courier. Its source has them in src/mailbox/constants.rs.
 MAILBOXES_FOLDER = "mailboxes"
@@ -182,21 +183,34 @@ def has_mailbox(mailbox: str) -> bool:
     return mailbox in _names_in(_mailboxes_folder())
 
 
-def save_stop(record: Path, mailbox: str, stop: MailboxStop) -> None:
-    atomic_file.write_text_atomic(record.with_name(COURIER_STOPPED) / mailbox, stop)
+def save_stop(record: Path, mailbox: str, stop: MailboxStop, member: str) -> None:
+    """Save the stop with the staff ID of the member. A later run finds the mailbox when the member has a new conversation."""
+    atomic_file.write_text_atomic(record.with_name(COURIER_STOPPED) / mailbox, f"{stop} {member}")
 
 
 def read_stop(record: Path, mailbox: str) -> MailboxStop | None:
     """Return the saved stop, or None for a mailbox that takes mail. Damaged text counts as a stop that did not end."""
+    text = _read_mark(record, mailbox)
+    if text is None:
+        return None
+    return MailboxStop.TAKEN if text.partition(" ")[0] == MailboxStop.TAKEN else MailboxStop.STOPPING
+
+
+def _read_mark(record: Path, mailbox: str) -> str | None:
     try:
-        text = (record.with_name(COURIER_STOPPED) / mailbox).read_text(encoding="utf-8", errors="replace")
+        return (record.with_name(COURIER_STOPPED) / mailbox).read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return None
-    return MailboxStop.TAKEN if text == MailboxStop.TAKEN else MailboxStop.STOPPING
 
 
 def clear_stop(record: Path, mailbox: str) -> None:
     (record.with_name(COURIER_STOPPED) / mailbox).unlink(missing_ok=True)
+
+
+def find_stopping(record: Path, member: str) -> list[str]:
+    """The mailboxes of the member with a stop that did not end, also those of its former conversations."""
+    return sorted(name for name in _names_in(record.with_name(COURIER_STOPPED))
+                  if _read_mark(record, name) == f"{MailboxStop.STOPPING} {member}")
 
 
 def find_taken(record: Path) -> set[str]:

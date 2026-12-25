@@ -384,17 +384,23 @@ def start(name: str) -> str:
 
 def _start_mailboxes(member: staff.StaffRow) -> None:
     """Let the mailboxes in cargo-courier take mail. This removes the waiting messages of a stopped mailbox there."""
-    record, mailboxes = staff.record_path(), staff.courier_mailboxes(member)
-    if any(courier_index.read_stop(record, mailbox) is courier_index.MailboxStop.STOPPING for mailbox in mailboxes):
+    record = staff.record_path()
+    if _has_open_stop(member):
         raise TransferRefused(member, "an earlier rollback did not take all the mail out of cargo-courier. Run "
                               + f"`mailbox_transfer.py rollback {member.name} --take-mail` first")
-    for mailbox in mailboxes:
+    for mailbox in staff.courier_mailboxes(member):
+        # The mailbox can get mail as soon as it starts, so a later stop must read it again. A start that fails here can give
+        # a second copy after a rollback with --take-mail, but it hides no mail.
+        courier_index.clear_stop(record, mailbox)
         try:
             courier_move.start_mailbox(mailbox)
         except OSError as error:
             raise TransferRefused(member, str(error)) from error
-        # The mailbox can get mail from now on, so a later stop must read it again.
-        courier_index.clear_stop(record, mailbox)
+
+
+def _has_open_stop(member: staff.StaffRow) -> bool:
+    return any(courier_index.read_stop(staff.record_path(), mailbox) is courier_index.MailboxStop.STOPPING
+               for mailbox in _all_mailboxes(member))
 
 
 def _mail_without_member(messages: list[MessageWithoutMember]) -> str:
@@ -409,63 +415,95 @@ def _mail_without_member(messages: list[MessageWithoutMember]) -> str:
 def rollback(name: str) -> str:
     """Give the mailbox back to send.py and return the result for the user."""
     member = _member(name)
-    # cargo-courier delivers nothing from a stopped mailbox, so its mail cannot stay there.
-    if any(courier_index.read_stop(staff.record_path(), mailbox) is courier_index.MailboxStop.STOPPING
-           for mailbox in staff.courier_mailboxes(member)):
-        return take_back(name)
+    # cargo-courier delivers nothing from a stopped mailbox, so its mail stays there only if cargo-courier cannot give it back.
+    if _has_open_stop(member):
+        return take_back(name, needs_all=False)
     already = "already " if member.mailbox_owner is staff.MailboxOwner.SEND_PY else ""
     _ = staff.set_mailbox_owner(member, staff.MailboxOwner.SEND_PY)
     return f"{member.name} ({member.id}): send.py {already}owns the mailbox\n{_mail_that_stays(member)}"
 
 
-def take_back(name: str) -> str:
+def take_back(name: str, *, needs_all: bool = True) -> str:
     """Take the waiting mail out of cargo-courier, give the mailbox back to send.py and return the result for the user.
 
-    A run that stops at any line is complete after one more run.
+    A run that stops at any line is complete after one more run. Without `needs_all`, the mail of a mailbox that cargo-courier
+    cannot stop stays there, and send.py owns the mailbox of the member.
     """
     member = _member(name)
-    messages = _stop_mailboxes(member)
-    _store(member, messages)
+    stopped = _stop_mailboxes(member)
+    if stopped.faults and needs_all:
+        step = (f". If this fault stays, `mailbox_transfer.py rollback {member.name}` gives the mailbox to send.py without this mail"
+                if member.mailbox_owner is staff.MailboxOwner.CARGO_COURIER else "")
+        raise TransferRefused(member, "; ".join(stopped.faults) + step)
+    _store(member, stopped)
     # A send that started before the owner changed can make the first message of a mailbox now.
     member = _member(member.id)
-    if late := _stop_mailboxes(member):
+    late = _stop_mailboxes(member)
+    if late.mailboxes:
         _store(member, late)
-        messages += late
     _ = review_hold.request_kept_delivery(member.id)
+    messages = [*stopped.messages, *late.messages]
     counts = Counter(message.state for message in messages)
-    text = (f"{member.name} ({member.id}): send.py owns the mailbox\nMessages from cargo-courier: "
+    text = ("send.py owns the mailbox\nMessages from cargo-courier: "
             + ", ".join(f"{state}: {counts[state]}" for state in courier_move.MessageState)
             + ". send.py delivers the waiting messages. Each sender of an uncertain message gets one notice")
-    failed = [f"{uuid.UUID(message.id)} from {message.sender}" for message in messages
-              if message.state is courier_move.MessageState.FAILED]
-    return f"{text}\nNo program sends a failed message again: {', '.join(failed)}" if failed else text
+    if failed := [f"{uuid.UUID(message.id)} from {message.sender}" for message in messages
+                  if message.state is courier_move.MessageState.FAILED]:
+        text += f"\nNo program sends a failed message again: {', '.join(failed)}"
+    if late.faults:
+        text += (f"\nMail can stay in cargo-courier, and no program delivers it: {'; '.join(late.faults)}. When cargo-courier works "
+                 + f"again, `mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
+        if needs_all:
+            raise TransferRefused(member, text)
+    return f"{member.name} ({member.id}): {text}"
 
 
-def _stop_mailboxes(member: staff.StaffRow) -> list[courier_move.CourierMessage]:
-    """Stop each mailbox whose mail is not with send.py, and return its messages. The mark comes first, so a start waits for it."""
-    record, messages = staff.record_path(), list[courier_move.CourierMessage]()
-    for mailbox in staff.courier_mailboxes(member):
-        # While cargo-courier owns the mailbox, nothing leaves the queue of send.py. So another read makes no second copy.
-        is_taken = (member.mailbox_owner is staff.MailboxOwner.SEND_PY
-                    and courier_index.read_stop(record, mailbox) is courier_index.MailboxStop.TAKEN)
-        if is_taken or not courier_index.has_mailbox(mailbox):
-            continue
-        courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING)
-        messages += courier_move.stop_mailbox(mailbox)
-    for message in messages:
+class StoppedMail(NamedTuple):
+    """The result of one try to stop the mailboxes of a member."""
+
+    # cargo-courier gave the complete list of each of these mailboxes.
+    mailboxes: list[str]
+    messages: list[courier_move.CourierMessage]
+    # One text for each mailbox that cargo-courier did not stop. Its mark stays `stopping`.
+    faults: list[str]
+
+
+def _all_mailboxes(member: staff.StaffRow) -> list[str]:
+    """The mailboxes of the member, and those of a former conversation whose stop did not end."""
+    return list(dict.fromkeys((*staff.courier_mailboxes(member), *courier_index.find_stopping(staff.record_path(), member.id))))
+
+
+def _stop_mailboxes(member: staff.StaffRow) -> StoppedMail:
+    """Stop each mailbox whose mail is not with send.py. The mark comes first, so a start waits for the end of the stop."""
+    record, stopped = staff.record_path(), StoppedMail([], [], [])
+    for mailbox in _all_mailboxes(member):
+        try:
+            mark = courier_index.read_stop(record, mailbox)
+            # While cargo-courier owns the mailbox, nothing leaves the queue of send.py. So another read makes no second copy.
+            if mark is courier_index.MailboxStop.TAKEN and member.mailbox_owner is staff.MailboxOwner.SEND_PY:
+                continue
+            if courier_index.has_mailbox(mailbox):
+                courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING, member.id)
+                stopped.messages.extend(courier_move.stop_mailbox(mailbox))
+            elif mark is None:
+                continue
+        except (OSError, conf.Unusable) as error:
+            stopped.faults.append(f"{mailbox}: {error}")
+        else:
+            stopped.mailboxes.append(mailbox)
+    for message in stopped.messages:
         if message.state is courier_move.MessageState.UNCERTAIN:
             send.report_courier_unknown(member.id, message)
-    return messages
+    return stopped
 
 
-def _store(member: staff.StaffRow, messages: Iterable[courier_move.CourierMessage]) -> None:
+def _store(member: staff.StaffRow, stopped: StoppedMail) -> None:
     """Save the waiting messages in the old mailbox, and only then change its owner."""
-    record = staff.record_path()
+    waiting = [message for message in stopped.messages if message.state is courier_move.MessageState.WAITING]
     with review_hold.pause_lock(member.id), send.locked():
-        send.keep_courier_mail(member.id, (message for message in messages if message.state is courier_move.MessageState.WAITING))
-        for mailbox in staff.courier_mailboxes(member):
-            if courier_index.read_stop(record, mailbox) is not None:
-                courier_index.save_stop(record, mailbox, courier_index.MailboxStop.TAKEN)
+        send.keep_courier_mail(member.id, waiting)
+        for mailbox in stopped.mailboxes:
+            courier_index.save_stop(staff.record_path(), mailbox, courier_index.MailboxStop.TAKEN, member.id)
         _ = staff.set_mailbox_owner(member, staff.MailboxOwner.SEND_PY)
 
 

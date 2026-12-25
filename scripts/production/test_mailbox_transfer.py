@@ -679,15 +679,94 @@ class MailboxTransferTests(StaffTestCase):
 
     def test_mail_after_a_start_that_did_not_end_is_taken_too(self) -> None:
         mailbox = staff.courier_mailboxes(self.member)[0]
+        waiting = courier_move.MessageState.WAITING
+        stopped = OSError("the program stopped")
         self.assertEqual(self.transfer("start")[0], 0)
-        self.save_in_courier(mailbox, self.courier_message(courier_move.MessageState.WAITING, "One."))
-        with patch.object(staff, "set_mailbox_owner", side_effect=OSError("the program stopped")):
+        self.save_in_courier(mailbox)
+        with patch.object(staff, "set_mailbox_owner", side_effect=stopped):
             self.assertEqual(self.transfer("rollback", "courier", "--take-mail")[0], 2)
-        # The start empties the mailbox in cargo-courier, and the saved mail then stops the start. The member still has its field.
-        self.assertEqual(self.transfer("start")[0], 2)
-        self.save_in_courier(mailbox, self.courier_message(courier_move.MessageState.WAITING, "Two."))
+
+        def start_and_stop(name: str) -> None:
+            # The mailbox takes mail from now on, and the program does no later step.
+            self.save_in_courier(name, self.courier_message(waiting, "Two."))
+            raise stopped
+
+        with patch.object(courier_move, "start_mailbox", side_effect=start_and_stop):
+            self.assertEqual(self.transfer("start")[0], 2)
+        self.assertEqual(self.transfer("rollback")[0], 0)
         _ = self.take_mail()
-        self.assertEqual(self.saved_mail(self.member.id), ["One.", "Two."])
+        self.assertEqual(self.saved_mail(self.member.id), ["Two."])
+
+    def test_a_second_run_takes_the_mail_of_the_former_conversation(self) -> None:
+        self.assertEqual(self.transfer("start")[0], 0)
+        former = staff.courier_mailboxes(self.member)[1]
+        self.save_in_courier(former, self.courier_message(courier_move.MessageState.WAITING, BODY))
+        with patch.object(courier_move, "stop_mailbox", side_effect=courier_move.CourierMoveFailed("a delivery did not end")):
+            self.assertEqual(self.transfer("rollback", "courier", "--take-mail")[0], 2)
+        self.member = self.change(self.member.id, lambda row: replace(row, current_session=staff.StaffId(LATER_SESSION)))
+        code, output = self.transfer("start")
+        self.assertEqual(code, 2, output)
+        self.assertIn("mailbox_transfer.py rollback courier --take-mail", output)
+        _ = self.take_mail()
+        self.assertEqual(self.saved_mail(self.member.id), [BODY])
+        self.assertIs(courier_index.read_stop(staff.record_path(), former), courier_index.MailboxStop.TAKEN)
+
+    def test_a_rollback_leaves_only_the_mail_that_cargo_courier_cannot_give_back(self) -> None:
+        self.assertEqual(self.transfer("start")[0], 0)
+        first, last = staff.courier_mailboxes(self.member)
+        waiting = courier_move.MessageState.WAITING
+        self.save_in_courier(first, self.courier_message(waiting, "One."))
+        self.save_in_courier(last, self.courier_message(waiting, "Two."))
+
+        def refuse_the_first(mailbox: str) -> list[courier_move.CourierMessage]:
+            if mailbox == first:
+                raise courier_move.CourierMoveFailed(f"cargo-courier did not stop {first} (exit 3): damaged")
+            return self.stop_mailbox(mailbox)
+
+        with patch.object(courier_move, "stop_mailbox", side_effect=refuse_the_first):
+            code, output = self.transfer("rollback", "courier", "--take-mail")
+            self.assertEqual((code, self.fields()["mailbox"], self.saved_mail(self.member.id)), (2, "cargo-courier", []), output)
+            self.assertIn("`mailbox_transfer.py rollback courier` gives the mailbox to send.py without this mail", output)
+            code, output = self.transfer("rollback")
+            self.assertEqual((code, self.saved_mail(self.member.id)), (0, ["Two."]), output)
+            self.assertNotIn("mailbox", self.fields())
+            self.assertIn(f"Mail can stay in cargo-courier, and no program delivers it: {first}: ", output)
+            # The field is gone, so this error does not name the way without the mail.
+            code, output = self.transfer("rollback", "courier", "--take-mail")
+            self.assertEqual(code, 2, output)
+            self.assertNotIn("without this mail", output)
+        self.assertEqual(self.transfer("start")[0], 2)
+        _ = self.take_mail()
+        self.assertEqual(sorted(self.saved_mail(self.member.id)), ["One.", "Two."])
+
+    def test_an_empty_mailbox_that_comes_during_the_stop_is_complete(self) -> None:
+        self.assertEqual(self.transfer("start")[0], 0)
+        first, last = staff.courier_mailboxes(self.member)
+        self.save_in_courier(first)
+        change = staff.set_mailbox_owner
+
+        def make_a_mailbox(member: staff.StaffRow, owner: staff.MailboxOwner) -> staff.StaffRow:
+            self.save_in_courier(last)
+            return change(member, owner)
+
+        with patch.object(staff, "set_mailbox_owner", side_effect=make_a_mailbox):
+            _ = self.take_mail()
+        self.assertEqual(self.stops(), [courier_index.MailboxStop.TAKEN] * 2)
+        self.assertEqual(self.transfer("start")[0], 0)
+
+    def test_the_reader_gets_the_notice_of_a_retired_sender(self) -> None:
+        writer = fixture_member("producer", name="writer", runtime_id=UNIT_SESSION)
+        self.assertEqual(self.transfer("start")[0], 0)
+        _ = self.change(writer.id, lambda row: replace(
+            row, unknown_fields={**row.unknown_fields, staff.LEGACY_PRODUCER_MARK: True}))
+        self.save_in_courier(staff.courier_mailboxes(self.member)[0],
+                             self.courier_message(courier_move.MessageState.UNCERTAIN, sender=writer.id))
+        _ = self.take_mail()
+        reader = staff.local_snapshot().by_current_session(READER_SESSION)
+        assert reader is not None
+        notice, = self.saved_mail(reader.id)
+        self.assertIn("Ask the recipient if it arrived.", notice)
+        self.assertEqual(self.saved_mail(writer.id), [])
 
     def test_a_stop_before_the_write_leaves_the_old_mailbox(self) -> None:
         before = self.staff_state()

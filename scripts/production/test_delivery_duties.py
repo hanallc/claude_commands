@@ -767,12 +767,12 @@ class CourierDueTests(StaffTestCase):
     def test_a_mailbox_whose_mail_is_with_send_py_gets_no_start_and_no_notice(self) -> None:
         for mailbox in self.mailboxes():
             _ = self.wait_in_courier(mailbox)
-            courier_index.save_stop(self.record, mailbox, courier_index.MailboxStop.TAKEN)
+            courier_index.save_stop(self.record, mailbox, courier_index.MailboxStop.TAKEN, "member")
         self.assertEqual((self.roll_back(), self.resume()), ([], []))
         self.now += courier_index.DUE_NOTICE_SECONDS
         self.assertEqual((self.change(), self.scan(), self.due_files()), ([], 0, []))
         # A stop that did not end leaves the mail in cargo-courier.
-        courier_index.save_stop(self.record, self.mailboxes()[0], courier_index.MailboxStop.STOPPING)
+        courier_index.save_stop(self.record, self.mailboxes()[0], courier_index.MailboxStop.STOPPING, "member")
         self.assertEqual(self.resume(), self.wakes())
 
     def test_a_folder_of_the_stopped_mailboxes_that_is_not_readable_counts_as_mail(self) -> None:

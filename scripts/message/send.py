@@ -19026,8 +19026,9 @@ def keep_switched_inputs(identity: staff.StaffId, inputs: Iterable[tuple[str, st
 
 
 def _courier_sender(message: courier_move.CourierMessage, membership: staff.StaffSnapshot) -> staff.StaffRow | None:
-    return (membership.by_id(staff.StaffId(message.sender_staff_id))
-            or membership.by_current_session(message.sender_native_id.partition(":")[2]))
+    # A retired sender reads no mailbox.
+    references = (message.sender_staff_id, message.sender_native_id.partition(":")[2])
+    return next(filter(None, map(membership.by_member_reference, filter(None, references))), None)
 
 
 def keep_courier_mail(identity: staff.StaffId, messages: Iterable[courier_move.CourierMessage]) -> None:
