@@ -6652,7 +6652,7 @@ The server keeps the old question file intact.
 | --- | --- | --- |
 | Review or the old browser | Save one message for the owner. | File one task with the List owner. |
 | Screenshot | Attach the image to the registered submission. For history alone, send the saved image path. | File a task with the saved image path. |
-| Reply proof | Save the missing proof under the original identity. | Use the same proof store. |
+| Reply proof | Keep the saved hash of an old wait under the original identity. A new wait has no proof. | Use the same proof store. |
 | For you **Close item** | Save the button and link. Keep the open or closed state. | File a task with the button and link. |
 | `close_questions` | Close eligible open registrations. Skip old files. | The old record reads as closed. |
 | `close_refusal_questions` | Close open registrations. Skip old files. | The old record reads as closed. |

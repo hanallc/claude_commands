@@ -1731,13 +1731,6 @@ def _question_sequence(*, wait: bool = True) -> AbstractContextManager[record_st
     return question_numbers() if wait else question_numbers(wait=False)
 
 
-def _publish_question_proof(filed: QuestionRecord, identity: reply_proofs.NoteIdentity,
-                            proof: reply_proofs.NoteProof, *, moved: bool) -> AbstractContextManager[None]:
-    if moved:
-        return reply_proofs.publishing(identity, proof, published=filed.path.is_file)
-    return reply_proofs.publishing(identity, proof)
-
-
 def _file_question(record: QuestionRecord,
                    before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> QuestionRecord:
     if "review_submission" in record.item and "followup" in record.item:
@@ -2653,8 +2646,8 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
                 if isinstance(request, reply_proofs.NoStaffQuestionRequest):
                     _create_question(filed, identities.record)
                 else:
-                    with _publish_question_proof(filed, _staff_question_identity(filed), reply_proofs.NoteProof(request=request),
-                                                 moved=numbers is None):
+                    with reply_proofs.publishing(_staff_question_identity(filed), reply_proofs.NoteProof(request=request),
+                                                 published=filed.path.is_file if numbers is None else lambda: False):
                         _create_question(filed, identities.record)
 
 

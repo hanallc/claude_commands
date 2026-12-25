@@ -3688,6 +3688,12 @@ def _proof_move_header(path: Path) -> Issue:
     return issue if legacy else Issue(path, {})
 
 
+def reply_proof_waits_for_move(saved: SavedSubmission) -> bool:
+    """Tell whether the note still holds the proof of an old wait that the proof store does not have."""
+    return (isinstance(saved.details.reply_proof, reply_tokens.MissingReplyProof)
+            and bool(_proof_move_header(saved.path).fields))
+
+
 def _require_legacy_transfers_finished(root: Path) -> None:
     with record_store.review_scan_input(conf.path("review_links")):
         attachments = _attachment_root(root)

@@ -915,8 +915,7 @@ class ProposalMoveTests(ListPageFixture):
             case "publish_numbered_draft":
                 _ = proposal_issue.publish_numbered_draft(self.folder / "Draft.md", draft, TODAY)
             case "file_review_proposal":
-                details = new_item_dialog.ReviewSubmission("request-2", "b" * 64, new_item_dialog.NoEvidence(), (),
-                    reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken("t" * 43))))
+                details = new_item_dialog.ReviewSubmission("request-2", "b" * 64, new_item_dialog.NoEvidence(), ())
                 _ = proposal_issue.file_review_proposal(self.folder, OWNER.id, "Names", "Use separate names.",
                                                        "Choose the names", details)
             case "add_improvement":

@@ -33,11 +33,15 @@ def old_proof(saved: review_submissions.SavedSubmission) -> reply_tokens.LegacyR
 
 def save_old_proof(saved: review_submissions.SavedSubmission) -> reply_tokens.RawReplyToken:
     """Write the proof file of an old version for the current wait. Return the code."""
-    path = reply_proofs.path_for(saved.details.proof_identity(saved.id))
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _ = path.write_text(json.dumps({"sha256": old_proof(saved).sha256, "nonce": OLD_NONCE}) + "\n")
-    path.chmod(0o600)
+    write_old_proof(saved.details.proof_identity(saved.id), old_proof(saved))
     return old_code(saved)
+
+
+def write_old_proof(identity: reply_proofs.SubmissionIdentity, proof: reply_tokens.LegacyReplyProof) -> None:
+    path = reply_proofs.path_for(identity)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _ = path.write_text(json.dumps({"sha256": proof.sha256, "nonce": OLD_NONCE}) + "\n")
+    path.chmod(0o600)
 
 
 def put_old_proof_in_note(saved: review_submissions.SavedSubmission, *, raw: bool = False) -> OldReplyNote:

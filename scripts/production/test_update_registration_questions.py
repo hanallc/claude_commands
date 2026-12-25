@@ -25,7 +25,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import proposal_issue, proposals_folder, record_store, refused_actions, staff, the_list
 from scripts.message import send
 from scripts.notify import push_reference, question_pushes, silence
-from scripts.review_links import answer_sources, change_browser, for_you, for_you_page, new_item_dialog, reply_proofs, reply_tokens
+from scripts.review_links import answer_sources, change_browser, for_you, for_you_page, new_item_dialog, reply_proofs
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.cli_fixture import invoke_cli
@@ -190,11 +190,9 @@ class RegistrationTests(RegistrationFixture):
             with self.subTest(route=route), mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel:
                 title = "Choose the layout " + route
                 if route == "accepted reply":
-                    token = reply_tokens.RawReplyToken("r" + "b" * 42)
                     request = f"r1-{'b' * 32}-question-{self.owner_id}"
                     details = new_item_dialog.ReviewSubmission(
-                        request, "a" * 64, new_item_dialog.NoEvidence(), (),
-                        reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
+                        request, "a" * 64, new_item_dialog.NoEvidence(), ())
                     parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
                     record = registration.ask(scope, title, parts, "", registration.Ranking(), identities=identities,
                         outgoing=registration.QuestionFromReview(title, "The owner answers.", details, lambda _id, _path: None))

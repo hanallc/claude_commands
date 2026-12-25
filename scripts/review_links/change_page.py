@@ -5602,7 +5602,7 @@ def _local_main(arguments: list[str]) -> int:
         _ = parser.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
         args = parser.parse_args(arguments[1:])
         # An old command for a New item has a reply code in --question. It only tells which wait the command is for.
-        key, token = cast(str, args.item), cast(str, args.question)
+        key, named = cast(str, args.item), cast(str, args.question)
         scoped = key.startswith(new_item_dialog.KEY_PREFIX)
         try:
             words = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item))
@@ -5615,10 +5615,10 @@ def _local_main(arguments: list[str]) -> int:
                     if isinstance(host, remote.MachineNameRefused):
                         raise ValueError(host.reason)
                     if host.alias != remote.this_machine():
-                        return _forward_reply(host.alias, key, token, words)
+                        return _forward_reply(host.alias, key, named, words)
             if key:
                 def save() -> bool:
-                    return answer_item(key, words, token, DeliveryStatus(review_link.review_root()))
+                    return answer_item(key, words, named, DeliveryStatus(review_link.review_root()))
 
                 changed = _answer_with_staff_copy(save) if scoped and not staff.is_owner() else save()
                 print(f'Answered {key}' if changed else f'{key} already has this answer')
@@ -5643,9 +5643,9 @@ def _local_main(arguments: list[str]) -> int:
             print(f"change page: {error}", file=sys.stderr)
             if scoped:
                 print(new_item_answer.refused_answer(
-                    cast(str, args.text), _new_item_answer_commands(key, token, cast(str, args.machine))), file=sys.stderr)
+                    cast(str, args.text), _new_item_answer_commands(key, named, cast(str, args.machine))), file=sys.stderr)
             elif isinstance(error, (update_registration.RegistrationFailure, staff.StaffRefused)):
-                print(new_item_answer.refused_answer(cast(str, args.text), (reply_command(key, token),) if key else None),
+                print(new_item_answer.refused_answer(cast(str, args.text), (reply_command(key, named),) if key else None),
                       file=sys.stderr)
             return 1
         print(f"Answered {shown}" if changed else f"{shown} already has this answer")

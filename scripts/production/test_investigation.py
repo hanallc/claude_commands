@@ -23,6 +23,7 @@ from scripts.notify import review
 from scripts.production import investigation, list_exchange, list_settings, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.review_links import change_page, new_item_dialog, reply_tokens, review_page, test_review_page
+from scripts.review_links.old_reply_test_support import write_old_proof
 
 LIST_KEEPER = staff.StaffRow(staff.StaffId("fdab6975-69b4-44ec-b688-22f66d92aa67"), "producer",
                            "fixture-list-keeper", staff.StaffRoot(),
@@ -407,16 +408,15 @@ class InvestigationTests(unittest.TestCase):
         request = f"r1-{'0' * 32}-{kind}-{OWNER.id}"
         token = reply_tokens.RawReplyToken("r" + "b" * 42)
         proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(token))
-        details = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
-                                                   reply_proof=proof)
+        details = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), ())
         report = investigation.write_record(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.", submission=details)
+        write_old_proof(details.proof_identity(report.id), proof)
+        waiting = investigation.load(OWNER.id, report.id).submission
+        assert isinstance(waiting, new_item_dialog.ReviewSubmission)
+        self.assertEqual(waiting.reply_proof, proof)
         path = investigation.folder(OWNER.id) / f"{report.id}.md"
         key = new_item_dialog.submission_key(kind, OWNER.id, report.id, request)
-        note = path.read_text(encoding="utf-8")
-        self.assertFalse(token in note)
-        self.assertFalse(proof.sha256 in note)
-        self.assertFalse("reply_token" in note)
         answer = "The first check failed."
 
         def read_draft(*_args: object, **_kwargs: object) -> review.QuestionAccepted:
@@ -429,6 +429,11 @@ class InvestigationTests(unittest.TestCase):
             self.assertTrue(investigation.answer_submission(path, new_item_dialog.read_submission_key(key),
                                                             answer, OWNER.id, owner=OWNER.id))
         reader.assert_called_once()
+        self.assertEqual(investigation.load(OWNER.id, report.id).answer, answer)
+        note = path.read_text(encoding="utf-8")
+        self.assertFalse(token in note)
+        self.assertFalse(proof.sha256 in note)
+        self.assertFalse("reply_token" in note)
 
     def test_all_owners_number_records_under_one_lock(self) -> None:
         def file_one(number: int) -> str:

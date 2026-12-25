@@ -254,6 +254,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual((repeated.status, json.loads(repeated.body)), (400, {"error": "Pick a producer."}))
                 send.assert_not_called()
             self.assertEqual(cache.get().records, {})
+            unavailable = encoded({**asdict(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)),
+                                   'token': token})
+            with patch.object(review_submissions, 'submit',
+                              side_effect=reply_tokens.UnavailableReplyWait("Cannot find the note for this item.")):
+                refused = self.failed_new_item(unavailable)
+            self.assertEqual((refused.status, json.loads(refused.body)),
+                             (503, {"error": "Cannot find the note for this item. Try Send again."}))
+            self.assertEqual(self.repeat_new_item(unavailable).status, 400)
             with self.subTest(limit="new_item.max_bug_page_state_bytes"):
                 configuration = conf.path("review_links")
                 self.addCleanup(configuration.write_bytes, configuration.read_bytes())

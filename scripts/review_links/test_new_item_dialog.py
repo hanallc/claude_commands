@@ -2476,8 +2476,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                                else new_item_dialog.read_page_capture(cast(object, value), limits=capture_limits))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
                 with (environment_lock, patch.dict(os.environ, fixture.environment()),
-                      patch.object(Path, "home", return_value=fixture.root),
-                      patch.object(reply_tokens, "platform", "linux")):
+                      patch.object(Path, "home", return_value=fixture.root)):
                     item = review_submissions.submit(
                         request, screenshot=image, capture_intent=intent,
                         capture_requested=request.page == "list" and "capture_key" in fields and "defer_capture" not in fields)

@@ -28,7 +28,7 @@ from scripts.review_links import list_question_delivery
 from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
-from scripts.review_links import page_frame, picture_links, question_path, question_record, receipt_alert, reply_proofs, review_events
+from scripts.review_links import page_frame, picture_links, question_path, question_record, receipt_alert, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 from scripts.production.development_roles import base_kind
 
@@ -1453,6 +1453,8 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             return SubmissionDeliveries(assignee=copy)
         if isinstance(intent, change_page.DeliveryIntent) and status.owns_live_claim(placeholder, row, intent.attempt):
             raise SubmissionDeliveryPending("This item is still sending.")
+        if review_submissions.reply_proof_waits_for_move(saved):
+            raise reply_tokens.UnavailableReplyWait("The item has no proof for delivery.")
         command: change_page.ScopedReplyCommand = {'key': saved.key, 'exchange': saved.details.reply_exchange}
         saved_command = stored.saved.get('scoped_reply') if isinstance(stored, change_page.ReviewMessagePage) else None
         if (isinstance(stored, change_page.ReviewMessagePage) and stored.saved.get('submission_request') == row

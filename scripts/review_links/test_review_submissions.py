@@ -1840,6 +1840,29 @@ class ReviewSubmissionTests(unittest.TestCase):
                 with self.assertRaisesRegex(reply_tokens.UnavailableReplyWait, "The reply proof changed."):
                     _ = change_page.outbound_review_message(delivery)
 
+    def test_a_first_message_waits_until_the_old_proof_moves_from_the_note(self) -> None:
+        kinds = submissions.SubmissionKind
+        for kind in (kinds.PROPOSAL, kinds.INVESTIGATION, kinds.BUG):
+            with self.subTest(kind=kind):
+                saved = submissions.submit(request(kind))
+                _ = save_old_proof(saved)
+                first = review_actions.prepare_submission_delivery(
+                    saved, saved.words, change_page.DeliveryStatus(self.root / "review"))
+                assert isinstance(first, change_page.MessageDelivery)
+
+                # A backup of the note comes back without the proof store.
+                reply_proofs.path_for(saved.details.proof_identity(saved.id)).unlink()
+                _ = put_old_proof_in_note(saved)
+                restarted = change_page.DeliveryStatus(self.root / "review")
+                with self.assertRaisesRegex(reply_tokens.UnavailableReplyWait, "The item has no proof for delivery."):
+                    _ = review_actions.prepare_submission_delivery(saved, saved.words, restarted)
+
+                self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (1, 2))
+                delivery = review_actions.prepare_submission_delivery(saved, saved.words, restarted)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                self.assertEqual((delivery.attempt, delivery.message), (first.attempt, first.message))
+                self.assertIn(change_page.reply_command(saved.key), change_page.outbound_review_message(delivery).text)
+
     def test_f013_replacement_uses_its_own_reply_command(self) -> None:
         status = change_page.DeliveryStatus(self.root / "review")
         for kind in submissions.SubmissionKind:

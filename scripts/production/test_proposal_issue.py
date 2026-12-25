@@ -122,8 +122,7 @@ class ProposalIssueTests(unittest.TestCase):
         recipient = next(row.id for row in staff.snapshot().rows if row.name == "hana")
         title = "the new item tool must not refuse you"
         words = f"{title}\n\nThe List keeps the original words."
-        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
-            reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken("r" * 43))))
+        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), ())
         with mock.patch.object(review, "review_question") as text_check:
             issue = proposal_issue.file_review_proposal(folder, recipient, title, words, "hana answers this", details)
         text_check.assert_not_called()
@@ -138,8 +137,7 @@ class ProposalIssueTests(unittest.TestCase):
         former.mkdir()
         legacy = former / "legacy.md"
         _ = legacy.write_text(VAULT_ISSUE.replace("---\n", "---\nproposal_id: P8\n", 1))
-        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
-            reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken("a" * 43))))
+        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), ())
         prepared: list[tuple[str, Path]] = []
 
         def file() -> Issue:
@@ -162,9 +160,7 @@ class ProposalIssueTests(unittest.TestCase):
     def test_approve_clears_the_waiting_mark_of_a_review_submission(self) -> None:
         folder = self.root / "issues"
         recipient = next(row.id for row in staff.snapshot().rows if row.name == "hana")
-        token = reply_tokens.RawReplyToken("a" * 43)
-        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
-            reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
+        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), ())
         today = date(2026, 11, 17)
         issue = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Words",
                                                     "hana answers this", details)

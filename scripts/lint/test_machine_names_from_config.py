@@ -148,7 +148,6 @@ OPEN_FILES = frozenset((
     "scripts/review_links/branch_page.py",
     "scripts/review_links/for_you.py",
     "scripts/review_links/new_item.py",
-    "scripts/review_links/reply_tokens.py",
     "scripts/shot_report/changes.py",
     "scripts/shot_report/shot_report.py",
     "scripts/statusline/rebuild_row.py",
