@@ -56,7 +56,7 @@ PART = Part("flow", (EAST, WEST), (
     ))),
     Operation("buttons.ask_question_back", ("flow.second",), Press(
         'form[data-agent-reply="W1"] button[value="question"]',
-        before=(Type('form[data-agent-reply="W1"] textarea[name="words"]', "Which examples are there?"),))),
+        before=(Type('form[data-agent-reply="W1"] textarea[name="words"]', "Which examples are there?"),), sends=True)),
     Operation("buttons.ask_question_back.answer", ("flow.second",), Tool(EAST, (
         "answer", "flow.second", "--question", "Q1", "--text", "There are two examples.",
     ))),

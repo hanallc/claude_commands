@@ -478,7 +478,7 @@ class RunTests(unittest.TestCase):
                 save_item(43, "An item of the copied List", RUNNER.id)
             else:
                 save_item(41, "Member", OTHER.id)
-            return subprocess.CompletedProcess([role.row.name, str(program), command, *arguments], 0, stdout="ok")
+            return subprocess.CompletedProcess([role.row.name, str(program), command, *arguments], 0, stdout="ok", stderr="")
 
         with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", tool),
               patch.object(validation, "work_read", return_value={})):
@@ -514,7 +514,7 @@ class RunTests(unittest.TestCase):
                 words = first if arguments[-1].endswith("-first") else second
                 if not words:
                     raise RuntimeError(f"the_list.py take ended with 1: stderr: {lost}")
-                return subprocess.CompletedProcess([role.row.name, str(program), *arguments], 0, stdout=words)
+                return subprocess.CompletedProcess([role.row.name, str(program), *arguments], 0, stdout=words, stderr="")
 
             folder = Path(tempfile.mkdtemp(dir=root))
             with (self.subTest(first=first, second=second, reason=reason), temporary_run(folder) as run,
@@ -538,7 +538,7 @@ class RunTests(unittest.TestCase):
         def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
             del role, program
             if arguments[0] == "quiet":
-                return subprocess.CompletedProcess(arguments, 0, stdout="saved")
+                return subprocess.CompletedProcess(arguments, 0, stdout="saved", stderr="")
             if arguments[0] == "send":
                 add_outbox_line(root, arguments, "FAILED: outbox of the sealed copy")
                 raise RuntimeError(outcome.read_text(encoding="utf-8"))
@@ -571,27 +571,57 @@ class RunTests(unittest.TestCase):
                     self.assertEqual(result.failures, ("action: The fault had no effect on the action.",))
             write_text_atomic(record, "after the fault")
 
+            run.items["task"] = Item(RUNNER.id, "L41")
+            run.names.items[41] = "task"
+            # The scheduled job prints the error of an item and ends with 0.
+            words = "the_list: L41: FAILED: outbox of the sealed copy"
+
+            def fire(*arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+                del program
+                add_outbox_line(root, arguments, "FAILED: outbox of the sealed copy")
+                return subprocess.CompletedProcess(arguments, 0, stdout="", stderr=f"the_list: L7: old fault\n{words}\n")
+
+            for error, refusal in (("the_list: {item:task}: FAILED: outbox of the sealed copy", words.replace("L41", "task")),
+                                   ("the_list: {item:task}: no staff row", ""), ("", "")):
+                with self.subTest(error=error), patch.object(ScriptedRole, "tool", side_effect=fire):
+                    result = run.run(Operation("wake", (), FailedSend(send, error=error)), validation.START)
+                    self.assertEqual((bool(result.failures), result.refusal), (not refusal, refusal))
+
     def test_a_tool_that_does_nothing_needs_the_exact_expected_words(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         waits = "not taken: Queued nothing"
         with temporary_run(root) as run, patch.object(validation, "work_read", return_value={}):
-            for output, reason, failed in ((waits, "", True), ("unchanged: ready", "", True), ("L41 Working", "", False),
-                                           (waits, waits, False), ("not taken: Working continue", waits, True)):
+            run.names.items[41] = "task"
+            run.names.questions["Q12"] = "question"
+            # The tool can end with 0 after an error. A copied item, such as item 7, can have an old fault.
+            fault, old, answer = "the_list: L41: no staff row", "the_list: L7: no staff row", "review-links question Q12: no row"
+            for output, errors, reason, failed in (
+                (waits, "", "", True), ("unchanged: ready", "", "", True), ("L41 Working", "", "", False),
+                (waits, "", waits, False), ("not taken: Working continue", "", waits, True),
+                ("", old, "", False), ("", f"{old}\n{fault}", "", True), ("", answer, "", True), (waits, fault, waits, True),
+            ):
                 action = Refusal(OTHER.name, ("take",), reason) if reason else Tool(OTHER.name, ("take",))
-                done = subprocess.CompletedProcess[str]([], 0, stdout=output + "\n")
-                with self.subTest(output=output, reason=reason), patch.object(ScriptedRole, "tool", return_value=done):
+                done = subprocess.CompletedProcess[str]([], 0, stdout=output + "\n", stderr=errors + "\n")
+                with self.subTest(output=output, errors=errors, reason=reason), patch.object(ScriptedRole, "tool", return_value=done):
                     result = run.run(Operation("take", (), action), validation.START)
                     self.assertEqual(bool(result.failures), failed, result.failures)
                     self.assertEqual(result.refusal, reason if not failed else "")
 
     def test_a_change_between_two_operations_is_a_failure_of_the_next_one(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        done = subprocess.CompletedProcess[str]([], 0, stdout="ok")
+        done = subprocess.CompletedProcess[str]([], 0, stdout="ok", stderr="")
         with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", return_value=done),
               patch.object(validation, "work_read", return_value={})):
             list_records.item_store(RUNNER.id).folder().mkdir(parents=True)
             save_item(41, "Original", OTHER.id)
             run.names.items[41] = "task"
+            copied, new = "a" * 32, "b" * 32
+            run.names.copied_faults.add(copied)
+
+            def tool(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
+                add_outbox_line(root, ("--key", new), "SENT")
+                return done
+
             # These lines are older than the first operation.
             add_outbox_line(root, ("--to", "nate"), "SENT")
             first, second, third = (Operation(name, (), Tool(OTHER.name, ("read",))) for name in ("first", "second", "third"))
@@ -602,7 +632,19 @@ class RunTests(unittest.TestCase):
             self.assertEqual(late.failures, ("Before this operation: task changed: title.",
                                              "Before this operation: send --to nate"))
             self.assertEqual((late.records, late.outbox), ({}, []))
-            self.assertEqual(run.run(third, validation.START).failures, ())
+            # A start of the page server writes this file. It is no change of the List.
+            _ = (root / "state/review-reply-proofs-moved.json").write_text('{"checked_ns": 1}', encoding="utf-8")
+            # A fault message of the copied List is no change, and it takes no name from the next operation.
+            add_outbox_line(root, ("--from", "review_save_bug", "--text", "Studio works again.",
+                                   "--key", f"review-save-fault:load:{copied}:0"), "SENT")
+            with patch.object(ScriptedRole, "tool", side_effect=tool):
+                last = run.run_last(third, validation.START)
+            self.assertEqual(last.failures, ())
+            self.assertEqual([line["arguments"] for line in cast(list[inside.OutboxLine], last.outbox)], [["--key", "id:third"]])
+            save_item(41, "Last title", OTHER.id)
+            add_outbox_line(root, ("--to", "nate"), "SENT")
+            self.assertEqual(run.with_late_changes(last).failures, ("After this operation: task changed: title.",
+                                                                   "After this operation: send --to nate"))
 
     def test_a_failed_notice_goes_out_before_the_operation_ends(self) -> None:
         fixture = test_the_list.TheListTests()
@@ -616,7 +658,7 @@ class RunTests(unittest.TestCase):
         def fail_send(*arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
             del program
             add_outbox_line(folder, arguments, "FAILED: outbox of the sealed copy")
-            return subprocess.CompletedProcess(arguments, 0, stdout="ok")
+            return subprocess.CompletedProcess(arguments, 0, stdout="ok", stderr="")
 
         late = "The page server did not send the saved notice again."
         for name, saved, failures in (("server repeats", [pending, pending, sent], ()),
@@ -650,7 +692,8 @@ class RunTests(unittest.TestCase):
         for action, sends, failure in (
             (Press("button"), 1, not_sent),
             (MoveUp(OTHER.name), 1, not_sent),
-            (Press("button", page="/console/images.html"), 2, not_sent),
+            (Press("button", sends=True), 1, not_sent),
+            (Press("button", page="/console/images.html", sends=True), 2, not_sent),
             (FileQuestion(OTHER.name, "Which color?"), 1, "action: Studio sent no reply command for the Question."),
         ):
             for late in (True, False):
@@ -674,7 +717,7 @@ class RunTests(unittest.TestCase):
                     """Reply before the message goes out, as the page server does."""
                     if isinstance(action, Press) and action.page:
                         answer([])
-                    elif not isinstance(action, FileQuestion):
+                    elif isinstance(action, MoveUp) or isinstance(action, Press) and not action.sends:
                         notices["press"] = pending
                     return dict(applied)
 
@@ -768,7 +811,7 @@ class RunTests(unittest.TestCase):
 
             def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
                 del role, program
-                return subprocess.CompletedProcess(arguments, 0, stdout=f"unchanged {plan.read_text(encoding='utf-8')}")
+                return subprocess.CompletedProcess(arguments, 0, stdout=f"unchanged {plan.read_text(encoding='utf-8')}", stderr="")
 
             with patch.object(ScriptedRole, "tool", tool):
                 result = run.run(Operation("save", (), Refusal(OTHER.name, ("save",), "unchanged {run}"), files=(
@@ -781,7 +824,7 @@ class RunTests(unittest.TestCase):
 
         def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
             save_item(42, "Changed", OTHER.id)
-            return subprocess.CompletedProcess([role.row.name, str(program), *arguments], 0, stdout="ok")
+            return subprocess.CompletedProcess([role.row.name, str(program), *arguments], 0, stdout="ok", stderr="")
 
         with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", tool),
               patch.object(validation, "work_read", return_value={}), patch.dict(
@@ -893,15 +936,18 @@ class RunTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cause = "the_list: dependencies must not form a cycle"
         reason = f"the_list.py update ended with 1: stderr: {cause}"
-        outcomes = iter((reason, "store unavailable", "", reason + " and the save failed", reason))
+        outcomes = iter((reason, "store unavailable", "", reason + " and the save failed", reason, reason))
 
         def refuse(*arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
             del program
             message = next(outcomes)
             if not message:
-                return subprocess.CompletedProcess(arguments, 0, stdout="ok")
+                return subprocess.CompletedProcess(arguments, 0, stdout="ok", stderr="")
             if arguments[-1] == "changed":
                 _ = (root / "state/queue.json").write_text('{"items":["L41"]}', encoding="utf-8")
+            if arguments[-1] == "projection":
+                (root / "state/.list-projection").mkdir()
+                _ = (root / "state/.list-projection/L41.json.z").write_bytes(b"new")
             raise RuntimeError(message)
 
         with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", side_effect=refuse),
@@ -916,6 +962,8 @@ class RunTests(unittest.TestCase):
                 Operation("unexpected success", ("first", "second"), action),
                 Operation("longer error", ("first", "second"), action),
                 Operation("changed record", ("first",), Refusal(OTHER.name, ("update", "--title", "changed"), cause)),
+                # The page server can write a projection at any time.
+                Operation("changed projection", (), Refusal(OTHER.name, ("update", "--title", "projection"), cause)),
             )
             results = [run.run(entry, validation.START + timedelta(hours=index))
                        for index, entry in enumerate(operations)]
@@ -1038,7 +1086,7 @@ raise SystemExit(status)
                 save_item(42, "Repair", OTHER.id)
                 raise RuntimeError("send failed")
             save_item(41, "Changed outside the test", keeper)
-            return subprocess.CompletedProcess([role.row.name, command, *arguments], 0, stdout="ok")
+            return subprocess.CompletedProcess([role.row.name, command, *arguments], 0, stdout="ok", stderr="")
 
         with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", tool),
               patch.object(validation, "work_read", side_effect=[OSError("work unavailable"), {}])):

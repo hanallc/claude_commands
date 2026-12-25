@@ -222,7 +222,8 @@ WAKES = (
     fire("wake.9", "work.wake"),
 
     update("wake.10.time", "work.wake", "--not-before", "{at:+1h}"),
-    Operation("wake.10.failed", ("work.wake",), FailedSend(FIRE)),
+    Operation("wake.10.failed", ("work.wake",), FailedSend(
+        FIRE, error="the_list: {item:work.wake}: FAILED: outbox of the sealed copy")),
     fire("wake.10", "work.wake"),
     fire("wake.10.again", "work.wake"),
     take("wake.10.take", "work.wake", WEST),

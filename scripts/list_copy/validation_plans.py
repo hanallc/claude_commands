@@ -109,7 +109,7 @@ PLAN_DESIGN = (
     Operation("design.6", (COUNTED,), Press(
         'article[data-owner="{role:plans-west}"] button[name="action"][value="feedback"]',
         before=(Type('article[data-owner="{role:plans-west}"] textarea[name="feedback"]', "Make a new picture."),),
-        page=MOCKUPS_PAGE,
+        page=MOCKUPS_PAGE, sends=True,
     )),
 )
 
