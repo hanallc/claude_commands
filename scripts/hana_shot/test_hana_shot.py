@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from typing import NotRequired, TypedDict, cast, override
+from typing import IO, NotRequired, TypedDict, cast, override
 import unittest
 from unittest import mock
 import zlib
@@ -113,8 +113,11 @@ elif sys.argv[-2:] == ["uname", "-s"]:
     print({system!r})
 elif sys.argv[-len({ioreg!r}):] == {ioreg!r}:
     sys.stdout.buffer.write(Path({console!r}).read_bytes())
-elif sys.argv[2] == "rm":
-    (remote / Path(sys.argv[-1]).name).unlink(missing_ok=True)
+elif sys.argv[2].startswith("mkdir -p "):
+    print({folder!r}, flush=True)
+    sys.stdin.read()
+    for shot in remote.iterdir():
+        shot.unlink()
 else:
     print("awake", flush=True)
     sys.stdin.read()
@@ -3492,13 +3495,17 @@ class RemoteTests(HanaShotTest):
         _ = console.write_bytes(MAC_IOREG_UNLOCKED.read_bytes())
         source = FAKE_REMOTE.format(
             python=sys.executable, remote=str(remote), log=str(self.ssh_log), copies=copies, system=system,
-            ioreg=IOREG, console=str(console),
+            ioreg=IOREG, console=str(console), folder=self.remote_folder,
         )
         for name in ("scp", "ssh"):
             fake = bin_directory / name
             _ = fake.write_text(source)
             fake.chmod(0o755)
         return remote
+
+    @property
+    def remote_folder(self) -> str:
+        return f"{conf.read('build_folders').text('roots.scratch')}/hana-shot-a1B2c3"
 
     @property
     def ssh_log(self) -> Path:
@@ -3510,24 +3517,38 @@ class RemoteTests(HanaShotTest):
         return [cast(list[str], json.loads(line)) for line in self.ssh_log.read_text().splitlines()]
 
     @process_boundary
-    def test_remote_shot_copies_the_png_back_and_removes_it_there(self) -> None:
+    def test_remote_shot_copies_the_png_back_and_the_end_of_the_run_removes_it_there(self) -> None:
         remote = self.fake_remote(copies=True)
         result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.scratch / "shot.png").read_bytes().startswith(b"\x89PNG"))
         [screenshot] = self.fake.methods("brp_extras/screenshot")
         remote_path = cast(str, screenshot["path"])
-        self.assertRegex(remote_path, r"^/tmp/hana_shot_[0-9]+_1\.png$")
-        [uname, copy, removal] = self.ssh_calls()
+        self.assertEqual(remote_path, f"{self.remote_folder}/1.png")
+        [uname, folder, copy] = self.ssh_calls()
         self.assertEqual(uname, [*REMOTE_PROBE, "uname", "-s"])
         self.assertEqual(copy[:3], ["scp", "-q", f"{REMOTE_HOST}:{remote_path}"])
         self.assertEqual(Path(copy[3]).parent, self.scratch)
         self.assertEqual(self.fake.methods("world.mutate_components"), [], "a Linux host keeps its window level")
-        self.assertEqual(removal, ["ssh", REMOTE_HOST, "rm", "-f", remote_path])
+        self.assertEqual(folder[:2], ["ssh", REMOTE_HOST])
         self.assertEqual(list(remote.iterdir()), [])
         self.assertEqual([path.name for path in self.scratch.glob(".shot-*")], [])
         line = cast(dict[str, object], json.loads(self.timings.read_text()))
         self.assertEqual(line["host"], "mac")
+
+    def test_the_remote_folder_goes_when_the_connection_ends(self) -> None:
+        root = self.scratch / "scratch root"
+        for shell in ("bash", "zsh"):
+            if (program := shutil.which(shell)) is None:
+                continue
+            with self.subTest(shell=shell):
+                holder = subprocess.Popen([program, "-c", hana_shot.remote_folder_command(str(root))],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                folder = Path(cast(IO[bytes], holder.stdout).readline().decode().strip())
+                _ = (folder / "1.png").write_bytes(b"shot")
+                self.assertEqual((folder.parent, folder.name[:10]), (root, "hana-shot-"))
+                _ = holder.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(list(root.iterdir()), [])
 
     def test_remote_copy_that_leaves_no_file_fails(self) -> None:
         remote = self.fake_remote(copies=False)
@@ -3535,13 +3556,12 @@ class RemoteTests(HanaShotTest):
         self.assertEqual(result.returncode, 1, result.stderr)
         [screenshot] = self.fake.methods("brp_extras/screenshot")
         self.assertIn(f"no PNG came back from {REMOTE_HOST}:{screenshot['path']}", result.stderr)
-        uname, copy = self.ssh_calls()
+        uname, _, copy = self.ssh_calls()
         self.assertEqual(
             [uname, copy[:3]],
             [[*REMOTE_PROBE, "uname", "-s"], ["scp", "-q", f"{REMOTE_HOST}:{screenshot['path']}"]],
-            "the remote shot is kept",
         )
-        self.assertEqual(len(list(remote.iterdir())), 1)
+        self.assertEqual(list(remote.iterdir()), [], "a failed copy leaves no shot there")
         self.assertFalse((self.scratch / "shot.png").exists())
         self.assertEqual(self.timing_lines()[0]["failure_reason"], "copy_failed")
 
@@ -3556,7 +3576,7 @@ class RemoteTests(HanaShotTest):
         ])
         self.assertEqual(self.fake.window_level, "Normal")
         calls = self.ssh_calls()
-        uname, before_start, awake, before_capture, copy = calls[:5]
+        uname, before_start, awake, _, before_capture, copy = calls[:6]
         self.assertEqual(uname, [*REMOTE_PROBE, "uname", "-s"])
         self.assertEqual(before_start, [*REMOTE_PROBE, *IOREG])
         self.assertEqual(before_capture, [*REMOTE_PROBE, *IOREG])
