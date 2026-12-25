@@ -61,7 +61,7 @@ from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
-from scripts.lib import conf, journal_files, process_start, process_stop, test_hang_guard, waits
+from scripts.lib import build_folders, conf, journal_files, process_start, process_stop, socket_test_support, test_hang_guard, waits
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -4348,19 +4348,19 @@ process.stdout.write($("leftover-rows").innerHTML);
                 del payload["fresh_until"]
                 assert_status_states(self, page, seconds, payload)
 
-    def test_page_proof_removes_chrome_files_after_exit_and_a_killed_child(self) -> None:
+    def test_page_proof_removes_chrome_files_after_exit_a_killed_child_and_a_killed_proof(self) -> None:
         executable = node_executable()
         chrome = self.root / "chrome"
         report = self.root / "chrome-report.json"
         _ = chrome.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r"""
-            import base64, hashlib, json, os, signal, socket, sys, tempfile
+            import base64, hashlib, json, os, signal, socket, subprocess, sys, tempfile
             from pathlib import Path
             profile = next(argument.split('=', 1)[1] for argument in sys.argv if argument.startswith('--user-data-dir='))
             allocated = tempfile.mkdtemp(prefix='url_fetcher_')
             record = {'profile': profile, 'temporary': os.environ['TMPDIR'], 'allocated': allocated}
             report = Path(os.environ['CHROME_REPORT'])
             report.write_text(json.dumps(record))
-            if os.environ['CHROME_END'] in ('request', 'hold'):
+            if os.environ['CHROME_END'] in ('request', 'hold', 'killed proof'):
                 with socket.socket() as server:
                     server.bind(('127.0.0.1', 0))
                     server.listen(1)
@@ -4383,10 +4383,16 @@ process.stdout.write($("leftover-rows").innerHTML);
                         payload = bytes(value ^ mask[index % 4] for index, value in enumerate(stream.read(size)))
                         record['request'] = json.loads(payload)['method']
                         report.write_text(json.dumps(record))
-                        if os.environ['CHROME_END'] == 'hold':
-                            # Chrome holds its answer; the stop comes as the hang guard sends it.
-                            os.kill(os.getppid(), signal.SIGTERM)
+                        # Chrome holds its answer; the stop comes as the hang guard sends it.
+                        stops = {'hold': signal.SIGTERM, 'killed proof': signal.SIGKILL}
+                        if os.environ['CHROME_END'] in stops:
+                            # The proof is the parent of the process that holds Chrome.
+                            proof = subprocess.check_output(['ps', '-o', 'ppid=', '-p', str(os.getppid())], text=True)
+                            os.kill(int(proof), stops[os.environ['CHROME_END']])
                             stream.read()
+                        if os.environ['CHROME_END'] == 'killed proof':
+                            # The run folder goes only after this process ends.
+                            signal.pause()
                         os.kill(os.getpid(), signal.SIGKILL)
             if os.environ['CHROME_END'] == 'kill':
                 os.kill(os.getpid(), signal.SIGKILL)
@@ -4394,7 +4400,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         """))
         chrome.chmod(0o755)
         proof = self.root / "proof"
-        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ())):
+        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ()),
+                                ("killed proof", ())):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
@@ -4411,20 +4418,27 @@ process.stdout.write($("leftover-rows").innerHTML);
                     # No proof tab is attached, so the stop names the stub's moves and reads no page state.
                     self.assertIn("\nqueue move posts to the stub: 0, last none\n", result.stderr)
                     self.assertNotIn("page state", result.stderr)
+                elif ending == 'killed proof':
+                    self.assertEqual(result.returncode, -signal.SIGKILL)
                 else:
                     self.assertIn("Chrome closed before its debugger started", result.stderr)
                 record = cast(dict[str, str], json.loads(report.read_text()))
-                if ending in ('request', 'hold'):
+                if ending in ('request', 'hold', 'killed proof'):
                     self.assertEqual(record['request'], 'Target.createTarget')
                 profile, temporary, allocated = (Path(record[key]) for key in ("profile", "temporary", "allocated"))
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
                     system_root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser()
-                self.assertEqual(profile.parent, system_root)
-                self.assertFalse(profile.is_relative_to(caller))
-                self.assertTrue(temporary.is_relative_to(profile))
+                # The fixture has its own build root, so the run folder of the proof is below the caller's TMPDIR.
+                run = profile.parents[1]
+                self.assertEqual(run.parent, caller / build_folders.TEST_RUNS_NAME)
+                self.assertEqual(temporary.parent, system_root / socket_test_support.PARENT)
                 self.assertTrue(allocated.is_relative_to(temporary))
-                self.assertFalse(profile.exists())
-                self.assertEqual(list(caller.iterdir()), [])
+                # A killed proof leaves the removal to the process that holds Chrome.
+                deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+                while (list(caller.rglob("*")) != [run.parent] or temporary.exists()) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(list(caller.rglob("*")), [run.parent])
+                self.assertFalse(temporary.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "the parent death signal is Linux only")
     def test_a_stopped_test_process_ends_its_shared_chrome_and_keeps_its_profile_in_its_temporary_folder(self) -> None:
@@ -4434,7 +4448,7 @@ process.stdout.write($("leftover-rows").innerHTML);
             from scripts.build_queue.test_memory_feed_render import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
-            address = shared_chrome_debugger(Holder)
+            address = shared_chrome_debugger(Holder).address
             signal.signal(signal.SIGTERM, lambda *_: None)
             print(address, flush=True)
             sys.stdin.read()
@@ -4666,20 +4680,26 @@ process.stdout.write($("leftover-rows").innerHTML);
         _ = (source / "memory_live.html").write_text("<html></html>")
         _ = (source / "memory.json").write_text("{}")
         _ = (source / "report.json").write_text("{}")
-        python = self.root / "unexpected-python"
-        _ = python.write_text('#!/bin/sh\ntouch "$PYTHON_REPORT"\nexit 1\n')
+        python = self.root / "python"
+        _ = python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "$PYTHON_REPORT"\nexec {sys.executable} "$@"\n')
         python.chmod(0o755)
         chrome = self.root / "chrome"
         _ = chrome.write_text('#!/bin/sh\ntouch "$CHROME_REPORT"\nexit 1\n')
         chrome.chmod(0o755)
         python_report = self.root / "python-started"
         chrome_report = self.root / "chrome-started"
-        environment = {**os.environ, "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
+        caller = self.root / "caller"
+        caller.mkdir()
+        environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
                        "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
         result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
                                     str(self.root / "proof"), "--aws-cost-shots", str(source)],
                                    env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        self.assertFalse(python_report.exists())
+        # The only Python program is the one that holds Chrome.
+        self.assertEqual(python_report.read_text(), textwrap.dedent("""\
+            -c
+            from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
+            """))
         self.assertTrue(chrome_report.is_file(), result.stderr)
         self.assertIn("Chrome closed before its debugger started", result.stderr)
 
