@@ -164,12 +164,14 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
             with (self.subTest(branch=branch),
                   mock.patch.object(gate, "gate_production", side_effect=publish_legacy),
                   mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
-                  mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
+                  mock.patch.object(output_sweep_request, "submit_merged_worktree_sweep") as submit):
+                old_main = self.git(self.origin, "rev-parse", "main")
                 result = self.run_gate("--repo", str(checkout), "--merge-branch", branch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.git(self.origin, "rev-parse", branch), self.git(checkout, "rev-parse", "HEAD"))
                 if branch == "main":
-                    submit.assert_called_once_with(checkout)
+                    submit.assert_called_once_with(checkout, output_sweep_request.MergedCommits(
+                        old_main, self.git(checkout, "rev-parse", "HEAD")))
                 else:
                     submit.assert_not_called()
 
