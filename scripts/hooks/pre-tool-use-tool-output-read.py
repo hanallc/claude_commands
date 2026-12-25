@@ -9,7 +9,7 @@ with no prompt (probed 2026-10-18), so this hook refuses the call and names them
 
 `rm`, `cp`, `mv` and `tee` with a saved-output path, and a `>` redirect into one, also ask, and
 units have waited hours on them (2026-10-21). Nothing needs deleting, so this hook refuses them
-and names `cat <file> > /tmp/claude/<name>` to keep a copy. A command this hook cannot split is
+and names `cat <file> > $TMPDIR/<name>` to keep a copy. A command this hook cannot split is
 allowed.
 """
 
@@ -116,7 +116,7 @@ def change_refusal(program: str) -> str:
     return (
         f"Refused: this {program} on saved tool output asks for permission and waits on the user.\n"
         + "Leave saved output alone: nothing needs deleting. "
-        + "To keep a copy, use `cat <file> > /tmp/claude/<name>`."
+        + "To keep a copy, use `cat <file> > $TMPDIR/<name>`."
     )
 
 

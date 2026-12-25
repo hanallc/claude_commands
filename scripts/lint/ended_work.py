@@ -108,14 +108,20 @@ def item_ends(items: Iterable[str]) -> dict[str, WorkEnd]:
 def work_end(record: work_record.WorkRecord, items: dict[str, WorkEnd]) -> WorkEnd:
     """When the recorded work ended, or why its end is not proved."""
     if record.item:
-        return items.get(record.item, WorkKeepReason.ITEM_UNKNOWN)
-    if not record.end:
-        return WorkKeepReason.WORK_OPEN
+        closed, start = items.get(record.item, WorkKeepReason.ITEM_UNKNOWN), _moment(record.start)
+        if isinstance(closed, WorkKeepReason) or isinstance(start, WorkKeepReason):
+            return closed if isinstance(closed, WorkKeepReason) else start
+        # Work can start on a closed item.
+        return max(closed, start)
+    return _moment(record.end) if record.end else WorkKeepReason.WORK_OPEN
+
+
+def _moment(text: str) -> WorkEnd:
     try:
-        end = datetime.fromisoformat(record.end)
+        moment = datetime.fromisoformat(text)
     except ValueError:
         return WorkKeepReason.RECORD_UNREADABLE
-    return end if end.tzinfo is not None else WorkKeepReason.RECORD_UNREADABLE
+    return moment if moment.tzinfo is not None else WorkKeepReason.RECORD_UNREADABLE
 
 
 def keep_reason(folder: Path, items: dict[str, WorkEnd], now: float, kept_for: int) -> WorkKeepReason | None:

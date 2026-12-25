@@ -43,6 +43,9 @@ An older run keeps its state in `<run root>/<run-id>/`. The run root is `/sessio
 | The claim of an edit with no phase | `unit/edits/adhoc-edit-<hash>` |
 
 `progress_history.py work-folder` saves the name, makes the folder and prints it.
+It also writes the record of open work (`work.json`) when the folder has none, so the cleanup knows each work folder.
+Before the phase starts, the record of a plan phase or a style ticket has the kind `task`. The phase start writes the final kind.
+An open phase with no saved kind gets a `task` record with no List item, so its folder stays until the phase ends.
  Deleting `/tmp`
 does not remove the durable event stream.
 

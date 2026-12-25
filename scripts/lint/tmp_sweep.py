@@ -168,15 +168,9 @@ SYSTEM_TEMP_ROOT = "/tmp"
 MEMORY_ROOT = "/dev/shm"
 # Names that system libraries keep in memory: LTTng wait files and POSIX semaphores.
 MEMORY_SYSTEM_PREFIXES = ("lttng-ust-wait-", "sem.")
-# The hook can use the former session root. A run and a session use the RUN_TEMP_NAME folder of their run folder.
-class SessionTemporaryRoot(Protocol):
-    ROOT: str
-
-    def temp_parent(self) -> Path: ...
-
-
-_session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
-SESSION_TEMP_ROOT = _session_temp.ROOT
+# Older sessions left their temporary folders in the former session root.
+SESSION_TEMP_ROOT = str(session_folder.FORMER_ROOT)
+# A run and a session use this folder of their run folder.
 RUN_TEMP_NAME = session_folder.TEMP
 # Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
@@ -480,8 +474,8 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
     temp_real = tuple(os.path.realpath(root) for root in temp)
     wide = (SYSTEM_TEMP_ROOT,) if wide_roots is None else wide_roots
     if session_temp_roots is None:
-        session_parent = str(_session_temp.temp_parent()) if SESSION_TEMP_ROOT == _session_temp.ROOT else SESSION_TEMP_ROOT
-        session_temp_roots = (session_parent,)
+        former = str(session_folder.former_root()) if SESSION_TEMP_ROOT == str(session_folder.FORMER_ROOT) else SESSION_TEMP_ROOT
+        session_temp_roots = (former,)
     copies = (copy_record.copies_root(), copy_record.FORMER_COPIES_ROOT) if live else (Path(tmp_root) / "copies",)
     memory = ((MEMORY_ROOT,) if live else ()) if memory_roots is None else memory_roots
     return Roots((os.path.realpath(tmp_root),), tuple(os.path.realpath(root) for root in runs), projects,

@@ -1054,13 +1054,15 @@ For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `fi
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
 The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) and reads no folder name (`scripts/lint/ended_work.py`).
-1. The work ended. Work with a List item ended when the item closed. Delivered is not Closed. Other work ended at the `end` time of its record.
+1. The work ended. Work with a List item ended when the item closed. Delivered is not Closed. If the work started after the item closed, the start time counts. Other work ended at the `end` time of its record.
 2. `work_folder.keep_days` days passed after that time.
 3. No open phase, worker, running command, process or file claim uses the folder. An open phase keeps the folder of a Closed item.
 4. The folder has no `KEEP` file and no `bulk/KEEP` file.
 5. Nothing in the folder changed in the last 4 hours, and its Git work is saved.
 A folder with an unreadable record, or with an item that the List cannot find or read, stays. The sweep names it.
 A folder with no `work.json` is outside this kind.
+`progress_history.py work-folder` writes the record when it makes the folder, also before the phase starts.
+The scratch guard refuses a new folder that an agent makes by hand beside the `unit` folder (`build-memory-admission.md`).
 The sweep lists a closed phase folder without `work.json` in `<run>/phases/` with no removal kind.
 A `KEEP` or `bulk/KEEP` file keeps the folder off the list.
 A folder with a `work.json` gets no row from another rule. A retired run goes as one `retired-unit-run` row.

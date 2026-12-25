@@ -3040,13 +3040,15 @@ class EndedWorkTests(RunDataCase):
     def days_ago(self, days: float) -> datetime:
         return datetime.fromtimestamp(self.now - days * DAY, UTC)
 
-    def work(self, name: str, *, item: str = "", days: float | None = 20, parent: Path | None = None) -> Path:
+    def work(self, name: str, *, item: str = "", days: float | None = 20, started: float = 30,
+             parent: Path | None = None) -> Path:
         """A work folder with notes and a trace. Its work ended this many days ago, or is open."""
         folder = (parent or self.run_folder / "phases") / name
         _ = write(folder / "notes")
         _ = write(folder / "bulk/trace")
         end = "" if days is None else self.days_ago(days).isoformat()
-        work_record.write(folder, work_record.WorkRecord(work_record.WorkKind.PHASE, name, item, self.days_ago(30).isoformat(), end))
+        work_record.write(folder, work_record.WorkRecord(work_record.WorkKind.PHASE, name, item,
+                                                         self.days_ago(started).isoformat(), end))
         return folder
 
     def results(self, *folders: Path) -> dict[str, str]:
@@ -3084,12 +3086,14 @@ class EndedWorkTests(RunDataCase):
         # The phase record has an old end in each case. Only the item counts.
         folders = [self.work(f"of-{item}", item=item) for item in ("L1", "L2", "L3", "L4", "L5")]
         open_work = self.work("open", days=None)
+        after_close = self.work("after-close", item="L1", started=1)
         with redirect_stderr(io.StringIO()) as errors:
-            results = self.results(*folders, open_work)
+            results = self.results(*folders, open_work, after_close)
         reason = ended_work.WorkKeepReason
         self.assertEqual(results, {
             "of-L1": tmp_sweep.ENDED_WORK_REASON, "of-L2": reason.RECENT_END.value, "of-L3": reason.ITEM_OPEN.value,
-            "of-L4": reason.ITEM_UNREADABLE.value, "of-L5": reason.ITEM_UNKNOWN.value, "open": reason.WORK_OPEN.value})
+            "of-L4": reason.ITEM_UNREADABLE.value, "of-L5": reason.ITEM_UNKNOWN.value, "open": reason.WORK_OPEN.value,
+            "after-close": reason.RECENT_END.value})
         named = {line.split(": ")[1] for line in errors.getvalue().splitlines() if line.startswith("tmp sweep: ")}
         self.assertEqual(named, {str(folders[3]), str(folders[4])})
 
