@@ -964,7 +964,7 @@ class ListPageTests(ListPageFixture):
  const posts=requests.length;
  check(field.readOnly,'The words cannot change while the save waits.');
  const notice=reply.querySelector('[role=alert]'),wait=reply.querySelector('[data-save-wait]');
- const closed=()=>notice.hidden && !wait.hidden && wait.textContent==='Saving your words. Keep this page open.';
+ const closed=()=>notice.hidden && !wait.hidden && wait.textContent==='Sending your words. Keep this page open.';
  check(closed(),'The closed box says why.');
  const [boxPlace,linePlace,buttonPlace]=[field,wait,reply.querySelector('button[value]')].map(node=>node.getBoundingClientRect());
  check(linePlace.top>=boxPlace.bottom && buttonPlace.top>=linePlace.bottom,'The line stands between the box and the buttons.');

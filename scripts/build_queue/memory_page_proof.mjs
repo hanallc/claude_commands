@@ -2477,7 +2477,7 @@ try {
                 }
                 for (let press = 0; press < 3; press += 1) await escape();
                 assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
-                assert.equal(await closedReason(), 'Saving your words. Keep this page open.', name);
+                assert.equal(await closedReason(), 'Sending your words. Keep this page open.', name);
                 assert.ok(await evaluate(`[...document.querySelectorAll('.kill-buttons button')]
                   .every(button => Number(getComputedStyle(button).opacity) < 1)`), 'The buttons look off.');
                 const waitSpace = await bottomSpace();

@@ -957,7 +957,7 @@ class ImagesTests(ImagesFixture):
   await until(() => !last.disabled && !host.querySelector('[data-send-undo] button'), 'The failed send did not end.');
   form.requestSubmit(last);
   await until(() => host.querySelector('[data-send-undo] button'), 'The last Undo toast did not show.');
-  check(!wait.hidden && wait.textContent === 'Saving your words. Keep this page open.', 'The wait has the save line.');
+  check(!wait.hidden && wait.textContent === 'Sending your words. Keep this page open.', 'The wait has the save line.');
   host.querySelector('[data-send-undo] button').click();
   check(card.getClientRects().length && wait.hidden && !wait.textContent, 'The save line goes away at the press on Undo.');
   await until(() => status.textContent === 'Undone. Edit and send again.', 'The card did not say Undone after the wait.');
@@ -2312,7 +2312,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  check(posts.length === 4, 'The next press sends its answer.');
  check(shown(id) && form(id).elements.feedback.readOnly, 'The card stays closed in view.');
  check([...form(id).querySelectorAll('button')].every(button => Number(getComputedStyle(button).opacity) < 1), 'The buttons look off.');
- check(status().hidden && !wait().hidden && wait().textContent === 'Saving your words. Keep this page open.',
+ check(status().hidden && !wait().hidden && wait().textContent === 'Sending your words. Keep this page open.',
        'The closed box says why.');
  check(form(id).elements.feedback.compareDocumentPosition(wait()) & Node.DOCUMENT_POSITION_FOLLOWING &&
        wait().nextElementSibling.matches('.review-actions'), 'The line stands between the box and the buttons.');
@@ -2322,7 +2322,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
        wait().hidden && !wait().textContent, 'The refusal opens the box and replaces the reason.');
  send().click();
  const line = wait();
- check(posts.length === 5 && status().hidden && !line.hidden && line.textContent === 'Saving your words. Keep this page open.', 'The next wait shows the line.');
+ check(posts.length === 5 && status().hidden && !line.hidden && line.textContent === 'Sending your words. Keep this page open.', 'The next wait shows the line.');
  posts[4](new Response(JSON.stringify({state:'done'})));
  for (let step = 0; step < 80 && line.isConnected; step++) await new Promise(resolve => setTimeout(resolve, 25));
  check(!line.isConnected && line.hidden && !line.textContent, 'The line goes away after the accepted save.');

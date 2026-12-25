@@ -4109,7 +4109,7 @@ Storage.prototype.setItem = function(key, value) {
   send.click();
   await until(() => reply, 'The Send did not start.');
   check(dialog.open && words.disabled, 'The dialog stays closed for changes in view.');
-  check(error.hidden && !state.hidden && state.textContent === 'Saving your words. Keep this page open.',
+  check(error.hidden && !state.hidden && state.textContent === 'Sending your words. Keep this page open.',
         'The closed dialog says why.');
   reply(Response.json({error:'The server refused this Send.'}, {status:409}));
   await until(() => !words.disabled, 'The refusal did not open the dialog.');
@@ -4117,7 +4117,7 @@ Storage.prototype.setItem = function(key, value) {
   reply = undefined;
   send.click();
   await until(() => reply, 'The second Send did not start.');
-  check(!state.hidden && state.textContent === 'Saving your words. Keep this page open.', 'The second wait shows the line.');
+  check(!state.hidden && state.textContent === 'Sending your words. Keep this page open.', 'The second wait shows the line.');
   reply(Response.json({id:'I1',key:'investigation/owner/I1'}));
   await until(() => !dialog.open, 'The accepted Send did not close the dialog.');
   check(state.hidden && !state.textContent, 'The line goes away after the accepted Send.');

@@ -6462,7 +6462,7 @@ class ChangePageTests(unittest.TestCase):
    failures.push('The answer can change before the reply.');
   const state=row.querySelector('[data-save-state]');
   const wait=row.querySelector('[data-save-wait]');
-  const closed=()=>state.hidden && !wait.hidden && wait.textContent==='Saving your words. Keep this page open.';
+  const closed=()=>state.hidden && !wait.hidden && wait.textContent==='Sending your words. Keep this page open.';
   if(!closed()) failures.push('The closed box gives no reason.');
   if(!(field.compareDocumentPosition(wait)&Node.DOCUMENT_POSITION_FOLLOWING) || wait.nextElementSibling!==form.querySelector('.answer-actions,.question-actions'))
    failures.push('The save state is not between the box and its buttons.');
@@ -6507,7 +6507,7 @@ class ChangePageTests(unittest.TestCase):
   const saving=save(row,form,kind==='questions' ? 'answer' : 'feedback');
   const button=()=>top.document.querySelector('[data-send-undo] button');
   await until(button,'Undo did not appear.');
-  if(wait.hidden || wait.textContent!=='Saving your words. Keep this page open.') failures.push('The wait shows no save line.');
+  if(wait.hidden || wait.textContent!=='Sending your words. Keep this page open.') failures.push('The wait shows no save line.');
   button().click();
   const undone=()=>wait.hidden && !wait.textContent && !state.hidden && state.textContent==='Undone. Edit and send again.';
   if(!release || !undone()) failures.push('Only the Undone line must show before the Undo reply.');
