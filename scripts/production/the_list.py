@@ -8027,7 +8027,8 @@ def _native_question_late(path: Path, item: ListItem) -> bool:
     except OSError:
         return False
     since = _stored_moment(state[0]) if state else None
-    return state[1:2] == [_LATE_QUESTION] and (since is None or not any(True for _ in _questions_to_nate(item, since)))
+    return state[1:2] == [_LATE_QUESTION] and (since is None or not any(
+        end is None or _with_zone(end) > since for end in _questions_to_nate(item, since)))
 
 
 def _sent_moment(native: NativeQuestion) -> datetime:
@@ -8427,7 +8428,7 @@ def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.
 
 
 def _end_late(keeper: staff.StaffId, item: ListItem, native: NativeQuestion) -> None:
-    """Remove the Late mark of a report that waits no more. Its item can stay New."""
+    """Remove the Late mark of what nate sent, because no agent must answer it now. Its item can stay New."""
     path = _holders_path(_question_receipts(folder(keeper)), item.id, native.order_id)
     with _report_file_fault(path), suppress(ValueError):
         if (holders := _read_holders(path)) is not None and holders.late:
@@ -8457,7 +8458,8 @@ def _open_native_questions(store: record_store.NumberedRecords, headers: Questio
                            ) -> Iterator[tuple[ListItem, NativeQuestion]]:
     """Read what waits from New item. A Closed or Parked item gives none.
 
-    A question or a report gives none while an agent waits for nate with a later question.
+    A question or a report gives none while an agent waits for nate with a later question. Its Late mark ends,
+    because an order can go out in the same run in which the agent asks nate.
     """
     for identity, fields in headers.items():
         reported = (fields.get("state") == ItemState.NEW and new_item_dialog.KEY_PREFIX in
@@ -8472,7 +8474,11 @@ def _open_native_questions(store: record_store.NumberedRecords, headers: Questio
         except RECORD_FAULTS as error:
             print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
             continue
-        yield from ((item, native) for native in waiting if not _nate_must_answer(item, native))
+        for native in waiting:
+            if _nate_must_answer(item, native):
+                _end_late(store.owner, item, native)
+            else:
+                yield item, native
 
 
 def _send_native_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot, moment: datetime,

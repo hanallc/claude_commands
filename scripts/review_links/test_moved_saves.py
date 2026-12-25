@@ -3435,10 +3435,26 @@ class MovedSaveTests(ReviewLinksServerFixture):
         receivers = self.question_job(saved, identity, keeper, set(), [])
         self.ask_nate(identity, keeper, assignee, start.replace(second=0, microsecond=0), None, "exchange")
         self.assertEqual(receivers(10), [])
-        since = start.replace(second=50)
-        item = list_records.load(keeper, identity)
-        self.assertEqual(list(the_list._questions_to_nate(item, since)), [None])  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(list(the_list._questions_to_nate(item, since + timedelta(minutes=1))), [])  # pyright: ignore[reportPrivateUsage]
+        path = the_list._holders_path(  # pyright: ignore[reportPrivateUsage]
+            list_records.folder(keeper) / ".question-reminders", identity, self.first_wait(saved))
+        path.parent.mkdir(exist_ok=True)
+        minute = start.replace(second=0, microsecond=0) + timedelta(minutes=20)
+
+        def late(since: datetime, answered: datetime | None) -> bool:
+            """Give the present agent its order at 'since', in the minute in which it asked nate or later."""
+            the_list._save_holders(path, the_list.QuestionHolders((assignee.id,), since, late=True))  # pyright: ignore[reportPrivateUsage]
+            self.ask_nate(identity, keeper, assignee, minute, answered, "exchange")
+            return self.question_is_late(identity, keeper)
+
+        answered = minute + timedelta(seconds=40)
+        self.assertFalse(late(minute + timedelta(seconds=10), None))
+        self.assertFalse(late(minute + timedelta(seconds=10), answered))
+        # The wait that starts at the answer can end with no answer of the agent.
+        self.assertTrue(late(answered, answered))
+        # An order went out after the agent asked nate. The next run removes its mark.
+        self.assertTrue(late(minute + timedelta(minutes=1), None))
+        self.assertEqual(receivers(22), [])
+        self.assertFalse(self.question_is_late(identity, keeper))
 
     def test_a_fault_of_the_staff_or_of_a_question_record_stops_no_order_of_another_item(self) -> None:
         # One fixture gives the two items.
