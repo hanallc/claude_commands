@@ -6071,6 +6071,7 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
             kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
             kinds.IDLE_WORKTREE_OUTPUT: IDLE_WORKTREE_OUTPUT_RULE,
             kinds.CARGO_BERTH_OUTPUT: CARGO_BERTH_OUTPUT_RULE,
+            kinds.IDLE_COPY: IDLE_COPY_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
@@ -6111,6 +6112,9 @@ UNMEASURED_ZERO_REASONS = frozenset({
     *COPY_REASONS, finished_output.RETIRED_BUILD_REASON, FINISHED_WORKTREE_REASON, FINISHED_WORKTREE_EQUAL_REASON,
     BERTH_STAGE_REASON,
 })
+IDLE_COPY_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.IDLE_COPY.value,
+    f"{removal_approval.RemovalKind.IDLE_COPY.value}-removal-proof.json", COPY_REASONS)
 CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value,
     f"{removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value}-removal-proof.json",
@@ -6279,6 +6283,12 @@ class FirstRun:
         return removal_approval.list_digest(self.lines)
 
     @cached_property
+    def sizes(self) -> tuple[DiskSize, ...]:
+        """The size of each row. The sweep does not measure an idle copy, so the first read measures each copy that exists."""
+        copies = self.kind is removal_approval.RemovalKind.IDLE_COPY
+        return tuple(build_folder_size(row.path) if copies and row.path.is_dir() else row_size(row) for row in self.rows)
+
+    @cached_property
     def finished_worktrees(self) -> tuple[GoingWorktree | StayingWorktree, ...]:
         """The parts or the keep reason of each row at the time of the first read. That read measures the build folders."""
         if self.kind not in FINISHED_WORKTREE_RULES:
@@ -6295,7 +6305,7 @@ class FirstRun:
     def total(self) -> str:
         rows = f"{len(self.rows)} rows"
         if self.kind not in FINISHED_WORKTREE_RULES:
-            return f"{rows}, {total_size_text([row_size(row) for row in self.rows])}"
+            return f"{rows}, {total_size_text(self.sizes)}"
         going = [worktree for worktree in self.finished_worktrees if isinstance(worktree, GoingWorktree)]
         sizes = [worktree.build_folder.size for worktree in going if isinstance(worktree.build_folder, BuildFolder)]
         folders = total_size_text(sizes, " of build folders") if sizes else "no build folders to remove"
@@ -6304,8 +6314,8 @@ class FirstRun:
     def show(self) -> None:
         print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
         judged = self.finished_worktrees
-        for index, row in enumerate(self.rows):
-            print(f"{removal_guard.single_line(str(row.path))}\t{size_text(row_size(row))}\t{row.reason}")
+        for index, (row, size) in enumerate(zip(self.rows, self.sizes, strict=True)):
+            print(f"{removal_guard.single_line(str(row.path))}\t{size_text(size)}\t{row.reason}")
             if judged:
                 print(judged[index].line)
         print(f"total: {self.total}")
@@ -7946,7 +7956,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     cutoff = unused_cutoff(now)
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
     removing = not dry_run and settings.text("removal.mode") == "remove"
-    remove_copies = removing and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY)
+    remove_copies = (removing and IDLE_COPY_RULE.proved()
+                     and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
     # Their build folders go with them, so the judgment below does not list these folders.
     status = end_finished_worktrees(plan, scope, steps, removing=removing)

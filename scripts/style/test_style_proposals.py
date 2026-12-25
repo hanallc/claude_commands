@@ -3477,12 +3477,14 @@ cat "$ANSWER"
         checkout = Path(__file__).resolve().parents[2]
         script = ("from pathlib import Path\n"
                   + "import sys\n"
+                  + "from scripts.lib.fsync_test_support import disk_syncs_skipped\n"
                   + "from scripts.style.test_style_proposals import measure_stored_filing, prepare_stored_filing\n"
                   + "root = Path(sys.argv[1])\n"
-                  + "if len(sys.argv) == 3:\n"
-                  + "    prepare_stored_filing(root, int(sys.argv[2]))\n"
-                  + "else:\n"
-                  + "    print(measure_stored_filing(root))")
+                  + "with disk_syncs_skipped():\n"
+                  + "    if len(sys.argv) == 3:\n"
+                  + "        prepare_stored_filing(root, int(sys.argv[2]))\n"
+                  + "    else:\n"
+                  + "        print(measure_stored_filing(root))")
 
         def probe(*arguments: str) -> str:
             run = subprocess.run([sys.executable, "-c", script, str(self.root), *arguments], cwd=checkout,

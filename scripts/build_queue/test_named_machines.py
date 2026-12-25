@@ -41,7 +41,7 @@ from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_pressure_reading
 from scripts.mac_test import claim_state, eligibility
-from scripts.direct.verify_machine_pin_test_support import ENV_NEEDS_MAC_PIN
+from scripts.direct.verify_machine_pin_test_support import ENV_NEEDS_MAC_PIN, PARSER_FUNCTIONS
 from scripts.lib import build_folders, unit_runs
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1690,8 +1690,7 @@ class MachinePermissionTests(unittest.TestCase):
         _ = (repository / ".gitignore").write_text("target/\n")
         script = "\n".join((
             "set -u",
-            shell_functions(direct / "verify.sh", "verify_option_takes_value", "read_machine_pin", "apply_machine_pin",
-                            "parse_routing_arguments"),
+            shell_functions(direct / "verify.sh", "read_machine_pin", *PARSER_FUNCTIONS),
             f"VERIFY_START_DIR={shlex.quote(str(direct))} MACHINE_PIN= MACHINE_PIN_READ=0 CMD=test",
             "VERIFY_CALL_ENVIRONMENT=(SHOTS=1)",
             "parse_routing_arguments sample --env SHOTS --fetch target/shots",

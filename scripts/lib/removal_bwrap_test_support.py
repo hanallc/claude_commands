@@ -58,11 +58,12 @@ class ProvedRule(removal_proof.RemovalProof):
 
 
 def proved_build_output() -> AbstractContextManager[object]:
-    """Let a test in this process remove build output, as if the live proof record exists."""
+    """Let a test in this process remove build output and idle copies, as if the live proof records exist."""
     from scripts.lint import sweep
 
-    rule = sweep.BUILD_OUTPUT_RULE
-    return mock.patch.object(sweep, "BUILD_OUTPUT_RULE", ProvedRule(rule.rule, rule.record, rule.reasons))
+    build, copy = (ProvedRule(rule.rule, rule.record, rule.reasons)
+                   for rule in (sweep.BUILD_OUTPUT_RULE, sweep.IDLE_COPY_RULE))
+    return mock.patch.multiple(sweep, BUILD_OUTPUT_RULE=build, IDLE_COPY_RULE=copy)
 
 
 def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:

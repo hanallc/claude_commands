@@ -102,6 +102,7 @@
 # workspace.metadata.dev.claude_checkout names a variable that gets a ~/.claude
 # checkout for the tests of its listed packages, at the commit of verify.sh.
 # --no-cache ignores saved results. A pin to a named target also ignores them.
+# A run with no answer from the build queue does the same.
 # End help.
 #
 # Help lint:
@@ -323,11 +324,31 @@ command_help() {
 
 # List 2602: a producer's permission pins this run; the queue answers once for each verify call.
 # MACHINE_PIN: machine, producer and reason, separated by tabs, or nothing. Only the queue sets it.
-MACHINE_PIN="" MACHINE_PIN_READ=0
+# MACHINE_PIN_NO_ANSWER: why the queue gave no answer, or nothing. It is not the same as no permission (List 6487).
+MACHINE_PIN="" MACHINE_PIN_NO_ANSWER="" MACHINE_PIN_READ=0
 read_machine_pin() {
     if (( MACHINE_PIN_READ )); then return 0; fi
-    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/machine_pin_client.py" 2>/dev/null || true)
+    local answer status=0
+    answer=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/machine_pin_client.py" 2>/dev/null) || status=$?
+    case "$status" in
+        0) MACHINE_PIN=$answer ;;
+        75) MACHINE_PIN_NO_ANSWER=$answer ;;
+        *) MACHINE_PIN_NO_ANSWER="no answer from the build queue: the question ended with exit $status" ;;
+    esac
     MACHINE_PIN_READ=1
+}
+
+# Stop a run whose option needs a permission, when the queue did not say if the run has one.
+require_machine_pin_answer() {
+    if [[ -z "${MACHINE_PIN_NO_ANSWER:-}" ]]; then return 0; fi
+    printf 'verify.sh: %s. %s its answer about a machine permission. Start the run again.\n' "$MACHINE_PIN_NO_ANSWER" "$1" >&2
+    exit 2
+}
+
+# Say one time in each step that the queue gave no answer and the run continues.
+report_missing_machine_pin_answer() {
+    if [[ -z "$MACHINE_PIN_NO_ANSWER" ]]; then return 0; fi
+    printf 'verify.sh: %s. The run continues without saved results.\n' "$MACHINE_PIN_NO_ANSWER" >&2
 }
 
 # Set the run's machine from the producer's permission.
@@ -429,6 +450,7 @@ parse_routing_arguments() {
     done
     apply_machine_pin
     if [[ "$MAC_ONLY" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
+        require_machine_pin_answer '--env and --fetch need'
         echo 'verify.sh: --env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine).' >&2
         exit 2
     fi
@@ -473,10 +495,12 @@ parse_routing_arguments() {
         fi
     fi
     if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
+        require_machine_pin_answer '--outside-daily-limit needs'
         echo 'verify.sh: --outside-daily-limit needs a run that a producer pinned to hana-gpu (admission_client.py allow-machine).' >&2
         exit 2
     fi
-    if [[ -n "$PINNED_TARGET" ]]; then NO_CACHE=1; fi
+    # With no answer, a saved pass can come from another machine than the permission names.
+    if [[ -n "$PINNED_TARGET" || -n "${MACHINE_PIN_NO_ANSWER:-}" ]]; then NO_CACHE=1; fi
     export BUILDLOG_PINNED_TARGET="$PINNED_TARGET"
 }
 
@@ -2992,6 +3016,7 @@ format_verify_call "${VERIFY_ORIGINAL_ARGS[@]}"
 VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
+report_missing_machine_pin_answer
 parse_command_arguments "${ARGS[@]}"
 resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
