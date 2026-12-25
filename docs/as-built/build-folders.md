@@ -1284,18 +1284,20 @@ It retires recovered removal authority after the transfer succeeds.
 
 ## Folder operations that use a name
 
-The removals through `CheckedRemovalTree` and the copy to a move stage use an open folder or a saved identity.
+The removals through `CheckedRemovalTree`, the copy to a move stage and the moves through `rename_checked` use an open folder or a saved identity.
+`rename_checked` moves a worktree and a conversation folder. It refuses a replaced source and an occupied destination.
+Before it moves a linked worktree, `worktrees.py` makes the checks of `git worktree move`. After the move, `git worktree repair` records the new path.
 The operations in this table use the name of a folder or file after its check.
 A program that replaces the entry between the two gets the write or the move.
-The first 11 operations keep the name because they can lose no work of a person.
-The last two can move a folder that replaced the checked one. They move it and delete nothing.
+All operations except the last keep the name because they can lose no work of a person.
+The last operation can move a checkout that replaced the checked one. It deletes nothing.
 
 | Operation | Place | What a replacement can change |
 | --- | --- | --- |
 | Creation of a linked checkout or a numbered copy | `lib/build_folders.py`, `_create_build_folder` | Git data in another repository: a branch, a registration, objects. No work file. |
 | Fetch, push and `git worktree add` of a landing | `lib/land_main.py`, `run_git` | Git objects and refs. No work file. |
 | Registration of a fixed build checkout | `lib/build_folders.py`, `_register_fixed_build_checkout` | Registration data of a build checkout. |
-| `git worktree repair` after a move | `worktree/worktrees.py`, `_publish_move_source` | Git pointer files or a registration. |
+| `git worktree repair` after a move | `worktree/worktrees.py`, `_repair_linked_checkout` and `_publish_move_source` | Git pointer files or a registration. |
 | Fetch for a Mac smoke folder | `mac_test/mac_queue_worker.py`, `run_smoke_folder` | More Git objects. Nothing is lost. |
 | Write and removal of a Mac run bundle | `production/mac_run.sh`, prepare and cleanup | One temporary file with a random name. |
 | Replacement of a `target` folder with its link | `worktree/worktrees.py`, `_link_with_held_target` and `_save_target_and_link` | Build output. |
@@ -1303,8 +1305,7 @@ The last two can move a folder that replaced the checked one. They move it and d
 | Publication of a Mac queue run folder | `mac_test/mac_queue_run.py`, `run_directory` | Run state. |
 | Move of a conversation entry | `worktree/worktree_links.py`, `MovedEntry` | One conversation file. Only its own session writes it, and that session is stopped. |
 | Removal of a dispatch fence | `mac_test/offload_folder_record.py` and `mac_test/offload.py` | One empty lock file. |
-| `git worktree move` | `worktree/worktrees.py`, the worktree moves | The location of a checkout. |
-| Rename of a conversation folder | `worktree/worktree_links.py`, `ProjectFolderRename` | The location of a conversation folder. |
+| `git worktree move` to a path outside the worktree layout | `production/unit_move.py`, `move_worktree` and `relocate_linked_checkout` | The location of a checkout. |
 
 ## Publication root record
 

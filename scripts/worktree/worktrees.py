@@ -2002,13 +2002,14 @@ class UnitFolderRename:
                     target = self.destination / item.name
                     if os.path.lexists(target):
                         raise FileExistsError(f"{target}: the unit rename destination is occupied")
+                    entry = observed[item]
                     if (item / ".git").is_file() and not item.is_symlink():
                         move = WorktreeMove(item, target, self.repo, self.new_unit, item.name, MoveOutput.LIVE_UNIT)
                         journal = _open_move(move, existing=worktree_links.ExistingProjectFolder.KEEP_BOTH)
-                        _ = git(item, "worktree", "move", *_linked_move_options(journal.git_entry),
-                                str(item), str(target))
+                        _check_linked_move(journal)
+                        _rename_copy_directory(item, target, FolderIdentity(entry.st_dev, entry.st_ino))
+                        _repair_linked_checkout(journal)
                     else:
-                        entry = observed[item]
                         build_folders.rename_checked(item, target, (entry.st_dev, entry.st_ino))
             for change in transcripts:
                 _ = transcript_changes.enter_context(change.renaming())
@@ -2078,6 +2079,14 @@ class UnitFolderRename:
                         raise ValueError(f"{destination}: the moved output changed")
 
     def _publish_checkout(self, old: Path, new: Path) -> None:
+        journal = _existing_move(old)
+        if journal is not None and journal.stage is MoveStage.PLANNED and journal.move.new == new:
+            if os.path.lexists(old) or not journal.destination.matches(new):
+                raise ValueError(f"{old}: cannot verify the unit rename to {new}")
+            # A stop between the rename and the repair leaves the former path in Git.
+            _repair_linked_checkout(journal)
+        else:
+            journal = None
         record = checkout_record(old) or checkout_record(new)
         target = new / "target"
         if ((record is not None and isinstance(record.layout, RecordedWorktreeOutput))
@@ -2095,10 +2104,7 @@ class UnitFolderRename:
             if updated != record:
                 write_record(updated)
             record_file(old).unlink(missing_ok=True)
-        journal = _existing_move(old)
-        if journal is not None and journal.stage is MoveStage.PLANNED and journal.move.new == new:
-            if os.path.lexists(old) or not journal.destination.matches(new):
-                raise ValueError(f"{old}: cannot verify the unit rename to {new}")
+        if journal is not None:
             _ = _advance_move(journal, MoveStage.FINISHED)
 
 
@@ -2595,21 +2601,41 @@ def _legacy_claude_present() -> bool:
     return _scratch_root().exists()
 
 
-def _git_move_options(checkout: git_files.Checkout) -> tuple[str, ...]:
-    if checkout.git_dir == checkout.common_dir:
-        return ()
-    return _linked_move_options(checkout.git_dir)
+def _check_move_lock(checkout: git_files.Checkout) -> None:
+    if checkout.git_dir != checkout.common_dir:
+        _check_linked_move_lock(checkout.git_dir)
 
 
-def _linked_move_options(entry: Path) -> tuple[str, ...]:
+def _check_linked_move_lock(entry: Path) -> None:
+    """Refuse a Git worktree lock that names no staff row."""
     lock = entry / "locked"
     try:
         reason = lock.read_text().strip()
     except FileNotFoundError:
-        return ()
+        return
     if not reason.startswith("staff:"):
         raise ValueError(f"kept: {lock} held")
-    return ("--force", "--force")
+
+
+def _check_linked_move(journal: MoveJournal) -> None:
+    """Make the checks of `git worktree move` before the checked rename of a linked checkout."""
+    old, new = journal.move.old, journal.move.new
+    if git_files.at(old).git_dir != journal.git_entry:
+        raise ValueError(f"{old}: the Git worktree entry changed")
+    _check_linked_move_lock(journal.git_entry)
+    registered = {tree.path.resolve() for tree in linked_trees(old)}
+    if old.resolve() not in registered:
+        raise ValueError(f"{old}: Git does not register this linked worktree")
+    if new.resolve() in registered:
+        raise FileExistsError(f"{new}: Git already registers the move destination")
+    modes = git(old, "ls-files", "--format=%(objectmode)").stdout.split()
+    if (journal.git_entry / "modules").is_dir() or "160000" in modes:
+        raise ValueError(f"{old}: cannot move a worktree that contains submodules")
+
+
+def _repair_linked_checkout(journal: MoveJournal) -> None:
+    """Point Git to the new path. Start from the saved Git entry because the checkout pointer can be relative."""
+    _ = git(journal.git_entry, "worktree", "repair", str(journal.move.new))
 
 
 def _worktree_copy_required(source: Path, destination: Path) -> bool:
@@ -2646,7 +2672,7 @@ def _plan_move(move: WorktreeMove, *, clone_members: tuple[Path, ...], require_b
     _ = worktree_links.transcript_moves(move.old, move.new, existing=existing)
     before = FolderIdentity.read(move.old)
     entry = git_files.at(move.old)
-    _ = _git_move_options(entry)
+    _check_move_lock(entry)
     copy_tag = uuid4().hex if _worktree_copy_required(move.old, move.new) else ""
     return MoveJournal(move, before, before, copy_tag,
                        entry.git_dir if entry.git_dir != entry.common_dir else Path(".git"), clone_members,
@@ -2782,7 +2808,7 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
         raise FileExistsError(f"{new}: worktree destination already exists")
     if source_present:
         entry = git_files.at(old)
-        _ = _git_move_options(entry)
+        _check_move_lock(entry)
         if entry.git_dir != (old / ".git" if journal.git_entry == Path(".git") else journal.git_entry):
             raise ValueError(f"{old}: the Git worktree entry changed")
         if published:
@@ -2867,28 +2893,18 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_leas
         if copy_required:
             journal = _copy_across_filesystems(journal, protect, source_lease, names, retry_tag=retry_tag)
         elif not destination_exists:
+            final_check = relocation.enter_context(protect(old, journal, source_lease))
+            final_check()
             if journal.git_entry == Path(".git"):
-                final_check = relocation.enter_context(protect(old, journal, source_lease))
-                final_check()
                 _check_planned_clone_members(journal)
-                _rename_copy_directory(old, new, journal.source)
             else:
-                entry = git_files.at(old)
-                if entry.git_dir != journal.git_entry:
-                    raise ValueError(f"{old}: the Git worktree entry changed")
-                main = main_checkout(old)
-                if any(tree.path == new for tree in linked_trees(main)):
-                    raise FileExistsError(f"{new}: Git already registers the move destination")
-                options = _git_move_options(entry)
-                final_check = relocation.enter_context(protect(old, journal, source_lease))
-                final_check()
-                _ = git(main, "worktree", "move", *options, str(old), str(new))
+                _check_linked_move(journal)
+            _rename_copy_directory(old, new, journal.source)
         if not journal.destination.matches(new):
             raise ValueError(f"{new}: destination identity changed during the move")
         members = tuple(_relocated_clone_member(journal.move, member) for member in journal.clone_members)
-        if journal.copy_tag and journal.git_entry != Path(".git"):
-            # Start from the saved Git entry because the copied pointer can be relative.
-            _ = git(journal.git_entry, "worktree", "repair", str(new))
+        if journal.git_entry != Path(".git"):
+            _repair_linked_checkout(journal)
         else:
             _ = git(new, "worktree", "repair", *map(str, members))
         checkout = git_files.at(new)
@@ -4008,9 +4024,9 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                     if clone_member:
                         _check_clone_member_store(checkout, git_files.at(tree.store).common_dir)
                     if repair is None:
-                        _ = _git_move_options(checkout)
+                        _check_move_lock(checkout)
                 if repair is not None:
-                    _ = _linked_move_options(repair.git_entry)
+                    _check_linked_move_lock(repair.git_entry)
             except (OSError, ValueError, MigrationPlanChanged) as error:
                 skipped[path] = str(error)
             else:
