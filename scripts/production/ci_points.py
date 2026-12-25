@@ -38,8 +38,6 @@ REQUIRED_CI_JOB = "Test Suite"
 # gh gives the year 0001 to a job that has not ended.
 RUN_TIME = re.compile(r"[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
-# GitHub sends the steps of each job. For a run with nine attempts, a page of 100 jobs gave HTTP 502.
-JOB_ATTEMPTS_PAGE_SIZE = 30
 # One row for each job of each attempt: name, conclusion, failed steps, attempt.
 JOB_ATTEMPTS_FILTER = r"""
 .jobs[] | [.name, .conclusion // "",
@@ -551,8 +549,9 @@ def failed_jobs_refusal(run: CiRun, recorded: CiView, checkout: Path) -> str:
     A cancelled job can have a failed step.
     """
     host, _, repo = run.repo.partition("/")
+    # GitHub sends the steps of each job. For a run with nine attempts, larger pages gave HTTP 502.
     rows = required(command("ci collect", "gh", "api", "--hostname", host, "--paginate",
-                            f"repos/{repo}/actions/runs/{run.run_id}/jobs?filter=all&per_page={JOB_ATTEMPTS_PAGE_SIZE}",
+                            f"repos/{repo}/actions/runs/{run.run_id}/jobs?filter=all&per_page=10",
                             "--jq", JOB_ATTEMPTS_FILTER, cwd=checkout), "ci collect").splitlines()
     listed: set[str] = set()
     failed: list[str] = []

@@ -102,7 +102,7 @@ if [[ ${1:-} == api && " $* " == *'/actions/workflows?'* ]]; then
     exit 0
 fi
 if [[ ${1:-} == api && " $* " == *'/actions/runs/'* ]]; then
-    [[ " $* " == *' --hostname github.com --paginate repos/example/'*'/actions/runs/123/jobs?filter=all&per_page=30 --jq '* ]]
+    [[ " $* " == *' --hostname github.com --paginate repos/example/'*'/actions/runs/123/jobs?filter=all&per_page=10 --jq '* ]]
     if [[ -f "$state/fail-attempts" ]]; then
         printf 'Could not list jobs\n' >&2
         exit 9
