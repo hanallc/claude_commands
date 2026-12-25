@@ -164,13 +164,11 @@ class ReplyProofCheckTests(ReviewLinksServerFixture):
 
     def test_a_note_that_vanishes_during_the_check_is_no_failure(self) -> None:
         self.move()
-
-        def list_and_remove(_extra_roots: Iterable[Path] = ()) -> Generator[Path]:
-            self.saved.path.unlink()
-            yield self.saved.path
-
-        with patch.object(record_store, "local_review_paths", side_effect=list_and_remove):
-            self.assertEqual(self.check(), (False, []))
+        self.saved.path.touch()
+        # A writer removes the note at the read and makes it again at once, as git checkout does.
+        with patch.object(review_submissions, "_proof_move_header", side_effect=FileNotFoundError) as read:
+            self.assertFalse(review_submissions.legacy_reply_proof_returned(stopping=lambda: False))
+        read.assert_called_with(self.saved.path)
         self.assertTrue(review_submissions.reply_proofs_moved())
 
     def test_a_saved_time_in_the_future_is_no_fact(self) -> None:
