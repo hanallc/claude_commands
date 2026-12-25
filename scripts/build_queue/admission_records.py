@@ -1287,6 +1287,10 @@ WaitReason = (StartSpacingWait | PressureUnavailable | EstimateExpired | NeedsMe
               | HomeHeld | BuildSpaceHold | placement.CargoFolderWait)
 
 
+# These causes end after some seconds and name no kind of wait. Another cause or a grant follows.
+PASSING_CAUSES = (StartSpacingWait, ReadyForAdmission)
+
+
 class MachineChoiceWait(_FieldlessTag):
     """The step waits for placement to choose a machine for it, such as a Mac Linux guest."""
 

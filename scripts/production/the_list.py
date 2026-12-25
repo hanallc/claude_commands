@@ -89,7 +89,7 @@ from scripts.production.list_records import (
 from scripts.review_links import console_paths, item_links
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
-from scripts.lib import conf, operation_deadline, process_group
+from scripts.lib import conf, operation_deadline, process_group, stamped_rows
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_locked_atomic,
     write_rebuildable_locked_atomic, write_text_atomic,
@@ -1736,6 +1736,10 @@ class ListProjectionScan:
     link_versions: tuple[tuple[Path, ListLinkVersion], ...] = ()
 
 
+# The new item, the item with the question, the question, its answerer, whether the answerer has no staff ID, and the time.
+_StoredSource = tuple[int, int, str, str, bool, str]
+
+
 class _SavedListProjection(TypedDict):
     version: int
     stamp: record_store.FileStamp
@@ -1745,7 +1749,7 @@ class _SavedListProjection(TypedDict):
     zone: str
     has_unread_reply: bool
     news_time: str
-    sources: list[tuple[int, int, str, str, bool, str]]
+    sources: list[_StoredSource]
     closed: ClosedRowDisplay | None
     studio_fields: dict[str, str]
     studio_next_step: str
@@ -1922,12 +1926,20 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
     return kept[1]
 
 
-def _saved_sources(data: _SavedListProjection) -> tuple[tuple[int, NewItemSource], ...]:
+def _stored_sources(sources: Iterable[tuple[int, NewItemSource]]) -> list[_StoredSource]:
+    return [(target, source.number, source.question,
+             source.answerer.name if isinstance(source.answerer, list_exchange.RecordedAnswerer) else source.answerer,
+             isinstance(source.answerer, list_exchange.RecordedAnswerer),
+             source.answered.isoformat() if isinstance(source.answered, datetime) else "")
+            for target, source in sources]
+
+
+def _saved_sources(stored: Iterable[_StoredSource]) -> tuple[tuple[int, NewItemSource], ...]:
     return tuple((target, NewItemSource(
         number, question,
         list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
         datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
-        for target, number, question, answerer, recorded, answered in data["sources"])
+        for target, number, question, answerer, recorded, answered in stored)
 
 
 def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
@@ -1952,7 +1964,7 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
         work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
         work["is_question"], tags)
-    sources = _saved_sources(data)
+    sources = _saved_sources(data["sources"])
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
     return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
@@ -2060,11 +2072,6 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
         "related_to": json.dumps(item.related_to), "start_delay_hours": str(item.start_delay_hours),
         "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
     }
-    sources = [(target, source.number, source.question,
-                source.answerer.name if isinstance(source.answerer, list_exchange.RecordedAnswerer) else source.answerer,
-                isinstance(source.answerer, list_exchange.RecordedAnswerer),
-                source.answered.isoformat() if isinstance(source.answered, datetime) else "")
-               for target, source in new_item_sources(store.owner, item)]
     project_studio = cast(Callable[[staff.StaffId, ListItem, str], tuple[StudioRowFacts, ClosedRowDisplay | None]],
                          import_module("scripts.review_links.list_page").project_studio_row)
     facts, closed = project_studio(store.owner, item, revision)
@@ -2078,7 +2085,7 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
         "work": plan_state.saved_work_facts(item),
         "has_unread_reply": bool(replies),
         "news_time": time_text(_projection_news(item, replies)),
-        "sources": sources,
+        "sources": _stored_sources(new_item_sources(store.owner, item)),
         "closed": closed,
         "studio_fields": studio_fields,
         "studio_next_step": item.next_step if item.state is not ItemState.CLOSED or bool(replies) else "",
@@ -8826,8 +8833,68 @@ class _FolderRow:
     dependencies: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class _FolderIndex:
+    """All rows of one List folder. The settings apply to each row."""
+
+    settings: stamped_rows.RowsHead
+    rows: Mapping[Path, _FolderRow]
+
+
+# Increase this number when the fields of a saved row or their meaning change.
+_LINK_ROWS_VERSION = 1
+# These settings match no others, so such an index is not saved.
+_MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
-_after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
+_after_indexes: dict[Path, _FolderIndex] = {}
+
+
+def _link_settings(zone: ZoneInfo | None, allowance: record_store.FileStamp) -> stamped_rows.RowsHead:
+    return {"version": [_LINK_ROWS_VERSION, _LIST_PROJECTION_VERSION],
+            "zone": zone.key if zone is not None else None, "allowance_stamp": list(allowance)}
+
+
+def _link_rows_file() -> Path:
+    return record_store.state_root() / "counts" / "list-links.json"
+
+
+def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
+    return stamped_rows.StampedRow(row.stamp, [row.number, row.befores, row.related, _stored_sources(row.sources),
+                                               row.tags, row.dependencies])
+
+
+def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path, _FolderRow]:
+    """Give the rows that the last server saved. The caller compares the stamp of each row with its file."""
+    rows: dict[Path, _FolderRow] = {}
+    for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
+        try:
+            number, befores, related, sources, tags, dependencies = cast(
+                tuple[object, object, object, list[_StoredSource], object, object], saved.value)
+            if type(number) is not int:
+                raise ListError("invalid item number")
+            rows[folder / name] = _FolderRow(
+                saved.stamp, number, read_related_items(befores), read_related_items(related),
+                _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies))
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def save_link_rows() -> None:
+    """Save the link rows for the next start of the server.
+
+    This waits for no reader. An index goes into the dict only when it is complete.
+    """
+    zone = kept_zone()
+    if zone is None or isinstance(record_store.list_view().backup, Path):
+        return
+    settings = _link_settings(zone, _projection_allowance_stamp())
+    root = record_store.state_root()
+    stamped_rows.save(_link_rows_file(), settings, {
+        folder: {path.name: _stored_link_row(row) for path, row in index.rows.items()}
+        for folder, index in _after_indexes.copy().items()
+        # The folders of a backup have a different root.
+        if folder.parent.parent == root and index.settings == settings})
 
 
 def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: record_store.FileStamp,
@@ -8842,7 +8909,7 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
         links = read_dependencies(cast(object, json.loads(fields["blocked_by"])))
         return _FolderRow(stamp, int(fields["number"]),
                           tuple(link.number for link in links if link.condition == AFTER_CONDITION),
-                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data),
+                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data["sources"]),
                           tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
                           tuple(link.number for link in links))
     except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
@@ -8857,8 +8924,12 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     zone = kept_zone()
     allowance = _projection_allowance_stamp()
     limit = _projection_cache_limit()
+    settings = _link_settings(zone, allowance)
     with _after_index_lock:
-        known = _after_indexes.get(folder, {})
+        index = _after_indexes.get(folder)
+        if index is None:
+            index = _FolderIndex(settings, _saved_link_rows(folder, settings))
+        known = index.rows
         rows: dict[Path, _FolderRow] = {}
         for path in folder.glob(f"{store.prefix}*.md"):
             stamp = record_store.file_stamp(path)
@@ -8881,7 +8952,7 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
                 except (OSError, ListError, UnicodeError):
                     continue
             rows[path] = row
-        _after_indexes[folder] = rows
+        _after_indexes[folder] = _FolderIndex(settings if index.settings == settings else _MIXED_SETTINGS, rows)
     return rows.values()
 
 
@@ -12701,7 +12772,7 @@ def save_words_recipients(item: ListItem, feedback: PageFeedback) -> PageFeedbac
     if feedback.typed_words or feedback.origin is PageNoticeOrigin.CLI:
         return feedback
     closed = item.state is ItemState.CLOSED
-    if closed and feedback.action not in ("remove", "action-words", "read"):
+    if closed and feedback.action not in ("remove", "action-words", "read", "tell"):
         return feedback
     if feedback.action == "action-words":
         request = _page_requests(item).get(feedback.request.removesuffix("-words"))
@@ -12718,7 +12789,9 @@ def save_words_recipients(item: ListItem, feedback: PageFeedback) -> PageFeedbac
         return feedback
     if not words.strip():
         return feedback
-    choices = tuple(ask for ask in open_asks(item) if ask.kind is AskKind.CHOICE)
+    # A close makes each choice inactive, so a Tell on a closed item goes only to its usual recipients.
+    choices = (() if closed and feedback.action == "tell"
+               else tuple(ask for ask in open_asks(item) if ask.kind is AskKind.CHOICE))
     if not choices and feedback.action == "tell" and feedback.origin is PageNoticeOrigin.LIST_PAGE:
         return feedback
     targets = tuple(ask.target for ask in choices)
@@ -13260,6 +13333,7 @@ def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, as
 class StudioCount:
     total: int
     incomplete_list: bool
+    saved: int
 
 
 @dataclass(frozen=True)
@@ -13278,23 +13352,51 @@ def studio_request_items(failures: record_store.RecordReadFailures, *,
         sources=failures, aliases=aliases)
 
 
-def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot) -> StudioCount:
-    """Count each action, each Go request and each remaining item that needs nate."""
+def _wait_answers(item: ListItem, members: staff.StaffSnapshot) -> set[str]:
+    """Name each ask and question that keeps the item in Needs me. An empty name is an answer to the item."""
+    waits = {ask.ask_id for ask in needs_me_asks(item, members)}
+    questions: set[str] = set()
+    if has_open_question_to_nate(item):
+        for exchange in displayed_exchanges(item):
+            if (exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN):
+                waits.add(exchange.source_key)
+                questions.add(exchange.question.strip())
+    sentence = separate_needs_me_sentence(item, members)
+    if not waits or ItemMark.NEEDS_ME in item.marks and sentence and sentence not in questions:
+        waits.add("")
+    return waits
+
+
+def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot, *,
+                 answers: Mapping[tuple[staff.StaffId, int], frozenset[str]] | None = None) -> StudioCount:
+    """Count each action, each Go request and each remaining item that needs nate.
+
+    `answers` names the asks of each item whose saved answer waits. `saved` counts the Go requests and items that they answer.
+    """
     folders: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
     rows = studio_request_items(failures, aliases=folders)
     aliases = {alias: names[0] for names in folders.values() for alias in names[1:]}
     stops = {(aliases.get(keeper, keeper), number) for keeper, number in questions}
+    given: dict[tuple[staff.StaffId, int], frozenset[str]] = {}
+    for (keeper, number), names in (answers or {}).items():
+        place = aliases.get(keeper, keeper), number
+        given[place] = given.get(place, frozenset()) | names
     moment = now()
-    total = open_actions
+    total, saved = open_actions, 0
     for row in rows:
         item = row.item
-        total += len(go_requests(item, members))
+        answered = given.get((row.keeper, item.number), frozenset[str]())
+        goes = go_requests(item, members)
+        total += len(goes)
+        saved += sum("" in answered or ask.ask_id in answered for ask in goes)
         if ((row.keeper, item.number) not in stops
                 and needs_nate(item, members, parked=parking_active(item.parked_until, moment),
                                asked_after_park=row.asked_after_park)):
             total += 1
-    return StudioCount(total, bool(failures.unavailable))
+            saved += bool(answered) and ("" in answered or _wait_answers(item, members) <= answered)
+    return StudioCount(total, bool(failures.unavailable), saved)
 
 
 def _waits_for_nate(item: ListItem, *, parked: bool) -> bool:

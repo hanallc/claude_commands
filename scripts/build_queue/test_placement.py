@@ -2035,7 +2035,7 @@ class PlacementTests(unittest.TestCase):
             waiting = replace(waiting, constraints=replace(waiting.constraints, candidates=(local_candidate(fixture),)))
             self.assertIsInstance(fixture.server.handle_request(waiting)[0], wire.PlacementWait)
             fixture.server.persist()
-            self.assertEqual((folder / waiting.episode).read_text(), "waiting\n")
+            self.assertRegex((folder / waiting.episode).read_text(), r"\Awaiting\b[^\n]*\n\Z")
             request = scaler_gate_request(fixture)
             _ = publish_candidate(fixture, request)
             destination = assignment_for(fixture, request).destination
@@ -2050,6 +2050,170 @@ class PlacementTests(unittest.TestCase):
             del fixture.server.placement_requests[waiting.episode]
             fixture.server.persist()
             self.assertEqual(sorted(path.name for path in folder.iterdir()), [request.episode])
+
+    def test_an_episode_line_changes_only_when_the_wait_changes(self) -> None:
+        with PlacementFixture(private_child_starts=True) as fixture:
+            fixture.free(0)
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            path = fixture.state_dir / "episodes" / request.episode
+            _ = fixture.server.handle_request(request)
+            _ = fixture.run_pass()
+            line, written = path.read_text(), path.stat().st_mtime_ns
+            self.assertEqual(line, "waiting memory\n")
+            for free in (GIB, 2 * GIB, 0):
+                fixture.free(free)
+                fixture.clock.advance(1)
+                _ = fixture.run_pass()
+                fixture.server.persist()
+            self.assertEqual((path.read_text(), path.stat().st_mtime_ns), (line, written),
+                             "a new size or time must not change the line")
+            fixture.restart()
+            fixture.server.persist()
+            _ = fixture.run_pass()
+            self.assertEqual((path.read_text(), path.stat().st_mtime_ns), (line, written),
+                             "a reload must not change the line")
+            _ = fixture.server.handle_request(wire.CancelPlacement(
+                "withdraw", request.episode, request.owner, "the run left"))
+            fixture.server.persist()
+            self.assertFalse(path.exists())
+
+    @contextmanager
+    def waiting_episode(self) -> Generator[tuple[PlacementFixture, wire.PlacementRequest, wire.PlacementWait, Path]]:
+        """Give one placement that waits for memory, its reply, and its episode file."""
+        with PlacementFixture(private_child_starts=True) as fixture:
+            fixture.free(0)
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            _ = fixture.server.handle_request(request)
+            _ = fixture.run_pass()
+            path = fixture.state_dir / "episodes" / request.episode
+            self.assertEqual(path.read_text(), "waiting memory\n")
+            reply = fixture.server.handle_request(request)[-1]
+            assert isinstance(reply, wire.PlacementWait)
+            yield fixture, request, reply, path
+
+    @staticmethod
+    def with_cause(reply: wire.PlacementWait, cause: records.WaitReason) -> wire.PlacementWait:
+        assert isinstance(reply.wait, wire.Wait)
+        return replace(reply, wait=replace(reply.wait, reason=cause))
+
+    def test_the_line_of_a_wait_names_its_kind_or_asks_the_run_to_ask_again(self) -> None:
+        with self.waiting_episode() as (_fixture, request, reply, _path):
+            assert isinstance(request.local, wire.LocalAdmissionContext) and isinstance(reply.wait, wire.Wait)
+            fresh = replace(request, local=replace(request.local, fresh_test=True))
+            snapshot = reply.wait.snapshot
+            self.assertNotIsInstance(snapshot.decision.order_hold, records.HeldBehindHead)
+            waiter = records.Waiter(pid=1, start_time="1", need=GIB, since=0.0)
+            behind = replace(reply, wait=replace(reply.wait, snapshot=replace(snapshot, decision=replace(
+                snapshot.decision, order_hold=records.HeldBehindHead(waiter)))))
+            spacing, ready = records.StartSpacingWait(1.0), records.ReadyForAdmission()
+            for name, asked, answer, line in (
+                    ("memory", request, self.with_cause(reply, records.NeedsMemory()), "waiting memory"),
+                    ("a hold", request, self.with_cause(reply, records.HomeHeld("unit", "a test")), "waiting memory"),
+                    ("an expired estimate at the head", request, self.with_cause(reply, records.HeadAdmissionStatus(
+                        snapshot.decision, GIB, 0, cause=records.EstimateExpired(0.0))), "waiting"),
+                    ("a resource", request, replace(reply, wait=wire.PlacementResourceWait("mac", "busy")), "waiting mac"),
+                    ("an expired estimate", request, self.with_cause(reply, records.EstimateExpired(0.0)), "waiting"),
+                    ("start spacing", request, self.with_cause(reply, spacing), ""),
+                    ("ready", request, self.with_cause(reply, ready), ""),
+                    ("no evidence yet", request, replace(reply, wait=wire.PlacementEvidenceWait()), ""),
+                    ("a fresh test", fresh, reply, "waiting"),
+                    ("a fresh test in start spacing", fresh, self.with_cause(reply, spacing), "waiting"),
+                    ("a fresh test behind the head", fresh, behind, "waiting memory")):
+                with self.subTest(name):
+                    self.assertEqual(service.episode_wait_line(asked, answer), line)
+
+    def test_a_passing_reason_keeps_the_line_of_the_episode(self) -> None:
+        with self.waiting_episode() as (fixture, _request, reply, path):
+            for cause, line in ((records.StartSpacingWait(1.0), "waiting memory\n"),
+                                (records.EstimateExpired(0.0), "waiting\n"),
+                                (records.StartSpacingWait(1.0), "waiting\n"),
+                                (records.ReadyForAdmission(), "waiting\n"),
+                                (records.NeedsMemory(), "waiting memory\n")):
+                with self.subTest(cause=cause), mock.patch.object(
+                        fixture.server, "_placement_reply", return_value=self.with_cause(reply, cause)):
+                    _ = fixture.run_pass()
+                    self.assertEqual(path.read_text(), line)
+
+    def test_an_expired_estimate_makes_the_line_bare_until_an_ask_renews_it(self) -> None:
+        with self.waiting_episode() as (fixture, request, _reply, path):
+            assert isinstance(request.profile, records.StepProfile)
+            fixture.clock.advance(records.read_memory_config().policy.timing.estimate_refresh_seconds + 1)
+            _ = fixture.run_pass()
+            self.assertEqual(path.read_text(), "waiting\n")
+            _ = fixture.server.handle_request(replace(request, profile=replace(
+                request.profile, estimated_at=fixture.clock.now())))
+            _ = fixture.run_pass()
+            self.assertEqual(path.read_text(), "waiting memory\n")
+
+    def test_a_new_build_history_makes_the_line_of_a_build_step_bare_behind_the_head(self) -> None:
+        with self.waiting_episode() as (fixture, head, _reply, _path):
+            lines = fixture.state_dir / "episodes"
+
+            def behind_head(seconds: int) -> wire.PlacementRequest:
+                request = placement_request(fixture, since=head.since + seconds)
+                return replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+
+            def renewed(request: wire.PlacementRequest) -> wire.PlacementRequest:
+                assert isinstance(request.profile, records.StepProfile)
+                return replace(request, profile=replace(request.profile, step="build",
+                    estimated_at=fixture.clock.now(), build_history_generation=fixture.build_history_generation()))
+
+            build, fresh = renewed(behind_head(1)), behind_head(2)
+            assert isinstance(fresh.local, wire.LocalAdmissionContext)
+            fresh = replace(fresh, local=replace(fresh.local, fresh_test=True))
+
+            def assert_lines(build_line: str) -> None:
+                _ = fixture.run_pass()
+                self.assertEqual([(lines / request.episode).read_text() for request in (head, build, fresh)],
+                                 ["waiting memory\n", build_line, "waiting memory\n"])
+
+            for request in (build, fresh):
+                _ = fixture.server.handle_request(request)
+            assert_lines("waiting memory\n")
+            fixture.server.build_history_generation += 1
+            fixture.clock.advance(1)
+            assert_lines("waiting\n")
+            _ = fixture.server.handle_request(renewed(build))
+            assert_lines("waiting memory\n")
+
+    def test_a_reply_that_is_no_wait_makes_the_line_bare(self) -> None:
+        with self.waiting_episode() as (fixture, _request, _reply, path):
+            with mock.patch.object(fixture.server, "_placement_reply", return_value=wire.Refused("fixture refusal")):
+                _ = fixture.run_pass()
+            self.assertEqual(path.read_text(), "waiting\n")
+
+    def test_an_episode_that_the_pass_skips_makes_the_line_bare(self) -> None:
+        with self.waiting_episode() as (fixture, _request, _reply, path):
+            with mock.patch.object(fixture.server, "_placement_waiting", return_value=False):
+                _ = fixture.run_pass()
+            self.assertEqual(path.read_text(), "waiting\n")
+
+    def test_an_unusable_configuration_makes_each_waiting_line_bare(self) -> None:
+        with self.waiting_episode() as (fixture, _request, _reply, path):
+            write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")
+            self.assertIsInstance(fixture.server.run_pass(), gate.UnusableAdmissionConfiguration)
+            self.assertEqual(path.read_text(), "waiting\n")
+
+    def test_an_ask_at_half_of_the_refresh_time_keeps_the_estimate_current(self) -> None:
+        with PlacementFixture() as fixture:
+            fixture.free(0)
+            timing = records.read_memory_config().policy.timing
+            request = placement_request(fixture)
+            assert isinstance(request.profile, records.StepProfile)
+            profile = replace(request.profile, estimated_at=fixture.clock.now())
+            request = replace(request, profile=profile,
+                              constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            _ = fixture.server.handle_request(request)
+            for _ask in range(3):
+                fixture.clock.advance(timing.estimate_refresh_seconds // 2)
+                profile = replace(profile, estimated_at=fixture.clock.now())
+                _ = fixture.server.handle_request(replace(request, profile=profile))
+                _ = fixture.run_pass()
+                current = fixture.server.placement_requests[request.episode].profile
+                assert isinstance(current, records.StepProfile)
+                self.assertEqual(current.estimated_at, fixture.clock.now())
 
     def test_startup_drops_invalid_current_assignments(self) -> None:
         with PlacementFixture(private_child_starts=True) as fixture:
@@ -6571,7 +6735,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             def claim(controller: offload.ProcessController, *_args: object,
                       **_kwargs: object) -> offload.FreshMacClaim:
                 controller.mac_repository = mirror.claim_repository()
-                return offload.FreshMacClaim(1)
+                return offload.FreshMacClaim()
 
             checkout = fixture.root / "build/hana/mac"
 

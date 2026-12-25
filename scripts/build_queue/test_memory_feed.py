@@ -61,7 +61,7 @@ from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
-from scripts.lib import conf, process_start, process_stop, test_hang_guard, waits
+from scripts.lib import conf, journal_files, process_start, process_stop, test_hang_guard, waits
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -938,11 +938,27 @@ class MemoryFeedTests(MemoryFeedFixture):
     def test_token_commands_use_configured_waits(self) -> None:
         _ = (self.root / "waits.conf").write_text(
             "# range: 5e-324..\nstevie_pool.seconds=0.75\n# whole: 1..\nsize.fast.seconds=7\n")
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run:
+        with (mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run,
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ())):
             _ = STEVIE_OUTPUT(STEVIE)
             _ = REQUEST_TOKEN_DUMP()
             _ = STEVE_JOURNAL(20)
         self.assertEqual([cast(float, call.kwargs["timeout"]) for call in run.call_args_list], [0.75, 7, 7])
+
+    def test_steve_journal_reads_all_files_after_a_named_file_fails(self) -> None:
+        folder = self.root / "journal/fixture-machine"
+        folder.mkdir(parents=True)
+        (folder / "system.journal").touch()
+        machine = self.root / "machine-id"
+        _ = machine.write_text("fixture-machine\n")
+        replies = [subprocess.CompletedProcess((), 1, "", "Failed to open files"),
+                   subprocess.CompletedProcess((), 0, "steve lines\n", "")]
+        with (mock.patch.object(subprocess, "run", side_effect=replies) as run,
+              mock.patch.object(journal_files, "MACHINE_ID", machine),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", (folder.parent,))):
+            self.assertEqual(STEVE_JOURNAL(20), "steve lines\n")
+        named, full = (cast(tuple[str, ...], call.args[0]) for call in run.call_args_list)
+        self.assertEqual(named, (*full, f"--file={folder / 'system.journal'}"))
 
     def test_token_command_timeouts_keep_the_feed_reasons(self) -> None:
         reload_timeout = subprocess.TimeoutExpired(memory_feed.STEVE_DUMP_COMMAND, 8)
@@ -951,6 +967,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
         journal_timeout = subprocess.TimeoutExpired("journalctl", 8)
         with (mock.patch.object(subprocess, "run", side_effect=journal_timeout),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ()),
               mock.patch.object(memory_feed, "steve_journal", STEVE_JOURNAL)):
             self.assertEqual(memory_feed.newest_token_holders(10),
                              memory_feed.TokenHoldersUnknown(f"unreadable steve journal · {journal_timeout}"))

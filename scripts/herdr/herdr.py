@@ -1882,6 +1882,10 @@ def _agent_scope_helper(*arguments: str) -> list[str]:
     return [str(helper.with_name("py")), str(helper), *arguments]
 
 
+# The end of the text that zsh keeps when the pane encodes Ctrl-G in an extended key mode.
+DAMAGED_CTRL_G = ("3;5u", "103~")
+
+
 def _continuation_prompt(screen: str) -> bool:
     line = screen.rstrip().rpartition("\n")[2].strip()
     return re.fullmatch(r"(?:[a-z]+ )*[a-z]*>", line) is not None
@@ -1923,7 +1927,7 @@ class Herdr(pane_reader.HerdrReader):
                 return True
             title = self._terminal_title(pane, deadline)
             marker = secrets.token_hex(16)
-            reset = f"\x1b[<99u\x1b]2;{marker}\x07".encode()
+            reset = f"\x1b[<99u\x1b[>4;0m\x1b]2;{marker}\x07".encode()
             restore = b"\x1b]2;" + "".join(filter(str.isprintable, title)).encode() + b"\x07"
             fd = os.open(device, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
             try:
@@ -1952,7 +1956,7 @@ class Herdr(pane_reader.HerdrReader):
                     self._send_keys(pane, "ctrl+g")
                     failure = "no clean shell prompt after Ctrl-G"
                 screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
-                send_ctrl_g = screen.rstrip().endswith("3;5u")
+                send_ctrl_g = screen.rstrip().endswith(DAMAGED_CTRL_G)
                 if not send_ctrl_g and not _continuation_prompt(screen):
                     return
                 remaining = deadline - time.monotonic()
