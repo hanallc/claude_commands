@@ -453,8 +453,8 @@ Low build disk is one more trigger. After each measurement, `buildlog disk` call
 Both triggers assess the repository's build folders and registered worktrees.
 The borrower check can read Git metadata outside the repository.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
-Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `unused-folders.lock` in the lint sweep state folder. A second sweep of one repository prints one line and stops before its first check. A second whole-disk sweep waits up to `disk_cleanup.lock_wait_seconds` (`lint.conf`) for the lock. It stops if the lock stays held.
-A sweep that starts in a natedev build hold prints one line and stops before its first folder read. This rule covers the timer sweep, the sweep after a push or a retirement, the low-disk sweep and the daily sweep. A full disk makes no exception. A `--dry-run` starts in a hold too.
+Only one unused-folder sweep runs at a time. Each run that reads build folders, except `--dry-run`, holds `unused-folders.lock` in the lint sweep state folder. A second sweep of one repository prints one line and stops before its first check. A second whole-disk sweep waits up to `disk_cleanup.lock_wait_seconds` (`lint.conf`) for the lock. It stops if the lock stays held.
+A sweep that starts in a natedev build hold prints one line and stops before it reads a build folder. This rule covers the timer sweep, the sweep after a push or a retirement, the low-disk sweep and the daily sweep. A full disk makes no exception. A `--dry-run` starts in a hold too.
 A whole-disk sweep checks the hold again when it gets the lock. A sweep that already reads folders continues when a hold starts.
 The sweep saves no request. The timer starts a sweep of all managed repositories each two hours. The first timer sweep after the hold covers the folders of each sweep that did not start. It does not do the full judgment of the daily sweep (`--judge-all`). That judgment waits for the next daily sweep outside a hold.
 A hold of only the Mac does not stop the sweep.
