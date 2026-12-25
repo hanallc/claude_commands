@@ -3521,17 +3521,18 @@ def _find_courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
     """
     from scripts.production import courier_index
 
-    has_mailboxes = courier_index.has_mailboxes()
-    members = [row for row in rows if has_mailboxes or row.mailbox_owner is MailboxOwner.CARGO_COURIER]
+    rows = list(rows)
+    waiting = courier_index.find_waiting(record_path(), (name for row in rows if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
+                                                        for name in courier_mailboxes(row)))
+    members = [row for row in rows if row.mailbox_owner is MailboxOwner.CARGO_COURIER
+               or waiting and not waiting.isdisjoint(courier_mailboxes(row))]
     if not members:
         return []
     from scripts.agents import remote
 
-    members = [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
-    waiting = courier_index.find_waiting(name for row in members if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
-                                         for name in courier_mailboxes(row))
-    return [row for row in members if row.mailbox_owner is MailboxOwner.CARGO_COURIER
-            or not waiting.isdisjoint(courier_mailboxes(row))]
+    # The comparison of two machines reads the settings, so each name needs only one.
+    here = {name: same_worktree_host(name, remote.local_machine()) for name in {member_machine(row) for row in members}}
+    return [row for row in members if here[member_machine(row)]]
 
 
 def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:

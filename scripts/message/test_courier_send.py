@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
@@ -19,7 +19,9 @@ from scripts.agents import stop_resume
 from scripts.lib import process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import courier_send, mailbox_guard, send, send_result
-from scripts.message.courier_result_test_support import FAILED, HELD, ID, RESULT_TABLE, SAVED, UNCERTAIN, CourierResult
+from scripts.message.courier_result_test_support import (
+    CONFIRMED, FAILED, HELD, ID, RESULT_TABLE, SAVED, SUBMITTED, UNCERTAIN, CourierResult,
+)
 from scripts.message.send_test_support import local_options, setUpModule as setUpModule
 from scripts.message.test_courier_guard import BODY, MEMBER, OWNER_KEY, UNKNOWN, CourierGuardFixture
 from scripts.production import courier_index, staff
@@ -27,9 +29,12 @@ from scripts.production.staff_test_support import fixture_runtime_id, isolated_s
 
 KEY = "report"
 ONCE = ("--key", KEY, "--once-per-key")
+# The options of a review page for words of the user. The window has no practical end.
+WORDS = ("--review-delivery", "--key", KEY, "--recipient-key", "recipient", "--repeat-minutes", "52560000", "--urgent")
 REFUSED = CourierResult(2, f"REFUSED: a reason\n{ID}")
 NO_RECORD = CourierResult(5, f"PENDING: no record of this message\n{ID}SEND_STATE: unknown\n")
 SILENT = CourierResult(1, "")
+NO_AGE = timedelta()
 # The program saves its call, tests each lock of send.py, and prints the result that the test chose.
 PROGRAM_TEXT = """#!{python} -IS
 import fcntl, json, pathlib, sys
@@ -65,10 +70,13 @@ class Call(NamedTuple):
         return self.arguments[self.arguments.index(name) + 1]
 
 
-class CourierSendTests(CourierGuardFixture):
+class CourierSendFixture(CourierGuardFixture):
+    """A test program in place of cargo-courier."""
+
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.program: Path = Path()
+        self.start: datetime = send.now()
 
     @override
     def setUp(self) -> None:
@@ -115,6 +123,8 @@ class CourierSendTests(CourierGuardFixture):
         self.assertEqual({path for path in self.saved() if path not in own}, set())
         self.assertEqual((self.relayed, self.queued(MEMBER)), ([], []))
 
+
+class CourierSendTests(CourierSendFixture):
     def test_each_address_gives_one_exact_command(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
@@ -151,6 +161,7 @@ class CourierSendTests(CourierGuardFixture):
     def test_each_result_settles_the_key(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
+        reader = self.add_reader()
         results = (*RESULT_TABLE, SILENT, CourierResult(-9, ""), CourierResult(0, "no result line\n"))
         for index, expected in enumerate(results):
             key = f"key-{index}"
@@ -161,13 +172,21 @@ class CourierSendTests(CourierGuardFixture):
                 self.assertIn(call.option("--id"), call.keys)
                 parsed = send_result.send_outcome(expected.exit_code, expected.text)
                 state = self.state(key)
+                copies, waiting = self.take(reader), self.take(send.outbox_identity(MEMBER))
+                not_delivered = expected.exit_code in (2, 3)
+                # A sender can be a program that no person reads. Thus the reader gets each message without a result.
+                self.assertEqual([copy["text"].endswith(BODY) for copy in copies], [True] if code == 5 else [])
+                self.assertEqual([entry["text"] for entry in waiting], [BODY] if not_delivered else [])
                 if isinstance(parsed, send_result.UnconfirmedSendOutcome):
                     self.assertEqual((code, lines[1:3]), (5, [f"SEND_ID: {call.option('--id')}", "SEND_STATE: unknown"]))
+                elif not_delivered:
+                    self.assertEqual((code, lines), (
+                        0, [f"KEPT: durable acceptance. {parsed.header.detail}. Saved the message. send.py sends it again"]))
                 else:
                     printed = expected.text.splitlines()
                     self.assertEqual((code, lines[1:]), (expected.exit_code, printed[1:]))
                     self.assertIn(parsed.header.detail, lines[0])
-                if expected.accepted:
+                if expected.accepted or not_delivered:
                     self.assertTrue(send.once_accepted(key))
                     self.assertEqual(self.run_main("--key", key, "--once-per-key"), (0, [f"SKIPPED: {send.ONCE_ACCEPTED}"]))
                     with redirect_stdout(io.StringIO()) as receipt:
@@ -175,23 +194,22 @@ class CourierSendTests(CourierGuardFixture):
                     self.assertTrue(receipt.getvalue().startswith("SKIPPED: "))
                 elif code == 5:
                     self.assertIn(call.option("--id"), json.dumps(state))
-                elif code == 4:
-                    self.assertEqual((send.once_accepted(key), "pending" in (state or {})), (False, False))
                 else:
-                    self.assertIsNone(state)
+                    self.assertEqual((code, send.once_accepted(key), "pending" in (state or {})), (4, False, False))
                 self.assertEqual(self.calls(), [])
-        self.assert_nothing_saved()
+        self.assertEqual((self.relayed, self.queued(MEMBER)), ([], []))
 
-    def test_an_absent_program_refuses_and_releases_the_key(self) -> None:
+    def test_an_absent_program_saves_the_message_and_gives_one_notice(self) -> None:
         self.session("recipient", "Recipient")
         reader = self.add_reader()
         self.set_mailbox()
         with mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")):
-            for _ in range(2):
-                code, lines = self.run_main(*ONCE)
-                self.assertEqual((code, len(lines)), (2, 1))
-                self.assertIn("no program", lines[0])
-                self.assertIsNone(self.state())
+            code, lines = self.run_main(*ONCE)
+            self.assertEqual((code, len(lines)), (0, 1))
+            self.assertIn("no program. Saved the message", lines[0])
+            self.assertEqual(self.run_main(*ONCE), (0, [f"SKIPPED: {send.ONCE_ACCEPTED}"]))
+            self.assertEqual(self.send_report().outcome, "kept")
+        self.assertEqual([entry["text"] for entry in self.outbox()], [BODY] * 2)
         notice, = self.queued(reader)
         self.assertIn("Install cargo-courier", notice["text"])
         self.assertNotIn(BODY, notice["text"])
@@ -226,7 +244,7 @@ class CourierSendTests(CourierGuardFixture):
         for stop in (stop_before_program, stop_after_program, no_result):
             for answer, status, outcome, claimed in (
                     (SAVED, None, "kept", False), (UNCERTAIN, None, "pending", True), (REFUSED, None, "pending", True),
-                    (HELD, None, "held", False), (FAILED, FAILED, "failed", False), (FAILED, SAVED, "kept", False),
+                    (HELD, None, "held", False), (FAILED, FAILED, "kept", False), (FAILED, SAVED, "kept", False),
                     (FAILED, NO_RECORD, "pending", True), (FAILED, UNCERTAIN, "pending", True),
                     (FAILED, REFUSED, "pending", True), (FAILED, SILENT, "pending", True)):
                 with self.subTest(stop=stop.__name__, answer=answer.text, status=status):
@@ -243,38 +261,51 @@ class CourierSendTests(CourierGuardFixture):
                                      [] if status is None else [(["status", "--to", OWNER_KEY, "--id", found.claim["id"],
                                                                   "--from", "fixture"], "")])
                     self.assertEqual(self.claimed(), claimed)
+                    self.assertEqual(len(self.take(send.outbox_identity(MEMBER))), int(status == FAILED))
                     _ = send.reopen(KEY)
-        self.assert_nothing_saved()
+        self.assertEqual((self.relayed, self.queued(MEMBER)), ([], []))
 
     def test_an_urgent_repeat_asks_for_the_status(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
-        for answer, outcome, claimed in ((SAVED, "kept", False), (FAILED, "failed", False), (NO_RECORD, "pending", True),
-                                         (REFUSED, "pending", True)):
-            with self.subTest(answer=answer.text):
+        for status, answer, outcome, claimed in (
+                (SAVED, SILENT, "kept", False), (FAILED, SILENT, "kept", False), (NO_RECORD, SAVED, "kept", False),
+                (REFUSED, SAVED, "kept", False), (NO_RECORD, NO_RECORD, "pending", True), (SILENT, REFUSED, "pending", True)):
+            with self.subTest(status=status.text, answer=answer.text):
                 self.answer(SILENT)
                 self.assertEqual(self.send_report("--key", KEY, "--urgent").outcome, "pending")
                 first, = self.calls()
-                self.answer(answer)
+                self.answer(answer, status)
                 result = self.send_report("--key", KEY, "--urgent")
                 self.assertEqual(result.outcome, outcome)
-                call, = self.calls()
+                call, *repeats = self.calls()
                 self.assertEqual((call.arguments, call.body), (["status", "--to", OWNER_KEY, "--id", first.option("--id"),
                                                                 "--from", "fixture"], ""))
+                # Without a stored result, the first attempt can have stopped before its send.
+                self.assertEqual([(repeat.arguments, repeat.body) for repeat in repeats],
+                                 [] if answer is SILENT else [(first.arguments, BODY)])
+                self.assertEqual(len(self.take(send.outbox_identity(MEMBER))), int(status is FAILED))
                 self.assertEqual(self.claimed(), claimed)
-                if claimed:
+                if answer is REFUSED:
                     self.assertIn("arrival of the earlier message is unknown. Ask the recipient", result.detail)
                 _ = send.reopen(KEY)
 
-    def test_another_text_with_an_open_claim_is_refused(self) -> None:
+    def test_another_text_with_an_open_claim_waits_in_the_outbox(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
         self.answer(SILENT)
-        self.assertEqual(self.send_report(*ONCE).outcome, "pending")
+        self.assertEqual(self.send_report("--key", KEY).outcome, "pending")
         _ = self.calls()
-        result = self.send_report(*ONCE, "--text", "Another report.")
-        self.assertEqual((result.outcome, self.calls(), self.claimed()), ("refused", [], True))
-        self.assertIn(f"send.py reopen {KEY}", result.detail)
+        for text in ("Another report.", "Another report.", "A third report."):
+            result = self.send_report("--key", KEY, "--text", text)
+            self.assertEqual((result.outcome, self.calls(), self.claimed()), ("kept", [], True), result.detail)
+            self.assertIn(f"send.py reopen {KEY}", result.detail)
+        self.assertEqual([entry["text"] for entry in self.take(send.outbox_identity(MEMBER))], ["Another report.", "A third report."])
+        _ = send.reopen(KEY)
+        self.assertEqual(self.send_report(*ONCE).outcome, "pending")
+        # A once key is accepted with the first text that send.py saves.
+        outcomes = [self.send_report(*ONCE, "--text", text).outcome for text in ("Another report.", "A third report.")]
+        self.assertEqual((outcomes, [entry["text"] for entry in self.outbox()]), (["kept", "skipped"], ["Another report."]))
 
     def test_a_claim_ends_at_its_limit(self) -> None:
         self.session("recipient", "Recipient")
@@ -292,9 +323,9 @@ class CourierSendTests(CourierGuardFixture):
                         first, = self.calls()
                         with mock.patch.object(send, "now", return_value=start + limit - timedelta(seconds=1)):
                             inside = self.send_report(*flags, "--text", text)
-                        self.assertEqual(inside.outcome, "pending" if text == BODY else "refused")
+                        self.assertEqual(inside.outcome, "pending" if text == BODY else "kept")
                         self.assertEqual([call.option("--id") for call in self.calls()],
-                                         [first.option("--id")] if text == BODY else [])
+                                         [first.option("--id")] * (1 + len(urgent)) if text == BODY else [])
                         self.answer(SAVED)
                         with mock.patch.object(send, "now", return_value=start + limit):
                             later = self.send_report(*flags, "--text", text)
@@ -313,12 +344,12 @@ class CourierSendTests(CourierGuardFixture):
         longest = timedelta(seconds=2 * courier_send.time_limit(50))
         repeats: list[send.Result] = []
 
-        def slow_run(command: list[str], text: str, timeout: float) -> tuple[int | None, str, str]:
+        def slow_run(command: list[str], text: str, timeout: float, env: dict[str, str] | None = None) -> tuple[int | None, str, str]:
             with (mock.patch.object(send, "run", run),
                   mock.patch.object(send, "now", return_value=start + longest - timedelta(seconds=1))):
                 # The present --timeout does not change the limit of the earlier send.
                 repeats.append(self.send_report(*flags[:-1], "1"))
-            return run(command, text, timeout)
+            return run(command, text, timeout, env)
 
         self.answer(SILENT)
         with mock.patch.object(send, "run", slow_run), mock.patch.object(send, "now", return_value=start):
@@ -354,19 +385,34 @@ class CourierSendTests(CourierGuardFixture):
         self.assertEqual(deliver("Another report.", limit), other)
         self.assertNotIn(deliver("Another report.", 2 * limit), (first, other))
 
-    def test_the_claim_of_a_once_key_has_no_limit(self) -> None:
+    def test_the_claim_of_a_once_key_ends_at_its_limit(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
+        _ = write_config_fixture(self.root / "config/send.conf", "courier.receipt.keep_hours=24\n")
         self.answer(SILENT)
-        first = self.send_report("--key", "a key", "--once-per-key")
-        with mock.patch.object(send, "now", return_value=send.now() + timedelta(days=90)):
+        start = send.now()
+        with mock.patch.object(send, "now", return_value=start):
+            first = self.send_report("--key", "a key", "--once-per-key")
+        with mock.patch.object(send, "now", return_value=start + timedelta(hours=24, seconds=-1)):
             later = self.send_report("--key", "a key", "--once-per-key")
             other = self.send_report("--key", "a key", "--once-per-key", "--text", "Another report.")
-        self.assertEqual((first.outcome, later.outcome, other.outcome), ("pending", "pending", "refused"))
+        self.assertEqual((first.outcome, later.outcome, other.outcome), ("pending", "pending", "kept"))
         one, two = self.calls()
         self.assertEqual(one.option("--id"), two.option("--id"))
         for result in (first, later, other):
             self.assertIn("run `send.py reopen 'a key'`", result.detail)
+        for text in (BODY, "Another report."):
+            with self.subTest(text=text):
+                self.answer(SILENT)
+                with mock.patch.object(send, "now", return_value=start):
+                    _ = self.send_report(*ONCE)
+                self.answer(SAVED)
+                _ = self.calls()
+                with mock.patch.object(send, "now", return_value=start + timedelta(hours=24)):
+                    results = [self.send_report(*ONCE, "--text", text) for _ in range(2)]
+                self.assertEqual(([result.outcome for result in results], [call.body for call in self.calls()]),
+                                 (["kept", "skipped"], [text]), results)
+                _ = send.reopen(KEY)
 
     def test_a_passed_deadline_is_not_an_absent_program(self) -> None:
         self.session("recipient", "Recipient")
@@ -375,8 +421,9 @@ class CourierSendTests(CourierGuardFixture):
         late = mock.patch.object(send, "run", side_effect=TimeoutError("deadline passed"))
         with late:
             result = self.send_report(*ONCE)
-        self.assertEqual((result.outcome, self.state()), ("failed", None))
+        self.assertEqual((result.outcome, len(self.outbox())), ("kept", 1))
         self.assertIn("deadline passed", result.detail)
+        _ = send.reopen(KEY)
         self.answer(SILENT)
         self.assertEqual(self.send_report(*ONCE).outcome, "pending")
         with late:
@@ -388,10 +435,12 @@ class CourierSendTests(CourierGuardFixture):
         self.assertEqual((between.outcome, self.claimed()), ("pending", True))
         self.assertIn("the result of the earlier send is unknown: deadline passed", between.detail)
         self.assertNotIn("did not start", between.detail)
-        self.assertEqual(self.queued(reader), [])
+        copy, = self.take(reader)
+        self.assertTrue(copy["text"].endswith(BODY), copy["text"])
         with mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")):
-            self.assertEqual(self.send_report().outcome, "refused")
-        self.assertEqual(len(self.queued(reader)), 1)
+            self.assertEqual(self.send_report().outcome, "kept")
+        notice, = self.queued(reader)
+        self.assertIn("Install cargo-courier", notice["text"])
 
     def test_a_refused_move_prompt_gives_the_reason_of_cargo_courier(self) -> None:
         self.session("recipient", "Recipient")
@@ -412,9 +461,10 @@ class CourierSendTests(CourierGuardFixture):
         self.set_mailbox()
         self.answer(SILENT)
         self.assertEqual(self.send_report(*ONCE).outcome, "pending")
+        self.assertEqual(len(self.take(reader)), 1)
         with mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")):
             self.assertEqual(self.send_report(*ONCE).outcome, "pending")
-            notice, = self.queued(reader)
+        notice, = (notice for notice in self.queued(reader) if BODY not in notice["text"])
         self.assertTrue(self.claimed())
         self.assertIn("from send.py. PENDING: ", notice["text"])
 
@@ -502,9 +552,12 @@ class CourierSendTests(CourierGuardFixture):
 
     def test_the_old_marker_of_a_once_key_names_the_command(self) -> None:
         self.session("recipient", "Recipient")
-        with mock.patch.object(send, "relay", side_effect=self.transfer_after_relay):
+        _ = write_config_fixture(self.root / "config/send.conf", "courier.receipt.keep_hours=36\n")
+        start = send.now()
+        with (mock.patch.object(send, "relay", side_effect=self.transfer_after_relay),
+              mock.patch.object(send, "now", return_value=start)):
             _ = self.send_report(*ONCE)
-        with mock.patch.object(send, "now", return_value=send.now() + timedelta(days=90)):
+        with mock.patch.object(send, "now", return_value=start + timedelta(hours=36, seconds=-1)):
             results = [self.send_report(*ONCE)]
             with mock.patch.object(process_start, "process_start", return_value=process_start.Gone()):
                 results.append(self.send_report(*ONCE))
@@ -512,6 +565,9 @@ class CourierSendTests(CourierGuardFixture):
             self.assertEqual(result.outcome, "pending", result.detail)
             self.assertIn(f"run `send.py reopen {KEY}`", result.detail)
         self.assertEqual(self.calls(), [])
+        with mock.patch.object(send, "now", return_value=start + timedelta(hours=36)):
+            self.assertEqual(self.send_report(*ONCE).outcome, "kept")
+        self.assertEqual([call.body for call in self.calls()], [BODY])
 
     def test_a_hand_over_keeps_the_marker_of_a_group(self) -> None:
         self.session("recipient", "Recipient")
@@ -558,6 +614,7 @@ class CourierSendTests(CourierGuardFixture):
 
     def test_a_delivery_id_follows_the_result(self) -> None:
         _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\n")
         path = self.root / "staff.json"
         name = f"i6211-{uuid4().hex[:8]}-1-producer"
         native = staff.native_id(fixture_runtime_id(name))
@@ -578,6 +635,10 @@ class CourierSendTests(CourierGuardFixture):
                 sent = self.send_report("--delivery-id", delivery_id, to=f"staff:{identity}")
                 return sent, [call.option("--id") for call in self.calls()]
 
+            # No caller repeats a send that gets its delivery ID from --once-per-key, so the outbox keeps it.
+            self.answer(REFUSED)
+            saved = self.send_report("--key", "once", "--once-per-key", to=f"staff:{identity}")
+            self.assertEqual((saved.outcome, len(self.calls())), ("kept", 1), saved.detail)
             refused, (rejected,) = deliver(REFUSED)
             self.assertEqual((refused.outcome, staff.delivery_recorded(identity, delivery_id)), ("refused", False))
             pending, (first,) = deliver(SILENT)
@@ -594,26 +655,136 @@ class CourierSendTests(CourierGuardFixture):
             self.assertTrue(staff.delivery_recorded(identity, delivery_id))
             skipped, calls = deliver(SAVED)
             self.assertEqual((skipped.outcome, calls), ("skipped", []))
+            self.answer(SILENT)
+            for age, not_arrived in ((0, ""), (15, "No proof of arrival after 15 minutes.")):
+                with mock.patch.object(send, "now", return_value=self.start + timedelta(minutes=age)):
+                    words = self.send_report("--review-delivery", "--key", "words", "--delivery-id", f"{name}-words",
+                                             to=f"staff:{identity}")
+                self.assertEqual((words.outcome, words.not_arrived), ("pending", not_arrived), words.detail)
 
     def test_a_send_that_loses_a_rule_is_refused(self) -> None:
         self.session("recipient", "Recipient")
-        self.set_mailbox()
-        for flags, words in ((("--review-delivery", "--key", KEY), "--review-delivery"),):
-            with self.subTest(flags=flags):
-                result = self.send_report(*flags)
-                self.assertEqual((result.outcome, self.calls()), ("refused", []))
-                self.assertIn(words, result.detail)
         self.set_mailbox(UNKNOWN)
         result = self.send_report()
         self.assertEqual((result.outcome, self.calls()), ("refused", []))
         self.assertIn("unknown mailbox owner", result.detail)
         self.assert_nothing_saved()
 
+    def words_of_the_user(self, age: timedelta = NO_AGE, text: str = BODY) -> send_result.OutcomeHeader:
+        """Send as a review page does, and read the result as the page does."""
+        with mock.patch.object(send, "now", return_value=self.start + age):
+            _, lines = self.run_main(*WORDS, "--text", text)
+        header = send_result.parse_outcome("\n".join(lines))
+        assert isinstance(header, send_result.OutcomeHeader), lines
+        return header
+
+    def test_words_of_the_user_stay_open_until_a_proof(self) -> None:
+        self.session("recipient", "Recipient")
+        self.set_mailbox()
+        for first, outcome in ((SAVED, "kept"), (SUBMITTED, "sent"), (UNCERTAIN, "pending")):
+            for later in (SAVED, SUBMITTED, UNCERTAIN, NO_RECORD, SILENT, REFUSED):
+                with self.subTest(first=first.text, later=later.text):
+                    self.answer(first)
+                    opened = self.words_of_the_user()
+                    call, = self.calls()
+                    self.assertEqual((opened.outcome, opened.not_arrived, call.arguments[0], call.body),
+                                     (outcome, "", "send", BODY))
+                    self.answer(REFUSED, later)
+                    # The text of an accepted message can change on the page. The first text can have arrived.
+                    for text in (BODY, "Another report."):
+                        header = self.words_of_the_user(text=text)
+                        self.assertIn(header.outcome, ("sent", "kept", "pending"))
+                        self.assertIsNot(header.state, send_result.SendState.CONFIRMED)
+                    self.answer(REFUSED, CONFIRMED)
+                    proved = self.words_of_the_user()
+                    self.assertEqual((proved.outcome, proved.state), ("sent", send_result.SendState.CONFIRMED))
+                    self.assertEqual([(question.arguments[0], question.option("--id")) for question in self.calls()],
+                                     [("status", call.option("--id"))] * 3)
+                    self.assertEqual((self.words_of_the_user().outcome, self.calls()), ("skipped", []))
+                    _ = send.reopen(KEY)
+        self.assert_nothing_saved()
+
+    def test_a_proof_at_the_first_send_closes_the_words(self) -> None:
+        self.session("recipient", "Recipient")
+        self.set_mailbox()
+        self.answer(CONFIRMED)
+        self.assertEqual([self.words_of_the_user().outcome for _ in range(2)], ["sent", "skipped"])
+        self.assertEqual([call.arguments[0] for call in self.calls()], ["send"])
+
+    def test_a_failure_of_the_words_reaches_the_page(self) -> None:
+        self.session("recipient", "Recipient")
+        self.set_mailbox()
+        for first, status in ((SAVED, FAILED), (FAILED, None), (REFUSED, None)):
+            with self.subTest(first=first.text):
+                self.answer(first, status)
+                header = self.words_of_the_user()
+                if status is not None:
+                    header = self.words_of_the_user()
+                self.assertIn(header.outcome, ("failed", "refused"))
+                self.assertFalse(self.claimed())
+                # The page starts its own alert, and a new press of the button is a new send.
+                _ = self.calls()
+                self.answer(SAVED)
+                self.assertEqual(self.words_of_the_user().outcome, "kept")
+                self.assertEqual([call.arguments[0] for call in self.calls()], ["send"])
+                _ = send.reopen(KEY)
+        self.assertEqual(self.queued(MEMBER), [])
+
+    def test_words_without_a_proof_give_one_copy_to_the_reader(self) -> None:
+        self.session("recipient", "Recipient")
+        self.set_mailbox()
+        reader = self.add_reader()
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\n")
+        limit = timedelta(minutes=15)
+        for first, status in ((SAVED, SAVED), (SAVED, NO_RECORD), (UNCERTAIN, UNCERTAIN), (SILENT, None)):
+            with self.subTest(first=first.text, status=status):
+                self.answer(first, status)
+                for age in (timedelta(), limit - timedelta(seconds=1)):
+                    self.assertEqual(self.words_of_the_user(age).not_arrived, "")
+                self.assertEqual(self.take(reader), [])
+                for age in (limit, limit * 2):
+                    header = self.words_of_the_user(age)
+                    self.assertEqual(header.not_arrived, "No proof of arrival after 15 minutes.")
+                    self.assertTrue(header.send_id)
+                copy, = self.take(reader)
+                self.assertTrue(copy["text"].endswith(BODY), copy["text"])
+                self.assertIn("No proof of arrival after 15 minutes. Ask the recipient.", copy["text"])
+                self.answer(CONFIRMED)
+                self.assertEqual(self.words_of_the_user(limit * 3).not_arrived, "")
+                _ = send.reopen(KEY)
+        self.answer(SAVED)
+        _ = self.words_of_the_user()
+        _ = self.words_of_the_user(limit, "Another report.")
+        copy, = self.take(reader)
+        self.assertTrue(copy["text"].endswith("Another report."), copy["text"])
+        self.assertIn("The text below is newer and was not sent.", copy["text"])
+        self.assertNotIn("Do not resend", copy["text"])
+
+    def test_an_absent_program_keeps_the_claim_of_accepted_words(self) -> None:
+        self.session("recipient", "Recipient")
+        self.set_mailbox()
+        _ = self.add_reader()
+        _ = self.words_of_the_user()
+        first, = self.calls()
+        with mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")):
+            self.assertEqual(self.words_of_the_user().outcome, "pending")
+        self.answer(CONFIRMED)
+        self.assertEqual(self.words_of_the_user().outcome, "sent")
+        call, = self.calls()
+        self.assertEqual((call.arguments[0], call.option("--id")), ("status", first.option("--id")))
+
+    def test_output_with_wrong_bytes_is_no_result(self) -> None:
+        self.session("recipient", "Recipient")
+        self.set_mailbox()
+        _ = self.program.write_text(f"#!{sys.executable} -IS\nimport sys\nsys.stdin.read()\nsys.stdout.buffer.write(b'\\xff\\n')\n")
+        self.assertEqual(self.send_report("--key", KEY).outcome, "pending")
+        self.assertTrue(self.claimed())
+
     def test_the_message_log_has_one_line(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
-        for answer, outcome in ((SAVED, "kept"), (REFUSED, "refused"), (FAILED, "failed"), (UNCERTAIN, "pending")):
-            with self.subTest(outcome=outcome):
+        for answer, outcome in ((SAVED, "kept"), (REFUSED, "kept"), (FAILED, "kept"), (UNCERTAIN, "pending")):
+            with self.subTest(answer=answer.text):
                 self.answer(answer)
                 with mock.patch.object(send, "log", wraps=send.log) as log:
                     self.assertEqual(self.send_report().outcome, outcome)

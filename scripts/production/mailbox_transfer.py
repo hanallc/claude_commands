@@ -1,7 +1,8 @@
 """Move the mailbox of one staff member between send.py and cargo-courier.
 
-start MEMBER     give the mailbox to cargo-courier, if the old mailbox is empty
-rollback MEMBER  give the mailbox back to send.py
+start MEMBER                 give the mailbox to cargo-courier, if the old mailbox is empty
+rollback MEMBER              give the mailbox back to send.py
+rollback MEMBER --take-mail  also take the waiting mail out of a cargo-courier that does not work
 
 MEMBER is a staff name or a staff ID. Each command is safe to run again.
 No person writes the field `mailbox` of the staff record by hand, because such a write checks nothing.
@@ -9,8 +10,12 @@ Before the first start, each send.py release worker, each detached_runs.py progr
 stop_resume.py that loaded send.py without mailbox_guard.py must end. Such a program can still write to the old mailbox.
 Before the first start, the hand-over of send.py to cargo-courier must also be on main. A send_later.py timer runs the
 send.py of main when it ends. Without the hand-over, send.py refuses its message for a transferred member.
-After a rollback, the mail in the mailbox of cargo-courier stays there. cargo-courier delivers it when the member is active and the
-route is on. While a message waits there, the staff writer starts its wakes and restores as for a member of cargo-courier.
+After a rollback without --take-mail, the mail in the mailbox of cargo-courier stays there. cargo-courier delivers it when the member
+is active and the route is on. While a message waits there, the staff writer starts its wakes and restores as for a member of
+cargo-courier.
+The holder of the duty in the setting courier.alert.duty of cargo-courier moves in first and moves back last, because cargo-courier
+saves its alerts only for a member of cargo-courier. No person runs `cargo-courier move` by hand: `move start` removes the waiting
+messages of a stopped mailbox, and only this program knows that send.py has them.
 """
 from __future__ import annotations
 
@@ -19,8 +24,9 @@ import inspect
 import shlex
 import subprocess
 import sys
+import uuid
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -31,7 +37,7 @@ from typing import NamedTuple, cast
 from scripts.accounts import moves
 from scripts.agents import remote, stop_resume
 from scripts.lib import conf, models_registry, peer_reach
-from scripts.message import mailbox_guard, postmaster, review_hold, send, sessions, switch_queue
+from scripts.message import courier_move, mailbox_guard, postmaster, review_hold, send, sessions, switch_queue
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER
 from scripts.production import courier_index, staff
 from scripts.production.development_roles import base_kind
@@ -184,7 +190,7 @@ from scripts.production import staff
 state, (identity, *names) = review_hold.message_state_directory(), sys.argv[1:]
 member = staff.local_snapshot().by_id(staff.StaffId(identity))
 if member is None:
-    raise LookupError(f"the staff record of this machine has no row {{identity}}")
+    raise LookupError(f"the staff record of this machine has no row {{identity}}. Its copy of the record can be old")
 print(json.dumps({{"rows": [*scan_mail(state, identity, names, {ADDRESS_FIELDS})],
                   "files": [*scan_groups(member), *scan_pause(member), *scan_attempts(member, names)]}}))
 """
@@ -299,8 +305,9 @@ class OldMailbox:
                 if address.startswith(prefix):
                     address = SESSION_PREFIX + address.removeprefix(prefix)
             is_socket = address.startswith(SOCKET_PREFIX)
-            # A socket of the other machine is not a socket of this member. Another prefix is a queue of send.py.
-            if not address or (host if is_socket else ":" in address and not address.startswith(NATIVE_PREFIXES)):
+            # A socket of the other machine is not a socket of this member. Another prefix is a queue of send.py, as is an outbox.
+            if (not address or address.startswith(STAFF_PREFIX + send.COURIER_OUTBOX)
+                    or (host if is_socket else ":" in address and not address.startswith(NATIVE_PREFIXES))):
                 continue
             target = send.resolve_staff_recipient(address, membership, records=records)
             if isinstance(target, staff.StaffRow):
@@ -349,6 +356,7 @@ def start(name: str) -> str:
     if not is_owned:
         _require_active(member)
     on_peer = _require_empty_peer(member)
+    _start_mailboxes(member)
     # Each sender takes the two locks in this order. The staff transaction takes its lock after them.
     with review_hold.pause_lock(member.id):
         checked, member = member, _member(member.id)
@@ -374,6 +382,27 @@ def start(name: str) -> str:
     return f"{member.name} ({member.id}): cargo-courier owns the mailbox{_mail_without_member(without_member)}"
 
 
+def _start_mailboxes(member: staff.StaffRow) -> None:
+    """Let the mailboxes in cargo-courier take mail. This removes the waiting messages of a stopped mailbox there."""
+    record = staff.record_path()
+    if _has_open_stop(member):
+        raise TransferRefused(member, "an earlier rollback did not take all the mail out of cargo-courier. Run "
+                              + f"`mailbox_transfer.py rollback {member.name} --take-mail` first")
+    for mailbox in staff.courier_mailboxes(member):
+        # The mailbox can get mail as soon as it starts, so a later stop must read it again. A start that fails here can give
+        # a second copy after a rollback with --take-mail, but it hides no mail.
+        courier_index.clear_stop(record, mailbox)
+        try:
+            courier_move.start_mailbox(mailbox)
+        except OSError as error:
+            raise TransferRefused(member, str(error)) from error
+
+
+def _has_open_stop(member: staff.StaffRow) -> bool:
+    return any(courier_index.read_stop(staff.record_path(), mailbox) is courier_index.MailboxStop.STOPPING
+               for mailbox in _all_mailboxes(member))
+
+
 def _mail_without_member(messages: list[MessageWithoutMember]) -> str:
     """Give one more line about old mail that can be for a former session. The staff record does not have those sessions."""
     if not messages:
@@ -386,9 +415,101 @@ def _mail_without_member(messages: list[MessageWithoutMember]) -> str:
 def rollback(name: str) -> str:
     """Give the mailbox back to send.py and return the result for the user."""
     member = _member(name)
+    # cargo-courier delivers nothing from a stopped mailbox, so its mail stays there only if cargo-courier cannot give it back.
+    if _has_open_stop(member):
+        return take_back(name, needs_all=False)
     already = "already " if member.mailbox_owner is staff.MailboxOwner.SEND_PY else ""
     _ = staff.set_mailbox_owner(member, staff.MailboxOwner.SEND_PY)
     return f"{member.name} ({member.id}): send.py {already}owns the mailbox\n{_mail_that_stays(member)}"
+
+
+def take_back(name: str, *, needs_all: bool = True) -> str:
+    """Take the waiting mail out of cargo-courier, give the mailbox back to send.py and return the result for the user.
+
+    A run that stops at any line is complete after one more run. Without `needs_all`, the mail of a mailbox that cargo-courier
+    cannot stop stays there, and send.py owns the mailbox of the member.
+    """
+    member = _member(name)
+    stopped = _stop_mailboxes(member, {})
+    if stopped.faults and needs_all:
+        step = (f". If this fault stays, `mailbox_transfer.py rollback {member.name}` gives the mailbox to send.py without this mail"
+                if member.mailbox_owner is staff.MailboxOwner.CARGO_COURIER else "")
+        raise TransferRefused(member, "; ".join(stopped.faults.values()) + step)
+    _store(member, stopped)
+    # A send that started before the owner changed can make the first message of a mailbox now.
+    member = _member(member.id)
+    late = _stop_mailboxes(member, stopped.faults)
+    if late.mailboxes:
+        _store(member, late)
+    _ = review_hold.request_kept_delivery(member.id)
+    messages = [*stopped.messages, *late.messages]
+    counts = Counter(message.state for message in messages)
+    text = ("send.py owns the mailbox\nMessages from cargo-courier: "
+            + ", ".join(f"{state}: {counts[state]}" for state in courier_move.MessageState)
+            + ". send.py delivers the waiting messages. Each sender of an uncertain message gets one notice")
+    if failed := [f"{uuid.UUID(message.id)} from {message.sender}" for message in messages
+                  if message.state is courier_move.MessageState.FAILED]:
+        text += f"\nNo program sends a failed message again: {', '.join(failed)}"
+    if late.faults:
+        text += (f"\nMail can stay in cargo-courier, and no program delivers it: {'; '.join(late.faults.values())}. "
+                 + "When cargo-courier works again, "
+                 + f"`mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
+        if needs_all:
+            raise TransferRefused(member, text)
+    return f"{member.name} ({member.id}): {text}"
+
+
+class StoppedMail(NamedTuple):
+    """The result of one try to stop the mailboxes of a member."""
+
+    # cargo-courier gave the complete list of each of these mailboxes.
+    mailboxes: list[str]
+    messages: list[courier_move.CourierMessage]
+    # The text for each mailbox that cargo-courier did not stop. Its mark stays `stopping`.
+    faults: dict[str, str]
+
+
+def _all_mailboxes(member: staff.StaffRow) -> list[str]:
+    """The mailboxes of the member, and those of a former conversation whose stop did not end."""
+    return list(dict.fromkeys((*staff.courier_mailboxes(member), *courier_index.find_stopping(staff.record_path(), member.id))))
+
+
+def _stop_mailboxes(member: staff.StaffRow, faults: dict[str, str]) -> StoppedMail:
+    """Stop each mailbox whose mail is not with send.py, except the mailboxes in `faults`.
+
+    The mark comes first, so a start waits for the end of the stop.
+    """
+    record, stopped = staff.record_path(), StoppedMail([], [], dict(faults))
+    for mailbox in _all_mailboxes(member):
+        if mailbox in faults:
+            continue
+        try:
+            mark = courier_index.read_stop(record, mailbox)
+            if mark is courier_index.MailboxStop.TAKEN:
+                continue
+            if courier_index.has_mailbox(mailbox):
+                courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING, member.id)
+                stopped.messages.extend(courier_move.stop_mailbox(mailbox))
+            elif mark is None:
+                continue
+        except (OSError, conf.Unusable) as error:
+            stopped.faults[mailbox] = f"{mailbox}: {error}"
+        else:
+            stopped.mailboxes.append(mailbox)
+    for message in stopped.messages:
+        if message.state is courier_move.MessageState.UNCERTAIN:
+            send.report_courier_unknown(member.id, message)
+    return stopped
+
+
+def _store(member: staff.StaffRow, stopped: StoppedMail) -> None:
+    """Save the waiting messages in the old mailbox, and only then change its owner."""
+    waiting = [message for message in stopped.messages if message.state is courier_move.MessageState.WAITING]
+    with review_hold.pause_lock(member.id), send.locked():
+        send.keep_courier_mail(member.id, waiting)
+        for mailbox in stopped.mailboxes:
+            courier_index.save_stop(staff.record_path(), mailbox, courier_index.MailboxStop.TAKEN, member.id)
+        _ = staff.set_mailbox_owner(member, staff.MailboxOwner.SEND_PY)
 
 
 def _mail_that_stays(member: staff.StaffRow) -> str:
@@ -397,7 +518,8 @@ def _mail_that_stays(member: staff.StaffRow) -> str:
     folders = " and ".join(str(courier_index.pending_folder(name)) for name in mailboxes)
     wakes = "; ".join(shlex.join(["cargo-courier", "wake", "--mailbox", name]) for name in mailboxes)
     return ("Mail that is already in cargo-courier stays there. cargo-courier delivers it when the member is active and the route is "
-            + f"on. Each file in {folders} is one message that waits. This command starts only the work that is due: {wakes}")
+            + f"on. Each file in {folders} is one message that waits. This command starts only the work that is due: {wakes}. If "
+            + f"cargo-courier does not work, `mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
 
 
 def _member(name: str) -> staff.StaffRow:
@@ -473,9 +595,9 @@ def _require_no_move(member: staff.StaffRow) -> None:
 
 
 def _require_notice_reader(member: staff.StaffRow) -> None:
-    """Keep one reader for the failed messages of send.py. The message lock makes a second start wait for this one."""
+    """Keep one reader that does not need cargo-courier. The message lock makes a second start wait for this one."""
     record = staff.snapshot()
-    others = replace(record, rows=tuple(row for row in record.rows if row.id != member.id))
+    others = replace(record, rows=tuple(row for row in record.rows if row.id != member.id and mailbox_guard.owns_old_mailbox(row)))
     try:
         _ = send.message_notice_holder(others)
     except staff.StaffRefused as error:
@@ -504,7 +626,10 @@ def _refuse_mail(member: staff.StaffRow, cause: str,
     waiting = [message.file for message in saved if not message.step]
     if waiting:
         files = ", ".join(dict.fromkeys(filter(None, waiting)))
-        steps.insert(0, "send.py delivers this mail first" + (f": {files}" if files else ""))
+        # send.py delivers nothing from the old mailbox of a transferred member.
+        step = (f"Run `mailbox_transfer.py rollback {member.name}`, because send.py must deliver this mail"
+                if member.mailbox_owner is staff.MailboxOwner.CARGO_COURIER else "send.py delivers this mail first")
+        steps.insert(0, step + (f": {files}" if files else ""))
     raise TransferRefused(member, f"{cause} ({forms}). {'. '.join(steps)}")
 
 
@@ -563,12 +688,16 @@ class SessionInput:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = {"start": start, "rollback": rollback}
-    _ = parser.add_argument("command", choices=commands)
-    _ = parser.add_argument("member", metavar="MEMBER", help="staff name or staff ID")
-    arguments = cast(Mapping[str, str], vars(parser.parse_args(argv)))
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command, action in (("start", start), ("rollback", rollback)):
+        words = commands.add_parser(command)
+        _ = words.add_argument("member", metavar="MEMBER", help="staff name or staff ID")
+        words.set_defaults(action=action)
+    _ = words.add_argument("--take-mail", dest="action", action="store_const", const=take_back,
+                           help="take the waiting mail out of a cargo-courier that does not work")
+    arguments = parser.parse_args(argv)
     try:
-        print(commands[arguments["command"]](arguments["member"]))
+        print(cast(Callable[[str], str], arguments.action)(cast(str, arguments.member)))
     except (OSError, ValueError, LookupError, staff.StaffRefused) as error:
         print(f"mailbox_transfer: {' '.join(str(error).split())}", file=sys.stderr)
         return 2
