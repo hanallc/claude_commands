@@ -6002,6 +6002,11 @@ IDLE_WORKTREE_OUTPUT_RULE = removal_proof.RemovalProof(
     f"{removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value}-removal-proof.json",
     frozenset({finished_output.IDLE_WORKTREE_OUTPUT_REASON}))
 BERTH_STAGE_REASON = "a removal of an output with test repositories of cargo-berth started and did not end"
+FINISHED_WORKTREE_REASON = "finished worktree"
+# The sweep lists a row of these reasons with size 0 when it does not measure the row. For each other reason, 0 is a measured size.
+UNMEASURED_ZERO_REASONS = frozenset({
+    *COPY_REASONS, finished_output.RETIRED_BUILD_REASON, FINISHED_WORKTREE_REASON, BERTH_STAGE_REASON,
+})
 CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value,
     f"{removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value}-removal-proof.json",
@@ -6092,10 +6097,72 @@ def newest_report() -> Path | None:
 SWEEP_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py"
 
 
+class UnknownSize(Enum):
+    NOT_MEASURED = "not measured"
+
+
+type DiskSize = int | UnknownSize
+
+
+def row_size(row: removal_guard.ListedEntry) -> DiskSize:
+    if row.size == 0 and row.reason in UNMEASURED_ZERO_REASONS:
+        return UnknownSize.NOT_MEASURED
+    return row.size
+
+
+def size_text(size: DiskSize) -> str:
+    return size.value if isinstance(size, UnknownSize) else f"{size / 2**30:.2f} GiB"
+
+
+def total_size_text(sizes: Sequence[DiskSize], contents: str = "") -> str:
+    """Add the measured sizes and count the rows without one."""
+    measured = [size for size in sizes if not isinstance(size, UnknownSize)]
+    if sizes and not measured:
+        return "size not measured"
+    unmeasured = len(sizes) - len(measured)
+    return f"{size_text(sum(measured))}{contents}" + (f", {unmeasured} rows not measured" if unmeasured else "")
+
+
+@dataclass(frozen=True)
+class BuildFolder:
+    path: Path
+    size: DiskSize
+
+
+class NoBuildFolder(Enum):
+    ABSENT = "none"
+
+
+@dataclass(frozen=True)
+class GoingWorktree:
+    """The build folder and the branch that go with the checkout of a finished worktree."""
+
+    build_folder: BuildFolder | NoBuildFolder
+    branch: str
+
+    @property
+    def line(self) -> str:
+        folder = self.build_folder
+        text = folder.value if isinstance(folder, NoBuildFolder) else f"{folder.path}\t{size_text(folder.size)}"
+        return f"\tbuild folder: {text}\n\tbranch here and on origin: {self.branch}"
+
+
+@dataclass(frozen=True)
+class StayingWorktree:
+    """A finished worktree with a reason to keep it at the time of the read."""
+
+    reason: str
+
+    @property
+    def line(self) -> str:
+        return f"\tstays: {self.reason}"
+
+
 @dataclass(frozen=True)
 class FirstRun:
     """The rows of one kind in one removal list, with their list lines."""
 
+    kind: removal_approval.RemovalKind
     report: Path
     rows: tuple[removal_guard.ListedEntry, ...]
     lines: tuple[str, ...]
@@ -6104,22 +6171,35 @@ class FirstRun:
     def digest(self) -> str:
         return removal_approval.list_digest(self.lines)
 
+    @cached_property
+    def finished_worktrees(self) -> tuple[GoingWorktree | StayingWorktree, ...]:
+        """The parts or the keep reason of each row at the time of the first read. That read measures the build folders."""
+        if self.kind is not removal_approval.RemovalKind.FINISHED_WORKTREE:
+            return ()
+        return tuple(judge_finished_worktree(row.path) for row in self.rows)
+
     @property
     def total(self) -> str:
-        return f"{len(self.rows)} rows, {sum(row.size for row in self.rows) / 2**30:.2f} GiB"
+        rows = f"{len(self.rows)} rows"
+        if self.kind is not removal_approval.RemovalKind.FINISHED_WORKTREE:
+            return f"{rows}, {total_size_text([row_size(row) for row in self.rows])}"
+        going = [worktree for worktree in self.finished_worktrees if isinstance(worktree, GoingWorktree)]
+        sizes = [worktree.build_folder.size for worktree in going if isinstance(worktree.build_folder, BuildFolder)]
+        folders = total_size_text(sizes, " of build folders") if sizes else "no build folders to remove"
+        return f"{rows}, {len(going)} go now and {len(self.rows) - len(going)} stay, {folders}"
 
-    def show(self, kind: removal_approval.RemovalKind) -> None:
-        print(f"{kind.value} ({kind.words}), first-run list from {self.report}")
-        for row in self.rows:
-            size = f"{row.size / 2**30:.2f} GiB" if row.size else "not measured"
-            print(f"{row.path}\t{size}\t{row.reason}")
-            if kind is removal_approval.RemovalKind.FINISHED_WORKTREE:
-                print(worktree_parts_line(row.path))
-        print(f"total: {self.total} measured")
+    def show(self) -> None:
+        print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
+        for index, row in enumerate(self.rows):
+            print(f"{row.path}\t{size_text(row_size(row))}\t{row.reason}")
+            if self.finished_worktrees:
+                print(self.finished_worktrees[index].line)
+        print(f"total: {self.total}")
         print(f"first_run_sha256: {self.digest}")
 
-    def show_request(self, kind: removal_approval.RemovalKind) -> None:
+    def show_request(self) -> None:
         """Print the lines for nate and the command that records the yes."""
+        kind = self.kind
         if kind is removal_approval.RemovalKind.MAC:
             print(MAC_NEEDS_SUDO)
             return
@@ -6133,19 +6213,26 @@ class FirstRun:
 MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMAND} approve mac"
 
 
-def worktree_parts_line(path: Path) -> str:
-    """Name the build folder and the branch that go with the checkout of a finished worktree."""
+def judge_finished_worktree(path: Path) -> GoingWorktree | StayingWorktree:
+    """Find the parts that go with the checkout, or the reason that the worktree stays."""
     try:
         record = worktree_records.checkout_record(path)
         if record is None:
-            return "\tstays: the worktree has no record from worktrees.py make"
+            return StayingWorktree("the worktree has no record from worktrees.py make")
         if os.path.lexists(path) and (reason := worktrees.head_branch_change(path, record.branch)):
-            return f"\tstays: {removal_guard.single_line(reason)}"
+            return StayingWorktree(removal_guard.single_line(reason))
         output = worktrees.output_folder(record)
-        folder = f"{output}\t{directory_blocks(str(output)) / 2**30:.2f} GiB" if output is not None else "none"
     except (OSError, ValueError, KeyError, TypeError, worktree_records.Refused) as error:
-        return f"\tstays: {removal_guard.single_line(error)}"
-    return f"\tbuild folder: {folder}\n\tbranch here and on origin: {record.branch}"
+        return StayingWorktree(removal_guard.single_line(error))
+    folder = BuildFolder(output, build_folder_size(output)) if output is not None else NoBuildFolder.ABSENT
+    return GoingWorktree(folder, record.branch)
+
+
+def build_folder_size(path: Path) -> DiskSize:
+    """Measure the folder. A part that is gone has no size. A part that cannot be read makes the size unknown."""
+    errors: list[OSError] = []
+    size = directory_blocks(str(path), on_error=errors.append)
+    return size if all(isinstance(error, FileNotFoundError) for error in errors) else UnknownSize.NOT_MEASURED
 
 
 def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | None:
@@ -6183,7 +6270,7 @@ def read_first_run(kind: removal_approval.RemovalKind, report: Path) -> FirstRun
         rows = [(line, row) for line in lines if line and row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
     except (OSError, ValueError) as error:
         return f"cannot read the removal list: {removal_guard.single_line(error)}"
-    return FirstRun(report, tuple(row for _, row in rows), tuple(line for line, _ in rows))
+    return FirstRun(kind, report, tuple(row for _, row in rows), tuple(line for line, _ in rows))
 
 
 def first_run_main(argv: list[str]) -> int:
@@ -6194,8 +6281,8 @@ def first_run_main(argv: list[str]) -> int:
         print(f"first-run: {listed}", file=sys.stderr)
         return 1
     _ = show_proof_state(kind)
-    listed.show(kind)
-    listed.show_request(kind)
+    listed.show()
+    listed.show_request()
     return 0
 
 
@@ -6237,7 +6324,7 @@ def approve_main(argv: list[str]) -> int:
     if not show_proof_state(kind):
         print(f"approve: {kind.value} has no valid proof record", file=sys.stderr)
         return 1
-    listed.show(kind)
+    listed.show()
     if input(f"Type yes to approve {kind.value}: ").strip() != "yes":
         print(f"{kind.value} not approved")
         return 1
@@ -6420,7 +6507,6 @@ RETIRED_BUILD_RULE = removal_proof.RemovalProof(
     RETIRED_BUILD_KIND.value, f"{RETIRED_BUILD_KIND.value}-removal-proof.json", frozenset({finished_output.RETIRED_BUILD_REASON}))
 
 
-FINISHED_WORKTREE_REASON = "finished worktree"
 FINISHED_WORKTREE_RULE = removal_proof.RemovalProof(
     "finished-worktree", "finished-worktree-removal-proof.json", frozenset({FINISHED_WORKTREE_REASON}))
 

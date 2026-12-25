@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
+from scripts.buildlog import filesystem
 from scripts.build_hold import build_hold, cargo_folder
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.build_queue.queue_view_test_support import publish_queue_view
@@ -1647,6 +1648,77 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertRegex(printed.getvalue(), rf"(?m)^{re.escape(str(landed))}\tnot measured\tfinished worktree\n"
                          + rf"\tbuild folder: {re.escape(str(self.output))}\t\d+\.\d\d GiB\n"
                          + r"\tbranch here and on origin: landed$")
+
+    def first_run_of(self, *names: str) -> tuple[list[str], list[str]]:
+        """Give the printed lines of first-run for a list of these worktrees, and the build folders that it measured."""
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        for name in names:
+            path = self.workspace / "proof/unit" / name
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, sweep.FINISHED_WORKTREE_REASON)
+        listing = plan.publish()
+        _ = listing.with_name(sweep.FULL_SWEEP_REPORT).write_text(f"{listing.name}\n")
+        measured: list[str] = []
+        measure = filesystem.directory_blocks
+
+        def blocks(directory: str, *, on_error: Callable[[OSError], None]) -> int:
+            measured.append(directory)
+            return 3 * 2**29 if measure(directory, on_error=on_error) else 0
+
+        with mock.patch.object(sweep, "directory_blocks", blocks), redirect_stdout(printed := io.StringIO()):
+            self.assertEqual(sweep.first_run_main(["finished-worktree"]), 0)
+        lines = printed.getvalue().splitlines()
+        mark = hashlib.sha256(listing.read_bytes()).hexdigest()[:12]
+        self.assertTrue(lines[-1].endswith(f" (finished-worktree {mark})"), lines[-1])
+        return lines, measured
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_the_list_line_counts_the_worktrees_that_go_and_the_size_of_their_build_folders(self) -> None:
+        _ = self.push_landed(built=True)
+        # home has no worktree record, so it stays. synced goes and has no build folder.
+        stays = output(build_folders.build_root(), "home")
+        lines, measured = self.first_run_of("landed", "synced", "home")
+        total = "3 rows, 2 go now and 1 stay, 1.50 GiB of build folders"
+        self.assertIn(f"total: {total}", lines)
+        self.assertTrue(lines[-1].startswith(f"{removal_approval.RemovalKind.FINISHED_WORKTREE.words}: {total} ("), lines[-1])
+        self.assertIn(f"\tbuild folder: {self.output}\t1.50 GiB", lines)
+        self.assertIn("\tbuild folder: none", lines)
+        self.assertIn("\tstays: the worktree has no record from worktrees.py make", lines)
+        self.assertEqual(measured, [str(self.output)])
+        self.assertTrue(stays.is_dir())
+        self.assertIn("total: 2 rows, 1 go now and 1 stay, no build folders to remove", self.first_run_of("synced", "home")[0])
+        # A folder that holds only empty folders is measured.
+        (build_folders.build_root() / "proof/unit/synced/test-runs").mkdir(parents=True)
+        self.assertIn("total: 1 rows, 1 go now and 0 stay, 0.00 GiB of build folders", self.first_run_of("synced")[0])
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    @unittest.skipIf(os.geteuid() == 0, "root can read each folder")
+    def test_a_build_folder_that_cannot_be_read_has_no_measured_size(self) -> None:
+        _ = self.push_landed(built=True)
+        closed = output(build_folders.build_root(), "synced")
+        part = closed / "debug"
+        part.chmod(0)
+        _ = self.addCleanup(lambda: part.chmod(0o755) if part.exists() else None)
+        lines, measured = self.first_run_of("landed", "synced")
+        self.assertIn("total: 2 rows, 2 go now and 0 stay, 1.50 GiB of build folders, 1 rows not measured", lines)
+        self.assertIn(f"\tbuild folder: {closed}\tnot measured", lines)
+        self.assertEqual(measured, [str(self.output), str(closed)])
+        self.assertIn("total: 1 rows, 1 go now and 0 stay, size not measured", self.first_run_of("synced")[0])
+        # A part that disappears during the walk leaves the other parts measured. An absent folder has size 0.
+        part.chmod(0o755)
+        kept = closed / "kept"
+        _ = kept.write_text(CANARY)
+        scan = os.scandir
+
+        def lose_part(path: str) -> Iterator[os.DirEntry[str]]:
+            if path == str(part):
+                (part / "output").unlink()
+                part.rmdir()
+            return scan(path)
+
+        with mock.patch.object(os, "scandir", lose_part):
+            self.assertEqual(sweep.build_folder_size(closed), kept.stat().st_blocks * 512)
+        self.assertFalse(part.exists())
+        self.assertEqual(sweep.build_folder_size(part), 0)
 
     def test_remove_mode_keeps_a_worktree_whose_lock_is_taken_after_the_check(self) -> None:
         landed = self.workspace / "proof/unit/landed"
