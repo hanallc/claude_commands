@@ -6,17 +6,19 @@ import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
-from scripts.production import list_records, list_settings, record_store, staff, the_list, update_registration as questions
+from scripts.production import list_exchange, list_records, list_settings, record_store, staff, the_list
+from scripts.production import update_registration as questions
 from scripts.production.list_destination import ListDestination
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, move_question_history, question_record, test_answer_sources
-from scripts.review_links import change_browser, change_page, reply_proofs, review_actions, review_items
+from scripts.review_links import change_browser, change_page, reply_proofs, review_actions, review_items, review_page
 from scripts.review_links import test_change_page, test_review_submissions, review_submissions, new_item_dialog
 from scripts.review_links.test_answer_sources import ASKER, FILED, KEEPER, MEMBERS, OWNER
 
@@ -126,6 +128,22 @@ class MovedQuestionTests(unittest.TestCase):
                                 identities=identities, outgoing=outgoing)
         questions.withdraw(scope, questions.ByQuestionKey(f"question/{OWNER.id}/{new.path.stem}"), identities=identities)
         self.assertEqual(questions.read_question_record(new.path).status, "closed")
+        with self.subTest(writer="list_question_action"):
+            outgoing = questions.KeyedStaffQuestion(reply_proofs.StaffQuestionRequestKey("choose-color"))
+            with accepting_console_text():
+                asked = questions.ask(scope, "Choose a color", {**parts, "ask": "Which color?"}, "",
+                                      questions.Ranking(), identities=identities, outgoing=outgoing)
+            open_question = questions.read_question_record(asked.path)
+            self.assertIsNotNone(review_actions.list_question_action(
+                open_question, "answer", "Use blue.", change_page.DeliveryStatus(fixture.review), OWNER.id,
+                request="choose-color", verify_revision=lambda: None))
+            # The answer closes the question and leaves the filed copy open.
+            copy, = the_list.question_item_exchanges(list_records.load(KEEPER.id, asked.path.stem))
+            self.assertIs(copy.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+            question = review_items.question_item(questions.read_question_record(asked.path), MEMBERS)
+            card, = answer_sources.apply_review_handoffs([question], ZoneInfo("UTC"), members=MEMBERS)
+            self.assertIs(card.state, review_items.ReviewState.DONE)
+            self.assertEqual(review_page.filter_index([card], MEMBERS), [])
         old = questions.numbered_question(OWNER.id, "Q1")
         assert old is not None
         self.assertEqual((old.path, old.status), (current.path, "open"))
@@ -311,6 +329,19 @@ class MovedQuestionTests(unittest.TestCase):
             with self.assertRaises(question_record.AnswerRefused):
                 _ = status.save_question_answer(page, saved.request_id, current.pending_id, "Use A.")
             self.assertEqual(old.read_bytes(), original)
+        with self.subTest(writer="answer_native_question"):
+            unanswered = saved.path.read_bytes()
+            item = list_records.load(keeper, f"L{destination.number}")
+            native, = the_list.native_questions(item)
+            the_list.answer_native_question(keeper, item, native, "Use A.", fixture.members.rows[1], fixture.members)
+            # This command leaves the filed copy open.
+            copy, = the_list.question_item_exchanges(list_records.load(keeper, item.id))
+            self.assertIs(copy.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+            question = review_items.question_item(questions.read_question_record(saved.path), fixture.members)
+            self.assertIs(question.type, review_items.ReviewType.RESPONSE)
+            card, = answer_sources.apply_review_handoffs([question], ZoneInfo("UTC"), members=fixture.members)
+            self.assertFalse(review_page.listed_in_review(card))
+            _ = saved.path.write_bytes(unanswered)
         with self.subTest(writer="prepare_submission_reply"):
             self.assertTrue(review_submissions.answer(saved.key, "Use A.", saved.reply_token))
             conversation = list_records.load_question_item(saved.path).conversation
