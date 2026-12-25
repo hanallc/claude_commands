@@ -546,7 +546,7 @@ def delivery_job_item(revision: str) -> ItemRecord | None:
 def commit_job_item(message: str) -> ItemRecord | None:
     subject = message.partition("\n")[0]
     phase = re.fullmatch(r"Merge .+ phase (\S+)(?: shrink| as-built)? \([0-9a-f]+\) into \S+", subject)
-    items = item_refs.resolve_items("", (message,), (subject,))
+    items = item_refs.commit_items(subject, message)
     if len(items) == 1:
         return submitted_item(items[0])
     if not items and phase and (item := item_refs.phase_item(phase[1])):

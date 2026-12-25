@@ -11,7 +11,7 @@ from scripts.direct import plan_sequence
 from scripts.lib import atomic_file
 from scripts.production import list_records, list_settings, new_records, plan_press, plan_document, plan_state
 from scripts.production import record_store, staff, the_list, workflow
-from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, ListSummary, PlanApproved
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, ListSummary
 
 
 @dataclass(frozen=True)
@@ -137,8 +137,7 @@ def _revision(keeper: staff.StaffId, item: ListItem) -> str:
     except (OSError, UnicodeError):
         return ""
     revision = plan_sequence.read(text).revision
-    last = next((entry.what.revision for entry in reversed(item.log) if isinstance(entry.what, PlanApproved)), "")
-    if revision == last:
+    if not plan_document.awaits_press(item, revision):
         return ""
     saved = plan_press.approved_text(keeper, revision)
     if not saved.exists():

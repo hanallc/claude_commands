@@ -65,6 +65,8 @@ DRAFT_ID = re.compile(r"r2-[0-9a-f]{32}")
 BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
 LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
+# A words box with pictures and no words saves this line.
+PICTURE_MARKER = re.compile(r"\s*Image:\s*")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
 
 
@@ -81,6 +83,7 @@ def title_for_kind(kind: SubmissionKind, words: str) -> str:
 def submission_title(words: str, *, limit: int = 120) -> str:
     """Use the first nonempty line. Include the ellipsis in the limit."""
     line = next(line.strip() for line in words.splitlines() if line.strip())
+    line = re.sub(rf"(^|: ){PICTURE_MARKER.pattern}$", r"\1Picture", line)
     if len(line) <= limit:
         return line
     end = limit - 1

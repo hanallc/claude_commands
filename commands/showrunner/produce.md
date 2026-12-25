@@ -309,10 +309,9 @@ When you have no text for nate, end the turn with `—` alone.
     For these add-ons, give each number `current`, `next` or `drop`: build it in
     this run, save it for later, or drop it. An add-on that fixes a wrong
     result is `current`.
-  - Do not settle an add-on of a moved owner. Nate answers its found-work question.
+  - Do not settle an add-on of a moved owner. Its owner follows “Found work” in `docs/direct_plan_format.md`.
     An owner has moved when `~/.local/state/unit-queue/<staff id>.list.json` exists. It then takes its work from the List.
-    Ask your own found-work question under “Found work” in `docs/direct_plan_format.md`.
-    Do not create the item or give the work before nate answers.
+    Use the same section for work that you find. Give no such work to a unit before nate approves it.
     When an old add-on of a moved owner gets a late answer, send the answer to its director.
     The director records it under the same section.
   - Style tools file one decision per rule and crate under one rule text.
@@ -689,6 +688,7 @@ For each distinct user-visible result:
    several results, pass `--separate-result` for every row. A row on hana's
    list uses the bare `C<n>` as its feature-log ID.
    Other feature-log IDs retain the list name, such as `<list>/C3`.
+   A name that starts with `change/` is the full feature-log ID.
    The displayed review ID names the responsible showrunner and can differ from the feature-log ID.
 
 Several results get several rows. Internal-only work gets none; write
