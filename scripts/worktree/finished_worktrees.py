@@ -171,7 +171,9 @@ def run_work(run: Path) -> tuple[set[Path], set[str]]:
         try:
             mode = (directory / phase_paths.WORKTREE_FILE).lstat().st_mode
         except FileNotFoundError:
-            unnamed.add(phase)
+            # A claim in the home worktree saves the baseline and no worktree file. The sweep never removes a home.
+            if not phase_reservation.read_baseline_file(directory / phase_reservation.BASELINE_FILE):
+                unnamed.add(phase)
             continue
         if not stat.S_ISREG(mode):
             raise ValueError(f"Invalid phase checkout file in {directory}")
