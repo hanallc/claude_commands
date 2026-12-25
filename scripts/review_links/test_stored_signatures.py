@@ -8,7 +8,7 @@ import time
 from http.client import HTTPConnection
 from typing import cast
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import SplitResult, parse_qs, urlencode
 
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -70,6 +70,27 @@ class StoredSignatureTests(ReviewLinksServerFixture):
             self.write_secret("{")
         status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
         self.assertEqual(status, 200, result)
+        closed, = (entry for entry in list_records.load(keeper.id, item.id).asks if entry.ask_id == ask.ask_id)
+        self.assertIsInstance(closed.status, list_records.GoClosedNo)
+
+    def test_a_checked_no_applies_when_the_secret_changes_before_its_first_run(self) -> None:
+        _ = change_page.console_folder(self.root)
+        keeper, _, item, ask, body = self.go_fixture()
+        apply_post = serve.ReviewLinksHandler.apply_post
+        stored: list[str] = []
+
+        def change_secret_first(handler: serve.ReviewLinksHandler, route: SplitResult) -> None:
+            stored.extend(self.server.send_holds.open_saves())
+            self.write_secret(json.dumps({"token": "another secret", "initial": ""}))
+            apply_post(handler, route)
+
+        hold = send_hold.new_hold_id()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REQUEST_HEADER: hold}
+        with (capture_sender("send_message"), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(serve.ReviewLinksHandler, "apply_post", change_secret_first)):
+            status, _, result = self.held_http("POST", go_ledger.GO_NO_PATH, body.encode(), headers=headers)
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        self.assertEqual((status, stored), (200, [hold]), result)
         closed, = (entry for entry in list_records.load(keeper.id, item.id).asks if entry.ask_id == ask.ask_id)
         self.assertIsInstance(closed.status, list_records.GoClosedNo)
 

@@ -225,7 +225,7 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
   Linux uses a transient `systemd-run --user --collect --quiet --no-block` service named `session-notifier-<name>-<pid>-<random>`.
   macOS uses a `launchctl submit` job that runs `run-due-and-remove <name> <label>` and removes its own label.
   Without either launcher, the notifier logs `run launcher unavailable: <name>; waiting after tick` and runs the job after it releases the tick lock.
-  The job claims its slot and replaces `<instance>/run.log` with its command output.
+  The job claims its slot and writes its command output to its own file. When the run ends, that file replaces `<instance>/run.log`.
   A `zselect` watchdog sends TERM at the timeout.
   The job appends `run result timeout` or `run result exit <rc>` to `fire.log`. Exit `0` records success.
   Other jobs run inside the tick.

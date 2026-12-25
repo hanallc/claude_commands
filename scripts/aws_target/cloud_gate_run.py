@@ -261,7 +261,9 @@ def import_record(folder: Path, row: dict[str, object]) -> ClaimResultLocation:
     location: ClaimResultLocation = 'inline'
     try:
         # The result leaves the checkout: a gate copy is a reused slot.
-        relative = keep_result(json.dumps(row).encode(), store.CLOUD_GATE_PLACE, at, record_id)
+        # It leaves out the record, because the month row has it.
+        kept = {name: value for name, value in row.items() if name != 'record'}
+        relative = keep_result(json.dumps(kept).encode(), store.CLOUD_GATE_PLACE, at, record_id)
         imported['result'] = relative
         location = (store.root() / relative).absolute()
     except OSError as error:

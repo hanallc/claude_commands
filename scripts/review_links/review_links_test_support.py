@@ -1633,6 +1633,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 source.unlink()
             return read_note(path)
 
+        # Without the fact, the server moves the proofs before it binds its socket.
+        review_submissions.proof_move_fact_path().unlink(missing_ok=True)
         with (patch.object(record_store, "_review_scan_entries", side_effect=scan),
               patch.object(review_submissions, "_proof_move_header", side_effect=read_header),
               patch.object(record_store, "read_note_for_proof_move", side_effect=read_under_lock),

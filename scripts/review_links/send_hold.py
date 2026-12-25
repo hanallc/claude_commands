@@ -267,6 +267,7 @@ class DirectSave:
     repeats_failure: bool = True
     follow_hold: bool = False
     reply_started: bool = False
+    token_checked: bool = False
 
     def defer_reply(self, response: HeldResponse) -> bool:
         self.result = response
@@ -639,7 +640,7 @@ class Holds:
         if not claimed:
             yield held
             return
-        action = DirectSave(key)
+        action = DirectSave(key, token_checked=token_checked)
         with self._lock:
             self._direct[key] = action
         try:
