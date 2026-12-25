@@ -680,7 +680,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                         preview = accounts.move_workers("codex2", dry_run=True)
                         assert isinstance(preview, accounts.GroupMoveDryRun)
                         self.assertIn("would not start; its switch between Claude and Codex stays open", "\n".join(preview.lines))
+                        old = case.save_older_failure(source)
                         result = case.fixture.move("codex2")
+                        case.check_settled(old, "codex2")
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn(f"{source.id}: not started: The worker ", result.stdout)
                         self.assertIn(f"Run `agents resume {source.id}`", result.stdout)
@@ -832,9 +834,13 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             # The row names the target before the move. That does not prove a start there.
             _ = staff.set_home(source.id, staff.SessionHome(self.fixture.account_home("codex2")))
             _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
+            self.assertEqual(moves.clear_moves(None), 1)
+            old = self.save_older_failure(source)
             with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview):
                 busy = self.fixture.move("codex2")
+            self.check_not_settled(old)
             paused = self.fixture.move("codex2")
+            self.check_not_settled(old)
         self.assertEqual((running.returncode, paused.returncode, busy.returncode), (1, 0, 0), paused.stderr + busy.stderr)
         self.assertIn(f"Run `agents resume {source.id}`. The account of its open switch is not changed: "
                       + "the profile move request is in progress", busy.stdout)
@@ -1322,16 +1328,22 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 self.assertEqual(state.target, account)
 
     def test_a_detached_move_of_a_worker_that_resumed_without_work_gives_the_plain_reason(self) -> None:
-        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
-            case.stop_and_hold(source, HOLDS[0])
-            log = case.fixture.root / "batch.log"
-            with patch.object(pane_moves, "move_worker", return_value=accounts.SessionMoveRefused(source.id, "nothing to move", 0)):
-                code = stop_resume.main(["batch", "--target", account, "--log", str(log), "--user-command",
-                                         "--staff-member", source.id, "--", source.id])
-            self.assertEqual(code, 0, log.read_text())
-            result = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
-            self.assertEqual((result["result"], result["reason"]), ("WorkerKeptStopped", "nothing to move"))
-            self.assertEqual(moves.read_move_progress(), ())
+        cases: tuple[tuple[Callable[[str], accounts.SessionMoveOutcome], str], ...] = (
+            (lambda member: accounts.SessionMoveRefused(member, "nothing to move", 0), "nothing to move"),
+            (accounts.SessionIdlePaneClosed, "idle pane closed; the next assign resumes its conversation"))
+        for outcome, reason in cases:
+            with self.subTest(reason), self.held_worker("claude", HOLDS[0]) as (case, source, account):
+                case.stop_and_hold(source, HOLDS[0])
+                old = case.save_older_failure(source)
+                log = case.fixture.root / "batch.log"
+                with patch.object(pane_moves, "move_worker", return_value=outcome(source.id)):
+                    code = stop_resume.main(["batch", "--target", account, "--log", str(log), "--user-command",
+                                             "--staff-member", source.id, "--", source.id])
+                self.assertEqual(code, 0, log.read_text())
+                result = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
+                self.assertEqual((result["result"], result["reason"]), ("WorkerKeptStopped", reason))
+                self.assertEqual(len(moves.read_move_progress()), 1)
+                case.check_not_settled(old)
 
     @contextmanager
     def paused_before_its_row_lock(self, source: staff.StaffRow, during: Callable[..., object]) -> Generator[None]:
@@ -1494,21 +1506,66 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                          replace(failed, progress=replace(failed.progress, members=(moved, *others))))
 
     def test_a_good_move_of_a_held_worker_ends_its_older_failure(self) -> None:
-        for way in ("hand move", "session move", "move of all workers"):
+        for way in ("hand move", "session move", "move of all workers", "move to the saved account"):
             with self.subTest(way), self.held_worker("claude", HOLDS[0]) as (case, source, account):
+                if way == "move to the saved account":
+                    case.stop_and_hold(source, HOLDS[0])
+                    self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
                 old = case.save_older_failure(source)
                 if way == "session move":
                     case.fixture.world.end_agent(case.pane(source))
                     with case.paused_before_its_row_lock(source, pane_moves.move_worker):
                         self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
                 else:
-                    case.stop_and_hold(source, HOLDS[0])
-                    if way == "hand move":
-                        self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
-                    else:
+                    if way != "move to the saved account":
+                        case.stop_and_hold(source, HOLDS[0])
+                    if way == "move of all workers":
                         self.assertEqual(case.fixture.move(account).returncode, 0)
+                    else:
+                        self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStarted)
                 self.assertEqual(len(moves.read_move_progress()), 1)
                 case.check_settled(old, account)
+
+    def check_not_settled(self, failed: moves.TrackedMove) -> None:
+        """Prove that the failed row of an older move did not change."""
+        self.assertEqual(moves.read_tracked_move(failed.progress.batch_id), failed)
+        self.assertIn("1 worker needs attention", self.moves_window())
+
+    def test_a_move_of_all_workers_saves_the_account_of_a_held_worker_without_work_and_pane(self) -> None:
+        for hold in HOLDS:
+            with self.subTest(hold=hold), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                source = case.worker("claude", open_task=False)
+                with case.connected(source):
+                    case.stop_and_hold(source, hold)
+                    _ = case.fixture.world.locations.pop(case.pane(source))
+                    old = case.save_older_failure(source)
+                    result = case.fixture.move("claude2")
+                self.assertEqual((result.returncode, case.fixture.world.requests), (0, []), result.stderr)
+                self.assertEqual(moves.member_pin(source.id, moves.member_group(source), test_member=False),
+                                 note_file.NumberedAccountLabel("claude", 2))
+                case.check_settled(old, "claude2")
+
+    def test_a_move_that_closes_an_idle_pane_keeps_the_older_failure(self) -> None:
+        source = self.worker("claude", open_task=False)
+        with self.connected(source):
+            old = self.save_older_failure(source)
+            result = self.fixture.move("claude2")
+        self.assertEqual(result.outcomes, (accounts.SessionIdlePaneClosed(source.id),), result.stderr)
+        self.check_not_settled(old)
+
+    def test_a_move_of_a_held_worker_that_runs_the_other_program_keeps_the_older_failure(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "finish_member_move")
+            self.fixture.world.end_agent(self.pane(source))
+            _ = staff.set_hold(source.id, HOLDS[0])
+            old = self.save_older_failure(source)
+            result = accounts.move(source.id, "claude2")
+        assert isinstance(result, accounts.MoveStarted), result
+        self.assertIn(f"{source.id}: not started: ", result.stdout)
+        self.assertEqual(models_registry.member_family(self.current(source)), "codex")
+        self.check_not_settled(old)
 
     def test_a_failed_move_of_a_held_worker_keeps_its_older_failure_until_a_good_move(self) -> None:
         with self.held_worker("claude", HOLDS[0]) as (case, source, account):

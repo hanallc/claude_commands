@@ -663,7 +663,7 @@ A different account follows the existing close checks, stop, and resume in the s
 Workers moves and previews omit workers of the other family.
 The preview shares the move decision and lists idle panes that would close, workers that would resume, paused or exited workers that would stay stopped, and refusals with each reason.
 One count line covers workers with nothing to move.
-These include closed workers without an active dispatch, workers without a current session, and workers already on the target.
+These include closed workers without an active dispatch that are not paused or exited, workers without a current session, and workers already on the target.
 
 A group move validates the destination before it changes the selection for future launches.
 `check_move_target` reads sign-in metadata from the local credential file or the macOS keychain.
@@ -1023,7 +1023,7 @@ Closing the idle pane writes no move journal row.
 The next assign resumes it on the group account.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A closed worker has nothing to move if it has no active dispatch and no live detached run.
+A closed worker has nothing to move if it has no active dispatch and no live detached run. A paused or exited worker is an exception: the move saves its account.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
@@ -1088,11 +1088,11 @@ A session move, also a detached one, stops nothing for such a worker. It release
 The worker move then writes no progress record. The row of the worker in the record of the session move shows its progress and its failure.
 If the worker resumed before the worker move and has no work, the move starts nothing and exits 0. The line then gives only the reason, for example `not started: nothing to move`.
 After a move that started nothing, the progress record does not show the worker. A record without members is removed.
-Such a good move shows the older failed row of the worker as moved, with its own target (`moves.settle_failed_rows`). The same applies to an idle worker whose pane closed.
-The row keeps its time. The other rows and the record stay the same, and the record stays until nate clears it.
-For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt. The record of a stopped move does not change.
-A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
 A retry with its own record keeps the row and shows the worker as already on the target. A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
+Such a move can follow a failed move of the same worker. `moves.settle_failed_rows` then saves the older failed row as moved, with the account of the later move. It does this only when the move saved that account.
+The row keeps its time. No other row changes, and the record stays until nate clears it.
+For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
+A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
 If only the last step of the worker move is unconfirmed, the progress record shows the worker as moved. The line gives the reason, and the exit code is 1.
 The dry run says that the worker would stay stopped. For an open switch, it says that the worker would not start and that its switch stays open. A `set-model` save reports the worker as `scheduled`.
 `agents resume <staff ID>` ends the pause or the exit and starts the saved session on the saved account with the same task.

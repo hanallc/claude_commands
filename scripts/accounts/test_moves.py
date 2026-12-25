@@ -1066,14 +1066,14 @@ class MoveRegistryTests(unittest.TestCase):
         return records
 
     def test_a_good_move_settles_only_the_older_failed_rows_of_its_worker(self) -> None:
-        at = datetime(2026, 12, 25, tzinfo=timezone.utc)
+        at = datetime.now(timezone.utc)
         second, failed = timedelta(seconds=1), moves.MemberMoveFailed(at, timedelta(seconds=2), "busy", "claude3", stopped=True)
         settled = moves.MemberMoved(at, timedelta(seconds=2), target="claude2", later=True)
         cases: tuple[tuple[moves.MoveMemberState, moves.MoveMemberState], ...] = (
             (failed, settled),
             (moves.MemberRetainedOnAccount(at, timedelta(seconds=2), "busy", "claude4", account="claude1"), settled),
             *((state, state) for state in (
-                replace(failed, ended=at + 2 * second), moves.MemberMoved(at, second, target="claude3"),
+                replace(failed, ended=at + timedelta(hours=1)), moves.MemberMoved(at, second, target="claude3"),
                 moves.MemberAlreadyOnTarget(at, second, "claude3"))))
         records = self.failed_moves(at, *(state for state, _ in cases))
         # The good move also ends the open message of the failed move.
@@ -1081,17 +1081,13 @@ class MoveRegistryTests(unittest.TestCase):
         moves.write_move_progress(replace(records[0], progress=replace(records[0].progress, members=(
             replace(row, resume_message=moves.MoveResumeMessage.UNCONFIRMED, resume_command="send",
                     late_resume=moves.LateResume("session", "move", "Continue.")), other))))
-        stopped = replace(records[0], progress=replace(records[0].progress, batch_id="f" * 32,
-                                                       stopped=moves.StoppedGroupMove("claude1", at, False)))
-        moves.write_move_progress(stopped)
         folder = moves.store_file().parent / "move-progress"
         _ = (folder / f"{'e' * 32}.json").write_text("{")
-        moves.settle_failed_rows("worker", "claude2", at + second)
+        moves.settle_failed_rows("worker", "claude2")
         for record, (_, state) in zip(records, cases, strict=True):
             row, other = record.progress.members
             self.assertEqual(moves.read_tracked_move(record.progress.batch_id),
                              replace(record, progress=replace(record.progress, members=(replace(row, state=state), other))))
-        self.assertEqual(moves.read_tracked_move(stopped.progress.batch_id), stopped)
         self.assertEqual((folder / f"{'e' * 32}.json").read_text(), "{")
 
     def test_a_good_move_settles_an_unfinished_row_only_after_its_writer_ended(self) -> None:
@@ -1099,10 +1095,10 @@ class MoveRegistryTests(unittest.TestCase):
         ended, = self.failed_moves(at, moves.MemberMoving(at, "claude3"))
         opened = replace(ended, updated=at + timedelta(seconds=3), ended=moves.MoveNotEnded())
         moves.write_move_progress(opened)
-        moves.settle_failed_rows("worker", "claude2", datetime.now(timezone.utc))
+        moves.settle_failed_rows("worker", "claude2")
         self.assertEqual(moves.read_tracked_move(opened.progress.batch_id), opened)
         with patch.object(moves, "group_batch_live", return_value=False):
-            moves.settle_failed_rows("worker", "claude2", datetime.now(timezone.utc))
+            moves.settle_failed_rows("worker", "claude2")
         row, other = opened.progress.members
         moved = moves.MemberMoved(opened.updated, timedelta(seconds=3), target="claude2", later=True)
         self.assertEqual(moves.read_tracked_move(opened.progress.batch_id),
@@ -1111,7 +1107,7 @@ class MoveRegistryTests(unittest.TestCase):
     def test_a_writer_keeps_the_settled_row_but_not_the_row_that_it_moves_again(self) -> None:
         at = datetime(2026, 12, 25, tzinfo=timezone.utc)
         record, = self.failed_moves(at, moves.MemberMoveFailed(at, timedelta(), "busy", "claude3"))
-        moves.settle_failed_rows("worker", "claude2", at + timedelta(seconds=1))
+        moves.settle_failed_rows("worker", "claude2")
         saved = moves.read_tracked_move(record.progress.batch_id)
         self.assertIsInstance(saved.progress.members[0].state, moves.MemberMoved)
         moves.write_move_progress(record)
@@ -1124,26 +1120,32 @@ class MoveRegistryTests(unittest.TestCase):
             self.assertEqual(moves.read_tracked_move(record.progress.batch_id), again)
 
     def test_a_good_move_keeps_a_cleared_record_absent_and_ignores_a_failed_write(self) -> None:
-        at = datetime(2026, 12, 25, tzinfo=timezone.utc)
-        moves.settle_failed_rows("worker", "claude2", at)
-        failed = moves.MemberMoveFailed(at, timedelta(), "busy", "claude3")
-        first, second = self.failed_moves(at, failed, failed)
-        later = at + timedelta(seconds=1)
-        write = cast(Callable[[moves.TrackedMove, Path], None], vars(moves)["_write_move_progress"])
-
-        def fail_first(record: moves.TrackedMove, path: Path) -> None:
-            if record.progress.batch_id == first.progress.batch_id:
-                raise OSError("Fixture write.")
-            write(record, path)
-
-        with patch.object(moves, "_write_move_progress", side_effect=fail_first), redirect_stderr(io.StringIO()) as errors:
-            moves.settle_failed_rows("worker", "claude2", later)
-        self.assertIn("OSError", errors.getvalue())
-        self.assertEqual(moves.read_tracked_move(first.progress.batch_id), first)
-        self.assertIsInstance(moves.read_tracked_move(second.progress.batch_id).progress.members[0].state, moves.MemberMoved)
-        self.assertEqual(moves.clear_moves(None), 2)
-        moves.settle_failed_rows("worker", "claude2", later)
+        with redirect_stderr(io.StringIO()) as errors:
+            moves.settle_failed_rows("worker", "claude2")
+        self.assertEqual(errors.getvalue(), "")
+        at = datetime.now(timezone.utc)
+        record, = self.failed_moves(at, moves.MemberMoveFailed(at, timedelta(), "busy", "claude3"))
+        for error in (OSError, RecursionError):
+            with (self.subTest(error=error), patch.object(moves, "_write_move_progress", side_effect=error),
+                  redirect_stderr(io.StringIO()) as errors):
+                moves.settle_failed_rows("worker", "claude2")
+            self.assertEqual(errors.getvalue(), f"moves: worker: could not settle a failed move ({error.__name__})\n")
+        self.assertEqual(moves.read_tracked_move(record.progress.batch_id), record)
+        self.assertEqual(moves.clear_moves(None), 1)
+        moves.settle_failed_rows("worker", "claude2")
         self.assertEqual(moves.read_move_progress(), ())
+
+    def test_a_damaged_record_stops_only_a_write_that_needs_its_message(self) -> None:
+        at = datetime.now(timezone.utc)
+        record, = self.failed_moves(at, moves.MemberMoveFailed(at, timedelta(), "busy", "claude3"))
+        path = moves.store_file().parent / "move-progress" / f"{record.progress.batch_id}.json"
+        _ = path.write_text("{")
+        row, other = record.progress.members
+        waiting = replace(row, resume_message=moves.MoveResumeMessage.UNCONFIRMED, resume_command="send")
+        with self.assertRaises(ValueError):
+            moves.write_move_progress(replace(record, progress=replace(record.progress, members=(waiting, other))))
+        moves.write_move_progress(record)
+        self.assertEqual(moves.read_tracked_move(record.progress.batch_id), record)
 
     def test_move_record_reads_step_times_and_legacy_records(self) -> None:
         batch = "b" * 32

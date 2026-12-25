@@ -102,10 +102,16 @@ class ResumePending:
 
 
 @dataclass(frozen=True)
+class NoAccountSaved:
+    """The move did not save its target as the account that the next resume uses."""
+
+
+@dataclass(frozen=True)
 class WorkerKeptStopped:
     """An account move started nothing. The worker is paused or exited, or it resumed before the move and has no work."""
     session_id: str
     reason: str
+    saved_account: str | NoAccountSaved
 
 
 @dataclass(frozen=True)

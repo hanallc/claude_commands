@@ -266,7 +266,7 @@ def _close_claim_without_prompt(move: WorkerMove, claim: moves.MemberMoveClaim) 
 def _keep_held_worker(move: WorkerMove, claim: moves.MemberMoveClaim) -> stop_results.WorkerKeptStopped:
     """Finish the move of a stopped worker that is paused or exited. The admission saved the target account."""
     _close_claim_without_prompt(move, claim)
-    return stop_results.WorkerKeptStopped(move.row.id, staff.stay_stopped_reason(move.row, live=False))
+    return stop_results.WorkerKeptStopped(move.row.id, staff.stay_stopped_reason(move.row, live=False), move.target)
 
 
 def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMoveRefused:
@@ -400,7 +400,8 @@ def select_workers(rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot
             if any(isinstance(task, progress_history.ActiveDispatch) for task in tasks):
                 (busy if worker_panes.worker_state(state) == "busy" else active).append(row)
                 continue
-            if (isinstance(state, worker_panes.ClosedWorker)
+            # The move of a paused or exited worker saves the account for its next resume.
+            if (isinstance(state, worker_panes.ClosedWorker) and not staff.must_stay_stopped(row)
                     and _is_idle(state, tasks, detached=row.id in detached.staff_ids or row.id in detached.unreadable_workers)
                     and not isinstance(worker_panes.check_worker_lock(row, include_name=True), worker_panes.Kept)):
                 empty.append(row)
@@ -668,9 +669,12 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
         return _move_worker(move, claim_renewals)
 
 
-def _kept_with_open_switch(move: WorkerMove, row: staff.StaffRow, detail: str) -> stop_results.WorkerKeptStopped:
+def _kept_with_open_switch(move: WorkerMove, row: staff.StaffRow, detail: str = "") -> stop_results.WorkerKeptStopped:
+    """Name the open switch that the next resume finishes. The detail tells why it does not use the target of the move."""
     reason = staff.stay_stopped_reason(row, live=isinstance(_observe(move), worker_panes.OpenWorker))
-    return stop_results.WorkerKeptStopped(row.id, f"{reason}. {detail}" if detail else reason)
+    if detail:
+        return stop_results.WorkerKeptStopped(row.id, f"{reason}. {detail}", stop_results.NoAccountSaved())
+    return stop_results.WorkerKeptStopped(row.id, reason, move.target)
 
 
 def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> WorkerMove | SessionMoveOutcome:
@@ -689,8 +693,9 @@ def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> Worke
             return _kept_with_open_switch(move, row, f"The account of its open switch is not changed: {reason}")
         return accounts.SessionMoveRefused(row.id, reason, failure_kind=moves.MoveFailureKind.PROGRAM_CHANGE_OPEN)
     if isinstance(settled, stop_results.ProgramChangeStart):
-        return _kept_with_open_switch(move, row, "" if settled.account == move.target
-                                      else f"This finishes its open switch on {settled.account}")
+        if settled.account == move.target:
+            return _kept_with_open_switch(move, row)
+        return _kept_with_open_switch(move, row, f"This finishes its open switch on {settled.account}")
     record = staff.authority_snapshot()
     row = record.by_id(move.row.id)
     if row is None:
@@ -702,7 +707,7 @@ def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> Worke
         if isinstance(settled, stop_results.ClaudeUp):
             return replace(settled, session_id=row.id)
         if staff.is_paused_or_exited(row):
-            return stop_results.WorkerKeptStopped(row.id, staff.stay_stopped_reason(row, live=False))
+            return stop_results.WorkerKeptStopped(row.id, staff.stay_stopped_reason(row, live=False), stop_results.NoAccountSaved())
         reason = settled.reason if isinstance(settled, stop_results.ResumeFailed) else settled.value
         return accounts.SessionMoveRefused(row.id, f"{row.name} runs {family}: {reason}",
                                            failure_kind=moves.MoveFailureKind.PROGRAM_CHANGE_OPEN)

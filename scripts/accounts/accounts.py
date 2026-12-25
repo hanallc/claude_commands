@@ -5468,10 +5468,9 @@ class _WorkerMoveProgress:
             if state is None and self._tracked.progress.retry_of:
                 # The next assign starts the worker on the target, so the failed row needs no more attention.
                 state = moves.MemberAlreadyOnTarget(datetime.now(timezone.utc), timedelta(), target)
-            ended = datetime.now(timezone.utc)
             self._set(row, state, moves.move_destination(target))
-            if state is None:
-                moves.settle_failed_rows(row.id, target, ended)
+            if state is None and isinstance(outcome, stop_results.WorkerKeptStopped) and outcome.saved_account == target:
+                moves.settle_failed_rows(row.id, target)
 
     def end(self) -> None:
         """Close the record. A move that found nothing to move leaves no record."""
