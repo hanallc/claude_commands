@@ -1026,6 +1026,12 @@ file named.
 The zone reader ignores a production document's old `User zone` line.
 A time stored without an offset keeps its original zone.
 
+## watcher_logs.conf
+
+`events_log_max_mib` sets the maximum size of the `events.log` files of `hanadocs-prioritize` and `claude-to-codex-sync`.
+`scripts/lib/trim_log.py` reads the key at the start of each locked run.
+It keeps the newest whole lines of a larger file, at most half of the limit.
+
 ## statusline.conf
 
 Colors for each role and account in the status line, plus usage-level colors
