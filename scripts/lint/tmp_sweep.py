@@ -59,8 +59,8 @@ too. The sweep checks it for vetted manual removal after its named run ends. In 
 wide root) every other empty folder this user owns, also one that holds only folders, is an entry
 too, whatever its name, and uses the configured folder removal age instead. A folder a system tool owns (SYSTEM_TEMP_NAMES,
 SYSTEM_TEMP_PREFIXES; an empty EMPTY_PREFIXES one aside), another root and a
-folder that holds one stay. A folder in /tmp that holds something is
-folder_audit.py's, which checks it for unsaved git work first. Roots are real paths on both machines.
+folder that holds one stay. A folder in /tmp that holds something stays,
+because it can hold work. Roots are real paths on both machines.
 The sweep lists an entry for vetted manual removal only if both conditions apply:
 
   * nothing in it changed for IDLE_SECONDS. A change is the newer of mtime and

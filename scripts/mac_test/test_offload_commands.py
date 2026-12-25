@@ -94,7 +94,7 @@ class OffloadCommandTests(MacCommandFixture):
         result = self.process_command()
 
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-        self.assert_wire("lost", "cleanup_unconfirmed")
+        self.assert_wire("declined", "busy")
         self.assertEqual(holder.read_text(), "clearance lost")
         self.assertEqual(len(self.events_for("rsync")), 1)
         self.assertEqual(self.leftover_events(), [])

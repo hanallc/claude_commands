@@ -99,17 +99,18 @@ The proof stops before the first operation if either role is unavailable.
 Each role runs the agent tools with its own session and no model.
 
 `inside.PageServer` runs the real page server. It can stop and start again.
-After each restart, the cutover gives the servers and both pages one shared limit of `cutover_start_seconds`.
+After each restart, the cutover gives the page server and both pages one shared limit of `cutover_start_seconds`.
 The proof also uses this value for the start of its server. That start has its own limit, so the proof can pass with a slower server than the live cutover.
 The page server sends a failed message again on its timer. It sends the notice of an assignment again only when it starts.
 `inside.box_browser` opens a headless browser that reaches only the box.
 The copy gets one library file, `library_address` in `config/list_copy.conf`, before the box starts. The browser answers that address from the file. The Workflows page loads no library.
 
 `list_copy.py run -- <program>` runs one program on a fresh copy and gives its output and exit code. Use the paths in the box.
+Run each `list_copy.py` command from the root of a worktree. In `~/.claude`, the command stops with exit 1.
 
 ## The proof of the seal
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --report <folder>`.
+Run `./scripts/lib/py scripts/list_copy/list_copy.py prove --report <folder>` from a worktree.
 It makes a fresh copy and prints one line for each check. Exit 0 means that each check passed.
 The proof checks that the server retries a failed send without a restart.
 It compares the recipient and the full message with the first failed send.
@@ -213,9 +214,9 @@ A missing result does not change the exit code. Read the page to see if the run 
 
 ## Validate the List
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py validate --report <folder>`.
+1. Run `./scripts/lib/py scripts/list_copy/list_copy.py validate --report <folder>` from a worktree.
 2. Read `<folder>/report.json`.
-3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>`.
+3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
 
 The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.
 The error stream has the notes. A note does not change the exit code:
