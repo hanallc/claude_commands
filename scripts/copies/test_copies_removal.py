@@ -76,6 +76,7 @@ class StandingTests(StandingCopyFixture):
                     self.assertIn(f"\t{tree.parent.name}\t", result.stdout)
 
     def test_remove_refuses_busy_tree_then_deletes_both_idle_trees_and_repeats(self) -> None:
+        self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as first:
             with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as second:
                 result = self.cli('remove', '--repo', str(self.source))
@@ -99,6 +100,7 @@ class StandingTests(StandingCopyFixture):
         ])
 
     def test_remove_reports_selected_and_removed_copies(self) -> None:
+        self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as numbered:
             pass
         with registered_workspace(self.owner_id, self.source, self.head, name="worker", branch="worker") as workspace:
@@ -125,6 +127,71 @@ class StandingTests(StandingCopyFixture):
         self.assertFalse(workspace.exists())
         self.assertFalse(remote_copy_records.remote_record_path(mirror).exists())
 
+    def check_kept_copy(self, change: str, reason: str) -> None:
+        """Write the named file in an idle copy, if any, and prove that neither remove command deletes the copy."""
+        for named in (False, True):
+            with self.subTest(change=change or "commit", named=named):
+                with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+                    pass
+                if change:
+                    _ = (tree / change).write_text("only here\n")
+                result = self.cli("remove", *(("--copy", str(tree)) if named else ()))
+                kept = f"kept {tree}: {reason}\n"
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (2, "", f"copies: {kept}") if named else (0, f"selected {tree}\n{kept}", ""))
+                self.assertTrue(build_folders.lease_path(tree).is_file())
+                self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)
+                if change:
+                    self.assertEqual((tree / change).read_text(), "only here\n")
+                    (tree / change).unlink()
+                    _ = self.git(tree, "checkout", "-q", "--", ".")
+
+    def test_both_remove_commands_keep_a_copy_with_a_commit_outside_main(self) -> None:
+        self.check_kept_copy("", "the worktree has commits outside origin/main")
+
+    def test_both_remove_commands_keep_a_copy_with_a_changed_file(self) -> None:
+        self.publish_head()
+        self.check_kept_copy("tracked.txt", "the worktree has tracked or untracked changes")
+
+    def test_both_remove_commands_keep_a_copy_with_an_untracked_file(self) -> None:
+        self.publish_head()
+        self.check_kept_copy("new.txt", "the worktree has tracked or untracked changes")
+
+    def test_both_remove_commands_keep_a_copy_with_an_ignored_file_that_no_tool_makes(self) -> None:
+        self.publish_head()
+        self.check_kept_copy("ignored.txt", "the worktree has ignored files that no build or tool makes again")
+
+    def test_both_remove_commands_remove_a_clean_copy(self) -> None:
+        self.publish_head()
+        for arguments, printed in ((("remove",), "selected {tree}\nremoved {tree}\n"),
+                                   (("remove", "--copy"), "removed {tree}: numbered copy\n")):
+            with self.subTest(arguments=arguments):
+                with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+                    _ = (tree / "target/output").write_text("a build makes this again")
+                result = self.cli(*arguments, *((str(tree),) if "--copy" in arguments else ()))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, printed.format(tree=tree), ""))
+                self.assertFalse(tree.exists())
+
+    def test_both_remove_commands_check_the_copy_again_after_the_claim(self) -> None:
+        self.publish_head()
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        late = tree / "late.txt"
+        check_git = build_folders.check_numbered_copy_git
+
+        def write_late(*_arguments: object) -> object:
+            self.assertEqual(build_folders.build_folder_state(tree), "held")
+            _ = late.write_text("only here\n")
+            return cast(object, mock.DEFAULT)
+
+        for arguments in (("remove",), ("remove", "--copy", str(tree))):
+            with (self.subTest(arguments=arguments),
+                  mock.patch.object(build_folders, "check_numbered_copy_git", wraps=check_git, side_effect=write_late)):
+                result = self.cli(*arguments)
+                self.assertIn(f"kept {tree}: the worktree has tracked or untracked changes", result.stdout + result.stderr)
+                self.assertEqual(late.read_text(), "only here\n")
+                late.unlink()
+
     def test_remove_reports_an_empty_selection(self) -> None:
         with copies.standing("other-unit", self.source, copies.CommittedSource(self.head)) as other:
             pass
@@ -138,6 +205,7 @@ class StandingTests(StandingCopyFixture):
     def test_remove_writes_one_build_log_row_for_each_released_copy(self) -> None:
         from scripts.buildlog import record
 
+        self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
             pass
         with mock.patch.object(record, "sweep_trim") as sweep_trim, redirect_stdout(io.StringIO()) as output:
@@ -151,6 +219,7 @@ class StandingTests(StandingCopyFixture):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process evidence")
     def test_remove_ignores_an_unreadable_pid(self) -> None:
+        self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
             pass
         proc = Path(tmp_sweep.PROC_DIR)
@@ -255,6 +324,7 @@ class StandingTests(StandingCopyFixture):
         self.assertTrue(busy.exists())
 
     def test_remove_cli_reports_a_kept_workspace_and_a_removed_gate(self) -> None:
+        self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as gate:
             pass
         with registered_workspace(self.owner_id, self.source, self.head, name="live", branch="worker") as tree:
@@ -337,6 +407,7 @@ class StandingTests(StandingCopyFixture):
             self.assertIn(f"pid {os.getpid()}", result.stderr)
 
     def test_repository_removal_skips_a_workspace_with_a_deleted_source(self) -> None:
+        self.publish_head()
         other = ImmutableGitSeed.create(self.base / "other", "main", "Gate Tests",
                                         "gate-tests@example.invalid", {"Cargo.toml": "[workspace]\n", "other.txt": "content"}).checkout
         other = other.rename(other.with_name("unrelated-repository"))

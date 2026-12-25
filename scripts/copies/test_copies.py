@@ -1700,6 +1700,7 @@ class StandingTests(StandingCopyFixture):
                                         "gate-tests@example.invalid", {"Cargo.toml": "[workspace]\n", "other.txt": "content"}).checkout
         other = other.rename(other.with_name("other-repository"))
         _ = self.git(other, "remote", "set-url", "origin", "https://example.invalid/other.git")
+        self.publish_head(self.source, other)
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as first:
             pass
         with copies.standing(self.owner_id, other, copies.CommittedSource("HEAD")) as second:

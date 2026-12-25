@@ -1005,6 +1005,7 @@ class BuildCopiesTests(unittest.TestCase):
                 self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
+        _ = self.git(self.source, "update-ref", "refs/remotes/origin/main", self.base)
         with self.take_queue_copy() as copy:
             path = copy.path
         for sibling in ("other", "resources"):

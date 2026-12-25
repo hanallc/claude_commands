@@ -3295,7 +3295,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         unused_days = conf.read_or_repository("build_folders").whole("folders.unused_days")
         remove.assert_called_once_with(path, unused_before=self.now - unused_days * sweep.DAY_SECONDS,
-                                       check_checkout=mock.ANY)
+                                       check_checkout=mock.ANY, caller_records=True)
         self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
         for removed in (path, path.with_suffix(".lock"), build_folders.lease_path(path)):
             self.assertFalse(os.path.lexists(removed), removed)

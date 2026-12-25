@@ -2406,8 +2406,8 @@ def check_numbered_checkout(path: Path, location: Path,
     """Keep a copy checkout that holds a lint copy, or that Git or the process scan cannot prove safe to remove.
 
     A started delete renamed the checkout to its stage and can have deleted files in it.
-    So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
-    the hand command and the unit release save a removal with no Git check.
+    So a staged checkout gets only the process check. A saved removal with no started delete gets every check,
+    because the checkout can have changed since.
     """
     read = read_directories or (checkout_safety.process_directories if retired else _numbered_copy_directories)
     if delete_started:
@@ -2451,11 +2451,12 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | 
     try:
         size = _folder_file_bytes(path)
         if require_retirement is None:
-            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout,
+                                                  caller_records=True)
         else:
             _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff,
                                                   require_owner=lambda fields: require_retirement(),
-                                                  check_checkout=check_checkout)
+                                                  check_checkout=check_checkout, caller_records=True)
     except (build_copies.CopyNoLongerExpired, CopyCheckoutKept) as error:
         print(f"kept {path!r}: {error}")
         return 0

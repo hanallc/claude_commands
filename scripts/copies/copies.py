@@ -2741,9 +2741,37 @@ def record_unit_lock_removal(path: Path, caller: str) -> None:
         raise CopyError(f"{path}: kept: could not sync the build log record: {error}") from error
 
 
-class _FinishedOutputRemoval(Protocol):
+class _FinishedOutput(Protocol):
     def remove_finished_output(self, path: Path, *, parent: build_folders.AuthorizedRemovalParent,
                                ) -> removal_guard.Removed | removal_guard.Kept: ...
+
+    def check_numbered_checkout(self, path: Path, location: Path, on_kept: Callable[[Path, object], None], *,
+                                delete_started: bool) -> object: ...
+
+
+def _finished_output(need: str) -> _FinishedOutput:
+    """Load the host's finished output module. The Hana guest runs numbered copies without it."""
+    from scripts.lib import build_copies
+
+    module_name = "scripts.lib.finished_output"
+    try:
+        return cast(_FinishedOutput, cast(object, import_module(module_name)))
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
+        raise build_copies.BuildFolderInUse(f"the folder exists; the {need} is unavailable") from error
+
+
+def _checkout_check(path: Path) -> build_copies.CheckoutCheck:
+    """Give the checkout check of the disk cleanup for one numbered copy."""
+    def keep_without_notice(_path: Path, _reason: object) -> None:
+        """The command prints the reason itself."""
+
+    def check(location: Path, /, *, delete_started: bool) -> None:
+        _ = _finished_output("checkout check").check_numbered_checkout(path, location, keep_without_notice,
+                                                                       delete_started=delete_started)
+
+    return check
 
 
 def remove_numbered_copy(path: Path) -> None:
@@ -2772,7 +2800,8 @@ def remove_numbered_copy(path: Path) -> None:
     try:
         with build_folders.authorized_removal_parent(path) as parent:
             if pair is None:
-                removed = build_copies.remove_numbered_copy(path, parent=parent, require_owner=require_owner)
+                removed = build_copies.remove_numbered_copy(path, parent=parent, require_owner=require_owner,
+                                                            check_checkout=_checkout_check(path))
             else:
                 fields = build_folders.leftover_lease_fields(path, parent=parent)
                 if fields.get("unit") not in (None, "", pair.unit):
@@ -2781,14 +2810,7 @@ def remove_numbered_copy(path: Path) -> None:
                 removed = build_copies.remove_leftover(pair, parent=parent) if not (
                     isinstance(pair, build_folders.NamedFolderPair) and parent.contains(path.name)) else None
             if removed is None:
-                # The Hana guest runs numbered copies without the host's finished output remover.
-                module_name = "scripts.lib.finished_output"
-                try:
-                    remover = cast(_FinishedOutputRemoval, cast(object, import_module(module_name)))
-                except ModuleNotFoundError as error:
-                    if error.name != module_name:
-                        raise
-                    raise build_copies.BuildFolderInUse("the folder exists; the finished output remover is unavailable") from error
+                remover = _finished_output("finished output remover")
                 parent.check_current(path)
                 result = remover.remove_finished_output(path, parent=parent)
                 if isinstance(result, removal_guard.Kept):
@@ -2797,7 +2819,7 @@ def remove_numbered_copy(path: Path) -> None:
                 removed = build_copies.CopyRemoval(f"{description}. {result.detail}" if result.detail else description)
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
             subprocess.SubprocessError) as error:
-        raise CopyError(f"{path}: kept: {error}") from error
+        raise CopyError(f"kept {path}: {str(error).removeprefix(f'{path}: ')}") from error
     if isinstance(removed, build_folders.TestRunsParentPrune):
         print(f"kept {path}: {removed.value}")
         return
@@ -3880,11 +3902,11 @@ def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
 
 
 def release_unit_copies(unit: str, repo: Path | None, *, on_selected: Callable[[str], None] | None = None) -> None:
-    """Remove the unit's idle numbered copies under the pool locks. A busy copy stays."""
+    """Remove the unit's idle numbered copies under the pool locks. A busy copy or a copy with unsaved work stays."""
     from scripts.lib import build_copies
 
     for folder in unit_copy_folders(unit, repo):
-        for result in build_copies.release_unit_copies(folder):
+        for result in build_copies.release_unit_copies(folder, check_for=_checkout_check):
             if on_selected is not None:
                 on_selected(str(result.path))
             if isinstance(result, build_copies.KeptCopy):
