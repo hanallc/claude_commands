@@ -1489,11 +1489,13 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
             return change_move.conversation(item, ())
         tag = question["question_id"]
         events = tuple(event for event in log if event.feedback_request_id in (tag, answer_log_id(tag)))
-        closed = {pair.exchange_id for pair in item.filed_exchanges
-                  if pair.source_key == key and pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED}
-        # A save without a reply does not open a closed exchange again.
-        pairs = tuple(pair for pair in change_move.exchanges(key, path, cells, data, events, item, staff.snapshot())
-                      if pair.exchange_id not in closed or pair.answer is not list_exchange.QuestionWithoutAnswer.OPEN)
+        pairs = change_move.exchanges(key, path, cells, data, events, item, staff.snapshot())
+        if not question.get("delivery"):
+            # Only a send opens a closed exchange again.
+            closed = {pair.exchange_id for pair in item.filed_exchanges
+                      if pair.source_key == key and pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED}
+            pairs = tuple(pair for pair in pairs
+                          if pair.exchange_id not in closed or pair.answer is not list_exchange.QuestionWithoutAnswer.OPEN)
         return change_move.conversation(item, pairs)
 
     item_changes.edit_change(path, row, edit)

@@ -318,6 +318,14 @@ class ListPageTests(ListPageFixture):
         self.assertIs(shown(5)[0], done)
         assert_feedback_closed(5)
 
+        # A send opens the closed feedback, and its receipt keeps it open.
+        for delivery in (delivery_state.DeliveryIntent("feedback4", "question", "", (OWNER.id,)), no_delivery):
+            with status.locked():
+                status.write_slots(page, "C4", replace(status.slots(page, "C4"), question=sent("feedback4", "Park this.", delivery)))
+            pair, = (pair for pair in list_records.load(MORTY.id, item.id).filed_exchanges
+                     if pair.exchange_id == "question:feedback4")
+            self.assertIs(pair.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
     def test_moved_feedback_recovers_before_the_delivery_receipt(self) -> None:
         item, page, status = self.linked_change_records()
         members = staff.snapshot()
