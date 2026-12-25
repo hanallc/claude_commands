@@ -10319,14 +10319,12 @@ def change_items_holding(keys: frozenset[str]) -> dict[str, ScannedListRow]:
                 items = _holders_by_link_rows(keys)
                 if isinstance(items, dict):
                     return items
-                if items is _UnprovedHolders.NO_FOLDERS:
-                    break
     return list_records.read_kept_items(change_item_records)
 
 
 class _UnprovedHolders(Enum):
-    NO_FOLDERS = "the List root or a List folder is unreadable, or the List has no folder"
-    NOT_PROVED = "a List folder is new or changed during the read, a file has no link row, or a number is in two folders"
+    NOT_PROVED = ("a List folder is unreadable, missing or changed during the read, a file has no link row, "
+                  "or a number is in two folders")
 
 
 def _change_folder_stamps() -> dict[staff.StaffId, record_store.FileStamp] | _UnprovedHolders:
@@ -10334,7 +10332,7 @@ def _change_folder_stamps() -> dict[staff.StaffId, record_store.FileStamp] | _Un
     keepers = _display_list_folders(lambda keeper: [keeper], on_read_error=lambda path, _: unread.append(path), silent=True)
     stamps = {keeper: record_store.file_stamp(path) for keeper in keepers
               if record_store.saved_path_exists(path := item_store(keeper).folder())}
-    return _UnprovedHolders.NO_FOLDERS if unread or not stamps else stamps
+    return _UnprovedHolders.NOT_PROVED if unread or not stamps else stamps
 
 
 def _holders_by_link_rows(keys: frozenset[str]) -> dict[str, ScannedListRow] | _UnprovedHolders:
