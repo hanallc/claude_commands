@@ -52,8 +52,8 @@ class ProtectedBuildNames:
 
 
 USER_REMOVAL_ROOTS = frozenset({"slot"})
-# Verify puts the output of a checkout with no output link in <build root>/<repo>/.verify/w-<hash>. The hash is the
-# SHA-256 of the checkout path. The repository is VERIFY_REPO when Git gives no usable name.
+# Verify puts the output of a checkout with no output link in <build root>/<repo>/.verify/w-<hash>, but the output of a
+# task clone stays in the clone. The hash is the SHA-256 of the checkout path. The repository is VERIFY_REPO when Git gives no usable name.
 VERIFY_REPO = "verify"
 VERIFY_UNIT = ".verify"
 VERIFY_PREFIX = "w-"
