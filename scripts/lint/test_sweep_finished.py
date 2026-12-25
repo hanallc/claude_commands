@@ -66,7 +66,9 @@ FIRST_FIXTURE_PID = 2**22
 def output(build: Path, name: str, repo: str = "proof", unit: str = "unit") -> Path:
     path = build / repo / unit / name
     (path / "debug").mkdir(parents=True)
-    _ = (path / "debug" / "output").write_text(CANARY)
+    built = path / "debug" / "output.d"
+    _ = built.write_text(CANARY)
+    os.utime(built, (0, 0))
     return path
 
 
@@ -402,6 +404,76 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(result, removal_guard.Kept(removal_guard.GIT_METADATA))
         self.assertTrue(folder.is_dir())
 
+    def test_finish_keeps_an_output_with_a_file_of_a_person_and_tells_what_to_do(self) -> None:
+        folder = self.finished_output_for_removal()
+        place = self.base / "saved"
+        for name in PERSON_FILES.values():
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(CANARY)
+        self.assertEqual(
+            finished_worktrees.remove_output(folder),
+            "no build tool makes these names: debug/notes.md, shots, test-runs/times.txt, tmp/times.wN8te6wh, "
+            + "x86_64-unknown-linux-gnu/debug/notes.md")
+        kept = finished_worktrees.finish(folder, accept_equal_changes=True)
+        assert isinstance(kept, worktrees.Kept)
+        self.assertTrue(kept.reason.endswith(
+            f"/notes.md. Move them out of the build output, then run worktrees.py finish {folder.resolve()} again."), kept.reason)
+        for name in PERSON_FILES.values():
+            self.assertEqual((folder / name).read_text(), CANARY)
+            (place / name).parent.mkdir(parents=True)
+            _ = (folder / name).rename(place / name)
+        (folder / "shots").rmdir()
+        self.assertEqual(finished_worktrees.remove_output(folder), "")
+        self.assertFalse(folder.exists())
+
+    def test_a_file_of_a_person_that_comes_after_the_last_walk_keeps_the_output(self) -> None:
+        folder = self.finished_output_for_removal()
+        notes = folder / "tmp/notes.md"
+        verify = removal_guard.ListedEntry.verify
+
+        def verify_then_write(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> None:
+            verify(row, checked)
+            notes.parent.mkdir()
+            _ = notes.write_text(CANARY)
+
+        with mock.patch.object(removal_guard.ListedEntry, "verify", verify_then_write):
+            reason = finished_worktrees.remove_output(folder)
+        assert isinstance(reason, str)
+        self.assertIn("no build tool makes these names: tmp/notes.md", reason)
+        self.assertEqual(notes.read_text(), CANARY)
+
+    def test_the_names_that_build_tools_make_do_not_keep_an_output(self) -> None:
+        folder = output(self.build, "gone")
+        run, tool = folder / "test-runs/rz1z52wpg", folder / "queue-place"
+        for path in (run, tool, folder / "gate-test-runs/r0123_abc", folder / "tmp/cargo-berth-templates/suite",
+                     folder / "tmp/tmp.wN8te6whAb", folder / "debug/proof.dSYM/Contents", folder / "debug/deps",
+                     folder / "x86_64-unknown-linux-gnu/release/incremental", folder / "mend-analyzing",
+                     folder / "tmp/ticket-extension/debug/deps", folder / "hang-records"):
+            path.mkdir(parents=True)
+        for path in (run.with_name("rz1z52wpg.lock"), run / "merge.log", tool / "admit-wait.request",
+                     folder / "queue-place.lock", folder / "queue-place.lease.json", folder / "hang-records/1.txt",
+                     folder / "tmp/ticket-extension/CACHEDIR.TAG"):
+            _ = path.write_text(CANARY)
+        for name in ("tmp/tmp.wN8te6whAc", "debug/.cargo-lock"):
+            (folder / name).touch()
+        for name, start in (("proof", b"\x7fELF\2\1"), ("libproof.a", b"!<arch>\n"), ("libproof.rmeta", b"rust\0\0\0"),
+                            ("proof-mac", b"\xcf\xfa\xed\xfe")):
+            _ = (folder / "debug" / name).write_bytes(start + b"more")
+        (folder / "debug/linked.dSYM").symlink_to("deps/linked.dSYM")
+        self.assertEqual(finished_output.unknown_output_names(folder), ())
+        # The removal of an unused output of an open worktree never took these names.
+        self.assertEqual(finished_output.unknown_output_names(folder, idle=True), (
+            "gate-test-runs", "hang-records", "queue-place", "queue-place.lease.json", "queue-place.lock"))
+        # A file of a person in the output of a test is seen too.
+        notes = folder / "tmp/ticket-extension/notes.md"
+        _ = notes.write_text(CANARY)
+        self.assertEqual(finished_output.unknown_output_names(folder), ("tmp/ticket-extension",))
+        notes.unlink()
+        # A lock with no lease beside it is not a lock of a tool run.
+        _ = (folder / "uv.lock").write_text(CANARY)
+        self.assertEqual(finished_output.unknown_output_names(folder), ("uv.lock",))
+
     def test_a_lint_copy_that_comes_after_the_last_walk_keeps_the_output(self) -> None:
         folder = self.finished_output_for_removal()
         copy = folder / "package/verify-lint-copy"
@@ -588,7 +660,7 @@ class FinishedFolderTests(unittest.TestCase):
 
     def test_expired_output_with_an_open_file_stays(self) -> None:
         _source, path = self.old_output()
-        self.assert_output_stays_with_child(path, path / "debug/output")
+        self.assert_output_stays_with_child(path, path / "debug/output.d")
 
     def assert_output_stays_with_child(self, folder: Path, held: Path) -> None:
         staff_file = self.base / "staff.json"
@@ -862,7 +934,7 @@ class FinishedFolderTests(unittest.TestCase):
                 _ = retired.remove_one(folder, sweep.RetiredBuildStep.OUTPUT, retired.guard())
         self.assertIn(f"kept {str(folder)!r}: pid 42 works in it {folder}\n", printed.getvalue())
         self.assertIn(f"kept {str(folder)!r}: {finished_output.STAFF_HOME_OUTPUT}\n", printed.getvalue())
-        self.assertEqual((folder / "debug/output").read_text(), CANARY)
+        self.assertEqual((folder / "debug/output.d").read_text(), CANARY)
 
     def head_commit(self, source: Path) -> str:
         return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True,
@@ -1110,7 +1182,7 @@ class FinishedFolderTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("build_folders"), f"main_checkout.proof.{host}={checkout}\n")
         expected = self.build / "proof/main"
         (expected / "debug").mkdir(parents=True)
-        _ = (expected / "debug/output").write_text(CANARY)
+        _ = (expected / "debug/output.d").write_text(CANARY)
         with build_folders.folder_removal_lease(expected, create=True):
             pass
         launch = checkout / "nested"
@@ -1152,7 +1224,7 @@ class FinishedFolderTests(unittest.TestCase):
             result = finished_output.remove_listed_output(plan.rows[expected], guard, check_use=after_staff_check)
         self.assertEqual(result, removal_guard.Kept("keep the output for inspection"))
         self.assertEqual(staff.by_id(row.id), row)
-        self.assertEqual((expected / "debug/output").read_text(), CANARY)
+        self.assertEqual((expected / "debug/output.d").read_text(), CANARY)
 
     def test_output_adopted_after_listing_stays(self) -> None:
         (self.worktrees / "proof").mkdir(parents=True)
@@ -1190,7 +1262,7 @@ class FinishedFolderTests(unittest.TestCase):
                     )
                 expected = "an open retirement holds this output" if name == "retirement" else finished_output.STAFF_HOME_OUTPUT
                 self.assertEqual(result, removal_guard.Kept(expected))
-                self.assertEqual((path / "debug" / "output").read_text(), CANARY)
+                self.assertEqual((path / "debug" / "output.d").read_text(), CANARY)
                 self.assertEqual(deleted, [])
 
     def verify_output(self) -> Path:
@@ -1372,7 +1444,7 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(list(plan.rows), [gone])
         self.assertEqual(plan.rows[gone].reason, finished_output.FINISHED_REASON)
         for folder in (gone, present):
-            self.assertEqual((folder / "debug" / "output").read_text(), CANARY)
+            self.assertEqual((folder / "debug" / "output.d").read_text(), CANARY)
 
     def test_finished_outputs_share_one_process_scan(self) -> None:
         self.publish_empty_queue()
@@ -1393,7 +1465,7 @@ class FinishedFolderTests(unittest.TestCase):
             f"State:\tS\nUid:\t{os.geteuid()}\t{os.geteuid()}\nThreads:\t1\n",
         )
         _ = (process / "cmdline").write_text(f"cargo-nextest\0nextest\0run\0--target-dir\0{waiting}\0")
-        _ = (process / "maps").write_text(f"1000-2000 r--p 00000000 00:00 1 {busy_file}/debug/output\n")
+        _ = (process / "maps").write_text(f"1000-2000 r--p 00000000 00:00 1 {busy_file}/debug/output.d\n")
         host = conf.local_host_key_name()
         _ = write_config_fixture(conf.path("build_folders"),
                                  f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
@@ -1402,7 +1474,7 @@ class FinishedFolderTests(unittest.TestCase):
         lsof = tuple(arg for arg in tmp_sweep.LSOF if arg != "-w")
         reads = (
             subprocess.CompletedProcess(
-                lsof, 0, f"p{cwd_pid}\nfcwd\nn{busy_cwd}\np{file_pid}\nf3\nn{busy_file}/debug/output\n", "",
+                lsof, 0, f"p{cwd_pid}\nfcwd\nn{busy_cwd}\np{file_pid}\nf3\nn{busy_file}/debug/output.d\n", "",
             ),
             subprocess.CompletedProcess(
                 finished_output.MAC_BUILD_PS, 0,
@@ -2262,7 +2334,54 @@ class FinishedWorktreeTests(unittest.TestCase):
         check("it is no longer a finished worktree")
         changed.unlink()
         _ = self.unit_run().write_text('{"open_phases":[{"id":"landed"}]}')
-        check("it is no longer a finished worktree (open phase landed)")
+        check("it is no longer a finished worktree (open phase landed of unit names no worktree)")
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_listed_worktree_that_the_removal_keeps_does_not_count(self) -> None:
+        landed = self.push_landed(built=True)
+        self.git(landed, "commit", "-q", "--allow-empty", "-m", "Work that is only on the origin branch")
+        ahead = worktrees.git(landed, "rev-parse", "HEAD").stdout.strip()
+        self.git(landed, "push", "-q", "origin", "landed")
+        self.git(landed, "reset", "-q", "--hard", "HEAD~1")
+        reason = f"landed: work has not reached main (origin): {ahead}"
+        lines, measured = self.first_run_of("landed")
+        self.assertIn(f"\tstays: {reason}", lines)
+        self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
+        self.assertEqual(measured, [])
+        self.assertIn(f"kept {str(landed)!r}: {reason}\n", self.sweep("remove"))
+        self.assertEqual(self.parts(), (True, True, True, True))
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_file_of_a_person_in_the_output_keeps_all_four_parts_and_does_not_count(self) -> None:
+        landed = self.push_landed(built=True)
+        _ = (self.output / "times.txt").write_text(CANARY)
+        reason = (f"the build output {self.output} stays: no build tool makes these names: times.txt. "
+                  + f"Move them out of the build output, then run worktrees.py finish {landed} again.")
+        lines, measured = self.first_run_of("landed")
+        self.assertIn(f"\tstays: {reason}", lines)
+        self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
+        self.assertEqual(measured, [])
+        self.assertIn(f"kept {str(landed)!r}: {reason}\n", self.sweep("remove"))
+        for discard, line in ((False, reason), (True, reason.replace("finish ", "finish --discard "))):
+            with self.subTest(discard=discard):
+                self.assertEqual(finished_worktrees.finish(landed, accept_equal_changes=True, discard=discard),
+                                 worktrees.Kept(landed, line))
+                self.assertEqual(self.parts(), (True, True, True, True))
+        self.assertEqual((self.output / "times.txt").read_text(), CANARY)
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_first_run_reads_an_origin_that_hangs_one_time(self) -> None:
+        landed, synced = self.push_landed(), self.land_synced()
+        reads, ssh = self.base / "reads", self.base / "hanging-ssh"
+        _ = ssh.write_text(f"#!/bin/sh\necho read >> '{reads}'\nsleep 60\n")
+        ssh.chmod(0o755)
+        self.git(self.source, "remote", "set-url", "origin", "ssh://fixture.invalid/proof.git")
+        with (mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": str(ssh), "GIT_SSH_VARIANT": "simple"}),
+              mock.patch.object(build_folders, "repository_git_timeout", return_value=2)):
+            lines, _measured = self.first_run_of(landed.name, synced.name)
+        self.assertEqual(reads.read_text(), "read\n", lines)
+        self.assertIn(f"\tstays: a read of the origin of {self.source} reached the time limit in this sweep", lines)
+        self.assertIn("total: 2 rows, 0 go now and 2 stay, no build folders to remove", lines)
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_a_listed_worktree_without_its_checkout_goes_only_with_a_started_end_of_its_kind(self) -> None:
@@ -2292,6 +2411,15 @@ class FinishedWorktreeTests(unittest.TestCase):
                 else:
                     self.assertIn("total: 1 rows, 1 go now and 0 stay, 1.50 GiB of build folders", lines)
                 self.assertEqual(measured, [] if reason else [str(self.output)])
+        _ = marker.write_text(f"{landed}\n{plain.value}")
+        closed = self.output / "debug/deps"
+        closed.mkdir(mode=0)
+        _ = self.addCleanup(closed.chmod, 0o755)
+        if os.geteuid():
+            self.assertIn("total: 1 rows, 1 go now and 0 stay, size not measured", self.first_run_of("landed")[0])
+        _ = (self.output / "times.txt").write_text(CANARY)
+        self.assertIn("\tstays: no build tool makes these names: times.txt. Move them out of the build output, "
+                      + f"then run worktrees.py finish {landed} again.", self.first_run_of("landed")[0])
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_first_run_names_an_unreadable_work_record_one_time_before_the_rows(self) -> None:
@@ -2307,7 +2435,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     @unittest.skipIf(os.geteuid() == 0, "root can read each folder")
-    def test_a_build_folder_that_cannot_be_read_has_no_measured_size(self) -> None:
+    def test_a_build_folder_that_cannot_be_read_keeps_the_worktree_and_has_no_measured_size(self) -> None:
         _ = self.push_landed(built=True)
         _ = self.land_synced()
         closed = output(build_folders.build_root(), "synced")
@@ -2315,10 +2443,10 @@ class FinishedWorktreeTests(unittest.TestCase):
         part.chmod(0)
         _ = self.addCleanup(lambda: part.chmod(0o755) if part.exists() else None)
         lines, measured = self.first_run_of("landed", "synced")
-        self.assertIn("total: 2 rows, 2 go now and 0 stay, 1.50 GiB of build folders, 1 rows not measured", lines)
-        self.assertIn(f"\tbuild folder: {closed}\tnot measured", lines)
-        self.assertEqual(measured, [str(self.output), str(closed)])
-        self.assertIn("total: 1 rows, 1 go now and 0 stay, size not measured", self.first_run_of("synced")[0])
+        self.assertIn("total: 2 rows, 1 go now and 1 stay, 1.50 GiB of build folders", lines)
+        self.assertIn(f"\tstays: the build output {closed} is in use: the folder or a child holds a lease", lines)
+        self.assertEqual(measured, [str(self.output)])
+        self.assertIs(sweep.build_folder_size(closed), sweep.UnknownSize.NOT_MEASURED)
         # A part that disappears during the walk leaves the other parts measured. An absent folder has size 0.
         part.chmod(0o755)
         kept = closed / "kept"
@@ -2327,7 +2455,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
         def lose_part(path: str) -> Iterator[os.DirEntry[str]]:
             if path == str(part):
-                (part / "output").unlink()
+                (part / "output.d").unlink()
                 part.rmdir()
             return scan(path)
 
@@ -2432,7 +2560,8 @@ class FinishedWorktreeTests(unittest.TestCase):
                 "status": "completed", "launcher_command": command}}}), listed),
             ("broken", "{", unreadable),
             ("wrong shape", '{"open_phases":{}}', unreadable),
-            ("missing phase", '{"open_phases":[{"id":"missing"}]}', listed),
+            ("missing phase", '{"open_phases":[{"id":"missing"}]}',
+             f"kept {path}: open phase missing of proof names no worktree"),
             ("invalid checkout", '{"open_phases":[{"id":"invalid"}]}', unreadable),
         ):
             with self.subTest(case=case):
@@ -2494,77 +2623,61 @@ class FinishedWorktreeTests(unittest.TestCase):
                 row["run"] = str(run)
         _ = record.write_text(json.dumps({"schema": 2, "rows": rows}))
 
-    def test_an_open_phase_without_a_checkout_file_keeps_the_worktree_with_its_name(self) -> None:
+    def test_an_open_phase_that_names_no_worktree_keeps_each_worktree_that_it_can_use(self) -> None:
         state = self.unit_run()
         run = state.parent
         landed = self.workspace / "proof/unit/landed"
         listed = f"kept for a manual removal list: {landed} (sweep, finished worktree)"
 
-        def check(phase: str, *, kept: bool, others: tuple[str, ...] = ()) -> None:
-            _ = state.write_text(json.dumps({"open_phases": [{"id": name} for name in (*others, phase) if name]}))
+        def check(owner: str, *phases: str) -> None:
+            """Without an owner, the worktree goes on the list."""
+            _ = state.write_text(json.dumps({"open_phases": [{"id": phase} for phase in phases]}))
             printed = self.sweep("report")
-            self.assertEqual(f"kept {landed}: open phase {phase}\n" in printed, kept, printed)
-            self.assertEqual(listed in printed, not kept, printed)
+            self.assertEqual(f"kept {landed}: open phase l6307 of {owner} names no worktree\n" in printed, bool(owner), printed)
+            self.assertEqual(listed in printed, not owner, printed)
             self.assertIn(f"kept {landed.with_name('home')}: the worktree is a unit home\n", printed)
 
-        for name, open_phases, expected in (
-            ("l1293", ("l1293p2", "l1293p3"), "l1293p2"), ("p169b", ("169",), "169"),
-            ("p169b", ("16", "169"), "169"), ("P6182", ("6182",), "6182"),
-            ("gate-lock", ("L6403-gate-lock",), "L6403-gate-lock"), ("p7", ("7",), "7"), ("gc2467", ("l2467",), "l2467"),
-            ("l1293p3", ("l1293", "l1293p3"), "l1293p3"), ("landed", ("l6307",), ""), ("p12", ("l12x",), ""),
-            ("a618", ("b6182",), ""), ("", ("l6307",), ""),
-        ):
-            with self.subTest(name=name, open_phases=open_phases):
-                found = finished_worktrees.phase_of_names(
-                    {name}, tuple(finished_worktrees.OpenPhase("unit", phase) for phase in open_phases))
-                self.assertEqual(found.phase if found is not None else "", expected)
-        for case, phase, kept in (("no phase folder", "landed", True), ("upper case", "LANDED", True),
-                                  ("another phase", "l6307", False), ("closed phase", "", False)):
-            with self.subTest(case=case):
-                check(phase, kept=kept)
-        with self.subTest(case="two phases in one run"):
-            check("landed", kept=True, others=("l6307",))
-        for owner, kept in (("other", False), ("proof", False), ("impl", True)):
-            with self.subTest(owner=owner):
-                self.move_run(run, owner)
-                check("landed-near", kept=kept)
+        with self.subTest(case="no phase folder"):
+            check("unit", "l6307")
+        with self.subTest(case="no open phase"):
+            check("")
+        # The unit "other" has the same showrunner, and "proof" is that showrunner.
+        for run_owner, owner in (("other", ""), ("proof", "proof"), ("impl", "unit")):
+            with self.subTest(run_owner=run_owner):
+                self.move_run(run, run_owner)
+                check(owner, "l6307")
         self.move_run(run, "unit")
-        (run / "phases/landed").mkdir(parents=True)
+        (run / "phases/l6307").mkdir(parents=True)
         with self.subTest(case="phase folder without the file"):
-            check("landed", kept=True)
-        _ = (run / "phases/landed/worktree").write_text(str(landed.with_name("home")))
+            check("unit", "l6307")
+        _ = (run / "phases/l6307/worktree").write_text(str(landed.with_name("home")))
         with self.subTest(case="checkout file of another worktree"):
-            check("landed", kept=False)
+            check("", "l6307")
 
-        record = worktree_records.record_file(landed)
-        fields = cast(dict[str, object], json.loads(record.read_text()))
-        _ = record.write_text(json.dumps({**fields, "branch": "Unit-L6307-fix"}))
-        with self.subTest(case="recorded branch with a near name"):
-            check("l6307", kept=True)
-        _ = record.write_text(json.dumps(fields))
-        self.git(landed, "switch", "-q", "-c", "unit-l6307")
-        with self.subTest(case="record of another branch and the HEAD branch"):
-            check("l6307", kept=True)
-        record.unlink()
-        with self.subTest(case="no record and the HEAD branch"):
-            check("l6307", kept=True)
-        with self.subTest(case="the unit name in the HEAD branch"):
-            check("unit", kept=False)
-        self.git(landed, "switch", "-q", "--detach")
-        with self.subTest(case="no record and a detached HEAD"):
-            check("l6307", kept=False)
-        self.git(landed, "switch", "-q", "landed")
-        with self.subTest(case="no record and another HEAD branch"):
-            check("l6307", kept=False)
+    def test_work_of_a_staff_member_covers_the_units_below_it(self) -> None:
+        with isolated_staff_file(self.base / "deep-staff.json", {}):
+            producer = fixture_member("producer", name="bob")
+            upper = fixture_member("showrunner", name="upper")
+            _ = fixture_member("unit", name="aside", parent=fixture_member("showrunner", name="beside").id)
+            lower = fixture_member("showrunner", name="lower", parent=upper.id)
+            near = fixture_member("unit", name="near", parent=upper.id)
+            deep = fixture_member("unit", name="deep", parent=lower.id)
+            snapshot = staff.snapshot()
+            # No staff row names the producer of a showrunner, so work of a producer can use each worktree.
+            every = {"near", "deep", "aside"}
+            for owner, units in ((producer, every), (upper, {"near", "deep"}), (lower, {"deep"}),
+                                 (near, {"near"}), (deep, {"deep"}), (None, every)):
+                with self.subTest(owner=owner.name if owner is not None else "unknown"):
+                    self.assertEqual(finished_worktrees.units_below(owner, snapshot), units)
 
-    def test_a_phase_that_opens_after_the_list_keeps_the_worktree_with_its_name(self) -> None:
+    def test_a_phase_that_opens_after_the_list_keeps_the_worktree(self) -> None:
         state = self.unit_run()
         landed = self.workspace / "proof/unit/landed"
         listed = sweep.finished_worktree_rows
         hold = finished_worktrees.hold_checkout_lock
 
         def open_phase() -> None:
-            _ = state.write_text('{"open_phases":[{"id":"landed"}]}')
+            _ = state.write_text('{"open_phases":[{"id":"l6307"}]}')
 
         def list_then_open(
                 plan: removal_guard.RemovalList | removal_guard.ListMode, *,
@@ -2579,8 +2692,9 @@ class FinishedWorktreeTests(unittest.TestCase):
 
         for target, name, replacement, reason in (
             (sweep, "finished_worktree_rows", list_then_open,
-             "it is no longer a finished worktree (open phase landed)"),
-            (finished_worktrees, "hold_checkout_lock", open_then_hold, "open phase landed"),
+             "it is no longer a finished worktree (open phase l6307 of unit names no worktree)"),
+            (finished_worktrees, "hold_checkout_lock", open_then_hold,
+             "open phase l6307 of unit names no worktree"),
         ):
             _ = state.write_text("{}")
             with self.subTest(name=name), mock.patch.object(target, name, replacement):
@@ -3851,7 +3965,19 @@ print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
 """
 PRIVATE = Path("/build/proof/unit")
+PERSON_FILES = {
+    "in-tmp": "tmp/times.wN8te6wh/merge.log",
+    "in-runs": "test-runs/times.txt",
+    "in-debug": "debug/notes.md",
+    "in-triple": "x86_64-unknown-linux-gnu/debug/notes.md",
+    "in-shots": "shots/before.png",
+}
 BUSY = {
+    "in-tmp": "no build tool makes these names: tmp/times.wN8te6wh",
+    "in-runs": "no build tool makes these names: test-runs/times.txt",
+    "in-debug": "no build tool makes these names: debug/notes.md",
+    "in-triple": "no build tool makes these names: x86_64-unknown-linux-gnu/debug/notes.md",
+    "in-shots": "no build tool makes these names: shots",
     "busy-cwd": "pid ",
     "busy-cargo": "the Cargo lock is busy: ",
     "busy-lease": "the folder or a child holds a lease",
@@ -3874,7 +4000,12 @@ class FinishedFolderProofTests(unittest.TestCase):
         folders["copy"] = output(build, "7")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
-        (folders["gone"] / "escape").symlink_to(sandbox.home / "keep.txt")
+        for name, file in PERSON_FILES.items():
+            person = folders[name] / file
+            person.parent.mkdir(parents=True, exist_ok=True)
+            _ = person.write_text(CANARY)
+        (folders["gone"] / "debug/deps").mkdir()
+        (folders["gone"] / "debug/deps/escape").symlink_to(sandbox.home / "keep.txt")
         (build / "proof" / "unit" / "link").symlink_to(sandbox.home)
         # Cargo makes the .fingerprint folder of a build tree right after it takes the tree lock.
         (folders["busy-cargo"] / "debug" / ".fingerprint").mkdir()
@@ -3905,13 +4036,13 @@ class FinishedFolderProofTests(unittest.TestCase):
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         for name, path in folders.items():
             if name != "gone":
-                self.assertEqual((path / "debug" / "output").read_text(), CANARY, path)
+                self.assertEqual((path / "debug" / "output.d").read_text(), CANARY, path)
         return sandbox, folders, printed
 
     def test_report_mode_lists_only_free_finished_output_and_removes_nothing(self) -> None:
         _, folders, printed = self.run_sweep("report")
         self.assertNotIn("removed ", printed)
-        self.assertEqual((folders["gone"] / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((folders["gone"] / "debug" / "output.d").read_text(), CANARY)
 
     def test_remove_mode_removes_only_free_finished_output_and_records_it(self) -> None:
         sandbox, folders, printed = self.run_sweep("remove")
@@ -5359,7 +5490,7 @@ for pid, cwd in ((17, "/"), (18, "/build/proof/unit/busy")):
     (process / "status").write_text(f"State:\\tS\\nUid:\\t{current}\\t{current}\\t{current}\\t{current}\\n"
                                    "CapPrm:\\t0000000000000000\\nThreads:\\t1\\n")
     (process / "maps").touch()
-(proc / "17/fd/3").symlink_to("/build/proof/unit/free/debug/output")
+(proc / "17/fd/3").symlink_to("/build/proof/unit/free/debug/output.d")
 scandir = os.scandir
 
 
@@ -5398,7 +5529,7 @@ class UnreadableProcessProofTests(unittest.TestCase):
         self.assertIn(f"removed {str(PRIVATE / 'free')!r}", printed)
         self.assertIn(f"kept {str(PRIVATE / 'busy')!r}: pid 18 ", printed)
         self.assertFalse(free.exists())
-        self.assertEqual((busy / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((busy / "debug" / "output.d").read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 
@@ -5767,7 +5898,7 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
             return not subprocess.run(["git", "-C", str(sandbox.host_path(repo)), "show-ref", "--verify", "-q",
                                        f"refs/heads/{name}"], check=False, timeout=30).returncode
 
-        built = sandbox.host_path(PRIVATE / name) / "debug/output"
+        built = sandbox.host_path(PRIVATE / name) / "debug/output.d"
         checkout = "linked" if name == "link" else f"worktrees/proof/unit/{name}"
         return (os.path.lexists(sandbox.host_path(sandbox.home / checkout) / ".git"),
                 built.is_file() and built.read_text() == CANARY, branch(sandbox.home / "rust/proof"),
@@ -6090,7 +6221,7 @@ class ExpiredFolderProofTests(unittest.TestCase):
         self.assertIn(f"kept {str(PRIVATE / '7')!r}: {checkout_safety.WorktreeKeepReason.IN_USE.value} (pid ", printed)
         for name in ("busy", "7"):
             self.assertNotIn(f"would remove {PRIVATE / name}: ", printed)
-            self.assertEqual((folders[name] / "debug" / "output").read_text(), CANARY, printed)
+            self.assertEqual((folders[name] / "debug" / "output.d").read_text(), CANARY, printed)
         for name in ("ahead", "free"):
             self.assertRegex(printed, rf"would remove {PRIVATE / name}: .*\(unused output of an open worktree\)")
             self.assertTrue((parent / "fixture/home/removal-proof/worktrees/proof/unit" / name / ".git").is_file(), printed)
@@ -6154,13 +6285,14 @@ class LowDiskTriggerProofTests(unittest.TestCase):
         gone, kept = output(build, "gone"), output(build, "kept")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
-        (gone / "escape").symlink_to(sandbox.home / "keep.txt")
+        (gone / "debug/deps").mkdir(exist_ok=True)
+        (gone / "debug/deps/escape").symlink_to(sandbox.home / "keep.txt")
         result = sandbox.python("-c", LOW_DISK_PROOF, str(LINUX_CHECKOUT))
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
-        self.assertEqual((kept / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((kept / "debug" / "output.d").read_text(), CANARY)
         return gone, kept, printed
 
     def test_low_build_disk_runs_the_sweep_and_it_removes_only_listed_output(self) -> None:
@@ -6174,7 +6306,7 @@ class LowDiskTriggerProofTests(unittest.TestCase):
         gone, _, printed = self.run_trigger(0)
         self.assertIn("started=False", printed)
         self.assertNotIn("removed ", printed)
-        self.assertEqual((gone / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((gone / "debug" / "output.d").read_text(), CANARY)
 
 
 class LowDiskTriggerTests(unittest.TestCase):

@@ -51,7 +51,7 @@ for name in ("unreadable", "readable", "dirty"):
     layout = worktrees.output_record("proof", "unit", name)
     worktrees.create_checkout(tree, source, build_folders.NewWorktreeBranch(branch, "HEAD"), layout,
                               owner="unit", merge_branch="main")
-    (layout.output / "artifact").write_text(name)
+    (layout.output / ".rustc_info.json").write_text(name)
 (home / "worktrees/proof/unit/dirty/untracked").write_text("keep this work")
 proc = Path("/tmp/fake-proc")
 current = os.geteuid()
@@ -62,7 +62,7 @@ for pid, cwd in ((17, "/"), (18, "/build/proof/unit/readable")):
     (process / "status").write_text(f"State:\\tS\\nUid:\\t{current}\\t{current}\\t{current}\\t{current}\\n"
                                    "CapPrm:\\t0000000000000000\\nThreads:\\t1\\n")
     (process / "maps").touch()
-(proc / "17/fd/3").symlink_to("/build/proof/unit/unreadable/artifact")
+(proc / "17/fd/3").symlink_to("/build/proof/unit/unreadable/.rustc_info.json")
 """
 
 
@@ -124,7 +124,7 @@ class WorktreeFinishProofTests(unittest.TestCase):
         self.assertIn(f"finished {worktrees / 'unreadable'}:", printed)
         self.assertIn("pid 18 works in it", printed)
         self.assertFalse(sandbox.host_path(outputs / "unreadable").exists())
-        self.assertEqual((sandbox.host_path(outputs / "readable") / "artifact").read_text(), "readable")
+        self.assertEqual((sandbox.host_path(outputs / "readable") / ".rustc_info.json").read_text(), "readable")
         self.assertEqual((sandbox.host_path(worktrees / "dirty") / "untracked").read_text(), "keep this work")
 
         permitted = (
@@ -155,13 +155,13 @@ def command(*arguments):
 
 def make(name):
     assert command("make", "proof", "yard", name) == 0, name
-    (outputs / name / "artifact").write_text(name)
+    (outputs / name / ".rustc_info.json").write_text(name)
     return trees / name
 
 
 def folder(path):
     path.mkdir(parents=True)
-    (path / "artifact").write_text(path.name)
+    (path / ".rustc_info.json").write_text(path.name)
 
 
 def drop_checkout(name):
@@ -223,7 +223,7 @@ folder(outputs / "gone")
 assert command("finish", outputs / "gone") == 1
 
 make("linked")
-(outputs / "linked/artifact").unlink()
+(outputs / "linked/.rustc_info.json").unlink()
 (outputs / "linked").rmdir()
 (outputs / "linked").symlink_to(outputs / "other", target_is_directory=True)
 assert command("finish", "--discard", trees / "linked") == 1
@@ -234,7 +234,7 @@ for unit in ("scratch", "mac"):
     layout = worktrees.output_record("proof", unit, "old")
     worktrees.create_checkout(tree, source, build_folders.NewWorktreeBranch(unit + "-old", "HEAD"), layout,
                               owner=unit, merge_branch="main")
-    (layout.output / "artifact").write_text("old")
+    (layout.output / ".rustc_info.json").write_text("old")
     assert command("finish", "--discard", tree) == 1, unit
 """
 
@@ -290,7 +290,7 @@ class RecordedUnitNameProofTests(unittest.TestCase):
         return printed
 
     def artifact(self, sandbox: RemovalSandbox, output: str) -> str:
-        return (sandbox.host_path(sandbox.build / "proof" / output) / "artifact").read_text()
+        return (sandbox.host_path(sandbox.build / "proof" / output) / ".rustc_info.json").read_text()
 
     def test_make_refuses_each_name_that_finish_can_never_end(self) -> None:
         _ = self.run_yard(self.sandbox(), YARD_REFUSED)
@@ -300,8 +300,8 @@ class RecordedUnitNameProofTests(unittest.TestCase):
         printed = self.run_yard(sandbox, YARD_FINISH)
         self.assertIn(f"finished {sandbox.home / 'worktrees/proof/yard/trial'}:", printed)
         build = sandbox.host_path(sandbox.build / "proof")
-        self.assertEqual({path.relative_to(build) for path in build.rglob("artifact")},
-                         {Path("yard/other/artifact"), Path("unit/other/artifact")})
+        self.assertEqual({path.relative_to(build) for path in build.rglob(".rustc_info.json")},
+                         {Path("yard/other/.rustc_info.json"), Path("unit/other/.rustc_info.json")})
         self.assertFalse((build / "yard/trial").exists())
 
     def test_finish_keeps_each_folder_that_is_not_the_output_of_its_worktree(self) -> None:

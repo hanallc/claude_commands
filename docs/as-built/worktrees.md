@@ -95,7 +95,8 @@ Before it removes the checkout, it checks these conditions.
 - `origin_retention` and `branch_keep_reason` permit the branch delete;
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free;
-- no lint copy is in the checkout or in its build output, also with `--discard`.
+- no lint copy is in the checkout or in its build output, also with `--discard`;
+- the build output has only [names that a build tool makes](build-folders.md), also with `--discard`. Else the line names the other files. Move them out, then run the command again.
 
 If a process works in the checkout, the command reports `<path> kept: a process works in the checkout: <program> (pid N) in <folder>`.
 If the name is unavailable, it says `a program`.
