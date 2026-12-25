@@ -6308,11 +6308,13 @@ If the hold file of a save is incomplete or a read of it fails, the server answe
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
 If the older save then fails again, the newer save leaves.
 If the server gives no answer to an older save, the outbox reads `/console/health`.
-If that answer is OK, only the older save is silent. The try then counts as a failure, and the newer save leaves after the fourth failure.
+If that answer is OK, the server runs. The try then counts as a failure, and the newer save leaves after the fourth failure.
 If there is no OK answer, the server is down. The try does not count. The newer save waits and tries the older save again with the usual delays.
+The Mac answers this read itself. If natedev is silent for longer than the delay below, a page of the Mac can send the newer save first.
 Each older save and each health read has the limit `page_request_timeout_seconds`, now 15 seconds.
 While the server runs, one silent older save thus delays a newer save by about 68 seconds: four tries of 15 seconds and 8 seconds of delays.
-With slow health answers, the longest delay is 128 seconds. Each more silent older save can add 60 seconds.
+With slow health answers, this delay is at most 128 seconds. Each more older save that answers slowly can add 60 seconds.
+After an outage, the delays between the tries can be longer.
 The page shows the result of a newer press at once. Only the request waits.
 The page uses `onStored` to check storage before it clears the words.
 The entry contains the request ID, path, query, headers, body, item, button and first press time.
