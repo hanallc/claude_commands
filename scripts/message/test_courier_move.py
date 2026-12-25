@@ -44,11 +44,15 @@ def write_list(**counts: int) -> str:
     waiting = {"id": IDS[0], "from": SENDER, "sender_family": "claude", "to": "staff:recipient", "address_type": "staff",
                "recipient": "recipient", "reply_route": None, "sent_at": "2026-12-25T03:12:00Z", "priority": "urgent", "body": TEXT}
     unknown = {"name": "a program", "identity": {"kind": "unavailable", "reason": "no session"}}
+    # cargo-courier gives a null sender if the file of the message is not readable.
     lines = [
-        {"form": 1, "mailbox": MAILBOX, "generation": 3, "waiting": 1, "uncertain": 1, "failed": 1, **counts},
+        {"form": 1, "mailbox": MAILBOX, "generation": 3, "waiting": 1, "uncertain": 1, "failed": 4, **counts},
         {"kind": "waiting", "message": waiting},
-        *({"kind": kind, "id": identity, "sender": unknown, "priority": "routine", "sent_at": "2026-12-25T03:12:00Z"}
-          for kind, identity in (("uncertain", IDS[1]), ("failed", IDS[2]))),
+        *({"kind": kind, "id": identity, "from": sender, "sender_key": key, "priority": "routine", "sent_at": "2026-12-25T03:12:00Z"}
+          for kind, identity, sender, key in (
+              ("uncertain", IDS[1], unknown, "name:sha256:00ff"), ("failed", IDS[2], None, "name:sha256:00ff"),
+              ("failed", IDS[2], None, "staff:writer"), ("failed", IDS[2], None, "session:writer"),
+              ("failed", IDS[2], None, "codex:writer"))),
     ]
     return "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
 
@@ -79,7 +83,9 @@ class CourierMoveTests(unittest.TestCase):
         self.assertEqual(courier_move.stop_mailbox(MAILBOX), [
             CourierMessage(MessageState.WAITING, uuid.UUID(IDS[0]).hex, "Writer", "writer", "session:writer", SENT, True, TEXT),
             CourierMessage(MessageState.UNCERTAIN, uuid.UUID(IDS[1]).hex, "a program", "", "", SENT, False),
-            CourierMessage(MessageState.FAILED, uuid.UUID(IDS[2]).hex, "a program", "", "", SENT, False)])
+            *(CourierMessage(MessageState.FAILED, uuid.UUID(IDS[2]).hex, name, staff_id, native_id, SENT, False)
+              for name, staff_id, native_id in (("an unknown sender", "", ""), ("staff:writer", "writer", ""),
+                                                ("session:writer", "", "session:writer"), ("codex:writer", "", "codex:writer")))])
         self.assertEqual(self.calls(), [json.dumps(["move", "stop", "--mailbox", MAILBOX])] * 5)
 
     def test_a_stop_that_does_not_end_gives_no_list(self) -> None:

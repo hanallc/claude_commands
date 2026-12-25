@@ -178,11 +178,6 @@ def pending_folder(mailbox: str) -> Path:
     return _mailboxes_folder() / mailbox / PENDING_FOLDER
 
 
-def has_mailbox(mailbox: str) -> bool:
-    """True if cargo-courier made this mailbox. An unreadable folder raises an error."""
-    return mailbox in _names_in(_mailboxes_folder())
-
-
 def save_stop(record: Path, mailbox: str, stop: MailboxStop, member: str) -> None:
     """Save the stop with the staff ID of the member. A later run finds the mailbox when the member has a new conversation."""
     atomic_file.write_text_atomic(record.with_name(COURIER_STOPPED) / mailbox, f"{stop} {member}")
