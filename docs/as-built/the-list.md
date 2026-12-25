@@ -220,7 +220,30 @@ The page hides the sent notice and its links.
 A repeat of close can handle a missed end without a second message.
 A failed follower edit does not stop the List from checking the other followers.
 
-The Studio Sequence uses the connected group of After and Related links (List 2257).
+When you open an item, Studio shows its Sequence. The heading gives the step number, the number of steps and the plan number, if any.
+For an item of a Plan, the heading also gives the closed count, for example “14 of 31 closed”. It counts all items of the Plan, also those outside the Sequence.
+`plan_state.closed_counts` makes the count from the List index. An item detail reads only the items that it shows.
+The frame scrolls in both directions. It opens at the current item and grows to a maximum height of 640 pixels.
+A refresh keeps the scroll position and the stack setting. A new opening starts at the current item.
+
+The stack on the left counts the items in consecutive completed steps from step 1.
+A step is complete when each visible item is Delivered or Closed. A missing item keeps the step open.
+The first incomplete step shows “now”. Later completed steps stay in place.
+Press the stack to show or hide its steps. It opens automatically if it contains the current item.
+
+Each card shows the item number, owner, title, state badges and type icon when available.
+An active card shows its ETA or “No ETA yet”. Each time includes the zone.
+The current item keeps its start delay control when it has an After link and remains open.
+Other cards show their delays, waits and checks when applicable.
+With the new model, a New, Queued or Blocked card shows **After item 531** or **After items 371 and 372** while it waits.
+With the old model, a Blocked or Paused card, or a card with a start delay, shows **Waits for item 531** or its delay.
+
+Focus a step or point to it to show its two + buttons.
+Use + in the label to add an item in parallel. Use + on the arrow to add an item after the step.
+Focus a card or point to it to show Unlink. Touch screens show these controls without a hover.
+Unlink hides the item during the Undo period. The stack excludes hidden items.
+
+The Sequence uses the connected group of After and Related links.
 An After link is a `blocked_by` entry with the condition Delivered.
 A Related link is a `related_to` entry.
 Each After link places the waiting item in a later step.
@@ -1041,6 +1064,10 @@ For a Closed Plan, the log must contain an approval or an earlier state other th
 It uses `~/` for paths under the home folder and an absolute path elsewhere.
 The same write sets the design to ready only if the design still names the run.
 `plan_document.document` expands `~` on the local machine and returns `NoDocument.ABSENT` when the item has no text path.
+An owner move stores the document revision that it writes in `record_details["plan"]["moved_revision"]`.
+`plan_document.awaits_press` is false for the moved revision and for the revision of the last press. The page then shows no buttons.
+The buttons return after the next document change.
+A press removes the moved revision. A later return to the moved text shows the buttons again.
 
 With the new model, the List groups members by List folder and `part_of`.
 For an approved, open Plan, `plan_state.counted` supplies the state, Needs me mark and count of closed items.
@@ -1303,6 +1330,7 @@ Each holder corrects its Owner and State cells. The producer of each item settle
 ### Owner mapping
 
 Use `scripts/production/owner_mapping.py` before the owner moves work to the List.
+Run this command and `owner_transfer.py` on natedev. They read the List, the queue and the plan files of the machine that runs them.
 Use the staff name or ID for `<owner>`.
 
 1. Run `owner_mapping.py read <owner>`.
@@ -1323,7 +1351,10 @@ The report lists missing files and open List items whose Unit names this owner w
 
 - Use `--item <number>` for existing work or the item that holds a plan.
 - Use `--proof` for unfinished proof or `--approval "<sentence>"` for work that needs approval from nate.
+  A plan entry refuses `--approval`.
 - Use `--working` for a phase in the merge line.
+- Use `--approved "<exact words>" --approved-at <ISO time with zone>` on a plan entry only after nate answers the check of that plan.
+  Copy his words without a change. Omit both options if he gave no answer.
 - For an add-on, give the action, answer and target with `--action`, `--answer` and `--target`.
   Use `--target L17` with `--answer current` to select the phase that uses L17.
   A missing entry or an unavailable phase needs a new review.
@@ -1350,7 +1381,21 @@ Each queue entry needs a mark, even when a removal names it.
 Choose an open container for each Plan and an item with an owner for each question.
 If an entry needs review, the command releases the stop without a move.
 Otherwise, the command saves a backup before it changes the List.
-Each Plan gets a new `<plan stem>-list.md` document beside the old plan.
+Each Plan without a document gets a new `<plan stem>-list.md` document beside the old plan.
+If the container has a document, the move adds the lines of the owner to it and makes no second file. The backup includes it.
+A document that has unfinished phases or unread lines needs a correction before the move.
+An entry needs review if its item is already a line of the document.
+It also needs review if an earlier line of the document waits for its work.
+The move does not change the order of the lines.
+The move saves its new document revision on the Plan, so the page shows no buttons for that revision.
+If the shared document has an earlier change that waits for a press, the move saves no revision and the buttons stay.
+The same rule applies if a new document replaces the document of the Plan.
+A replaced document waits for a press only if the Plan has an approval or a moved revision.
+The move writes the words of nate from the mapping, with their time, into the log of the Plan as his answer to the check.
+It records no Plan approval, because nate pressed no button.
+The log and the message to the former owner name the move as the source of a conversion.
+The log line that stores this message has the source "nate via Studio". The record format accepts no other source for a Studio message.
+A history entry of a conversion can have the source `plan conversion <number>, request <request>`. The code uses it to recognize a repeat.
 The command preserves existing files and reports a name conflict for review.
 It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
 The List calculates the displayed state from the lines.
@@ -1366,8 +1411,12 @@ The tool checks the items, queue map and work of the owner.
 It prints the report and saves Markdown and JSON copies.
 The List stays stopped until release or restore.
 Neither command takes the queue lock. A queue command can hold that lock while it waits for the List.
-A restore returns the old records and removes new documents and the new map.
-If the tool stops unexpectedly, use `scripts/list_stop/list_stop.py recover` before you try again.
+A restore returns the old records and the old text of a shared document. It removes new documents and the new map.
+Before the restore, the command compares each document with the text that the move wrote.
+If they differ, it saves the present text beside the report and prints the path of the copy.
+If the move did not finish, it copies each document. If a copy fails, the restore does not start.
+If the tool stops unexpectedly, use `owner_transfer.py restore <owner>` before you try again.
+`list_stop.py recover` and a move that fails also restore the backup, but they make no copies.
 
 Use `owner_transfer.py answer <owner> <entry> --text "<answer>"` for a late answer.
 The command saves the full answer in `<staff ID>-answers.json` before it writes one line in the item log.
