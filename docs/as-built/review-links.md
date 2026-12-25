@@ -6304,7 +6304,7 @@ A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
 If that older save fails after the newer save left, the server can apply it after the newer save.
-If the server cannot read the hold file of a save, it answers 503. This is a failure.
+If the hold file of a save is incomplete or a read of it fails, the server answers 503. This is a failure.
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
 If the older save then fails again, the newer save leaves.
 If the server gives no answer to an older save, the newer save waits. It tries the older save again with the usual delays.
