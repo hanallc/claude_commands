@@ -2987,6 +2987,8 @@ exec 73<&-
 BUILD_HELPER_ROOT="$pin/scripts"
 SWEEP_EVERY_S=1
 invoke_sweep() { :; }
+lint_run_folder() { :; }
+lint_remove_run_folder() { :; }
 sweep_after_step fixture
 ''')
         verify.chmod(0o700)

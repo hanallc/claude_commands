@@ -610,16 +610,13 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             TEST_METADATA=json.dumps({"workspace_root": str(self.repo),
                                       "target_directory": str(self.repo / "metadata-output")}),
             TEST_KNOWN_FOLDER=str(self.repo / "known-output"))
-        for sync in ("1", "0"):
-            with self.subTest(sync=sync):
-                first = str(self.repo / f"first-{sync}")
-                environment.update(BUILDLOG_SYNC=sync, TEST_FIRST_FOLDER=first)
-                result = subprocess.run(["bash", "-eu", "-c", shell + 'export CARGO_TARGET_DIR="$TEST_FIRST_FOLDER"' + completion], cwd=self.repo, env=environment,
-                                        capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(listener.recv(32), b"done")
-                self.assertEqual(result.stdout, "")
-                self.assertEqual(self.records()[-1]["target_dir"], first)
+        result = subprocess.run(["bash", "-eu", "-c", shell + 'export CARGO_TARGET_DIR="$TEST_FIRST_FOLDER"' + completion],
+                                cwd=self.repo, env=environment, capture_output=True, text=True,
+                                timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(listener.recv(32), b"done")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.records()[-1]["target_dir"], str(self.repo / "first"))
 
         result = subprocess.run(["bash", "-eu", "-c", shell + 'export CARGO_TARGET_DIR="$TEST_FIRST_FOLDER"' + refresh],
                                 cwd=self.repo, env=environment, capture_output=True, text=True,
@@ -783,7 +780,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
                     XDG_RUNTIME_DIR=str(runtime.parent),
                     BUILDLOG_OFF="0", BUILDLOG_SCOPE="1",
                     BUILDLOG_MEMINFO=str(meminfo), BUILDLOG_MEM_POLL_S="1", BUILDLOG_MEM_WAIT_LIMIT_S="5",
-                    BUILDLOG_SYNC="1", TEST_STEP_FINISHED=str(self.base / "step-finished"),
+                    TEST_STEP_FINISHED=str(self.base / "step-finished"),
                 ),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
@@ -948,7 +945,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             cwd=self.repo,
             env=self.environment(PATH=f"{self.base}:{os.environ['PATH']}", BUILDLOG_OFF="0", BUILDLOG_SCOPE="0",
                                  BUILDLOG_MEMINFO=str(meminfo), BUILDLOG_MEM_POLL_S="1",
-                                 BUILDLOG_MEM_WAIT_LIMIT_S="0", BUILDLOG_SYNC="1"),
+                                 BUILDLOG_MEM_WAIT_LIMIT_S="0"),
             capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -974,7 +971,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             ["bash", "-c", command, "bash", str(SCRIPT.parent.parent / "lint" / "invoke.sh"), str(SCRIPT), str(step)],
             cwd=self.repo,
             env=self.environment(BUILDLOG_OFF="0", BUILDLOG_SCOPE="0", BUILDLOG_MEMINFO=str(meminfo),
-                                 BUILDLOG_MEM_POLL_S="1", BUILDLOG_MEM_WAIT_LIMIT_S="5", BUILDLOG_SYNC="1",
+                                 BUILDLOG_MEM_POLL_S="1", BUILDLOG_MEM_WAIT_LIMIT_S="5",
                                  STEP_MARKER=str(marker)),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )

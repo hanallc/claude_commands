@@ -32,6 +32,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1318,7 +1319,12 @@ class OrphanReapResult:
             try:
                 record = _read_record_if_present(path)
                 if record:
-                    _send_result(path, record)
+                    try:
+                        _send_result(path, record)
+                    finally:
+                        _remove_waiter_pin(record.get("waiter_pin", {}))
+            except WaiterPinCleanupInterrupted:
+                raise
             except (Exception, SystemExit) as error:
                 if isinstance(error, WorkerLockTimeout):
                     _request_result_delivery(path, error.worker)
@@ -3548,9 +3554,11 @@ def _remove_waiter_pin(environment: Mapping[str, str]) -> None:
     if not isinstance(pin, verify_script_pin.VerifyScriptPin) or not (pin.folder / ".detached").is_file():
         return
     with contextlib.ExitStack() as signals:
-        for number in CANCELLATION_SIGNALS:
-            previous = signal.signal(number, _interrupt_waiter_pin_cleanup)
-            _ = signals.callback(signal.signal, number, previous)
+        # Only the main thread can set a signal handler.
+        if threading.current_thread() is threading.main_thread():
+            for number in CANCELLATION_SIGNALS:
+                previous = signal.signal(number, _interrupt_waiter_pin_cleanup)
+                _ = signals.callback(signal.signal, number, previous)
         try:
             pin.remove()
         except WaiterPinCleanupInterrupted as error:

@@ -3646,6 +3646,20 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as l
             record = self.supervise(self.record(command))
         self.assertEqual((record.get("exit_code"), count.read_text(encoding="utf-8")), (0, "run\n"))
 
+    def test_orphan_reaping_removes_the_script_copy_of_a_run_without_its_waiter(self) -> None:
+        source = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        pin.mkdir()
+        self.stamp_pin(pin, source)
+        (pin / ".detached").touch()
+        path = self.record(["bash", "verify.sh", "lint", "sample"])
+        self.update_record(path, pid=DEAD_PID, supervisor_started="old-supervisor",
+                           command_pid=DEAD_PID + 1, command_started="old-command", exit_code=0,
+                           waiter_pin=verify_script_pin.VerifyScriptPin(pin, source, "a" * 40).environment())
+        self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["r1"])
+        self.assertEqual(json.loads(path.read_text())["status"], "finished")
+        self.assertFalse(pin.exists())
+
     def test_record_exit_keeps_the_run_pending_until_orphan_reaping(self) -> None:
         path = self.record(["bash", "verify.sh", "lint", "sample"])
         owner = os.getpid()

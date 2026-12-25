@@ -357,7 +357,7 @@ STEP_RECORD_ACTIVE=0 PHASE_WAIT_SESSION="" ROUTING_WAIT_STARTED=""
 TOKEN_HELD=0 TEST_BUILD_INPUTS_READY=0
 HOLD_WAIT_DIR=$TEST_HOLD_DIRECTORY
 mkdir -p "$HOLD_WAIT_DIR"
-export BUILDLOG_CALL_ID="direct-hold-$$" BUILDLOG_CALLER=verify BUILDLOG_SYNC=1
+export BUILDLOG_CALL_ID="direct-hold-$$" BUILDLOG_CALLER=verify
 export BUILDLOG_HOLD_WAIT_FILE="$HOLD_WAIT_DIR/seconds" BUILDLOG_HOLD_WAIT_S=0
 BUILDLOG_MAC="" BUILDLOG_MAC_HOLDER="" BUILDLOG_MAC_REASON="" BUILDLOG_MAC_S=""
 BUILDLOG_MAC_COPY="" BUILDLOG_MAC_COPY_S="" BUILDLOG_MAC_COPY_COUNT="" BUILDLOG_MAC_COPY_NATEDEV_S=""
@@ -406,7 +406,7 @@ exit "$status"
             'lint_config_enabled() { [[ "$1" == clippy ]]; }\n'
             + 'lint_config_skip_notice() { :; }\n')
         self.fixture.environment.update({
-            "UNIT_RUN_DIR": str(self.fixture.board), "BUILDLOG_SYNC": "1",
+            "UNIT_RUN_DIR": str(self.fixture.board),
             "LINT_SKIP_SWEEP": "1",
         })
         process = self.start("lint", "sample")

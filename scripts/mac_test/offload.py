@@ -3613,7 +3613,6 @@ def remote_test_command(
         f"{repo_identity}"
         f"BUILDLOG_CALL_ID={shlex.quote(request.call_id)} "
         f"{sent_tree}"
-        "BUILDLOG_SYNC=1 "
         "LINT_SKIP_SWEEP=1 "
         f"{forced_config}"
         f"LINT_SWEEP_BUDGET_GIB={shlex.quote(budget)} "
