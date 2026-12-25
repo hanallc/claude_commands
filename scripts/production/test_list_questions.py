@@ -475,5 +475,5 @@ done_when_length: "0"
                 self.assertEqual((task.number, task.item_type, task.state, task.owner),
                                  (old.number, r.ItemType.TASK, r.ItemState.WORKING, BOB.id))
                 notice = the_list.feedback_requests(task)[request]
-                self.assertIn(exchange.question, notice.words)
-                self.assertIn("It changes today.", notice.words)
+                self.assertIn("Nate's words:\nWhen does the button change?", notice.words)
+                self.assertIn(f"{RUNNER.name}'s words:\nIt changes today.", notice.words)

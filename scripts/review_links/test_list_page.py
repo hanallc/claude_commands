@@ -289,7 +289,8 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(re.findall(r'value="turn-into" data-target="(.*?)"', detail), expected)
             self.assertIn("Write the plan document first, then approve it.", detail)
         old = replace(question, state=list_records.ItemState.CLOSED, closed=NOW, closing_words="Same request as item 156.",
-                      native_question=list_records.NoQuestionItem.ORDINARY, conversation=None)
+                      item_type=list_records.ItemType.QUESTION, native_question=list_records.NoQuestionItem.ORDINARY,
+                      conversation=None)
         self.assertIn("Turn into ▾", self.render_sequence_detail(old))
         fields = self.fields(study, "turn-into", target="Plan")
         _, state = list_page.save_action(root, urlencode(fields), include_detail=True)

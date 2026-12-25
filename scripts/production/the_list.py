@@ -10856,8 +10856,10 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
 
 
 def _conversion_exchanges(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
-    """Find the exchanges of a question. An old question without a native record owns all its exchanges."""
-    return question_item_exchanges(item) if isinstance(item.native_question, NativeQuestionItem) else item.filed_exchanges
+    """Find the exchanges of a question. An old Closed question without a native record uses all its filed exchanges."""
+    old = (item.state is ItemState.CLOSED and item.native_question is NoQuestionItem.ORDINARY
+           and item.keyless_question_kind is NoQuestionItem.ORDINARY)
+    return item.filed_exchanges if old else question_item_exchanges(item)
 
 
 def _has_question_answer(item: ListItem) -> bool:
