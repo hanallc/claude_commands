@@ -594,7 +594,10 @@ Otherwise the read waits for publication of the changed records, including a sho
 If the check or build fails, Review returns the kept snapshot immediately.
 Later reads use that snapshot while the worker retries.
 After 5 seconds, a waiting read also returns the kept snapshot.
-The first snapshot has a separate 15-second limit.
+The first snapshot for a List view has a separate 15-second limit.
+A save waits for this snapshot before it takes the save lock, because the worker publishes under that lock.
+If the List view changes before the save gets the lock, the save releases the lock and waits again.
+The 15-second limit starts with the save and covers all these waits.
 The page and version response indicate a pending check until the worker succeeds.
 This rule includes saves from Studio, Mockups and other console pages.
 Studio reads only the requested Question keys when links are missing from the snapshot.
@@ -3992,7 +3995,16 @@ Words that the action does not send also keep the row. A row that stays keeps it
 - In Answered, these actions take the row out at the press: each form action, tag change, Go, question card,
   verdict on a linked Change, title or description save, Sequence change and picture deletion (List 6338).
   An open editor without a save keeps the row. The Undo of a title keeps the answer read.
-  The save reads the answers that the page showed, also those of linked Changes. A later answer stays unread.
+  The request of the action carries the signed read of the answers that the page showed, also those of linked Changes.
+  The server compares them before it saves the action, and reads them before its reply. A closed page changes nothing.
+  This also applies to a retry of saved words, to a Tell with the same words and to an action in a Review window.
+  A Tell with the same words sends no action while its first send runs. That press reads the answers in its own request.
+  A later answer stays unread and keeps the item in Answered. An owner update after the page load does not keep it there.
+  A failed read does not refuse or repeat the action. The server writes the error to its log.
+  The row comes back at once, and "The answer is still unread." shows above the rows with the item number until a read succeeds.
+  A reply that saves nothing, such as the reply for a lost Go, reads nothing.
+  After a server stop, the repeat of the same request completes the read and does not save the action again.
+  A question on a linked Change also reads the shown answers. The item moves to **Answering**.
   The Go box in Needs me shows no linked Changes, so its Go and No read only the answers of the item.
   A tag removal reads the answers when its Undo time ends. Undo brings the row back unread.
   If the page closes before that Undo time ends, the answer stays unread.
@@ -4423,6 +4435,7 @@ The request receipt lets the browser retry if it loses the response.
 The detail of an item starts with **Description**: the ask in more detail than the title.
 Until nate saves a description, it shows the report words, or else the words that filed the item.
 The report section then leaves out the report words, so they show once.
+The words of a published change show only in the change, not in the description or the report section.
 The box shows at most eight lines and scrolls for a longer description.
 An open item shows a pencil after the heading. Select it to edit the description in a text box.
 Select **Save** or press Ctrl+Enter to save. Press Escape or select **Cancel** to discard the edit.
@@ -5044,12 +5057,35 @@ A plain click on a single image or either pair image opens the shared image zoom
 The zoom is a panel over the page. A dim backdrop covers the rest of the page.
 The panel spans the area of the image: the item with its log (`.list-panel`), a dialog such as New item, an element with `data-image-zoom-area`, or `main`. It is at least 480px wide.
 The panel starts at the top of the image, and moves up when the image needs more room. It stays in the view with a 16px margin.
-A tool row is at the top of the panel: the badge and arrow buttons of a group, then − (Make smaller), the level, + (Magnify), Open in a new tab and × (Close).
+A tool row is at the top of the panel: the badge and arrow buttons of a group, then − (Make smaller), the level, + (Magnify), Crop, Open in a new tab and × (Close).
 The image starts at Fit: the whole image shows in the panel, and never larger than its natural size.
 The steps are Fit, 1.5×, 2×, 3× and 4× of Fit. + and = step up and − steps down. A click on the image steps up and keeps the point under the pointer in place.
 A tool that turns off at the end of the steps is dim, and focus goes back to the panel.
 A magnified image scrolls in the panel.
 Escape, × or a click on the backdrop closes it.
+**Crop** shows only for an image whose nearest card has an editable feedback box that takes pictures. A pasted picture has no Crop tool.
+The crop goes to that box: a picture of a question to the box of that question, a picture of an item to the form of the item, and a picture of a change to the box of that change.
+Crop shows a box over the image and dims the rest. The box starts at the part of the image that is in view.
+A drag on a corner moves its two sides. A drag anywhere along a side moves that side. A drag inside the box moves the box.
+The arrow keys move the box one pixel of the image, and ten pixels with Shift. The box stays in the image and has a minimum size.
+X (Cancel crop) and Escape leave crop mode and add no picture. The next Escape closes the zoom.
+An Escape that ends a text composition does only that.
+A magnified image keeps the middle of its visible part when crop mode starts or ends.
+The check (Use crop) makes a PNG of the box at the natural size of the image and leaves crop mode.
+The PNG goes into the feedback box as a pasted picture, through `document.pastedPictures` of `pasted_image.py`.
+A PNG above `new_item.max_image_bytes` or the side limit of the server, or with an area at or above its area limit, becomes smaller in proportion until it fits. No message shows.
+If the browser cannot make the picture, the box stays and a line says "Your browser cannot make this picture."
+In crop mode, a pane beside the panel shows the feedback box, its pictures and the buttons that send the words of the box.
+The buttons have the look of the page. Close item, Park and Mark read are not in the pane.
+The pane stays after Use crop. It has a second box with the draft key of the page box, so both have the same words and pictures.
+From the press on Crop until the pane closes, a page refresh waits. The rule is in `pageTypingPause` of `page_frame.py`.
+An answer that is on its way at the press can still replace the card. The pane then uses the new box with the same draft key.
+A dialog can show a copy of the row of a List item. The pane uses only a box from the dialog or the page that had its first box.
+If there is no such box, the pane shows no send button, and its words stay in the draft.
+When the pane closes, the page applies the waiting refresh. If that refresh removes the card, its words and its crop stay as a draft.
+A window without room for the pane has the same rule until the zoom closes.
+A button in the pane closes the zoom and presses the same button of the page.
+A window without room for the pane has no pane. The crop then goes to the box of the page.
 In a pair zoom, a badge in the tool row says Before or After.
 The left arrow key shows the before image and the right arrow key shows the after image.
 A left and a right arrow button in the tool row do the same. A button is dim and off at the end of the pair. A move shows the next image at Fit.
@@ -5555,7 +5591,8 @@ The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
 The studio icon stays blue until a verdict ends the check.
 The Review card shows the question and answer between the Review log and **Your words**.
-A new question on a Change keeps the previous answer unread. The item moves to **Answering**.
+A new question on a Change reads the shown answer, also in a Review card window. A later answer stays unread.
+The item moves to **Answering**.
 The open or closed List detail shows each unread reply before the folded Log.
 The unread reply block includes linked Change replies before you expand a Change.
 The **Answered** filter and **New answer** mark use the same unread replies as the block.
@@ -5921,7 +5958,9 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
   - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
-    A row holds the item number, After numbers, Related numbers, tags, dependencies, the Plan number, the state and the answers that name a new item.
+    A row holds the item number, After numbers, Related numbers, tags, dependencies, the keys of the changes that the item holds, the Plan number, the state and the answers that name a new item.
+    The detail of a List item and a linked change card read only the items that hold their changes. The rows name these items.
+    When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
@@ -5992,6 +6031,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - If the server cannot save a picture of a New item, the log of its List item names the picture and the reason.
 - The server checks the origin, type, size and image data.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
+  The page gets both limits from `PICTURE_SIDE_PIXELS` and `PICTURE_AREA_PIXELS` of `review_submissions.py` for the crop tool.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The producer receives the picture number, file name and path or the reason for a failure.
@@ -6144,6 +6184,8 @@ The previous question stays open with its original receiver.
 A Review Question revision includes the owner name, the answer relay, and its name.
 Review checks the legacy Question route under the owner lock and uses it for delivery.
 For a Mockups answer with a linked List item, the toast names the owner and the producer who receive the words.
+A Studio change form stays valid when only the owner or the producer of its item changes.
+For **Does not work**, the form includes the recipient IDs, and Review refuses a stale recipient and keeps the words.
 Mockups checks all pending recipients at release.
 For a new linked answer, Mockups checks the producer under the List lock before it saves the answer.
 A retry uses the producer saved with the answer.
@@ -6319,7 +6361,42 @@ This post ends the Undo time of the older save. A later press on that Undo shows
 A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
-If that older save fails after the newer save left, the server can apply it after the newer save.
+If that older save fails after the newer save left, it arrives after the newer save. The next paragraph gives the result.
+
+Each save names the older presses of its browser that have no final reply, in the header `X-Save-Older`. The Mac passes this header on.
+These are all such presses, not only the saves of the group. The browser sets the list at the press, so the server compares no clock times.
+When the server applies a press of the table below, it keeps the press and this list in the hold file of the press.
+The hold file names the action, the item, the scope, the producer of a top priority, the tag, and whether **Top** starts work.
+If an older press of the list arrives later, `press_order.py` compares the things that the two presses set. This stays true after a server restart.
+
+| Press | Sets |
+| --- | --- |
+| **Park**, **Unpark**, and the buttons that remove or start a schedule | Parking and schedule of the item |
+| Save a schedule | Parking, schedule, work state and queue place of the item |
+| **Work on now**, **Add to queue**, and the queue buttons | Work state and queue place of the item |
+| **Close** | All of these, and the end of the item |
+| **Top**, **Clear top** | Top priority of the producer. A **Top** that starts work also sets the work state of its item. |
+| Add or remove a tag | This tag of the item |
+
+| The newer press sets | Older press |
+| --- | --- |
+| Nothing that the older press sets | It applies. |
+| All that the older press sets | It does not apply. There is no notice and no note. |
+| Only a part of it | It does not apply. It gets the `not-applied` note and message. |
+
+For example, a late **Work on now** applies after **Unpark**, and a late **Close** gets a note after **Park**.
+A late **Close**, also of one run, gets a note after **Top** of the same item, and a late work or queue press gets one after the schedule is removed.
+**Clear top** replaces only presses of its own item. A late **Top** of another item applies.
+A press for this run only does not cover an older press for more runs. The older press gets the note.
+A replaced press with words, or with the instruction of a schedule, always gets the note and message.
+A press that is not in the table applies as if it were not late, for example words, links and text edits.
+This rule does not include each action that changes an item. For example, it does not include **Later** on a Review card (its park time), the choice of a mockup, and the order of the links.
+When the server refuses the newer press, or an Undo ends it, the older press applies.
+The server keeps this list as long as the hold file, `save.result_keep_days` after the confirmation.
+Two disk faults are outside this rule, and the older press can then apply last:
+- The server cannot read the hold file of the newer press at a restart, and the older press arrives before the next read.
+- The first write of the newer press fails, and its repeat runs at the same time as the older press.
+
 If the hold file of a save is incomplete or a read of it fails, the server answers 503. This is a failure.
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
 If the older save then fails again, the newer save leaves.
@@ -6373,6 +6450,19 @@ If the server cannot read the signature key, it stores the request without this 
 The server applies the action only if the signature is correct.
 If the check of a repeat fails, the request stays open in `.review-link-holds/<hold ID>.json` with its words, and the producer gets the alert.
 It syncs the file and its folder before it answers 202.
+`Holds._lock` guards only the memory. No sync or file write runs with this lock, so a slow write stops no page read.
+`Holds._turn` keeps the changes of one hold in order: first write, early release, claim, Undo, result, alert and confirmation.
+On the live server, the changes of other holds do not wait for this turn. The List fixture server has one store lock for all turns.
+A later change of the same hold waits until the write ends. The hourly cleanup skips a hold that is active or has a turn.
+A second request with the same ID waits for the first write and gets the same hold.
+During the first write, the server does not list the send as a waiting press, and a result read answers pending.
+The Mac answers this read itself and does not ask natedev. It also keeps an early release of the same press.
+A picture delete or a Sequence unlink that joins an active hold takes the turn of that hold.
+If an Undo ends the hold first, the later press gets its own hold.
+A result read of a joined request waits for the join write only for its normal wait time. Then it answers pending.
+A later send of the same order group does not apply before a send whose first write still runs.
+The server stops only when no hold has a turn.
+In `serve.py`, `admission_lock` and the lock of `ReviewSaveAttempts` still admit one stored POST at a time.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.
 It derives the second ID from the first ID, the path and the request body.

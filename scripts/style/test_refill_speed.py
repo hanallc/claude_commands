@@ -3,43 +3,27 @@
 from __future__ import annotations
 
 
-from collections.abc import Callable
+import io
 import unittest
-from typing import cast, final
+from contextlib import redirect_stdout
+from typing import final
 from unittest import mock
 
 
-from scripts.style import declarations
 from scripts.style import approved_renames
-from scripts.style import style_footprint
 from scripts.style import style_ledger
+from scripts.style import style_plan
 from scripts.style import style_proposals
 from scripts.style.style_plan_test_support import StylePlanFixture
-from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE
+from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
 
 
 @final
 class RefillSpeedTests(LedgerTestCase):
-    def test_distinct_item_bodies_share_source_tokens(self) -> None:
-        source = "fn first() { one(); }\nfn second() { two(); }\n"
-        items = declarations.read_declarations(source).declared_items
-        expected = [declarations.read_declarations(source).item_body(item) for item in items]
-        with mock.patch.object(style_footprint, "token_spans", wraps=style_footprint.token_spans) as reads:
-            file = declarations.read_declarations(source)
-            actual = [file.item_body(item) for item in file.declared_items]
-            self.assertEqual(actual, expected)
-            self.assertEqual(reads.call_count, 1)
-
     def test_rank_exemptions_share_binding_scan(self) -> None:
         ledger, findings = self.sites()
         reader = style_proposals.RankExemptions(ledger, ledger.synced_commit())
-        source = reader.source(PARENT_FILE)
-        expected: list[bool] = []
-        for finding in findings:
-            rename = approved_renames.binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
-            self.assertIsInstance(rename, approved_renames.BindingRename)
-            if isinstance(rename, approved_renames.BindingRename):
-                expected.append(isinstance(approved_renames.binding_scope(source, rename), approved_renames.BindingScope))
+        expected = [True, True, True]
         with mock.patch.object(approved_renames, "_BindingScan", wraps=getattr(approved_renames, "_BindingScan")) as scans:
             self.assertEqual([reader.allows(finding, "names") for finding in findings], expected)
             self.assertEqual(scans.call_count, 1)
@@ -57,10 +41,11 @@ class RefillSpeedTests(LedgerTestCase):
         ledger, findings = self.sites()
         _ = self.built_finding(ledger, self.sources[1], "value", "renamed")
         tip = ledger.synced_commit()
-        with mock.patch.object(ledger, "held_findings", wraps=ledger.held_findings) as reads:
+        with mock.patch.object(ledger, "_rust_follow_rows", wraps=getattr(ledger, "_rust_follow_rows")) as reads:
+            _ = ledger.finding_sites(findings, tip)
             for finding in findings:
                 self.assertIsInstance(ledger.finding_site(finding, tip), style_ledger.UnchangedSite)
-            self.assertEqual(reads.call_args_list.count(mock.call(style_ledger.HeldFindingsInState("built"))), 1)
+            self.assertEqual(reads.call_count, 1)
 
     def test_batched_sites_match_independent_single_reads(self) -> None:
         ledger, findings = self.sites()
@@ -68,7 +53,7 @@ class RefillSpeedTests(LedgerTestCase):
         tip = self.commit_tip(ledger, {PARENT_FILE: "// header\n" + source.replace("second = 792", "second = 999")})
         with style_ledger.Ledger(self.repo, ledger.database) as singles:
             expected = {finding.finding_id: singles.finding_site(finding, tip) for finding in findings}
-        with mock.patch.object(ledger, "_declaration_reading", wraps=getattr(ledger, "_declaration_reading")) as reads:
+        with mock.patch.object(ledger, "_rust_follow_rows", wraps=getattr(ledger, "_rust_follow_rows")) as reads:
             actual = ledger.finding_sites(findings, tip)
             self.assertEqual(actual, expected)
             self.assertEqual(reads.call_count, 1)
@@ -91,45 +76,23 @@ class RefillSpeedTests(LedgerTestCase):
                     expected_outcomes.extend(single.declaration_reading((identity,), lambda _: True).outcomes)
             reading = ledger.declaration_reading(identities, lambda _: True)
             self.assertEqual(reading, style_ledger.DeclarationReading(tip, tuple(expected_outcomes)))
-            parsed = cast(dict[tuple[str, str], declarations.DeclaredFile], getattr(ledger, "_declared_files"))
-            self.assertFalse(any(commit == first_anchor.commit for commit, _ in parsed))
-            self.assertFalse(any(commit == later_anchor.commit for commit, _ in parsed))
-            self.assertTrue(any(commit == tip for commit, _ in parsed))
             self.assertEqual(ledger.declaration_reading(identities, lambda _: True), reading)
 
     def test_built_cache_observes_local_and_external_writes(self) -> None:
         ledger, findings = self.sites()
         tip = ledger.synced_commit()
-        with mock.patch.object(ledger, "held_findings", wraps=ledger.held_findings) as reads:
+        with mock.patch.object(ledger, "_rust_follow_rows", wraps=getattr(ledger, "_rust_follow_rows")) as reads:
             _ = ledger.finding_sites(findings, tip)
             _ = ledger.decline_findings([findings[0].finding_id], "no longer needed", style_ledger.WaiveByLedger())
             _ = ledger.finding_sites(findings[1:], tip)
             with style_ledger.Ledger(self.repo, ledger.database) as other:
                 _ = other.decline_findings([findings[1].finding_id], "no longer needed", style_ledger.WaiveByLedger())
             _ = ledger.finding_sites(findings[2:], tip)
-            self.assertEqual(reads.call_args_list.count(mock.call(style_ledger.HeldFindingsInState("built"))), 3)
+            self.assertEqual(reads.call_count, 3)
         current = ledger.named_held([finding.finding_id for finding in findings])
         evidence = ledger.finding_sites(current, tip)
         for finding in current[:2]:
             self.assertIsInstance(evidence[finding.finding_id], style_ledger.NeedsJudgment)
-
-    def test_candidate_comparisons_read_each_item_body_once(self) -> None:
-        ledger, _ = self.sites()
-        old_tip = ledger.synced_commit()
-        source = "fn first() {\n    use_value();\n}\nfn second() {\n    other_value();\n}\n"
-        tip = self.commit_tip(ledger, {PARENT_FILE: source})
-        declared = cast(Callable[[str, str], declarations.DeclaredFile], getattr(ledger, "_declared_file"))
-        old = declared(old_tip, PARENT_FILE).declared_items[0]
-        candidates = declared(tip, PARENT_FILE).declared_items
-        check = cast(Callable[[str, str, declarations.DeclaredItem, str, str, declarations.DeclaredItem], object],
-                     getattr(ledger, "_outside_body_check"))
-        with (mock.patch.object(declarations, "item_body", wraps=declarations.item_body) as reads,
-              mock.patch.object(declarations, "source_spans", wraps=declarations.source_spans) as scans):
-            for item in candidates:
-                _ = check(old_tip, PARENT_FILE, old, tip, PARENT_FILE, item)
-            self.assertEqual(reads.call_count, 1 + len(candidates))
-            # The old body is tokenized once, not once for each candidate.
-            self.assertEqual(scans.call_count, 1)
 
 
 @final
@@ -146,6 +109,44 @@ class RefillWaitTests(StylePlanFixture):
         expected = f"waiting {issue}: {source} changed since it was judged (2 findings)"
         self.assertEqual(output.count(expected), 1)
         self.assertEqual(len(self.ledger().proposal_findings(issue)), 2)
+
+    def test_build_turn_ignores_queued_rows_and_a_late_predecessor_merge(self) -> None:
+        plan = self.modules_unit()
+        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
+        build_rule = self.rule("build", "tier: C\nfamily: modules\ninput_scope: file\n")
+        self.sync()
+        read_path, structure_path, build_path, queued_path = self.sources
+        _ = self.borrowing_decision(build_rule, "modules", build_path)
+        self.finish_judging()
+        self.record(structure, build_path, self.tip)
+        ledger = self.ledger()
+        owner = ticket_owner_id("modules")
+        predecessor = ledger.next_ticket_id()
+        ledger.ticket_add(predecessor, owner, "read", "modules", "crates/alpha", [read_path], [build_rule])
+        ledger.ticket_assign(predecessor, "demo-style-modules")
+        _ = ledger.ticket_base(predecessor)
+        self.record(build_rule, read_path, self.tip, predecessor)
+        ledger.ticket_checkpoint(predecessor, self.tip)
+        last = ledger.next_ticket_id()
+        ledger.ticket_add(last, owner, "structure", "modules", "crates/alpha", [structure_path], [structure],
+                          cells=((structure, structure_path),))
+        ledger.ticket_assign(last, "demo-style-modules")
+        _ = ledger.ticket_base(last)
+        self.record(structure, structure_path, self.tip, last)
+        ledger.ticket_checkpoint(last, self.tip)
+        _ = ledger.ticket_merge(predecessor)
+        queued = ledger.next_ticket_id()
+        ledger.ticket_add(queued, owner, "read", "modules", "crates/beta", [queued_path], [build_rule])
+
+        output = io.StringIO()
+        with mock.patch.object(style_proposals, "proposal_command"), redirect_stdout(output):
+            code = style_plan.main(["next-phase", "--unit", "modules", "--plan", str(plan), "--repo", str(self.repo)])
+
+        self.assertEqual(code, 0, output.getvalue())
+        # Structure work is pending, so only a build turn can take the proposal.
+        taken, = (ticket for ticket in ledger.ticket_open(owner) if ticket["state"] == "assigned")
+        self.assertEqual((taken["kind"], taken["files"]), ("proposal", [build_path]))
+        self.assertEqual(ledger.ticket_get(queued)["state"], "queued")
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@ Do all five checks for each path. If one check fails, keep the folder and tell t
      It matches the path against the output names recorded for each step's folder, and against the build folder that contains that folder, such as a numbered copy.
      An absent, unreadable or old view keeps the path. A view is old after its `fresh_until` time.
    - A path stays while a lease, a Cargo lock, a build hold or a live process uses it.
+   - An output with a lint copy stays. A person removes the lint copy first, with its own yes.
    - A kept target folder also lists the parts that no later build reads (List 2798). The owner confirms each part.
      - Kind 1: `deps/` and `.fingerprint/` of a profile folder, when its newest entry is older than the newest `build/<package>/<hash>/` unit. The newest build then used the new Cargo layout. `examples/` stays, because Cargo still copies example binaries there.
      - Kind 2: a finished incremental session that is older than the newest finished session of its crate folder.

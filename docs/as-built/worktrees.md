@@ -94,7 +94,8 @@ Before it removes the checkout, it checks these conditions.
 - each local, origin and push tip of the branch is on the origin `main` tip, or has [equal changes](#equal-changes-on-main) on it. The sweep accepts equal changes only when HEAD has them;
 - `origin_retention` and `branch_keep_reason` permit the branch delete;
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
-- the build output locks are free.
+- the build output locks are free;
+- no lint copy is in the checkout or in its build output, also with `--discard`.
 
 If a process works in the checkout, the command reports `<path> kept: a process works in the checkout: <program> (pid N) in <folder>`.
 If the name is unavailable, it says `a program`.

@@ -2757,7 +2757,8 @@ Agents made loose repo copies, repros and test trees in /tmp and ~/rust, and not
 Sessions run for weeks, so a session end is no cleanup point (user, 2026-10-26/27).
 Each scratch folder belongs to a task. The task's end keeps its folders for manual removal.
 `scratch.py new [--task <task> | --until <when>] [--name <word>]` makes a folder and prints its path.
-`scratch.py new --worker [--name <word>]` makes a folder under `TMPDIR` for the caller's worker task.
+`scratch.py new --worker [--name <word>]` makes a folder for the caller's worker task in the temporary folder of the caller's session (`unit/tmp`).
+It uses `TMPDIR` when `TMPDIR` is in that session folder or when the caller has no session folder.
 The DONE completion hook ends that task before pane closure. Other workers' folders remain.
 `scratch.py list` shows each folder's task and last change.
 The other commands are `adopt`, `hold`, `release`, `renew` and `end`.
@@ -3664,8 +3665,11 @@ Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
 `mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `claude-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so `AWS` uses the color for `aws`.
-The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
-The bar keeps the chart scale. The table moves right when there is room for more heading text.
+The Running title and the Waiting title have the same lighter band. The Waiting band goes across the chart and the table (List 1165).
+With one line, the band is 44 px high. The Waiting title, the Free bar, its amount and the column names share one center line.
+When the Free bar or its amount would be less than 6 px from the full title, both go to a second line below the title.
+The band is then 60 px high. The two lines together are centered in the band, and the column names are on its center line.
+The Free bar keeps the chart scale. The table moves right when there is room for more heading text.
 When space is limited, the heading text ends in an ellipsis. The count stays visible and the tooltip shows the full heading.
 A `Step` cell with a recorded command has the tooltip key `call:<row key>` (List 1093).
 The feed sends the command in parts as `command`: `program`, `verb`, `packages`, `options` and `lists`.
@@ -3724,7 +3728,10 @@ Each larger layout must fit the minimum chart width and preserve the Step width.
 The Machine column reserves one icon per machine family and space for the last badge.
 This fits a gate wait with natedev, mac-linux, and hana-gpu.
 The chart, the top bar and the axis start one even gap after the label column.
-The Waiting title row shows the free room as a bar and a `Free <amount>` label at the bar end (List 1092). There is no separate room row.
+The Waiting title row shows the free room as a bar with `Free <amount>` in its center (List 1092, List 1165). There is no separate room row.
+When the bar is narrower than the label plus 12 px, the label is 6 px left of the bar. When the track has no space at the left, the label is right of the bar. When the cap leaves no space there, the label starts before the track, below the title.
+The label follows the drawn bar in each frame of a cap change. A second line stays until the cap change ends.
+The tooltip of a gate job shows no text about its work. Its `Changes` line shows the branch that it changes. A job that only tests has no `Changes` line (List 557).
 `memory_page_proof.mjs` fails when the table leaves the chart's side, a Stage or Step cell is cut, or the label column is wider than its labels.
 It also fails when a `Machine` icon has no machine color, or the `mac-linux` icon does not show the `mac` color.
 It checks the queued rows at 1440 px, at 900 px, and in a tight pane at 800 px.
@@ -4254,7 +4261,18 @@ If a timer has no description, the page names that timer and shows the other job
 The existing report refresh publishes the timeline in `report.json`.
 It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
 The feed streams invocation boundaries from the journal and keeps seven days of results.
-It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+It reads seven days of journal records for each new service. It reads retained services from 60 seconds before the previous refresh time, but not from before the seven days.
+A record can become visible after a refresh that is later than its time. The 60 seconds include such a record. A second read of a record changes nothing.
+It reads seven days again for all services when a retained service changes to or from `Type=oneshot`, or when the previous refresh time is later than now or older than seven days.
+
+The feed saves this history in `.review-link-timer-history.json` in its output folder. A restart then reads only the journal records from 60 seconds before the saved time.
+
+- The feed writes the file after a refresh that read seven days for a service, and when it exits for new code. It does not write the file at the exit while a refresh is pending.
+- The file has mode 0600. The page server refuses each name that starts with `.review-link-`.
+- The first refresh after a start reads the file and then the journal records from 60 seconds before the saved time. An older file only makes this read longer.
+- The feed uses no part of a file that is damaged, has another version, has another history length or has a bad value. It then reads seven days for all services.
+- A failed write prints one line. `memory_feed.py --once` does not read or write the file.
+
 The read for retained services opens only the user's journal files that can hold a newer entry.
 `scripts/lib/journal_files.py` finds these files. The steve token read uses the same rules for the files of all owners. The rules are:
 

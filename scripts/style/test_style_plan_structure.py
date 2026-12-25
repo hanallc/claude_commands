@@ -11,7 +11,7 @@ from typing import final
 from unittest import mock
 
 
-from scripts.style import rules, style_ledger, style_plan, unit_plans
+from scripts.style import style_plan, unit_plans
 
 from scripts.lib import berth_board
 from scripts.style.style_config import StyleUnitAssignment
@@ -144,19 +144,6 @@ class StylePlanTests(StylePlanFixture):
         ticket = self.ledger().ticket_open(ticket_owner_id("modules"))[0]
         self.assertEqual((ticket["kind"], ticket["crate"], ticket["files"]),
                          ("structure", "crates/alpha", list(self.sources[:2])))
-
-    def test_a_crate_cell_waits_for_every_structure_cell_in_its_crate_and_a_file_cell_for_its_own(self) -> None:
-        def cell(path: str, tier: rules.Tier, crate: str = "crates/alpha") -> style_ledger.Cell:
-            return style_ledger.Cell("rule", path, crate, tier, "names" if tier == "C" else "modules", "open")
-
-        crate_cell, file_cell = cell("crates/alpha", "C"), cell(self.sources[0], "C")
-        other_file, own_file, crate_structure = cell(self.sources[1], "D"), cell(self.sources[0], "D"), cell("crates/alpha", "D")
-        other_crate = cell(self.sources[2], "D", "crates/beta")
-        self.assertTrue(style_plan.blocked_by_structure(crate_cell, (other_file,)))
-        self.assertFalse(style_plan.blocked_by_structure(crate_cell, (other_crate,)))
-        self.assertTrue(style_plan.blocked_by_structure(file_cell, (other_file, own_file)))
-        self.assertFalse(style_plan.blocked_by_structure(file_cell, (other_file, crate_structure, other_crate)))
-
 
 if __name__ == "__main__":
     _ = unittest.main()

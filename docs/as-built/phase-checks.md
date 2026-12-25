@@ -27,6 +27,7 @@ The repair loop reads `clippy_fix_pass_limit` from `config/lint.conf` at use.
 Valid integers are 1–9999; missing or invalid values use 3.
 Fix and fmt passes stop when the tree stops changing or the limit is reached.
 A final judgment supplies the result.
+With no change in a tracked file at the start, lint fails if it changes one. The last lines name each changed file.
 Every clippy run in this path uses `--keep-going`.
 `invoke_clippy_fix` removes `CARGO_MAKEFLAGS`, `MAKEFLAGS` and `MFLAGS` from cargo's environment on Linux and macOS.
 It sets `--jobs` from `clippy_fix_jobs` in `config/lint.conf`.

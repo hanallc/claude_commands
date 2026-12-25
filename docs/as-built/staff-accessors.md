@@ -55,6 +55,16 @@ A build has a limit of 5 s. After a build reached the limit, staff writes do not
 The Mac copy runs the same command on the Mac after it replaces the record there. It searches the same folders.
 If that build fails, its error text goes to `mac-copy.log` beside the record on natedev. Nothing counts this failure, and nothing reports it.
 
+The staff writer starts `cargo-courier` for the rows of its machine that have the mailbox `cargo-courier`. Without such a row it reads and writes no file for this. A row without a machine gets no start.
+Each start that is owed is a file in `staff.courier.due` beside the record: `staff-<id>` for `cargo-courier wake --mailbox staff-<id>`, or `restore` for `cargo-courier restore`. The file holds its reason: the time when it became due and a unique word. Its change time is the time of the last start, and 0 before the first start. A new reason replaces the file.
+A stored change that lets a member take mail again makes its wake due: a new session, the end of a pause or an exit, a new row, a move to this machine, or a mailbox that became `cargo-courier`. The writer saves the file in the staff lock before the record. A member that is still paused or exited gets none.
+`staff.recover_after_restart` makes the wake due and starts it when a session resumes with no row change. A paused or exited member gets none.
+A boot identity that differs from `staff.courier.boot` beside the record makes a restore due. A machine without a readable boot identity (macOS) gets no restore.
+After the release of the lock, each staff transaction starts the new wakes and each due file whose last start is 60 s ago or more. The process removes the file only after an end with 0, and only if the file still has the reason of that start. The writer removes the file of a member that is no longer such a row.
+The writer does not wait. A failure prints one line to stderr and keeps the staff write. Errors of the program go to `staff.courier.log` beside the record.
+The first start 600 s or more after the last reason also sends one notice through `courier_index_notice.py`. It names the mailbox or the restore, the log and the command to run by hand.
+A private record (`STAFF_FILE`) starts nothing.
+
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then selects `refused_send.py` for each send that cargo-courier could take. That program refuses the send and names the row.
@@ -533,7 +543,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
 | `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
-| `scripts/production/courier_index_notice.py` | read | `Duty.MESSAGE_OWNER_NOTICES`; duty_alert.recipient gives the receiver of the notice for a failed index build |
+| `scripts/production/courier_index_notice.py` | read | `Duty.MESSAGE_OWNER_NOTICES`; duty_alert.recipient gives the receiver of the notice for a failed index build or a due start of cargo-courier that stays |
 | `scripts/production/delegate.py` | read | `snapshot` and `by_current_session` identify the producer and target. `qualified_name` and `worktree_host` check the name and machine. |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | authority_snapshot, by_id, change_director, cli_result, initial_snapshot, move, operation, restore_profile_directors, snapshot |
@@ -765,7 +775,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/style_plan_test_support.py` | read | staff.json path |
 | `scripts/style/style_proposals.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/style/style_sync.py` | read | local_snapshot, caller_identity, doc_owner |
-| `scripts/style/ticket_live_trial.py` | read | local_snapshot, StaffSnapshot.encode for the private trial |
 | `scripts/style/unit_files.py` | read | snapshot |
 | `scripts/test_times/show.py` | read | snapshot and MemberSources.member select the showrunner document for module rankings. |
 | `scripts/usage/agents_log.py` | read | local_snapshot, OpenRun |

@@ -1894,6 +1894,7 @@ class ListPageTests(ListPageFixture):
         self.assertTrue(signed["change_read"])
         delivery_lock = status.root.resolve() / ".review-link-delivery.lock"
         owner_locked, action_waits = threading.Event(), threading.Event()
+        action = threading.current_thread()
         record_verdicts, read_lock = change_review.record_close_verdicts, change_review.linked_answer_read_lock
         closes: list[Future[list_records.ListItem]] = []
 
@@ -1904,6 +1905,10 @@ class ListPageTests(ListPageFixture):
 
         @contextmanager
         def lock_for_the_action(root: Path) -> Generator[None]:
+            if threading.current_thread() is not action:
+                with read_lock(root):
+                    yield
+                return
             # The action saved its tag. Now the close takes the owner lock.
             closes.append(worker.submit(close))
             self.assertTrue(owner_locked.wait(TEST_HANG_GUARD_SECS))
@@ -8422,7 +8427,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_linked_change_second_question_keeps_the_previous_answer_unread(self) -> None:
+    def test_linked_change_second_question_reads_the_previous_answer(self) -> None:
         with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
             self.reply_to_work_question(item, 'C1', 'The window stays open.')
@@ -8432,8 +8437,8 @@ window.fetch=()=>new Promise(resolve=>{
  press(1,'question','Does this also work on Images?');
  await ready(()=>change(1).querySelector('[data-change-exchange]')?.textContent.includes('Does this also work on Images?'),
              'the second question');
- check(change(1).querySelector('summary [data-new-answer]'),'The change keeps its New answer mark.');
- check(row(1).querySelector('.list-row [data-new-answer]'),'The item keeps its New answer mark.');
+ check(!change(1).querySelector('summary [data-new-answer]'),'The change has no New answer mark.');
+ check(!row(1).querySelector('.list-row [data-new-answer]'),'The item has no New answer mark.');
  check(document.getElementById('filter-show-answered').dataset.filterCount==='0' &&
        document.getElementById('filter-show-answering').dataset.filterCount==='1',
        'Only Answering includes the open follow-up.');
@@ -8453,6 +8458,74 @@ window.fetch=()=>new Promise(resolve=>{
  const positions=parts.map(words=>exchange().indexOf(words));
  check(positions.every((position,index)=>position>(positions[index-1] ?? -1)),
        'Both answers appear under their questions.');
+ check(change(1).querySelector('summary [data-new-answer]'),'The change shows the second answer as new.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_question_keeps_a_later_answer_unread(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
+            self.ask_first_linked_change_question()
+            self.check_studio_linked_changes(r"""
+ await openChange(2);
+ press(2,'question','Does the recipient stay selected?');
+ await ready(()=>change(2).querySelector('[data-change-exchange]'),'the question on C2');
+""")
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
+            self.check_studio_linked_changes(r"""
+ turn();
+ await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
+ await openChange(1);
+ // The request waits, so the answer on C2 comes after the press and before the save.
+ const post=window.fetch.bind(window);
+ const waiting=new Promise(resolve=>{
+  window.fetch=(url,options)=>{
+   if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
+   window.fetch=post;
+   return new Promise(reply=>{
+    window.sendHeldQuestion=()=>reply(post(url,options));
+    resolve();
+   });
+  };
+ });
+ press(1,'question','Does this also work on Images?');
+ await waiting;
+""")
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=1)):
+                self.reply_to_work_question(item, 'C2', 'The recipient stays selected.')
+            self.check_studio_linked_changes(r"""
+ window.sendHeldQuestion();
+ await ready(()=>change(1).querySelector('[data-change-exchange]')?.textContent.includes('Does this also work on Images?'),
+             'the second question on C1');
+ check(!change(1).querySelector('summary [data-new-answer]'),'The question reads the shown answer.');
+ check(change(2).querySelector('summary [data-new-answer]'),'The later answer stays unread.');
+ check(row(1).querySelector('.list-row [data-new-answer]'),'The item shows the later answer as new.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_failed_answer_read_shows_its_reason_until_a_read_succeeds(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
+            self.ask_first_linked_change_question()
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
+            with (patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked.")),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.check_studio_linked_changes(r"""
+ turn();
+ await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
+ await openChange(1);
+ press(1,'question','Does this also work on Images?');
+ const status=document.querySelector('[data-hidden-action-status]');
+ await ready(()=>!status.hidden && status.textContent.includes('Item 1: The answer is still unread.'),'the reason of the failed read');
+ check(!document.body.textContent.includes('The item is locked.'),'The page shows no system error.');
+ await ready(()=>change(1)?.querySelector('[data-change-exchange]')?.textContent.includes('Does this also work on Images?'),'the saved question',null);
+ check(row(1).querySelector('.list-row [data-new-answer]'),'The item keeps its New answer mark.');
+""")
+            self.assertIn("The item is locked.", errors.getvalue())
+            self.check_studio_linked_changes(r"""
+ await openChange(2);
+ press(2,'question','Does the recipient stay selected?');
+ const status=document.querySelector('[data-hidden-action-status]');
+ await ready(()=>!status.textContent.includes('The answer is still unread.'),'the end of the reason');
+ await ready(()=>!row(1).querySelector('.list-row [data-new-answer]'),'the read answer',null);
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -8485,7 +8558,7 @@ window.fetch=()=>new Promise(resolve=>{
  const words=[...exchange().querySelectorAll('p')].map(p=>p.textContent);
  check(words.join('|')==='Which layout fits?|The wide layout fits.|Which view uses it?|The Images view uses it.',
        'The exchange keeps both questions and answers in order. Found: '+words.join('|'));
- check(exchange().querySelectorAll('.question-unread').length===2,'Both answers stay unread.');
+ check(exchange().querySelectorAll('.question-unread').length===1,'The follow-up reads the first answer. The second answer stays unread.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

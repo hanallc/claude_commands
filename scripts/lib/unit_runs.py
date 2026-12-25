@@ -12,7 +12,6 @@ try:
 except FileNotFoundError:
     pass
 
-import argparse
 import json
 import os
 import sys
@@ -604,6 +603,8 @@ def move_history(now: float, state: Path | None = None) -> int:
 
 
 def _held_main(argv: list[str]) -> int:
+    import argparse
+
     parser = argparse.ArgumentParser(prog="unit_runs.py held", description="Print each run folder a session directs.")
     _ = parser.add_argument("session_id")
     _ = parser.add_argument("--root", default="", help="one run root in place of both run-folder names")

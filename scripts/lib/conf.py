@@ -763,12 +763,6 @@ def local_host_key_name() -> str:
     return host_key_name(socket.gethostname())
 
 
-def effective_key(settings: dict[str, Setting], key: str, *, host_name: str) -> str:
-    """Select the override for the specified short host name when it exists."""
-    _require_lower_case(key)
-    return _effective_key(settings, key, host_key_name(host_name))
-
-
 def _effective_key(settings: dict[str, Setting], key: str, host: str) -> str:
     candidate = f"{key}.{host}"
     return candidate if candidate in settings else key
