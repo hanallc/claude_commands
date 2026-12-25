@@ -1484,27 +1484,21 @@ class ReviewLinksServerFixture(unittest.TestCase):
             answered = rebuilt.records[saved["key"]]
             self.assertEqual(review_items.source_path(answered), path)
             self.assertEqual(answered.state, review_items.ReviewState.OPEN)
-            if kind != new_item_dialog.SubmissionKind.QUESTION:
-                self.assertNotIn(saved["key"], {entry["key"] for entry in rebuilt.entries})
+            self.assertNotIn(saved["key"], {entry["key"] for entry in rebuilt.entries})
             self.assertIn("Answer: " + words, [event.words for event in answered.log])
             with patch.object(cache, "get", return_value=rebuilt):
                 card = self.request(review_page.PAGE_PATH + "?" + urlencode({"body": saved["key"]}))
-            if kind in (new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.INVESTIGATION):
-                self.assertNotIn(answered.key, {entry["key"] for entry in rebuilt.entries})
-                handoff = answered.exchange_handoff
-                assert isinstance(handoff, review_items.FiledReviewExchange)
-                self.assertEqual((card.status, card.headers.get("location")),
-                                 (303, review_page.report_url(handoff.destination)))
-                row = list_records.load(handoff.destination.keeper, f"L{handoff.destination.number}")
-                if kind == new_item_dialog.SubmissionKind.QUESTION:
-                    assert row.conversation is not None
-                    self.assertEqual([reply.words for reply in row.conversation.replies().values()], [words])
-                else:
-                    self.assertEqual([exchange.answer.text for exchange in row.filed_exchanges
-                                      if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [words])
+            handoff = answered.exchange_handoff
+            assert isinstance(handoff, review_items.FiledReviewExchange)
+            self.assertEqual((card.status, card.headers.get("location")),
+                             (303, review_page.report_url(handoff.destination)))
+            row = list_records.load(handoff.destination.keeper, f"L{handoff.destination.number}")
+            if kind == new_item_dialog.SubmissionKind.QUESTION:
+                assert row.conversation is not None
+                self.assertEqual([reply.words for reply in row.conversation.replies().values()], [words])
             else:
-                self.assertEqual(card.status, 200)
-                self.assertIn(b"The second line reached Review.", card.body)
+                self.assertEqual([exchange.answer.text for exchange in row.filed_exchanges
+                                  if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [words])
 
     def page_bug_fixture(self, *, screenshot: bool = False, legacy_owner: bool = False
                          ) -> tuple[Path, review_page.ReviewSnapshotCache, new_item_dialog.NewItemRequest]:
