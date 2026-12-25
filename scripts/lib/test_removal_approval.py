@@ -175,8 +175,8 @@ class FirstRunTests(unittest.TestCase):
         code, out = self.first_run("idle-copy")
         self.assertEqual(code, 0, out)
         self.assertIn(f"{kept}\t0.01 GiB\texpired build folder\n", out)
-        self.assertIn(f"{gone}\t0.00 GiB\tsaved numbered copy removal\n", out)
-        self.assertIn("\ntotal: 2 rows, 0.01 GiB\n", out)
+        self.assertIn(f"{gone}\tnot measured\tsaved numbered copy removal\n", out)
+        self.assertIn("\ntotal: 2 rows, 0.01 GiB, 1 rows not measured\n", out)
 
     def test_the_newest_full_list_is_read(self) -> None:
         older, newer = self.lists / "sweep-1.jsonl", self.lists / "sweep-2.jsonl"

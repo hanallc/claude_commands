@@ -6282,10 +6282,9 @@ class FirstRun:
 
     @cached_property
     def sizes(self) -> tuple[DiskSize, ...]:
-        """The size of each row. The sweep does not measure an idle copy, so the first read measures it."""
-        if self.kind is removal_approval.RemovalKind.IDLE_COPY:
-            return tuple(build_folder_size(row.path) for row in self.rows)
-        return tuple(row_size(row) for row in self.rows)
+        """The size of each row. The sweep does not measure an idle copy, so the first read measures each copy that exists."""
+        copies = self.kind is removal_approval.RemovalKind.IDLE_COPY
+        return tuple(build_folder_size(row.path) if copies and row.path.is_dir() else row_size(row) for row in self.rows)
 
     @cached_property
     def finished_worktrees(self) -> tuple[GoingWorktree | StayingWorktree, ...]:
