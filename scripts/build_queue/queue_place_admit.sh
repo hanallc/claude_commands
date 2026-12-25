@@ -4,8 +4,8 @@
 # still knows it. Bash reads this file at its start and never reads standard input: wait.sh ends with exec or exit.
 #
 # QUEUE_PLACE_ADMIT names a file that holds the wait.sh arguments, each one ended by a NUL byte. QUEUE_PLACE_WAIT_SH
-# names wait.sh. wait.sh runs queue_place.py place-once at each check, and at the end it runs the --finish command,
-# queue_place.py --place-resume, which starts the program in the place of the grant.
+# names wait.sh. wait.sh runs queue_place.py place-once when a new ask can help (queue_place_step.sh). At the end it
+# runs the --finish command, queue_place.py --place-resume, which starts the program in the place of the grant.
 unset BASH_ENV
 admit_arguments=${QUEUE_PLACE_ADMIT:-} wait_script=${QUEUE_PLACE_WAIT_SH:-}
 unset QUEUE_PLACE_ADMIT QUEUE_PLACE_WAIT_SH

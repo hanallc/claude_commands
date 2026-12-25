@@ -139,8 +139,12 @@ The Mac cargo gate checks the placement for that build.
 It accepts a current placement on `mac` or on another target with `platform.<target>=macos`.
 Only the installer that the service starts can pass the return hold.
 If the install fails, the service saves the failure text and shows it on the Builds page until the next try.
-The next scheduled probe that confirms the Mac answers starts one new install.
-The service applies the same rule after a restart.
+One alert goes to the `build-queue-alerts` duty holder for each failure text in one hold. A new hold alerts again.
+The hold file `admission/mac-berth-pending` keeps the reason, the start time of the hold, and if an alert of this hold was sent.
+The start time and the sent alert stay through new attempts, lost connections and service restarts, until an install ends the hold.
+The next install starts after a new cargo-liner main commit, a new `~/.claude` commit on the Mac, a Mac return or a service restart.
+An install that the queue refused sends no alert, and the next probe that confirms the Mac answers tries it again.
+While a hold with a sent alert stays, the Mac idle watch and the machine watch send no message about an idle Mac.
 When the install succeeds, the service releases the hold on new Mac work.
 natedev admission continues during the hold.
 
@@ -270,11 +274,24 @@ The timer controls polling even when the queue, view, hold, or release files cha
 `placement_wait_command` gives the same wait with no Python process alive between checks (List 2710).
 The caller saves its request and replaces itself with `scripts/lib/wait.sh` (exec).
 The waiter installs its stop traps before it parses arguments or opens the pause pipe.
-At each interval, wait.sh runs `queue_place.py place-once`, which sends the request once.
+At each interval, wait.sh sources `queue_place_step.sh`, which compares the episode line with shell builtins.
+It runs `queue_place.py place-once`, which sends the request once, in these cases:
+
+- the first check
+- a changed line
+- a line other than `waiting <kind>`, or no line
+- an outage
+- a stop
+- half of `estimate_refresh_seconds` since the last ask
+- a clock that went back to before the last ask
+
+After a wait reply, place-once makes a new estimate in two cases: the estimate expired, or a build step has an estimate older than the build history.
+Limit: each finished build makes the line of each waiting build step a bare `waiting`. So it starts one ask in each waiting build step.
 Exit 0 means the request waits. Exit 10 means the grant is in the assignment file.
 Exit 2 means the queue ended the placement with no machine; the `.refused` file holds the reason.
 A stop cancels the placement and writes the `.stopped` file, so no later check asks for a place.
 An outage leaves its start and last line time in the `.outage` file, and the next check continues it.
+While this file exists, each check asks. A waiting run sees an outage only at its next ask.
 `read_placement_end` reads the result from `WAIT_END` and these files.
 The service caches placement waits after each pass.
 It hashes poll bytes with SHA-256 before it fills in the caller identity or resolves the Cargo folder.
@@ -672,12 +689,35 @@ Without `--replace`, a new run replaces no waiting run.
 2. Repeat the option for each run to replace.
 
 Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
+For another command, such as `cargo nextest run`, `copies.py run` keeps the ids in a file in the private folder of the run.
+`pending_replacement.py` owns this file, and `step_request` reads it.
+Each request of the same run sends the ids until the first grant of the run. That grant removes the file.
+The service ignores the ids of a run that has its place, so a repeated request changes nothing.
+A refusal keeps the file, so a later step of the refused run gets the same refusal.
+Later steps of a run with a grant, and a program with its own run id, send no ids.
+A nested `copies.py run` with no `--replace` is part of the same run and can use the ids.
+If the command passes and no step of it got a grant, the run ends with `copies: --replace had no effect: this run took no place in the build queue`.
+On a host with no `/proc`, `copies.py run` refuses `--replace` for such a command before it makes the copy.
+
+With `--replace`, such a command also has a run id in `BUILDLOG_RUN`. This id has four more effects:
+
+- The service can keep the run's slot between its steps.
+- `memory_gate.sh` does not declare the plan 1/1 for the command.
+- The build log rows have the run id.
+- If the command runs `verify.sh` two times, the first call ends the step plan of the run, so the second call keeps no slot between its steps.
+
 The ids do not change the command match, the build key or the saved result.
 The option works in each line, the AWS line included.
 
 Each named run must wait in the same unit and repository.
 If any id fails this check, the service refuses the new run before it enters the line.
+A refused Cargo step or direct Mac run prints the reason of the service one time and ends with status 2.
+A direct Mac run with `--replace` sends its local part, because the service gives a place only to a request with one.
+The `macos` fact keeps the run off this machine.
+A direct Mac run that a newer run replaces prints that reason one time and ends with status 2.
 The new run takes the earliest place of the named runs, regardless of job.
+A run with no job, such as a plain Cargo command, has a unit place only when it uses `--replace`.
+Another run can replace it while it waits. It keeps no place when it fails.
 Each old run ends with `Replaced: a newer run of <unit> took the place of this run.`
 
 At the first wait, the copies client reads the queue view once.
@@ -969,6 +1009,17 @@ It also holds placement requests, assignments and current attempt keys.
 Each change that a restart needs is on disk before the reply.
 A new caller version, or a newer estimate time of a waiting request, starts no write by itself (List 203).
 The next send of that caller gives both again. They go to disk with the next write, and always before a reload.
+`admission/episodes/<episode>` holds one line for each placement request with a safe name. The wait of that request (`verify.sh`, or `queue_place_step.sh` for a direct command) compares this line, so a change wakes only its own run.
+The line has one of these forms:
+
+- `waiting <kind>`: the service changes the line when the kind of the wait changes, or when the run must ask. The kind is `memory`, or the resource name of a placement resource wait. The line has no reason, holder or position.
+- `waiting`: only a new ask moves the run on. The reply is not a wait, the placement ended, the estimate expired, the estimate of a build step is older than the build history, no queue order holds a fresh test, or the queue configuration is unusable. A new episode also has this line until a pass names its wait.
+- `assigned <provider> <target>`, or `available <provider> <target>` while the attempt may start.
+
+A short passing reason (start spacing, ready) keeps the line of the wait, also a bare `waiting`.
+A `verify.sh` run that gets such a reason in its reply asks again after the short wait time, so its wait text does not keep the old reason.
+A direct command keeps the text of its last ask until the next ask.
+The service replaces a file only when its line changes, and removes the file of an ended request. A restart keeps the line of a wait.
 `SavedPlacementAssignment` retains assignment state, launch permission, exact provider reference, consumed holder identity, and retry decision.
 It also retains a terminal report intent until fresh provider evidence permits settlement.
 The consumption ledger key contains the episode and attempt, independent of the transport request id.
@@ -1778,7 +1829,7 @@ Every other outcome preserves the delivered claim.
 The sender prints each send outcome header to the journal.
 
 A waiting placement whose client stopped asking keeps its place, but it holds no row behind it (List 1188).
-A live placement client asks again each waiting pass. The service keeps the time of each client's last request in memory.
+A live placement asks again when its episode line changes, and at the latest after half of `estimate_refresh_seconds`. A `verify.sh` placement also asks when a hold changes. The service keeps the time of each client's last request in memory.
 A client that has not asked for 2 × `estimate_refresh_seconds` has stopped. The factor 2 is a rule of the code, not a setting.
 A service start or reload keeps no request times. A loaded placement counts from the later of its estimate time
 and the load time less one `estimate_refresh_seconds`. Its client surely asked at its estimate time, so a reload
@@ -2667,6 +2718,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check every folder level of idle entries for Git worktrees. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane, session, shutdown, or ownership records keep the affected runs. The sweep keeps a running session's folder and checks entries of at least `tmp_sweep.session_entry_min_mib` MiB inside its scratchpad and tasks folders. The default is 1,024 MiB. The sweep also keeps entries when it cannot read their session record or the entries themselves. It keeps all entries when neither `/proc` nor `lsof` can show process use. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. The sweep checks whole session scratch folders after `tmp_sweep.task_idle_seconds` without a change.
   A live session, any staff row with that current session, worker use or process use keeps the folder.
   A top-level `KEEP`, unsaved Git work or a separate bare repository also keeps it.
+  A path into the folder in an issue, a note or a List record also keeps it: see [build-folders.md](build-folders.md).
   The sweep checks again under the locks and records each removal as `ended session scratch`.
   It only lists idle entries in a live scratchpad. Their rows name the session and show tier B or clone for entries with Git.
   The sweep prints one line per entry and a summary. History: it replaced `remove_session_scratch` (2026-10-21: ended sessions only, 24 h idle) on 2026-10-25. That day /tmp/claude held 122 GiB and /tmp/claude-1000 held 86 GiB, and a one-time cleanup had deleted both `active/` folders. The first dry run used the 1 GiB limit and found 1,891 candidates (20.4 GiB) in about 4 s. The rest stayed because processes used the entries (a 70 GiB target) or because running sessions and unit runs held them.
@@ -4176,6 +4228,13 @@ The existing report refresh publishes the timeline in `report.json`.
 It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
 The feed streams invocation boundaries from the journal and keeps seven days of results.
 It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+The read for retained services opens only the user's journal files that can hold a newer entry.
+`scripts/lib/journal_files.py` finds these files. The steve token read uses the same rules for the files of all owners. The rules are:
+
+- An open file always counts, because journald can move the file times after it writes an entry.
+- An archived file or a `*.journal~` file counts when its inode change time is not older than the read start, less 60 seconds. A rotation renames the file after its last entry, and the rename sets this time.
+- journalctl finds the files itself when no file is found, a named file fails, or a rotation occurs during the read.
+
 `report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
 Its default is 300 seconds. A timed-out refresh shows an error in the card.
 If the next refresh is due, it starts when the feed receives the previous result.

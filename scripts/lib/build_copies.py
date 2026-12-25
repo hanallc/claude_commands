@@ -616,7 +616,8 @@ def _require_ended(state: scratch.Live | scratch.Ended | scratch.Unknown) -> Non
 
 
 def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: BorrowerIndex | None,
-                         parent: build_folders.AuthorizedRemovalParent | None) -> frozenset[Path]:
+                         parent: build_folders.AuthorizedRemovalParent | None,
+                         check_borrowers: bool = True) -> frozenset[Path]:
     if not numbered and path.parent != root and build_folders.is_temporary_build_folder(path.parent):
         raise BuildFolderInUse(f"{path.parent}: the parent has a temporary folder lease")
     with ExitStack() as probes:
@@ -654,6 +655,8 @@ def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: Bo
             raise BuildFolderInUse(f"{child.lock}: a lease lock or owner is active")
         if child is not None:
             raise BuildFolderInUse(f"{path}: a child lease cannot be verified")
+        if not check_borrowers:
+            return frozenset()
         borrowers = _borrower_index() if snapshot is None else snapshot
         missing_alternates: set[Path] = set()
         _require_ended(borrowers.lifetime(path, object_roots=roots,
@@ -681,7 +684,8 @@ def _copy_publication_names(path: Path, root: Path, parent: build_folders.Author
 
 @contextmanager
 def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | None = None,
-                         parent: build_folders.AuthorizedRemovalParent | None = None) -> Generator[ClaimedBuildFolder]:
+                         parent: build_folders.AuthorizedRemovalParent | None = None,
+                         check_borrowers: bool = True) -> Generator[ClaimedBuildFolder]:
     with ExitStack() as claim:
         try:
             if parent is None:
@@ -701,7 +705,8 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
             keep = build_folders.copy_keep_file(path)
             if numbered and (os.path.lexists(keep) if parent is None else parent.contains(keep.name)):
                 raise BuildFolderInUse(f"{path}: the numbered copy has a keep file")
-            missing_alternates = _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot, parent=parent)
+            missing_alternates = _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot, parent=parent,
+                                                      check_borrowers=check_borrowers)
             if parent is not None:
                 parent.check_current(path)
         except BuildFolderInUse:
@@ -730,6 +735,15 @@ def claim_unused_build_folder(path: Path) -> Generator[ClaimedBuildFolder]:
     root = build_folders.build_root() if parent is None else parent.build_root
     with _claim_unused_folder(path, root, parent=parent) as claim:
         yield claim
+
+
+def assess_unused_build_folder(path: Path) -> None:
+    """Run the claim checks without the search for Git borrowers, then release the claim.
+
+    This result does not permit a removal.
+    """
+    with _claim_unused_folder(path, build_folders.build_root(), check_borrowers=False):
+        pass
 
 
 @dataclass(frozen=True)

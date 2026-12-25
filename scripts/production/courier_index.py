@@ -60,7 +60,9 @@ def find_courier() -> str:
     program = shutil.which(name, path=os.pathsep.join(
         (*os.get_exec_path(), str(home / ".local/bin"), str(home / ".cargo/bin"))))
     if program is None:
-        raise CourierAbsent(f"{name} is not found")
+        # The search does not use the places for a name with a folder part.
+        places = "" if os.path.dirname(name) else " in PATH, ~/.local/bin or ~/.cargo/bin"
+        raise CourierAbsent(f"{name} is not found{places}")
     return program
 
 

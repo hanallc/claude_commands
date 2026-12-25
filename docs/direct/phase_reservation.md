@@ -44,7 +44,7 @@ durable before dispatch. The verbs:
 | Unbound checkpoint release | `phase_reservation.py release` calls `cargo-berth release` under the phase's work name. If `Active` names the requested reservation and the open instance's checkpoint event names `HEAD`, the wrapper writes Pending first. A failed release keeps Pending for the next invocation. The wrapper returns the exit code of Berth: 0 = the reservation has ended, 8 = it stays open for the merge, 9 = it stays open because Berth cannot judge it. A cargo-berth before output contract 7 gives 0 for all three. |
 | Missing checkout | For an `Active` record, read the lifecycle from a surviving checkout. For `outstanding` or `released_after_checkpoint`, run the printed `committed` and `clear --released` commands with the protected tip. For `released_without_checkpoint`, run `clear`. For `active`, tell your showrunner and run the orphan retirement command only on its word. Then run `clear`. |
 | Held reservation released at ticket merge | `style_ledger.py ticket merge` runs `phase_reservation.py release-held --session-dir <run> --phase <id> --ticket <ticket> --merged <style branch tip>`: it releases an `active` reservation from the recorded worktree at the checkpoint, confirms on the board a release whose protected tip is the checkpoint, or a later commit that descends from it and that the merged commit contains, and clears the record as `clear --released` does; a record not held for that ticket is a no-op, and a moved worktree or an unconfirmed release exits 2 and keeps it |
-| Reservation ended, commit on the target | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --repo <checkout>` closes the record without `--released`. Berth must show that the reservation ended, or the board of the phase's own repository must not know it. Git must show the recorded commit on `origin/<target>`, or on the local target and the default branch of `origin` together. A repository with no remote needs only the local target. The reservation names the target, else the merge branch of the production. For an `Active` record, the commit comes from the phase history. When that phase is still open, its checkout must also have no uncommitted change, and `HEAD` must be that commit. For an `Active` record, a Berth release without a checkpoint, or one that proves integration, needs no Git proof and no check of the checkout. For a finished phase, a matching merge receipt also gives the Git proof. Otherwise, without both proofs, the record stays and the refusal gives the reason. If the commit is merged, run `git fetch origin` and repeat. The removal of a checkout always checks the checkout of an open phase with an `Active` record, unless a discard abandoned the reservation. If the history has no checkpoint, `HEAD` must be the protected tip of Berth, if there is one. |
+| Reservation ended, commit on the target | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --repo <checkout>` closes the record without `--released`. Berth must show that the reservation ended, or the board of the phase's own repository must not know it. Git must show the recorded commit on `origin/<target>`, or on the local target and the default branch of `origin` together. A repository with no remote needs only the local target. If the board knows the reservation, the reservation names the target. If not, the target is the one that a claim in the production's repository uses. In other repositories, the command refuses. For an `Active` record, the commit comes from the phase history. When that phase is still open, its checkout must also have no uncommitted change, and `HEAD` must be that commit. For an `Active` record, a Berth release without a checkpoint, or one that proves integration, needs no Git proof and no check of the checkout. For a finished phase, a matching merge receipt also gives the Git proof. Otherwise, without both proofs, the record stays and the refusal gives the reason. If the commit is merged, run `git fetch origin` and repeat. The removal of a checkout always checks the checkout of an open phase with an `Active` record, unless a discard abandoned the reservation. If the history has no checkpoint, `HEAD` must be the protected tip of Berth, if there is one. |
 | Pending release confirmed | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --released <checkpoint commit>` leaves `reservation_released` with the commit; the phase leaves edit attribution while its plan review finishes. |
 | Inactive state at phase end | `progress_history.py finish-phase --status completed` |
 | A finished phase reopened | `progress_history.py start-phase` on that phase id restores its enrolled state from the board answer that `enroll` kept |
@@ -187,7 +187,9 @@ Do not dispatch until this contract reaches one of its four persisted states.
    If no holder overlaps, the phase keeps its reservation without an order.
    For an active phase, the refusal prints the `cargo-berth` command. The phase worker runs it in its own session.
    This command saves the name and checkout before the claim.
-   In the production's repository, the claim uses the production's merge branch as its target.
+   In the production's repository, the claim target is the production's merge branch.
+   When the document of a child production gives a local branch in `Branch point`, that branch is the target.
+   A style production does not use this exception.
    In other repositories, Berth selects the target.
    When the files list supplies no exact files, the first edit claims its paths.
 3. The Claude and Codex edit hooks use the stored name of the work in the edited checkout.
@@ -228,10 +230,20 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The edit hooks, `record-active` and `claim` give this notice too.
    With this key, the first claim of a phase records that this work merges after each holder without a requested order.
    The edit hooks and `claim` give one notice of that order too.
+   Each notice about files that another unit holds has at most `berth_notice_max_chars` characters (`config/production.conf`). A longer one uses a short form.
+   The short form names each file that fits with the number of its holders, then the number of the other files.
+   A holder that the board does not show for the file is not in this number. A file with no other holder has no number.
+   A file also has no number when only a message of cargo-berth names its holders.
+   The short form keeps the fixed sentences and the start of a refusal for the free paths. A report of cargo-berth itself has no limit.
+   One exception: a very long worktree path, or an edit in many worktrees, can make the short form longer, because its command is never cut.
+   This command of the short form shows all holders of the files that the worktree reserves or changed:
+   `~/.claude/scripts/lib/py ~/.claude/scripts/berth/holders.py --repo <worktree root>`.
+   Add file names to see only their holders. The command only reads.
    A path that this worktree and another one hold goes to `cargo-berth check`, which is clear after an order.
    A path that this worktree released and then wrote again also goes there, and the check claims it.
    This applies to a plain, a kept (`--keep-work`) and an abandoned release.
-   For the last two, the board can state the time of the last claim and not of the release.
+   Known limit: when a claim is released after a command that only read the file, the next shell write to that file gets no claim.
+   For a kept or an abandoned release, the board can state the time of the last claim and not of the release.
    A write between that claim and the release then also goes to the check.
    The hook records the content of a released path. A `touch` or a `chmod` that Git does not record makes no claim.
    The first check of a Codex session has no recorded content, so there the change time decides.

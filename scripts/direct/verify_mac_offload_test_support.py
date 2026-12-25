@@ -1851,20 +1851,37 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def wait_for_memory_wait(self, process: ManagedProcess[str]) -> None:
         """Wait for a held reply from this fixture's service."""
+        self.wait_until(lambda: self.memory_wait_delivered(process.pid), "the delivered admission wait", (process,))
+
+    def memory_wait_delivered(self, pid: int | None = None) -> bool:
+        """True when a verify, or the verify of this process, saved a held reply."""
         from scripts.build_queue import admission_client, admission_protocol as wire
 
-        def delivered() -> bool:
-            for path in (wait for hold in tool_folders(self.root / "tmp", "verify", pid=process.pid)
-                         for wait in hold.glob("placement-*.json.wait")):
-                try:
-                    notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
-                except (OSError, ValueError):
-                    continue
-                if isinstance(notice.last_reply, wire.Wait):
-                    return True
-            return False
+        for path in (wait for hold in tool_folders(self.root / "tmp", "verify", pid=pid)
+                     for wait in hold.glob("placement-*.json.wait")):
+            try:
+                notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
+            except (OSError, ValueError):
+                continue
+            if isinstance(notice.last_reply, wire.Wait):
+                return True
+        return False
 
-        self.wait_until(delivered, "the delivered admission wait", (process,))
+    def keep_mac_busy_until_memory_wait(self) -> None:
+        """Free the Mac in the first probe after a verify saved its memory wait. As in service, no ask frees it."""
+        from scripts.build_queue import placement
+        from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+
+        controls = caller_provider_controls(self, caller_admission(self, self.root, self.environment))
+        controls.set_host("mac", placement.TemporaryExclusion("busy"))
+        reader = controls.reader
+
+        def read(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.target == "mac" and self.memory_wait_delivered():
+                _ = controls.hosts.pop("mac", None)
+            return reader(key)
+
+        controls.reader = read
 
     def hold_memory(self) -> Path:
         """Hold admission through its private memory reading. Preserve unrelated sleep commands."""

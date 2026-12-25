@@ -89,8 +89,9 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Source plans:** <path(s)> — split on <date> by /producer:to_production
 - **Kind:** style — optional; absent means a product production. A style production
   reads `~/.claude/docs/style_production.md`
-- **Branch point:** `<branch>` — style productions only: the parent's merge branch
-  to sync from and hand back to
+- **Branch point:** `<branch>` — the parent's merge branch. A style production syncs from it
+  and hands back to it. A child production also uses it when its parent merges its units.
+  The claims of those units then target that branch
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
