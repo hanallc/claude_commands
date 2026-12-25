@@ -1329,7 +1329,7 @@ For a question with fixed answers, name the answers with `ask --kind choice`.
 Blocked requires `--blocked-by`.
 An unread reply to nate marks the item New answer until Mark read.
 The first answer to a Bug, a Proposal, an Investigation or a Question from New item is such a reply. The Show filter Answered then has the item, and its row shows New answer.
-For a Bug and a Proposal this applies when nate sent the report from Dec 25 2026 17:00 +07. An earlier report and a report of an agent keep the state chip.
+For a Bug and a Proposal this applies when nate sent the report from Dec 25 2026 17:00 +07. An earlier report and a report of an agent keep the state chip. The record of the report gives its time and its sender, so the requester of the linked List item does not count, and its time counts only for a Proposal. The record of a Proposal has only its day. If that is the day of the item, the time of the item is the time. If not, the start of the day is the time. A Proposal in the List store has the day of its item.
 A change of the latest status is not an answer and gives no mark.
 A read, or an action on the item, clears the mark. An Undo of Mark read before its save keeps the mark. A Closed item has no mark, but it keeps the chip Answered until nate reads an answer that came after the close.
 Before the store move, a Bug or an Investigation that nate sends while the List has no producer has no List item. `_ensure_list_filing` puts it on the List when a producer returns, but it does not file the answers. So an answer from before that time gives no chip and no mark.

@@ -5035,7 +5035,7 @@ def waiting_submission_reply(key: str) -> Generator[WaitingReply]:
 
 
 def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
-    """Send the reply command to the current owner of a waiting item."""
+    """Send the answer command to the first agent in the route of a waiting item."""
     from scripts.review_links import review_items
 
     key = reference
@@ -5638,6 +5638,9 @@ def _local_main(arguments: list[str]) -> int:
                 if item is not None:
                     author = item.owner
             changed = _save_and_file_change_reply(status, page, page.rows[0], cast(str, args.question), words, author)
+        except new_item_answer.AnswerNotOnList as error:
+            print(f"change page: {error}", file=sys.stderr)
+            return 1
         except (OSError, ValueError, change_review.ChangeReviewError, Refusal, subprocess.SubprocessError,
                 update_registration.RegistrationFailure, staff.StaffRefused) as error:
             print(f"change page: {error}", file=sys.stderr)

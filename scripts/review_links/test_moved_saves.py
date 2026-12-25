@@ -1857,9 +1857,13 @@ class MovedSaveTests(ReviewLinksServerFixture):
         """Ask a showrunner a question from New item after the move of the questions."""
         return self.runner_item(QUESTION_FORM, words)
 
-    def runner_item(self, form: SentForm, words: str, *, assigned: bool = False
+    def runner_item(self, form: SentForm, words: str, *, assigned: bool = False,
+                    filer: staff.StaffRow | None = None
                     ) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
-        """Send one New item, and give its List item. An assigned item goes to a producer, with a showrunner as its assignee."""
+        """Send one New item, and give its List item. An assigned item goes to a producer, with a showrunner as its assignee.
+
+        A filer is an agent that files the item with its own words.
+        """
         question = form.kind is new_item_dialog.SubmissionKind.QUESTION
         case, _, row = self.filed_studio_team_question()
         runner = case.ready_submission_recipient()
@@ -1877,12 +1881,17 @@ class MovedSaveTests(ReviewLinksServerFixture):
               nullcontext() if question else patch.object(review_submissions, "base_kind", return_value="producer")):
             request = replace(case.submission_request(form.kind, recipient.id), words=words, page="studio",
                               page_recipient=new_item_dialog.PageRecipient.SELECTED)
+            delivery = review_submissions.InitialDelivery()
+            if filer is not None:
+                request = replace(request, notice=new_item_dialog.SubmissionNotice(form.kind, True, new_item_dialog.CommandFiling(
+                    new_item_dialog.StaffFiler(filer.id), new_item_dialog.FilingWords.FILER)))
+                delivery = review_submissions.InitialDelivery(author=filer)
             if assigned:
                 request = replace(request, page_recipient=new_item_dialog.PageRecipient.PRODUCER,
                                   assignment=new_item_dialog.ChosenAssignee(runner.id))
             saved = review_submissions.submit(request, initial_delivery=(
                     review_submissions.NO_INITIAL_DELIVERY if question and not assigned
-                    else review_submissions.InitialDelivery()))
+                    else delivery))
             review_actions.ensure_submission_list_item(saved.address)
         place = review_submissions.list_place(saved.key)
         assert place is not None
@@ -2693,15 +2702,85 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertEqual(self.studio_row(identity, keeper), unmarked)
                     self.assertFalse(any(entry.exchange_id == "initial"
                                          for entry in list_records.load(keeper, identity).filed_exchanges))
-            with self.subTest(form=form, case="agent"):
-                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
-                agent, *_ = self.route_agents(saved)
-                store = list_records.item_store(keeper)
-                with store.locked():
-                    the_list.save_item(store, replace(list_records.load(keeper, identity), requested_by=agent.id))
-                report = new_item_dialog.read_submission_key(saved.key).item_id
-                self.assertEqual(self.answer_as(agent, identity, report, "The label was wrong."), "")
-                self.assertEqual(self.studio_row(identity, keeper), unmarked)
+            for requester in (list_records.RequestedBy.NATE, fixture_member("producer", name="page-producer").id):
+                with self.subTest(form=form, case="agent", requester=requester):
+                    # An agent can link its report to an item of nate.
+                    saved, identity, keeper = self.runner_item(form, "Find why the label moved.",
+                                                               filer=fixture_member("producer", name="page-producer"))
+                    agent, *_ = self.route_agents(saved)
+                    store = list_records.item_store(keeper)
+                    with store.locked():
+                        the_list.save_item(store, replace(list_records.load(keeper, identity), requested_by=requester))
+                    report = new_item_dialog.read_submission_key(saved.key).item_id
+                    self.assertEqual(self.answer_as(agent, identity, report, "The label was wrong."), "")
+                    self.assertEqual(self.studio_row(identity, keeper), unmarked)
+
+    def test_the_time_of_a_report_counts_and_the_time_of_its_item_does_not(self) -> None:
+        """List 6378: an agent can link a new report of nate to an old item, or to an item of an agent.
+
+        A new record in the List has no other item, so its time is the time of its item.
+        """
+        for form in SENT_FORMS:
+            if form.route is not Route.SOURCE:
+                continue
+            for nate in (True, False):
+                with self.subTest(form=form, nate=nate):
+                    saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                    agent, *_ = self.route_agents(saved)
+                    now, store = datetime.now(UTC), list_records.item_store(keeper)
+                    with store.locked():
+                        the_list.save_item(store, replace(
+                            list_records.load(keeper, identity), opened=now - timedelta(days=9),
+                            requested_by=list_records.RequestedBy.NATE if nate else agent.id))
+                    report = new_item_dialog.read_submission_key(saved.key).item_id
+                    with patch.object(the_list, "_REPORT_ROUTE_START", now - timedelta(days=2)):
+                        self.assertEqual(self.answer_as(agent, identity, report, "The label was wrong."), "")
+                        self.assertEqual(self.studio_row(identity, keeper), (list_page.ListChip.ANSWERED, False, True))
+
+    def test_an_answer_that_does_not_reach_the_list_fails_and_the_same_command_finishes_it(self) -> None:
+        """List 6378: nate gets the mark only when the List has the answer, so the agent must know about the fault."""
+        unmarked = (the_list.OrdinaryStateChip.FROM_ITEM_STATE, False, False)
+        no_space = OSError(28, "No space left on device")
+        faults = (("scan_exchange_destinations", ValueError("L7: Invalid item."), "L7: Invalid item"),
+                  ("file_exchanges", no_space, str(no_space)),
+                  ("file_exchanges", the_list.ConflictingExchangeReplies("The exchanges claim the same reply."),
+                   "The source no longer has eligible exchanges"))
+        for form in SENT_FORMS:
+            if form.kind is new_item_dialog.SubmissionKind.QUESTION:
+                continue
+            for position, (write, fault, reason) in enumerate(faults):
+                with self.subTest(form=form, reason=reason):
+                    full_key = position == 1
+                    saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                    agent, *_ = self.route_agents(saved)
+                    report = new_item_dialog.read_submission_key(saved.key).item_id
+
+                    def command() -> tuple[int, str, str]:
+                        with (redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output,
+                              patch.dict(os.environ, {"CODEX_THREAD_ID": agent.current_session})):
+                            text = ["--question", report, "--text", "The label was wrong."]
+                            code = (change_page.main(["answer-question", "--item", saved.key, *text]) if full_key
+                                    else the_list.main(["answer", identity, *text]))
+                        return code, output.getvalue(), errors.getvalue()
+
+                    with patch.object(the_list, write, side_effect=fault):
+                        code, output, refusal = command()
+                    self.assertEqual((code, output), (1, ""))
+                    self.assertIn(f"The answer is saved, but the List does not show it yet: {reason}. "
+                                  + "Run the same command again.", refusal)
+                    self.assertNotIn("The answer is not saved.", refusal)
+                    answer = review_submissions.SavedAnswer(agent.id, "The label was wrong.")
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer, answer)
+                    self.assertEqual(self.studio_row(identity, keeper), unmarked)
+                    before = saved.path.read_bytes()
+                    self.assertEqual((command()[0], command()[2]), (0, ""))
+                    if form.route is Route.SOURCE:
+                        self.assertEqual(saved.path.read_bytes(), before)
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer, answer)
+                    filed = [exchange.exchange_id for exchange in list_records.load(keeper, identity).filed_exchanges]
+                    self.assertEqual(filed.count("initial"), 1)
+                    self.assertEqual(len(list_records.unread_answer_ids(list_records.load(keeper, identity))), 1)
+                    self.assertEqual(self.studio_row(identity, keeper), (list_page.ListChip.ANSWERED, False, True))
 
     def test_an_action_reads_the_answer_of_each_report_and_an_undone_read_does_not(self) -> None:
         """List 6378: a Bug and a Proposal act as an Investigation."""

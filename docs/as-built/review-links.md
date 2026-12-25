@@ -1659,7 +1659,7 @@ The dialog shows the error and keeps the draft for another Send.
 A retry after the wait ends returns the existing item without sending another message.
 
 Both `/new_item` and the New item window send the reply command to the owner of the record through Review delivery. If the owner has no place on the route of the New item, the first agent of the route gets it. The assignee gets a copy, also with the command.
-The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
+The CLI and browser return the filing receipt. The answer command is not private: each agent of the route can run it.
 A Question, Proposal, Investigation or Bug on the List has the `the_list.py answer` command.
 A New item with no List item has the `change_page.py answer-question` command with its full key.
 The two commands use one check: an agent on the route of the New item can answer, and the first answer stays.
@@ -1673,10 +1673,11 @@ A command that names an answered wait saves nothing.
 The command reaches the machine of the item over SSH with the session of its caller.
 The Mac uses its staff copy first. When the caller cannot answer with that copy, the Mac reads the staff record of natedev one time.
 A refusal prints the reason, the words of the answer and the command that works, with the machine of the request.
+When a Bug, a Proposal or an Investigation has its answer but the write to its List item fails, the command prints that and exits 1. The same command again finishes the write and saves no second answer.
 When the result of a forward is not known, the output also has the words and the command. This applies to each item.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
-Use the native item ID or the full submission key. The command sends to the current owner session.
+Use the native item ID or the full submission key. For a List item, the command sends to the first agent of the route. For an item without a List item, it sends to the owner of the record, or to the first agent of the route if the owner has no place on it.
 The command makes no change to the item or its wait.
 The command refuses unknown items and items that no longer wait for a reply.
 

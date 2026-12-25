@@ -21,7 +21,7 @@ from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import change_review, item_changes, list_records, list_settings, new_records
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_routing, delivery_state, investigation, list_exchange, new_item_answer, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
     AnswerRead as AnswerRead, Direction as Direction, ExchangeAnswer as ExchangeAnswer, Nate as Nate,
     QuestionWithoutAnswer as QuestionWithoutAnswer, RecordedAnswerer as RecordedAnswerer, Source as Source,
@@ -1557,9 +1557,21 @@ def _first_answer_needs_route(item: review_items.ReviewItem) -> bool:
                  and source.record.kind is investigation.InvestigationKind.BUG))
 
 
+def _agent_sent(item: review_items.ReviewItem) -> bool:
+    """Tell if an agent filed this report with its own words."""
+    origin = review_items.submission_origin(item)
+    if not isinstance(origin, new_item_dialog.ReviewSubmission):
+        return False
+    filing = new_item_dialog.command_filing(origin.notice)
+    return isinstance(filing, new_item_dialog.CommandFiling) and filing.words is new_item_dialog.FilingWords.FILER
+
+
 def _routed_report(item: review_items.ReviewItem, links: ReviewListLinks) -> RoutedReport | None:
-    """Find a Bug or a Proposal of nate through its List item. The start time of the route is in the_list."""
-    if not _first_answer_needs_route(item):
+    """Find a Bug or a Proposal of nate through its List item. The start time of the route is in the_list.
+
+    The record of the report names its sender. An agent can link the report to an older item, or to an item of an agent.
+    """
+    if not _first_answer_needs_route(item) or _agent_sent(item):
         return None
     source = item.source
     for row in links.current.get(item.key, ()):
@@ -2088,6 +2100,7 @@ class _LiveFiling(StrEnum):
     BEST_EFFORT = "report filing errors after a source write"
     REQUIRED = "require a Studio item"
     EXISTING = "require the update when a Studio item exists"
+    SAVED_ANSWER = "raise filing errors after an answer when the source has a Studio item"
 
 
 def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, *,
@@ -2106,14 +2119,16 @@ def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, 
         raise list_records.ListError("The refusal question has no Studio item.")
     for plan in plans:
         key = plan.exchanges[0].source_key
+        # An answer with no List item has no mark. The List can have no producer then, so a repeat cannot help.
+        must_file = bool(plan.destinations) if filing is _LiveFiling.SAVED_ANSWER else filing is not _LiveFiling.BEST_EFFORT
         try:
             result = file_source(plan, members, reload)
-        except (OSError, ValueError) as error:
-            if filing is not _LiveFiling.BEST_EFFORT:
+        except the_list.RECORD_FAULTS as error:
+            if must_file:
                 raise
             print(f"List exchange {key}: {error}", file=sys.stderr)
         else:
-            if isinstance(result, NoExchangeFiling) and filing is not _LiveFiling.BEST_EFFORT:
+            if isinstance(result, NoExchangeFiling) and must_file:
                 raise list_records.ListError(str(result))
             if result is NoExchangeFiling.UNRESOLVED_QUESTION:
                 print(f"List exchange {key}: {result}", file=sys.stderr)
@@ -2672,11 +2687,14 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
 
 
 def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: staff.StaffSnapshot) -> None:
-    with review_items.after_store_write(scoped.item_id):
+    """Put a saved answer on the List. A fault tells the agent to run its command again, so nate gets the mark."""
+    try:
         with review_submissions.scoped_submission(scoped, members=members) as current:
             saved = current.saved()
         if saved.path.parent.name != "unallocated-list":
-            file_saved_review(review_items.submission_item(saved, members), members)
+            file_saved_review(review_items.submission_item(saved, members), members, filing=_LiveFiling.SAVED_ANSWER)
+    except Exception as error:
+        raise new_item_answer.AnswerNotOnList(str(error)) from error
 
 
 def _confirm_list_submission_question(destination: list_destination.ListDestination,
@@ -2764,11 +2782,11 @@ def file_saved_investigation(record: investigation.Investigation) -> None:
 
 
 def file_saved_review(item: review_items.ReviewItem, members: staff.StaffSnapshot,
-                      root: Path | None = None) -> None:
+                      root: Path | None = None, *, filing: _LiveFiling = _LiveFiling.BEST_EFFORT) -> None:
     zone = user_zone()
     _file_live(partial(_reload_review, root or change_routing.review_root(), item, members, zone,
                        filing=the_list.QuestionFiling.LIVE),
-               members, _review_source_key(item))
+               members, _review_source_key(item), filing=filing)
 
 
 def file_saved_list(keeper: staff.StaffId, item: list_records.ListItem) -> None:

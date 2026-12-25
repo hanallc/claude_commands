@@ -2,7 +2,7 @@
 from __future__ import annotations
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, change_review, change_routing, investigation, next_item,
+    list_destination, list_records, list_exchange, change_review, change_routing, investigation, new_item_answer, next_item,
     proposal_issue, record_store, staff, the_list, unrouted_alert, update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1057,9 +1057,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("Could not save the List receipt.")
             atomic_file.write_text_atomic(path, text, new_file_mode=new_file_mode)
 
-        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), redirect_stderr(StringIO()) as errors:
-            self.assertTrue(review_submissions.answer(reply, words, owner.id))
-        self.assertIn("Could not save the List receipt.", errors.getvalue())
+        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), \
+                self.assertRaisesRegex(new_item_answer.AnswerNotOnList, "Could not save the List receipt."):
+            _ = review_submissions.answer(reply, words, owner.id)
         first, = the_list.records(keeper.id)
         self.assertEqual(first.id, item.id)
         self.assertIs(first.state, list_records.ItemState.ANSWERED)
@@ -1148,9 +1148,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("Could not save the List receipt.")
             atomic_file.write_text_atomic(path, text, new_file_mode=new_file_mode)
 
-        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), redirect_stderr(StringIO()) as errors:
-            self.assertTrue(review_submissions.answer(reply, words, owner.id))
-        self.assertIn("Could not save the List receipt.", errors.getvalue())
+        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), \
+                self.assertRaisesRegex(new_item_answer.AnswerNotOnList, "Could not save the List receipt."):
+            _ = review_submissions.answer(reply, words, owner.id)
         destination = list_destination.ListDestination(keeper.id, item.number)
         first = list_records.load(keeper.id, item.id)
         exchange, = first.filed_exchanges

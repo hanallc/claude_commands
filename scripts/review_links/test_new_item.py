@@ -2266,7 +2266,7 @@ function storedRecipient(id) {
                         result = new_item.main(["resend-reply", saved.id])
                     self.assertEqual((result, errors.getvalue()), (0, ""))
                     self.assertEqual(output.getvalue(),
-                                     f"Accepted the reply command for delivery to the owner of {saved.id}.\n")
+                                     f"Accepted the answer command of {saved.id} for delivery.\n")
                     send.assert_called_once_with(owner.id, change_page.SENDER,
                                                  f"Reply command for {saved.id}.\n\n{guide}{expected}", action_key=mock.ANY)
                     send.reset_mock()

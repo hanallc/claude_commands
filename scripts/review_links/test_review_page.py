@@ -4,7 +4,7 @@ from scripts.review_links import review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, issues as issue_store, list_exchange, refused_actions, change_review,
-    change_routing, investigation, investigation_items, proposal_issue, record_store, staff, the_list,
+    change_routing, investigation, investigation_items, new_item_answer, proposal_issue, record_store, staff, the_list,
     update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -925,7 +925,13 @@ class ReviewPageTests(ReviewPageFixture):
                 self.assertEqual(snapshot.records[created.key], cache.get().records[created.key])
                 self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
                 with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-                    self.assertTrue(review_submissions.answer(created.saved.key, 'The check passed.', created.saved.owner))
+                    if review_submissions.list_place(created.saved.key) is None:
+                        # The Question and the Proposal have no List item, so the fault does not stop the answer.
+                        self.assertIn(created, published[:2])
+                        self.assertTrue(review_submissions.answer(created.saved.key, 'The check passed.', created.saved.owner))
+                    else:
+                        with self.assertRaisesRegex(new_item_answer.AnswerNotOnList, "The List save failed."):
+                            _ = review_submissions.answer(created.saved.key, 'The check passed.', created.saved.owner)
         open_keys = {item.key for item in review_items.read_open(self.root)}
         new_keys = {item.key for item in published}
         self.assertEqual(open_keys & new_keys, {item.key for item in published[:2]})

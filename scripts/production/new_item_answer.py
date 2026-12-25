@@ -37,6 +37,14 @@ def refused_answer(words: str, commands: tuple[str, ...] | None = None) -> str:
     return "The answer is not saved. " + returned_words(words, commands)
 
 
+class AnswerNotOnList(OSError):
+    """The answer is in its own record, but the write to the List failed. The same command finishes the write."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"The answer is saved, but the List does not show it yet: {reason.rstrip('.')}. "
+                         + "Run the same command again. If it fails again, send this text to your showrunner.")
+
+
 class NewItemRefused(ValueError):
     """The answer says that it made a new item and does not name the item."""
 

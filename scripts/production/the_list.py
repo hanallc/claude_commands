@@ -7755,12 +7755,16 @@ def _report_id(key: str) -> str:
 
 
 def _report_time(item: ListItem, filed: str, filed_day: str) -> str:
-    """Return the time when nate sent a report. A Proposal can go on the List on a later day, and its record has only the day."""
-    if filed or not filed_day or not isinstance(item.opened, datetime):
+    """Return the time when nate sent a report. The record of a Proposal has only the day.
+
+    A Proposal can be linked to an item from another day. Then the start of its own day is the time.
+    """
+    if filed or not filed_day:
         return filed or time_text(item.opened)
     zone = user_zone()
     day = datetime.combine(date.fromisoformat(filed_day), time(), zone)
-    return day.isoformat() if day.date() < item.opened.astimezone(zone).date() else time_text(item.opened)
+    same_day = isinstance(item.opened, datetime) and day.date() == item.opened.astimezone(zone).date()
+    return time_text(item.opened) if same_day else day.isoformat()
 
 
 def _sent_time(item: ListItem, sent: review_submissions.SentItem) -> str:
@@ -7777,8 +7781,11 @@ def _nate_sent(item: ListItem) -> bool:
 
 
 def routed_report_time(item: ListItem, report: ListReport, filed: str, filed_day: str) -> datetime | None:
-    """Return the time of a report of nate. Return None for another kind, a report of an agent, or one from before the route."""
-    if report.kind not in _ROUTED_REPORTS or not _nate_sent(item):
+    """Return the time of a report. Return None for another kind, or one from before the route.
+
+    The report can be on an older item, so the time of the item does not count.
+    """
+    if report.kind not in _ROUTED_REPORTS:
         return None
     sent = _stored_moment(_report_time(item, filed, filed_day))
     return sent if on_report_route(sent) else None
@@ -15696,6 +15703,9 @@ def _cli_answer(args: argparse.Namespace, record: staff.StaffSnapshot, caller: s
         # The save of a question on a change prints its own reason.
         if _save_cli_answer(args, record, caller) == 0:
             return 0
+    except new_item_answer.AnswerNotOnList as error:
+        print(f"the_list: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
+        return 1
     except (ValueError, staff.StaffRefused, OSError) as error:
         print(f"the_list: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
     commands: tuple[str, ...] | None = None
