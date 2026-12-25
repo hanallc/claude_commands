@@ -1200,7 +1200,9 @@ class RetireUnitTests(RetireUnitFixture):
                     "Restore the commit to the target. Run cargo-berth release r1 again.",
                     "Restore the target branch. Then run `cargo-berth release r1`.",
                     "To confirm the merge, run `cargo-berth release r1` without that variable.",
-                    "If the work goes to a different branch, run `cargo-berth retarget r1 --to <branch>`. If the work landed, run "
+                    "Put your own commits directly on 2222.", "Correct the cause.", "Install Git with merge replay support.",
+                    "Create a new branch from `main` with only your own commits. Abandon the old claims.",
+                    "If the work goes to a different branch, run `cargo-berth retarget r1 --target <branch>`. If the work landed, run "
                     + "`cargo-berth resolve r1 --integrated-as <commit>`.")),
                 (f"{name} stays open. Check `odd name.rs`.", f"{name} stays open. Check `odd name.rs`.")):
             with self.subTest(expected):

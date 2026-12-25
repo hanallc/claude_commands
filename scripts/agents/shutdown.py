@@ -2620,7 +2620,8 @@ def retirement_release_reservations(unit: unit_retirement.RetiringUnit, *, setti
 
 BERTH_COMMAND = r"`(?:cargo-berth|git) [^`]*`"
 # These sentences tell a person to do work in the checkout.
-BERTH_ACTION = re.compile(r"(?:\d+\. )?(?:Compare|Confirm|Integrate|On a new branch|Register|Restore|Run|Separate)\b")
+BERTH_ACTION = re.compile(r"(?:\d+\. )?(?:Abandon|Compare|Confirm|Correct|Create|Install|Integrate|On a new branch|"
+                          + r"Put|Register|Restore|Run|Separate)\b")
 # This text and the rest of its line only introduce the numbered commands on the next lines.
 BERTH_STEPS_INTRODUCTION = re.compile(r"\bRun the commands\b.*")
 # A period inside a command or a file name does not end a sentence. A step number belongs to its step.
