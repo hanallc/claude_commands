@@ -912,15 +912,13 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 
 #### As-built
 
-- `memory_page_proof.mjs` removes its `memory-page-proof-*` output folder and its `memory-proof-chrome-*` profile when the proof ends, on pass and on failure.
+- `memory_page_proof.mjs` puts its output folder and its Chrome profile in one test run folder. It removes that folder when the proof ends, on pass, on failure and after a kill.
+- `hold_proof_chrome` in `test_memory_feed_render.py` holds the run folder and Chrome. The next test run removes the folder if that process is killed.
 - A folder given as `argv[2]` belongs to the caller and stays. The success line names `output` only for that folder.
-- The script has no folder scan and no signal handler.
+- The script has no folder scan. Its one signal handler, for SIGTERM, prints the open step and ends the proof.
 
 **Files:**
 - `scripts/build_queue/memory_page_proof.mjs` — the build page proof.
-
-**Gotchas:**
-- Chrome refuses a long temporary socket path. Run the proof under a short `$TMPDIR` when the default path is long.
 
 ### Phase 44 — A vault stop files a question only when the next hourly try also stops · status: done
 

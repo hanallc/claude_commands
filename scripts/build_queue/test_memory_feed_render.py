@@ -1,6 +1,7 @@
 """Test memory feed render."""
 from __future__ import annotations
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 import ctypes
 import functools
 import json
@@ -16,9 +17,10 @@ import threading
 from typing import IO, ClassVar, cast, override
 import unittest
 
-from scripts.lib import build_folders, conf, test_hang_guard
+from scripts.lib import build_folders, test_hang_guard
 from scripts.lib.process_group import run_process_group
-from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, browser_socket_environment, proof_chrome_socket_address
+from scripts.lib.socket_test_support import browser_socket_environment
+from scripts.lib.testing_folders import prepare_test_runs_parent, test_run_folder
 from scripts.message.session_send_test_support import forbid_real_sender
 
 
@@ -51,44 +53,73 @@ def end_with_this_thread() -> Callable[[], None]:
     return set_death_signal
 
 
-def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
-    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab.
+@contextmanager
+def chrome_debugger() -> Generator[str]:
+    """Hold one headless Chrome and give its debugger address.
 
-    Chrome lives no longer than the test process: it stays in the test's process group, so a group stop
-    reaches it, and its parent death signal ends it when the test process dies. Its folders stay under
-    the run's TMPDIR, so a stopped run leaves nothing outside its own folder. Only its sockets use the
+    Chrome lives no longer than the process that starts it: it stays in that process's group, so a group stop
+    reaches it, and its parent death signal ends it when that process dies. Its folders stay under
+    TMPDIR, so a stopped run leaves nothing outside its own folder. Only its sockets use the
     short browser socket folder, which the next sweep removes after a stopped run.
     """
     names = ("google-chrome-stable", "google-chrome", "chromium")
     executable = os.environ.get("CHROME") or next((found for name in names if (found := shutil.which(name))), "")
     if not executable:
         raise AssertionError("No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.")
-    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-")))
-    environment = case.enterClassContext(browser_socket_environment())
-    chrome = subprocess.Popen([executable, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-                               "--no-first-run", "--disable-extensions", "--disable-background-networking",
-                               "--remote-debugging-port=0", f"--user-data-dir={profile / 'profile'}", "about:blank"],
-                              env=environment, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                              preexec_fn=end_with_this_thread() if sys.platform == "linux" else None)
-    errors: IO[str] | None = chrome.stderr
-    assert errors is not None
-    case.addClassCleanup(errors.close)
-    output: list[str] = []
-    for line in errors:
-        output.append(line)
-        if match := re.search(r"DevTools listening on (ws://\S+)", line):
-            break
-    else:
-        _ = chrome.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        raise AssertionError("Chrome closed before its debugger started.\n" + "".join(output))
-    # Read the rest of stderr until Chrome exits, so a full pipe never blocks Chrome.
-    drain = threading.Thread(target=errors.read, daemon=True)
-    drain.start()
-    case.addClassCleanup(drain.join, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-    case.addClassCleanup(chrome.wait, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-    case.addClassCleanup(chrome.terminate)
-    return match[1]
+    with (tempfile.TemporaryDirectory(prefix="builds-page-chrome-") as profile,
+          browser_socket_environment() as environment,
+          subprocess.Popen([executable, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                            "--no-first-run", "--disable-extensions", "--disable-background-networking",
+                            "--remote-debugging-port=0", f"--user-data-dir={Path(profile) / 'profile'}", "about:blank"],
+                           env=environment, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                           preexec_fn=end_with_this_thread() if sys.platform == "linux" else None) as chrome):
+        errors: IO[str] | None = chrome.stderr
+        assert errors is not None
+        # Read the rest of stderr until Chrome exits, so a full pipe never blocks Chrome.
+        drain = threading.Thread(target=errors.read, daemon=True)
+        # A Chrome that gives no address ends after this time, so the read below also ends.
+        start_limit = threading.Timer(test_hang_guard.TEST_HANG_GUARD_SECS, chrome.kill)
+        start_limit.start()
+        try:
+            output: list[str] = []
+            for line in errors:
+                output.append(line)
+                if match := re.search(r"DevTools listening on (ws://\S+)", line):
+                    break
+            else:
+                raise AssertionError("Chrome closed before its debugger started.\n" + "".join(output))
+            start_limit.cancel()
+            drain.start()
+            yield match[1]
+        finally:
+            start_limit.cancel()
+            chrome.terminate()
+            try:
+                _ = chrome.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            except subprocess.TimeoutExpired:
+                chrome.kill()
+                raise
+            if drain.is_alive():
+                drain.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+
+
+def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
+    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab."""
+    return case.enterClassContext(chrome_debugger())
+
+
+def hold_proof_chrome() -> None:
+    """Hold the run folder and the Chrome of a proof that starts by hand, until the proof ends.
+
+    The proof keeps the other end of stdin, so a killed proof also ends Chrome and removes the folders.
+    The next run removes the folders if this process itself is killed.
+    Node does not pass the hold of a copy run to this process, so the run folder is never inside a numbered copy.
+    """
+    parent = prepare_test_runs_parent(Path(__file__).resolve().parents[2], inside_copy=False)
+    with test_run_folder(parent) as folder, chrome_debugger() as address:
+        print(json.dumps([str(folder), address]), flush=True)
+        _ = sys.stdin.read()
 
 
 class BuildsPageProofFixture(unittest.TestCase):
@@ -121,9 +152,6 @@ class BuildsPageProofFixture(unittest.TestCase):
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
         _ = write_config_fixture(directory / "review_links.conf")
         _ = write_config_fixture(directory / "user_zone.conf")
-        root = Path(conf.read(directory / "build_folders.conf").text("roots.system")).expanduser()
-        _ = proof_chrome_socket_address(root)
-        environment["PAGE_PROOF_SOCKET_SETTINGS"] = json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP])
         try:
             result = run_process_group(command,
                 env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
