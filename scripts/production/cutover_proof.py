@@ -9,12 +9,15 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from http.client import HTTPConnection
+from itertools import zip_longest
+from os.path import commonprefix
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -43,6 +46,8 @@ from scripts.production import cutover, cutover_plan, followers, list_records, l
 from scripts.production.list_records import ItemState, ItemType, ListItem, QuestionItemKind
 
 TOOL = (str(PY), str(PROOF))
+SHOWN_PATHS = 40
+SHOWN_CHARACTERS = 200
 
 
 def checkout_revision() -> str:
@@ -155,8 +160,75 @@ class BoxPrograms:
         return self.notice
 
 
-def content() -> dict[str, backup.Entries]:
-    return {store.name: backup.scan(store) for store in list_stop.read_settings().stores}
+@dataclass(frozen=True)
+class Reading:
+    """The entries of each store at one time, and the place that holds the bytes of each store."""
+    entries: dict[str, backup.Entries]
+    places: dict[str, Path]
+
+    def differences(self, other: Reading) -> list[tuple[str, str]]:
+        """Give the store name and the path of each different entry."""
+        return [(name, path) for name, old in self.entries.items()
+                for path in sorted(old.keys() | other.entries[name].keys())
+                if old.get(path) != other.entries[name].get(path)]
+
+
+def live_reading() -> Reading:
+    stores = list_stop.read_settings().stores
+    return Reading({store.name: backup.scan(store) for store in stores}, {store.name: store.path for store in stores})
+
+
+def saved_reading(folder: str) -> Reading:
+    """Read the stores and keep a copy of their bytes in the folder."""
+    live = live_reading()
+    for store in list_stop.read_settings().stores:
+        if live.entries[store.name]:
+            box.copy_store(store, Path(folder) / store.name)
+    return Reading(live.entries, {name: Path(folder) / name for name in live.places})
+
+
+def first_different_line(old: Path, new: Path) -> str:
+    try:
+        left, right = (path.read_bytes().decode().splitlines(keepends=True) for path in (old, new))
+    except (OSError, UnicodeDecodeError) as error:
+        return f"  no text to compare: {type(error).__name__}"
+    for number, (before, after) in enumerate(zip_longest(left, right, fillvalue=""), 1):
+        if before != after:
+            # A record can be one long line. Start near its first different character.
+            start = max(0, len(commonprefix((before, after))) - SHOWN_CHARACTERS // 4)
+            old_text, new_text = (line[start:start + SHOWN_CHARACTERS] for line in (before, after))
+            return f"  line {number} from character {start + 1}\n    old: {old_text!r}\n    new: {new_text!r}"
+    return "  the kept bytes are the same"
+
+
+def print_differences(part: str, old: Reading, new: Reading, paths: list[tuple[str, str]]) -> None:
+    """Print which of the paths changed between two readings."""
+    changed = set(old.differences(new))
+    shown = [place for place in paths if place in changed]
+    for name, path in shown[:SHOWN_PATHS]:
+        before, after = old.entries[name].get(path), new.entries[name].get(path)
+        if before is None or after is None:
+            print(f"{part}: {name} {path} {'added' if before is None else 'removed'}")
+            continue
+        fields = [field for field, different in (("kind", before["kind"] != after["kind"]),
+                                                 ("mode", before["mode"] != after["mode"]),
+                                                 ("content", before["content"] != after["content"])) if different]
+        print(f"{part}: {name} {path} changed: {', '.join(fields)}")
+        if "content" in fields and before["kind"] == after["kind"] == "file":
+            print(first_different_line(old.places[name] / path, new.places[name] / path))
+    if len(shown) > SHOWN_PATHS:
+        print(f"{part}: {len(shown) - SHOWN_PATHS} more paths")
+    _ = sys.stdout.flush()
+
+
+def same_data(before: Reading, stopped: Reading) -> bool:
+    """Compare the live stores with the first reading, and print the part of the run that made each difference."""
+    after = live_reading()
+    paths = before.differences(after)
+    print_differences("in the complete run", before, after, paths)
+    print_differences("before the restore", before, stopped, paths)
+    print_differences("in or after the restore", stopped, after, paths)
+    return not paths
 
 
 def die(target: StopState, report: Path) -> int:
@@ -179,36 +251,47 @@ def recoveries(model: Path, programs: BoxPrograms) -> None:
         original = b'{"model":"old","extra":{"keep":true}}\n'
         if case == "extra keys":
             _ = model.write_bytes(original)
-        before = content()
-        for state in StopState:
-            if state is StopState.RELEASED:
-                continue
-            report = box.REPORT / case / state.name
-            started = time.monotonic()
-            programs.server.start()
-            result = subprocess.run([*TOOL, "die", state, str(report)], check=False)
-            record = admission.read()
-            killed = result.returncode == -signal.SIGKILL and record is not None and record.state is state
-            label = f"{state}, model file {case}"
-            print(f"{'PASS' if killed else 'FAIL'} SIGKILL in {label} ({time.monotonic() - started:.2f} s)", flush=True)
-            if not killed:
-                raise RuntimeError(label)
-            check(f"restore from {label}", lambda: cutover.restore(programs) == 0 and not admission.is_stopped())
-            programs.server.stop()
-            check(f"data after {label}", lambda: content() == before and (
-                not model.exists() if case == "absent" else model.read_bytes() == original))
+        with tempfile.TemporaryDirectory(prefix="proof-before-") as folder:
+            before = saved_reading(folder)
+            for state in StopState:
+                if state is not StopState.RELEASED:
+                    recovery(state, case, before, programs, lambda: (
+                        not model.exists() if case == "absent" else model.read_bytes() == original))
+
+
+def recovery(state: StopState, case: str, before: Reading, programs: BoxPrograms,
+             model_is_same: Callable[[], bool]) -> None:
+    report = box.REPORT / case / state.name
+    started = time.monotonic()
+    programs.server.start()
+    result = subprocess.run([*TOOL, "die", state, str(report)], check=False)
+    record = admission.read()
+    killed = result.returncode == -signal.SIGKILL and record is not None and record.state is state
+    label = f"{state}, model file {case}"
+    print(f"{'PASS' if killed else 'FAIL'} SIGKILL in {label} ({time.monotonic() - started:.2f} s)", flush=True)
+    if not killed:
+        raise RuntimeError(label)
+    with tempfile.TemporaryDirectory(prefix="proof-stopped-") as folder:
+        stopped = saved_reading(folder)
+        check(f"restore from {label}", lambda: cutover.restore(programs) == 0 and not admission.is_stopped())
+        programs.server.stop()
+        check(f"data after {label}", lambda: same_data(before, stopped) and model_is_same())
 
 
 def moved(programs: BoxPrograms) -> bool:
-    before = content()
     programs.moved = True
     try:
-        status = cutover.run(checkout_revision(), box.REPORT / "moved", programs)
-        programs.server.stop()
+        with tempfile.TemporaryDirectory(prefix="proof-before-") as folder:
+            before = saved_reading(folder)
+            status = cutover.run(checkout_revision(), box.REPORT / "moved", programs)
+            programs.server.stop()
+            after = live_reading()
+            paths = before.differences(after)
+            print_differences("in the moved run", before, after, paths)
         report = (box.REPORT / "moved/report.md").read_text()
         faults = report.partition("## Faults\n")[2].partition("\n## ")[0].strip()
         return (status == 1 and faults == "- box has a different revision." and "different-checkout" in report
-                and not admission.is_stopped() and content() == before)
+                and not admission.is_stopped() and not paths)
     finally:
         programs.moved = False
 
