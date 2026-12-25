@@ -2824,7 +2824,19 @@ Each folder holds `.scratch.json` with its task, maker staff id, and times.
 The removal of a Git worktree also removes its Git registration.
 A failed removal prints a warning and does not fail the merge or the verdict.
 
-The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.
+The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, mv of a folder, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. The file of a redirect is no argument of its command. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.
+
+The guard also judges these places:
+
+- **A new folder directly in `/session/<name>`.** The same commands and a file write into a new folder are refused.
+  `unit`, `run`, `claude-<uid>` and each folder that exists stay allowed. A session with `TMPDIR` at `/session/<name>` can make folders there.
+  The refusal names `progress_history.py work-folder` when that session folder has the state of a unit run, and `$TMPDIR/<name>` for other files.
+- **A new file directly in /tmp, /tmp/claude or `/session/<name>`.** The guard judges `>`, `>>`, `>|`, `&>`, `&>>` and `>&`, tee, touch, cp, mv, mktemp, Write and NotebookEdit.
+  A file, socket or folder that exists stays allowed. A session with `TMPDIR` at `/session/<name>` can make files there.
+  The refusal names `$TMPDIR/<name>`.
+
+For a caller with no private `TMPDIR`, both refusals name `scratch.py new` in place of `$TMPDIR/<name>`.
+A folder or file that one of our programs makes does not pass the hook.
 Before its checks, the scratch guard uses the session-start path helper to restore only the input session id's missing temp folder with mode `0700`; an existing folder costs one `os.stat`, a missing or invalid id creates nothing, and a repair error allows the tool call to proceed to the checks.
 
 ### Claude session folders
@@ -2883,8 +2895,12 @@ The SessionStart hook updates the record and index under the root lock.
 A `/clear` records the new ID for the same folder.
 A timeout prints one line to stderr and skips the update.
 Bash tools inherit `TMPDIR` from Claude.
-Without the session root, the hook writes nothing.
-With the session root, the hook exports `/tmp/claude/session/<session id>` for Bash tools on a raw start.
+When Claude starts without `CLAUDE_SESSION_FOLDER`, the hook gives the session a folder in the session root (`session_folder.start_variables`).
+It uses the name rules of the launcher and writes the same record.
+It exports `TMPDIR` and `CLAUDE_SESSION_FOLDER` for Bash tools.
+That session holds no folder lock, so the session registry keeps its folder from other sessions.
+If the hook cannot make the folder, it makes no other folder. It tells the cause to the person and to the agent.
+No program makes a folder in `/tmp/claude/session`. The sweep still judges the old folders there.
 A folder setup error prints one line and Claude starts without a prepared folder.
 If another process holds the publication name, that line prints only when the launch fails.
 The message relay, the headless message and command checks, and the login probe start short helper sessions.
