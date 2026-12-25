@@ -99,6 +99,8 @@ The proof stops before the first operation if either role is unavailable.
 Each role runs the agent tools with its own session and no model.
 
 `inside.PageServer` runs the real page server. It can stop and start again.
+After each restart, the cutover gives the servers and both pages one shared limit of `cutover_start_seconds`.
+The proof also uses this value for the start of its server.
 The page server sends a pending message again only when it starts. A proof of a retry stops and starts the server.
 `inside.box_browser` opens a headless browser that reaches only the box.
 The copy gets one library file, `library_address` in `config/list_copy.conf`, before the box starts. The browser answers that address from the file. The Workflows page loads no library.

@@ -11,6 +11,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
+from itertools import chain, repeat
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
@@ -24,7 +25,7 @@ from scripts.production.list_records import ItemState, ItemType, WorkStep
 from scripts.production.list_settings import Model
 from scripts.production.staff_rows_test_support import RUNNER
 from scripts.production.test_the_list import MORTY
-from scripts.review_links import go_check, list_page, page_frame, review_link
+from scripts.review_links import for_you, go_check, list_page, page_frame, review_link
 
 REVISION = "1" * 40
 MOVED = "2" * 40
@@ -37,15 +38,18 @@ class TestPrograms:
     loaded: str = REVISION
     page_failure: bool = False
     restarts: list[Model] = field(default_factory=list)
+    deadlines: list[float] = field(default_factory=list)
 
     def restart(self) -> None:
         self.restarts.append(list_settings.read_model(list_records.folder(MORTY.id)))
 
-    def facts(self) -> tuple[cutover.MachineFacts, ...]:
+    def facts(self, deadline: float) -> tuple[cutover.MachineFacts, ...]:
+        self.deadlines.append(deadline)
         return (cutover.MachineFacts("natedev", REVISION, REVISION, STARTED, ("editor 123",)),
                 cutover.MachineFacts("mac", self.checkout, self.loaded, STARTED))
 
-    def check_pages(self) -> str:
+    def check_pages(self, deadline: float) -> str:
+        self.deadlines.append(deadline)
         if self.page_failure:
             raise OSError("The chart failed.")
         return ""
@@ -87,6 +91,9 @@ class CutoverTests(unittest.TestCase):
         _ = write_config_fixture(self.fixture.list_config.with_name("list_stop.conf"), (
             f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={root / 'backup'}\n"
             f"store.list={root / 'state'}\nonly.list=*/list/L*.md */list/.model.json\n"))
+        _ = write_config_fixture(self.fixture.list_config.with_name("list_copy.conf"), "cutover_start_seconds=300\n")
+        _ = write_config_fixture(self.fixture.list_config.with_name("review_links.conf"),
+                                 "page_request_timeout_seconds=15\nserver_port=8765\n")
         item = self.fixture.add(changes={"state": ItemState.WORKING, "item_type": ItemType.BUG})
         self.fixture.notices.clear()
         self.path = list_records.item_store(MORTY.id).path(item.id)
@@ -101,10 +108,6 @@ class CutoverTests(unittest.TestCase):
             result = cutover.main(arguments or self.arguments, programs=self.programs)
         self.assertEqual(result, expected, output.getvalue())
         return output.getvalue()
-
-    def write_server_config(self) -> None:
-        _ = write_config_fixture(self.fixture.list_config.with_name("list_copy.conf"), "server_start_seconds=90\n")
-        _ = write_config_fixture(self.fixture.list_config.with_name("review_links.conf"), "page_request_timeout_seconds=15\nserver_port=8765\n")
 
     def check_original(self) -> None:
         self.assertFalse(admission.is_stopped())
@@ -203,13 +206,38 @@ class CutoverTests(unittest.TestCase):
               patch.object(ssh_command, "run_command", return_value=reply)):
             cutover.LivePrograms().restart()
 
+    def test_each_restart_starts_one_limit(self) -> None:
+        with patch.object(cutover, "_start_deadline", lambda: 100.0 * len(self.programs.restarts)):
+            _ = self.command()
+            _ = self.command("restore")
+        # The facts and the pages share the first limit. The facts after the restore get the second one.
+        self.assertEqual(self.programs.deadlines, [100, 100, 200])
+
+    def test_mac_facts_get_the_remaining_time(self) -> None:
+        local = cutover.MachineFacts("natedev", REVISION, REVISION, STARTED)
+        mac = {"checkout": REVISION, "loaded": REVISION, "started": STARTED}
+        reply = subprocess.CompletedProcess(["ssh"], 0, json.dumps(mac) + "\nrc=0\n", "")
+        usual = ssh_command.DEFAULT_TIMEOUT_SECONDS
+        for deadline, remaining in ((350.0, 250.0), (50.0, 0)):
+            with (self.subTest(remaining=remaining), patch.object(cutover, "_command", return_value=""),
+                  patch.object(cutover, "_open_files", return_value=()),
+                  patch.object(cutover, "local_facts", return_value=local) as read,
+                  patch.object(cutover, "time", Mock(monotonic=lambda: 100.0)),
+                  patch.object(ssh_command, "run_command", return_value=reply) as run):
+                cutover.LivePrograms().restart()
+                facts = cutover.LivePrograms().facts(deadline)
+                self.assertEqual(facts, (local, cutover.MachineFacts("Mac", REVISION, REVISION, STARTED)))
+                self.assertEqual([call.args[1:] for call in read.call_args_list], [(deadline,)])
+                self.assertEqual([call.args[1:] for call in run.call_args_list], [(usual,), (remaining + 15 + usual,)])
+                self.assertIn(f"time.monotonic() + {remaining})", str(run.call_args_list[-1].args))
+
     def test_list_page_notice(self) -> None:
         notice = list_page.list_read_notice(["List rows", "A & B"]).encode()
         page = page_frame.STUDIO_PAGE_PATH
         for stays in (False, True):
             reads: list[str] = []
 
-            def read(path: str) -> bytes:
+            def read(path: str, _remaining: float) -> bytes:
                 reads.append(path)
                 return notice if path == page and (stays or len(reads) == 1) else b"<html>Ready</html>"
 
@@ -227,55 +255,85 @@ class CutoverTests(unittest.TestCase):
                 _ = self.command("restore")
 
     def test_page_reads_after_restart(self) -> None:
-        self.write_server_config()
         studio = page_frame.STUDIO_PAGE_PATH
         chart = studio + "?org-chart=1"
-        notice = list_page.list_read_notice(["List rows"]).encode()
         good = Mock(status=200, read=lambda: b"<html>Ready</html>")
+        notice = list_page.list_read_notice(["List rows"]).encode()
         partial = Mock(status=200, read=lambda: notice)
         busy = Mock(status=503, read=lambda: b"Starting")
         failed = Mock(status=500, read=lambda: b"Failed")
         empty = Mock(status=200, read=lambda: b"")
-        late = TimeoutError("timed out")
+        stuck = Mock(status=200, read=Mock(side_effect=TimeoutError("timed out")))
+        no_connection = TimeoutError("timed out")
         refused = ConnectionRefusedError("Connection refused")
+        no_address = subprocess.TimeoutExpired("tailscale", 2)
+        address = for_you.ConsoleAddress("192.0.2.7", 8765)
         now = 0.0
-        reads: list[str] = []
+        replies: list[tuple[float, Mock | OSError]] = []
+        reads: list[tuple[str, float]] = []
 
         def wait(seconds: float) -> None:
             nonlocal now
             now += seconds
 
-        def request(_method: str, path: str) -> None:
-            reads.append(path)
-            wait(15)
+        def connect(_host: str, _port: int, timeout: float) -> Mock:
+            def request(_method: str, path: str) -> None:
+                reads.append((path, round(timeout, 1)))
+                if replies[0][1] is no_connection:
+                    wait(replies.pop(0)[0])
+                    raise no_connection
 
-        # Each request takes 15 s and each pause 0.2 s. Thus the sixth read ends after the total limit of 90 s.
-        clock = Mock(wraps=time, monotonic=lambda: now, sleep=wait)
-        for name, answers, expected, fault in (
-            ("one timeout", [late, good, good], [studio] * 2 + [chart], ""),
-            ("one HTTP 503", [busy, good, good], [studio] * 2 + [chart], ""),
-            ("no page", [late] * 6, [studio] * 6, f"Cannot read 192.0.2.7{studio}. timed out"),
-            ("only HTTP 503", [busy] * 6, [studio] * 6, f"192.0.2.7{studio} returned HTTP 503."),
-            ("one chart timeout", [good, late, good], [studio] + [chart] * 2, ""),
-            ("one chart HTTP 503", [good, busy, good], [studio] + [chart] * 2, ""),
-            ("no chart", [good] + [late] * 5, [studio] + [chart] * 5, f"Cannot read 192.0.2.7{chart}. timed out"),
-            ("good chart after the limit", [late] * 5 + [good] * 2, [studio] * 6 + [chart], ""),
-            ("no chart after the limit", [late] * 5 + [good, late], [studio] * 6 + [chart],
+            def answer() -> Mock:
+                seconds, reply = replies.pop(0)
+                wait(min(seconds, timeout))
+                if seconds > timeout:
+                    raise TimeoutError("timed out")
+                if isinstance(reply, OSError):
+                    raise reply
+                return reply
+
+            return Mock(request=request, getresponse=answer)
+
+        # Each answer has its time in seconds. Each read has its request limit. The total limit is 300 s.
+        cases: tuple[tuple[str, int, list[tuple[float, Mock | OSError]], list[tuple[str, float]], str], ...] = (
+            ("slow pages", 0, [(133, good), (60, good)], [(studio, 300), (chart, 167)], ""),
+            ("one HTTP 503", 0, [(15, busy), (1, good), (1, good)],
+             [(studio, 300), (studio, 284.8), (chart, 283.8)], ""),
+            ("one timeout in the connection", 0, [(15, no_connection), (1, good), (1, good)],
+             [(studio, 300), (studio, 284.8), (chart, 283.8)], ""),
+            ("one timeout in the body", 0, [(15, stuck), (1, good), (1, good)],
+             [(studio, 300), (studio, 284.8), (chart, 283.8)], ""),
+            ("one chart HTTP 503", 0, [(1, good), (15, busy), (1, good)],
+             [(studio, 300), (chart, 299), (chart, 283.8)], ""),
+            ("one address timeout", 1, [(1, good), (1, good)], [(studio, 299.8), (chart, 298.8)], ""),
+            ("no address", 2000, [], [], f"Cannot read {studio}. cannot find the console server address"),
+            ("no page", 0, [(301, good)], [(studio, 300)], f"Cannot read 192.0.2.7{studio}. timed out"),
+            ("notice, then no page", 0, [(1, partial), (300, good)], [(studio, 300), (studio, 298.8)],
+             f"Cannot read 192.0.2.7{studio}. timed out"),
+            ("only HTTP 503", 0, [(299.9, busy), (1, busy)], [(studio, 300), (studio, 15)],
+             f"192.0.2.7{studio} returned HTTP 503."),
+            ("no chart", 0, [(133, good), (168, good)], [(studio, 300), (chart, 167)],
              f"Cannot read 192.0.2.7{chart}. timed out"),
-            ("notice, then no page", [partial] + [late] * 5, [studio] * 6, f"Cannot read 192.0.2.7{studio}. timed out"),
-            ("refused", [refused], [studio], f"Cannot read 192.0.2.7{studio}. Connection refused"),
-            ("HTTP 500", [failed], [studio], "returned HTTP 500"),
-            ("timeout, then HTTP 500", [late, failed], [studio] * 2, "returned HTTP 500"),
-            ("empty page", [empty], [studio], "and 0 bytes"),
-            ("chart HTTP 500", [good, failed], [studio, chart], "returned HTTP 500"),
-            ("refused chart", [good, refused], [studio, chart], f"Cannot read 192.0.2.7{chart}. Connection refused"),
-        ):
+            ("good chart after the limit", 0, [(299.9, busy), (1, good), (15, good)],
+             [(studio, 300), (studio, 15), (chart, 15)], ""),
+            ("no chart after the limit", 0, [(299.9, busy), (1, good), (16, good)],
+             [(studio, 300), (studio, 15), (chart, 15)], f"Cannot read 192.0.2.7{chart}. timed out"),
+            ("refused", 0, [(0, refused)], [(studio, 300)], f"Cannot read 192.0.2.7{studio}. Connection refused"),
+            ("HTTP 500", 0, [(0, failed)], [(studio, 300)], "returned HTTP 500"),
+            ("empty page", 0, [(0, empty)], [(studio, 300)], "and 0 bytes"),
+            ("refused chart", 0, [(0, good), (0, refused)], [(studio, 300), (chart, 300)],
+             f"Cannot read 192.0.2.7{chart}. Connection refused"),
+        )
+        clock = Mock(wraps=time, monotonic=lambda: now, sleep=wait)
+        for name, address_faults, answers, expected, fault in cases:
             self.programs = TestPrograms()
             self.arguments[-1] = str(self.report / name)
+            now = 0.0
+            replies[:] = answers
             reads.clear()
-            connection = Mock(request=request, getresponse=Mock(side_effect=answers))
-            with (self.subTest(name=name), patch.object(cutover, "HTTPConnection", return_value=connection),
-                  patch.object(go_check, "server_address", return_value=("192.0.2.7", 8765)),
+            addresses = chain(repeat(no_address, address_faults), repeat(address))
+            with (self.subTest(name=name), patch.object(cutover, "HTTPConnection", connect),
+                  patch.object(for_you, "console_address", side_effect=addresses),
                   patch.object(cutover, "time", clock),
                   patch.object(self.programs, "check_pages", cutover.LivePrograms().check_pages)):
                 output = self.command(expected=int(bool(fault)))
@@ -287,22 +345,20 @@ class CutoverTests(unittest.TestCase):
                 self.assertEqual(self.programs.restarts, [Model.NEW, Model.OLD])
 
     def test_server_start_retries_unavailable_after_request_timeout(self) -> None:
-        self.write_server_config()
         ready = json.dumps({"revision": REVISION, "started": STARTED}).encode()
         responses = [Mock(status=503, read=lambda: b"Starting"), Mock(status=200, read=lambda: ready)]
         connection = Mock(getresponse=Mock(side_effect=responses))
-        clock = Mock(monotonic=Mock(side_effect=[0, 16]))
+        clock = Mock(monotonic=Mock(return_value=16))
         with (patch.object(cutover, "_command", return_value=REVISION),
               patch.object(go_check, "server_address", return_value=("natedev", 8765)),
               patch.object(review_link, "tailscale_ip", return_value="192.0.2.7"),
               patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
               patch.object(cutover, "time", clock)):
-            facts = cutover.local_facts("Mac")
+            facts = cutover.local_facts("Mac", 300)
         self.assertEqual((facts.loaded, facts.started), (REVISION, STARTED))
         self.assertEqual([call.args for call in connect.call_args_list], [("192.0.2.7", 8765)] * 2)
 
-    def test_server_address_failure_retries_until_the_deadline(self) -> None:
-        self.write_server_config()
+    def test_server_start_fault_retries_until_the_deadline(self) -> None:
         ready = json.dumps({"revision": REVISION, "started": STARTED}).encode()
         connection = Mock(getresponse=Mock(return_value=Mock(status=200, read=lambda: ready)))
         failure = subprocess.TimeoutExpired("tailscale", 5)
@@ -310,19 +366,24 @@ class CutoverTests(unittest.TestCase):
               patch.object(cutover, "_command", return_value=REVISION),
               patch.object(review_link, "tailscale_ip", side_effect=[failure, "192.0.2.7"]),
               patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
-              patch.object(cutover, "time", Mock(monotonic=Mock(side_effect=[0, 16])))):
-            facts = cutover.local_facts("Mac")
+              patch.object(cutover, "time", Mock(monotonic=Mock(return_value=16)))):
+            facts = cutover.local_facts("Mac", 300)
             self.assertEqual((facts.loaded, facts.started), (REVISION, STARTED))
             self.assertEqual([call.args for call in connect.call_args_list], [("192.0.2.7", 8765)])
-        with (self.subTest(failure="lasting"),
-              patch.object(cutover, "_command", return_value=REVISION),
-              patch.object(review_link, "tailscale_ip", side_effect=failure) as address,
-              patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
-              patch.object(cutover, "time", Mock(monotonic=Mock(side_effect=[0, 16, 90])))):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                _ = cutover.local_facts("Mac")
-            self.assertEqual(address.call_count, 2)
-            connect.assert_not_called()
+        refused = Mock(request=Mock(side_effect=ConnectionRefusedError("Connection refused")))
+        for name, address, error, connections in (
+            ("lasting", Mock(side_effect=failure), subprocess.TimeoutExpired, 0),
+            ("refused connection", Mock(return_value="192.0.2.7"), ConnectionError, 2),
+        ):
+            with (self.subTest(failure=name),
+                  patch.object(cutover, "_command", return_value=REVISION),
+                  patch.object(review_link, "tailscale_ip", address),
+                  patch.object(cutover, "HTTPConnection", return_value=refused) as connect,
+                  patch.object(cutover, "time", Mock(monotonic=Mock(side_effect=[16, 300])))):
+                with self.assertRaises(error):
+                    _ = cutover.local_facts("Mac", 300)
+                self.assertEqual(address.call_count, 2)
+                self.assertEqual(connect.call_count, connections)
 
     def test_failed_transition(self) -> None:
         write = admission.write

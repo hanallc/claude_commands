@@ -109,7 +109,7 @@ class IndependentServer(inside.PageServer):
                   + f"stop holders {sorted(holders)}", file=sys.stderr, flush=True)
             if not independent:
                 raise RuntimeError("The server needs an independent parent.")
-            deadline = time.monotonic() + conf.read(manifest.CONFIG).number("server_start_seconds")
+            deadline = time.monotonic() + conf.read(manifest.CONFIG).number("cutover_start_seconds")
             while True:
                 try:
                     _ = self.page("/console/loaded-revision")
@@ -122,8 +122,8 @@ class IndependentServer(inside.PageServer):
             print(self.log.read_text(errors="replace")[-4000:], file=sys.stderr)
             raise
 
-    def page(self, path: str) -> bytes:
-        return cutover.read_page((box.BOX_ADDRESS, conf.read("review_links").whole("server_port")), path)
+    def page(self, path: str, remaining: float = 0) -> bytes:
+        return cutover.read_page((box.BOX_ADDRESS, conf.read("review_links").whole("server_port")), path, remaining)
 
 
 @dataclass
@@ -136,14 +136,15 @@ class BoxPrograms:
         self.server.stop()
         self.server.start()
 
-    def facts(self) -> tuple[cutover.MachineFacts, ...]:
-        data = list_records.json_fields(cast(object, json.loads(self.server.page("/console/loaded-revision"))))
+    def facts(self, deadline: float) -> tuple[cutover.MachineFacts, ...]:
+        answer = self.server.page("/console/loaded-revision", deadline - time.monotonic())
+        data = list_records.json_fields(cast(object, json.loads(answer)))
         checkout = "different-checkout" if self.moved else checkout_revision()
         return (cutover.MachineFacts("box", checkout, str(data["revision"]), str(data["started"])),)
 
-    def check_pages(self) -> str:
+    def check_pages(self, deadline: float) -> str:
         try:
-            self.notice = cutover.check_pages(self.server.page)
+            self.notice = cutover.check_pages(self.server.page, deadline)
         except (OSError, RuntimeError):
             print(self.server.log.read_text(errors="replace")[-4000:], file=sys.stderr)
             raise
