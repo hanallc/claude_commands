@@ -5064,9 +5064,10 @@ A PNG above `new_item.max_image_bytes` or the side limit of the server, or with 
 If the browser cannot make the picture, the box stays and a line says "Your browser cannot make this picture."
 In crop mode, a pane beside the panel shows the feedback box, its pictures and the buttons that send the words of the box.
 The buttons have the look of the page. Close item, Park and Mark read are not in the pane.
-The pane stays after Use crop. It has a second box with the draft key of the page box, so both have the same words and pictures, also after a page refresh.
-If a refresh removes the card, later words and a later crop stay in the draft of that card.
-The old Changes page holds its refresh until the zoom closes.
+The pane stays after Use crop. It has a second box with the draft key of the page box, so both have the same words and pictures.
+From the press on Crop until the pane closes, a page refresh waits, so the page replaces no card. The rule is in `pageTypingPause` of `page_frame.py`.
+When the pane closes, the page applies the waiting refresh. If that refresh removes the card, its words and its crop stay as a draft.
+A window without room for the pane has the same rule until the zoom closes.
 A button in the pane closes the zoom and presses the same button of the page.
 A window without room for the pane has no pane. The crop then goes to the box of the page.
 In a pair zoom, a badge in the tool row says Before or After.

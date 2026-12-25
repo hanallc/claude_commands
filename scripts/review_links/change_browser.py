@@ -1440,10 +1440,9 @@ function detailKey(detail){
 function holdsText(){
  return [...content.querySelectorAll('textarea,input[type=text]')].some(field=>field.value!=='' && !field.closest('form')?.hidden);
 }
-// Words and a crop from the image zoom need the card on the page.
-const zoomOpen=()=>document.documentElement.hasAttribute('data-image-zoom-open');
+// The end of a save can apply a waiting page without the pause of the refresh.
 function applyHeldPage(){
- if(!heldPage || activeSaves || zoomOpen() || holdsText()) return;
+ if(!heldPage || activeSaves || document.feedbackPane || holdsText()) return;
  const fresh=heldPage;heldPage=null;
  if(fresh.outerHTML===shownPage) return;
  const opened=new Set([...content.querySelectorAll('details[open]')].map(detailKey));
@@ -1501,7 +1500,6 @@ async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{
 }
 const pageRefresh=createPageRefresh(refreshPage,()=>content.dataset.refreshSeconds,()=>
  activeSaves ? 'An answer is saving.' : holdsText() ? 'You have text in a field.' : '');
-document.addEventListener('close',applyHeldPage,true);
 document.addEventListener('input',()=>{applyHeldPage();pageRefresh.changed();});
 window.addEventListener('hashchange',()=>{if(location.hash!==shownHash){navigation++;clearNotice();}show();});
 bindPage();show();

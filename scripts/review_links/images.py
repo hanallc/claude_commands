@@ -2499,10 +2499,9 @@ function bind(root) {
   showSequences(root);
   document.restorePastedImagePreviews?.(root);
   for (const form of forms(root)) {
-    syncAnswerRoutes(form, pictureState(imageId(form)).draft);
+    const state = pictureState(imageId(form));
+    syncAnswerRoutes(form, state.draft);
     form.elements.feedback?.addEventListener('input', () => {
-      // A refresh can remove the card and its state while the image zoom still writes to the form.
-      const state = pictureState(imageId(form));
       readEdit(form, state, true);
       syncAnswerRoutes(form, state.draft);
       saveDrafts();
@@ -2677,7 +2676,8 @@ async function submit(event) {
   }
 }
 const sending = () => [...pictureStates.values()].some(state => state.active);
-async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
+// The read after a send does not go through pageRefresh, so it waits for the feedback pane by itself.
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=pageTypingPause(0)) {
   const own = ++refreshRequest;
   const linked = linkedRequest();
   const isCurrent = () => own === refreshRequest && current() && linked === linkedRequest();

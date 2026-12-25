@@ -1,7 +1,8 @@
-"""Test the crop tool of the image zoom on private servers of the Mockups page, the Changes page and the List."""
+"""Test the crop tool of the image zoom on private servers and files of the pages that have a feedback box."""
 from __future__ import annotations
 
 import base64
+import json
 import re
 import shutil
 import subprocess
@@ -15,10 +16,10 @@ from typing import cast
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, list_exchange, list_records, list_settings, staff, the_list
 from scripts.production import list_destination
-from scripts.review_links import change_browser, image_store, images
+from scripts.review_links import change_browser, image_store, images, serve
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
-from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, browser_markup
 from scripts.review_links.test_images import WHEN_IMAGE, ImagesServerFixture
 
 WIDTH, HEIGHT = 1000, 600
@@ -43,6 +44,37 @@ async function openCrop(link = '[data-images] a[data-image-zoom]') {
  await one('[data-image-zoom-frame] img').decode();
  await whenImage(() => !tool('crop').disabled);
  tool('crop').click();
+}
+const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+// Hold each read of the page until arrive(). arrive() ends when the page has used the answer and reads no more.
+function holdPageRead(answer) {
+ const load = window.fetch, sent = Promise.withResolvers(), held = Promise.withResolvers();
+ let pending = 0;
+ window.fetch = async (url, options) => {
+  if (options?.method === 'POST') return load(url, options);
+  pending++;
+  try {
+   const reply = await (answer ?? load)(url, options);
+   if (new URL(url, location.href).pathname === location.pathname) {
+    // The whole answer is here before the test lets it arrive.
+    await reply.clone?.().text();
+    sent.resolve();
+    await held.promise;
+   }
+   return reply;
+  } finally { pending--; }
+ };
+ return {sent: sent.promise, arrive: async () => { held.resolve(); do await settle(); while (pending); }};
+}
+async function addPicture(card, color) {
+ const drawing = document.createElement('canvas'), pen = drawing.getContext('2d');
+ drawing.width = 600;drawing.height = 400;
+ pen.fillStyle = color;pen.fillRect(0, 0, 600, 400);
+ const link = document.createElement('a');
+ link.dataset.imageZoom = '';link.href = drawing.toDataURL();
+ link.innerHTML = '<img width="60" alt="A picture">';link.firstChild.src = link.href;
+ card.prepend(link);await link.firstChild.decode();
+ return link;
 }
 """
 
@@ -276,17 +308,18 @@ window.fetch = async (path, options) => {
 await openCrop();
 tool('use-crop').click();
 await whenImage(() => pictures(pane).length);
-const before = pageBox();
+window.boxBefore = pageBox();
 document.dispatchEvent(new Event('visibilitychange'));
-await whenImage(() => !before.isConnected && pageBox());
-const seen = [pictures(pane).length, saved(pane).length];
+await settle();
+const seen = [window.boxBefore.isConnected, pictures(pane).length, saved(pane).length];
 held.resolve();
 await whenImage(() => saved(pane).length && saved(pageBox().form).length);
 return seen;
-"""), [1, 0])
+"""), [True, 1, 0])
             self.type_keys(browser, "Larger, please.")
             self.assertEqual(run_script(browser, """
 tool('close').click();
+await whenImage(() => !window.boxBefore.isConnected && pageBox() && saved(pageBox().form).length);
 const box = pageBox();
 return [box.value.split('\\n')[0], box.textLength, pictures(box.form).length, saved(box.form).length];
 """), ["Larger, please.", len("Larger, please."), 1, 1])
@@ -420,26 +453,30 @@ return [...seen, center()];
                 for actual, wanted in zip(place, start, strict=True):
                     self.assertAlmostEqual(actual, wanted, delta=0.002)
 
-    def test_words_and_a_crop_after_a_refresh_removed_the_card_stay_a_draft(self) -> None:
+    def test_a_removed_card_stays_until_the_pane_closes_and_keeps_its_draft(self) -> None:
         with self.crop_page() as browser:
-            _ = run_script(browser, "await openCrop();")
-            # A new registration replaces the card, because it has the same owner and title.
-            _ = self.register("Crop this image")
-            _ = run_script(browser, """
-const before = pageBox();
+            [record] = images.records(self.root)
+            images.delete(self.root, record["id"])
+            self.assertEqual(run_script(browser, """
+const box = window.boxBefore = pageBox(), read = holdPageRead();
 document.dispatchEvent(new Event('visibilitychange'));
-await whenImage(() => !before.isConnected);
+await read.sent;
+await openCrop();
+await read.arrive();
+const seen = [box.isConnected];
 tool('use-crop').click();
 await whenImage(() => saved(pane).length);
-""")
+document.dispatchEvent(new Event('visibilitychange'));
+await read.arrive();
+return [...seen, box.isConnected];
+"""), [True, True])
             self.type_keys(browser, "Larger, please.")
             self.assertEqual(run_script(browser, """
 tool('close').click();
-const draft = () => one('[data-image-draft] textarea[name=feedback]');
-document.dispatchEvent(new Event('visibilitychange'));
-await whenImage(() => draft() && saved(draft().form).length);
-return [draft().value.split('\\n')[0], pictures(draft().form).length];
-"""), ["Larger, please.", 1])
+await whenImage(() => !window.boxBefore.isConnected);
+const words = [...document.querySelectorAll('[data-images] textarea[name=feedback]')].map(box => box.value).join();
+return [Boolean(one('[id^=image-draft-]')), words.split('Larger, please.').length - 1, pictures(one('[data-images]')).length];
+"""), [True, 1, 1])
 
 
 @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
@@ -459,7 +496,10 @@ class ChangesPageCropTests(ReviewLinksServerFixture):
         with browser.page(page.as_uri(), 1440, 1000):
             browser.wait_for_load(page.as_uri())
             self.assertEqual(run_script(browser, """
-const box = one('section[data-type=changes] textarea[name=feedback]');
+// The page is a file, so no server saves the picture.
+const box = one('section[data-type=changes] textarea[name=feedback]'), load = window.fetch;
+window.fetch = async (url, options) => url === '/console/pasted-image'
+ ? Response.json({path:'/pasted/0123456789abcdef0123.png'}) : load(url, options);
 await openCrop('section[data-type=changes] a[data-image-zoom]');
 const shown = [pane.hidden, [...pane.querySelectorAll('button')].map(button => button.textContent.trim())];
 tool('use-crop').click();
@@ -468,24 +508,97 @@ const buttons = [...box.form.querySelectorAll('button[name=outcome]')].map(butto
 return [shown[0], shown[1].join() === buttons.join(), buttons.length > 0, pictures(pane).length, pictures(box.form).length];
 """), [False, True, True, 1, 1])
 
+    def test_a_refresh_of_the_changes_waits_until_the_pane_closes(self) -> None:
+        case = self.review_fixture(changes=1)
+        markup = change_browser.render(change_browser.page_at(case.root, "/console/changes.html"), case.status).decode()
+        page = case.fixture.temporary / "changes.html"
+        _ = page.write_text(markup, encoding="utf-8")
+        browser = shared_firefox()
+        with browser.page(page.as_uri(), 1440, 1000):
+            browser.wait_for_load(page.as_uri())
+            self.assertEqual(run_script(browser, """
+const box = one('section[data-type=changes] textarea[name=feedback]');
+const link = await addPicture(box.form.parentElement, 'red'), read = holdPageRead(async () => new Response(FRESH));
+document.dispatchEvent(new Event('visibilitychange'));
+await read.sent;
+link.id = 'picture';
+await openCrop('#picture');
+await read.arrive();
+const stays = box.isConnected;
+tool('close').click();
+await whenImage(() => !box.isConnected);
+return [stays, one('[data-review-content]').textContent.includes('Renumbered moves')];
+""".replace("FRESH", json.dumps(markup.replace("Numbered moves", "Renumbered moves")))), [True, True])
+
+
+@unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+class ReviewPageCropTests(ReviewLinksServerFixture):
+    def test_a_removed_review_stays_until_the_pane_closes_and_keeps_its_draft(self) -> None:
+        case = self.review_fixture(changes=1)
+        case.use_legacy_change_index()
+        page = case.fixture.temporary / "review.html"
+        _ = page.write_bytes(serve.with_image_tools(browser_markup(case.root).encode()))
+        browser = shared_firefox()
+        with browser.page(page.as_uri(), 1440, 1000):
+            browser.wait_for_load(page.as_uri())
+            self.assertEqual(run_script(browser, """
+const row = one('[data-list-item][data-type=change]'), key = row.dataset.key, load = window.fetch;
+const form = () => one('[data-review] [data-review-form]'), times = (text, part) => text.split(part).length - 1;
+row.querySelector('.list-toggle').click();
+await whenImage(form);
+const link = await addPicture(form().parentElement, 'red'), index = JSON.parse(one('[data-review-index]').textContent);
+link.id = 'picture';
+index.r = index.r.filter(entry => entry[0] !== key);
+// The server has no review with this key. It saves the picture.
+window.fetch = async (url, options) => url === '/console/pasted-image'
+ ? Response.json({path:'/pictures/0123456789abcdef0123.png'}) : load(url, options);
+const facts = window.pageRefreshFacts();
+const read = holdPageRead(async (url, options) => {
+ if (new URL(url, location.href).searchParams.has('body')) return load(url, options);
+ facts.sequence++;
+ return {ok:true, json:async () => ({version:'removed', index, facts:{...facts}})};
+});
+document.dispatchEvent(new Event('visibilitychange'));
+await read.sent;
+await openCrop('#picture');
+await read.arrive();
+const box = form().elements.feedback, seen = [box.isConnected];
+tool('use-crop').click();
+await whenImage(() => saved(pane).length);
+const field = pane.querySelector('textarea');
+field.value = 'Larger, please.\\n' + field.value;
+field.dispatchEvent(new Event('input', {bubbles:true}));
+document.dispatchEvent(new Event('visibilitychange'));
+await read.arrive();
+seen.push(box.isConnected);
+const refreshed = new Promise(resolve => one('[data-review]').addEventListener('review-refreshed', resolve, {once:true}));
+tool('close').click();
+await refreshed;
+await whenImage(form);
+await settle();
+const words = form().elements.feedback.value;
+return [...seen, one('[data-review]').dataset.version, times(words, 'Larger, please.'), times(words, 'Image: ')];
+"""), [True, True, "removed", 1, 1])
+
 
 @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
 class ListItemCropTests(ListPageFixture):
     def add_picture(self) -> str:
-        """Give the JavaScript that puts a picture with the zoom link in a card."""
+        """Give the JavaScript that starts a crop of a picture and compares the buttons of the pane with the form."""
         return HELPERS + r"""
-const drawing=document.createElement('canvas');drawing.width=600;drawing.height=400;
-const addPicture=async(card,color)=>{
- const pen=drawing.getContext('2d');pen.fillStyle=color;pen.fillRect(0,0,600,400);
- const link=document.createElement('a');link.dataset.imageZoom='';link.href=drawing.toDataURL();
- link.innerHTML='<img width="60" alt="A picture">';link.firstChild.src=link.href;
- card.prepend(link);await link.firstChild.decode();
- return link;
-};
 const cropFrom=async link=>{
  link.click();await one('[data-image-zoom-frame] img').decode();await until(()=>!tool('crop').disabled);
  tool('crop').click();
 };
+const checkStyle=(form,selectors,names)=>{
+ for(const selector of selectors){
+  const copy=pane.querySelector(selector),page=form.querySelector(selector);
+  if(!copy || !page){check(false,'The pane or the form has no '+selector+'.');continue;}
+  for(const name of names) check(getComputedStyle(copy)[name]===getComputedStyle(page)[name],
+   selector+' has a different '+name+' in the pane: '+getComputedStyle(copy)[name]+', not '+getComputedStyle(page)[name]+'.');
+ }
+};
+const BUTTON=['backgroundColor','color','fontSize','fontWeight','height','minHeight','paddingLeft','borderRadius'];
 """
 
     def test_a_crop_goes_to_the_box_of_its_own_question(self) -> None:
@@ -501,21 +614,22 @@ const cropFrom=async link=>{
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(self.add_picture() + r"""
-const item=row(1),detail=await openRow(item);
-const cards=()=>[...detail.querySelectorAll('[data-studio-question-card]')];
-await until(()=>cards().length===2 && cards().every(card=>card.querySelector('textarea[name=feedback]')));
-const [first,second]=cards(),boxes=()=>[first,second].map(card=>pictures(card).length).join();
-await addPicture(first,'blue');
-await cropFrom(await addPicture(second,'red'));
+const detail=await openRow(row(1)),cards=[...detail.querySelectorAll('[data-studio-question-card]')];
+// The other question has no saved record, so its card gets no box.
+const box=()=>detail.querySelector('[data-studio-question-card] textarea[name=feedback]');
+await until(box);
+const card=box().closest('[data-studio-question-card]'),other=cards.find(found=>found!==card);
+check(cards.length===2,'The item has two questions.');
+const otherPicture=await addPicture(other,'blue');
+await cropFrom(await addPicture(card,'red'));
 tool('use-crop').click();
-await until(()=>boxes()!=='0,0');
-check(boxes()==='0,1','The crop of the second question goes to a different box: '+boxes());
+await until(()=>pictures(detail).length);
+check(pictures(card).length===1 && pictures(detail).length===1,'The crop goes to a different box.');
 tool('close').click();
 
-// The first card has no editable box, and the box of the second card is not its box.
-first.querySelector('textarea[name=feedback]').readOnly=true;
-first.querySelector('a[data-image-zoom]').click();
-check(tool('crop').hidden,'A card without an editable box has a Crop tool.');
+// The box of the first question is not the box of the other question.
+otherPicture.click();
+check(tool('crop').hidden,'A card without a box has a Crop tool.');
 """)
 
     def test_the_pane_has_the_send_buttons_of_the_item(self) -> None:
@@ -527,31 +641,72 @@ const item=row(1),detail=await openRow(item);
 const words=detail.querySelector('[data-feedback-form] textarea[name=words]');
 const names=buttons=>buttons.map(button=>button.textContent.trim()).join();
 await cropFrom(await addPicture(detail.querySelector('.list-panel'),'blue'));
-const page=words.form.querySelector('[value=tell]'),copy=pane.querySelector('[value=tell]');
 const sends=[...words.form.querySelectorAll('[value=question],[value=tell]')],shown=[...pane.querySelectorAll('button')];
 check(sends.length===2 && names(shown)===names(sends),'The pane has the wrong buttons: '+names(shown));
-for(const name of ['backgroundColor','color','fontSize','fontWeight','height','paddingLeft','borderRadius'])
- check(getComputedStyle(copy)[name]===getComputedStyle(page)[name],'Tell has a different '+name+' in the pane.');
+checkStyle(words.form,['[value=tell]'],BUTTON);
 tool('use-crop').click();
 await until(()=>pictures(words.form).length===1);
 """)
 
-    def test_words_after_the_question_left_stay_with_the_item(self) -> None:
+    def test_the_pane_has_the_button_style_of_a_question_card(self) -> None:
         _ = self.studio_team_question()
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(self.add_picture() + r"""
-const item=row(1),detail=await openRow(item);
-const card=()=>detail.querySelector('[data-studio-question-card]');
-await until(()=>card()?.querySelector('textarea[name=feedback]'));
-const id=card().dataset.studioQuestionCard;
-await cropFrom(await addPicture(card(),'red'));
-card().remove();
-const field=pane.querySelector('textarea');
-field.value='Larger, please.';field.dispatchEvent(new Event('input',{bubbles:true}));
-// The page returns a draft to the item of its missing question by this key.
-const edit=reviewDrafts.get(id)?.edit;
-check(edit?.draft.feedback==='Larger, please.' && edit.itemKey===item.dataset.key,'The draft lost its item: '+JSON.stringify(edit));
+const detail=await openRow(row(1)),form=()=>detail.querySelector('[data-studio-question-card] [data-review-form]');
+await until(form);
+await cropFrom(await addPicture(form().parentElement,'red'));
+checkStyle(form(),['button[value=answer]','button[value=question]'],BUTTON);
+checkStyle(form(),['.review-actions'],['display','flexWrap','alignItems','columnGap','rowGap']);
+""")
+
+    def test_the_pane_has_the_button_style_of_a_change_card(self) -> None:
+        with self.studio_linked_changes_fixture():
+            self.check_studio_linked_changes(self.add_picture() + r"""
+await openRow(row(1));
+await openChange(1);
+const form=change(1).querySelector('.studio-change-card [data-review-form]');
+await cropFrom(await addPicture(form.parentElement,'red'));
+const sends=[...pane.querySelectorAll('button')];
+check(sends.length>0,'The pane has no buttons.');
+checkStyle(form,sends.map(button=>'button[value="'+button.value+'"]'),BUTTON);
+checkStyle(form,['.review-actions','.review-action-group','.review-action-group>div'],
+ ['display','columnGap','rowGap','borderTopWidth','paddingTop','flexWrap']);
+checkStyle(form,['.review-action-group>span'],['display','color','fontSize','textTransform']);
+""")
+
+    def test_words_of_a_question_that_leaves_go_to_the_item_one_time(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+const detail=await openRow(row(1));
+await until(()=>detail.querySelector('[data-studio-question-card] textarea[name=feedback]'));
+""")
+            _ = the_list.close(MORTY.id, item.id, "Withdraw the question.", source=DWIGHT.name,
+                               assigned_to=the_list.ListCloseCaller(DWIGHT, True))
+            self.studio_review_check(self.add_picture() + r"""
+const card=()=>recordDetails(row(1))?.querySelector('[data-studio-question-card]');
+const box=card().querySelector('textarea[name=feedback]'),read=holdPageRead();
+const type=words=>{
+ const field=pane.querySelector('textarea');
+ field.value=words;field.dispatchEvent(new Event('input',{bubbles:true}));
+};
+document.dispatchEvent(new Event('visibilitychange'));
+await read.sent;
+await cropFrom(await addPicture(box.form.parentElement,'red'));
+type('Larger');
+await read.arrive();
+check(box.isConnected,'The page replaced the card while the pane was open.');
+type('Larger, please.');
+document.dispatchEvent(new Event('visibilitychange'));
+await read.arrive();
+check(box.isConnected,'The second refresh replaced the card while the pane was open.');
+tool('close').click();
+const message=()=>recordDetails(row(1))?.querySelector('[data-feedback-form] textarea[name=words]');
+await until(()=>message() && !card());
+await paint();
+check(message().value==='Larger, please.','The item has the wrong words: '+JSON.stringify(message().value));
 """)
 
 

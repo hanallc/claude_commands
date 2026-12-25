@@ -3106,7 +3106,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                   if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
     if linked is not None:
         heading = (names or staff_names.StaffNames(staff.StaffSnapshot(()))).role_label(showrunner, showrunner)
-        groups = '<div class="review-actions">'
+        groups = '<div class="review-actions change-actions">'
         if closes:
             groups += '<div class="review-action-group"><span>Your verdict</span><div>' + ''.join(closes) + '</div></div>'
         if returns:
@@ -3114,7 +3114,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                        + ''.join(returns) + '</div></div>')
         groups += '</div>'
     elif inline:
-        groups = '<div class="review-actions">'+''.join((*closes, *returns))+later+'</div>'
+        groups = '<div class="review-actions inline-actions">'+''.join((*closes, *returns))+later+'</div>'
     elif item.type == ReviewType.RESPONSE:
         receiver = receivers.get('question')
         label = receiver.name if isinstance(receiver, page_frame.SendTo) else owner
@@ -4723,8 +4723,8 @@ function installReviewBody(row,body){
 REVIEW_FORM_SCRIPT = REVIEW_SAVE_REPORTS_SCRIPT + r'''
 const reviewDrafts=window.frameElement?.linkedReviewDrafts ?? new Map();
 const reviewFormScope=form=>form.closest('[data-studio-question-card],[data-studio-change]') ?? recordDetails(recordFromDetail(form)) ?? form;
-// A form that left its row still takes words and the path of a picture, so it keeps the keys of its draft and its item.
-const reviewFormKeys=new WeakMap(),reviewFormItems=new WeakMap();
+// A form that left its row still takes the path of a picture, so it keeps the key of its draft.
+const reviewFormKeys=new WeakMap();
 const reviewFormKey=form=>form.elements.studio_item?.value ? form.elements.row.value :
  form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form)?.dataset.key ?? reviewFormKeys.get(form);
 const reviewFormEdits=new WeakMap();
@@ -4754,9 +4754,9 @@ function reviewActionLabel(button){
 function bindReviewForm(form,{zone,settings,send}){
  const remember=event=>rememberReviewDraft(form,event?.detail?.edited!==false);
  const words=form.elements.feedback,later=form.elements.later,assignee=form.elements.assignee;
+ const row=recordFromDetail(form);
  reviewFormKeys.set(form,reviewFormKey(form));
  const stored=reviewDrafts.get(reviewFormKey(form));
- reviewFormItems.set(form,recordFromDetail(form)?.dataset.key ?? stored?.edit.itemKey);
  const showFeedbackRetry=data=>{
   let button=form.querySelector('[data-review-feedback-retry]');
   if(!button){
@@ -4839,7 +4839,8 @@ function rememberReviewDraft(form,edited=false){
  draft.choice=draft.choice || previous?.draft.choice || '';
  if(!edited && previous && Object.keys(draft).every(field=>draft[field]===previous.draft[field])) return previous;
  if(!previous && !draft.feedback && !draft.later && !draft.choice && !draft.assignee) return;
- const edit={draft,itemKey:window.frameElement?.studioItemKey ?? row?.dataset.key ?? reviewFormItems.get(form)};
+ // A form that left its row still saves the path of a picture, so the draft keeps its item.
+ const edit={draft,itemKey:window.frameElement?.studioItemKey ?? row?.dataset.key ?? reviewFormEdits.get(form)?.itemKey};
  const record=stored ?? {cardId:cardId || key,title:row?.querySelector('.review-title')?.title,message:'',notice:null};
  if(previous?.draft.feedback!==draft.feedback){
   record.message='';
@@ -5712,7 +5713,7 @@ const mountReviewRow=entry=>reviewCardSummary(entry,Number(content.dataset.title
  entry.type==='bug' ? content.querySelector('[data-review-bug-icon]').innerHTML :
   filterRow('type').querySelector('[data-filter-value="'+entry.type+'"] .review-icon').outerHTML);
 const missingReview='This review is no longer on the Review page.';
-let missingCard=false,removedCard=null,visibleReviewDraftKey='',hiddenCreated=null;
+let missingCard=false,visibleReviewDraftKey='',hiddenCreated=null;
 function reviewNotice(){return content.querySelector('[data-review-notice]');}
 function syncReviewDraft(){
  const row=view.openItem,key=row?.dataset.key;
@@ -6296,7 +6297,7 @@ async function refreshReview(current,pauseForTyping){
 function applyReviewIndex(payload){
  focusAfterLoad=rememberFocus();
  if(view.openItem) rememberItem(view.openItem);
- const previous=index,openBody=bodies.get(view.openItem?.dataset.key);
+ const previous=index;
  index=readIndex(payload.index);content.dataset.version=payload.version;
  retainedDrafts.clear();
  for(const [key,entry] of previous){
@@ -6366,7 +6367,6 @@ function applyReviewIndex(payload){
  for(const [key,result] of saved) savedEntry(key,result);
  const openKey=view.openItem?.dataset.key;
  if(view.opened.has(openKey) && !index.has(openKey) && !missingDeliveryEntry(openKey)){
-  removedCard={key:openKey,entry:previous.get(openKey),body:openBody};
   missingCard=true;view.closeCard(openKey);
  }
  bind();
@@ -6388,17 +6388,6 @@ if(content.hasAttribute('data-checking')) checkReviewSoon();
 ''' + page_frame.LIST_ITEM_DIALOG_SCRIPT + r'''
 reviewDraftsChanged=()=>queueMicrotask(()=>{
  let changed=false;
- // The image zoom can add words after a refresh removed the card. The card then stays, as with earlier words.
- if(removedCard && reviewDraftWords(removedCard.key)){
-  const {key,entry,body}=removedCard;
-  removedCard=null;
-  if(!index.has(key)){
-   index.set(key,entry);
-   retainedDrafts.add(key);
-   if(body) bodies.set(key,{...body,version:content.dataset.version});
-   changed=true;
-  }
- }
  for(const key of retainedDrafts){
   if(reviewDraftWords(key) || pendingSaves.has(key)) continue;
   retainedDrafts.delete(key);
