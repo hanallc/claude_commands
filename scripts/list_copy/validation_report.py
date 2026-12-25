@@ -170,6 +170,11 @@ CRASH = re.compile(r'^  File ".*\n(?: .*\n)*(\S.*)', re.MULTILINE)
 TOOL_PART = re.compile(r"(?:[\w.-]+: )?(\S+)\.py \S+ ended with -?\d+: (?=stderr: |stdout: )")
 # A tool that ends with 0 gives its errors without the program and the exit code.
 TOOL_NAME = re.compile(r"^[a-z]+(?:_[a-z]+)+: ")
+# The start of the cause of a failed recording, and its plain words.
+RECORDING_CAUSES = (
+    (re.compile(r"^ffmpeg failed"), "The program that makes the video failed"),
+    (re.compile(r"^Command .* timed out after"), "The program that makes the video did not end after"),
+)
 MESSAGES = {"send": "Messages to agents", "pushover": "Phone alerts"}
 TITLE = "Move the List to the new work queue?"
 EMPTY_LIST_REPORT = ListReport(revision="", count=0, operations=[], failures=[], not_built=[], background=[])
@@ -392,15 +397,23 @@ def _recording_exists(folder: Path, full: FullRun) -> bool:
     return bool(full["recording"]) and (folder / full["recording"]).is_file()
 
 
+def _recording_cause(full: FullRun) -> str:
+    """Give the first line of the cause in plain words. The group of the recording shows the full text."""
+    cause = "".join(full["recording_failure"].strip().splitlines()[:1]).rstrip(" :.")
+    for start, words in RECORDING_CAUSES:
+        cause = start.sub(words, cause)
+    return f" The cause: {cause}." if cause else ""
+
+
 def _missing_files(folder: Path, full: FullRun) -> list[str]:
     missing = [f"The picture {picture['file']}: {picture['caption']}" for picture in full["pictures"]
                if not (folder / picture["file"]).is_file()]
     if not full["pictures"]:
         missing.append("The pictures. They show the pages after the move.")
     if not _recording_exists(folder, full):
-        missing.append("The recording. It shows the pages after the move.")
+        missing.append("The recording. It shows the pages after the move." + _recording_cause(full))
     elif full["recording_failure"]:
-        missing.append("A part of the recording. It shows the pages after the move.")
+        missing.append("A part of the recording. It shows the pages after the move." + _recording_cause(full))
     return missing
 
 
@@ -468,9 +481,10 @@ def _failures(problems: Sequence[Problem], missing: Sequence[str]) -> str:
 
 
 def _go(full: FullRun) -> str:
-    return _section("If you say Go", _card(
-        _text("The List stops for about"), f'<p class="number">{_measurement(_stop_time(full))}</p>',
-        _text("Then it starts again with the new work queue.")))
+    time = _stop_time(full)
+    stop = (_text("The List stops. The page cannot give the time, because a measurement is missing.", "warn") if time is None
+            else _text("The List stops for about") + f'<p class="number">{_duration(time)}</p>')
+    return _section("If you say Go", _card(stop, _text("Then it starts again with the new work queue.")))
 
 
 def _stays(full: FullRun) -> str:
@@ -530,7 +544,8 @@ def _parts(report: ListReport, full: FullRun) -> str:
     unfinished = _text(f"No result: {', '.join(names)}") if names else ""
     return _group("The six parts", _card(
         early, _text(f"Completed operations: {completed} of {total}.") if total else "", unfinished,
-        _table({"Part": 10, "Name": 46, "Result": 22, "Time": 22}, rows)), failed=bool(_problems(report, full)))
+        _table({"Part": 10, "Name": 46, "Result": 22, "Time": 22}, rows)),
+                  failed=bool(_problems(report, full)) or not full["ended"])
 
 
 def _refused(operation: ListOperation) -> bool:

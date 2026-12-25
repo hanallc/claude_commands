@@ -178,8 +178,13 @@ class ReportPageTests(unittest.TestCase):
             ("The limit of step 1, Stage 2. The time of the stop needs it.", no_limit),
             ("The time in this run of step 1, Stage 2. It shows how long the step took.", no_time),
             ("The time to put the old List back. You need it if the new List fails after Go.", {**full_run(), "restore_seconds": None}),
-            ("The recording. It shows the pages after the move.", {**full_run(), "recording": "", "recording_failure": "ffmpeg ended with 1."}),
-            ("A part of the recording. It shows the pages after the move.", {**full_run(), "recording_failure": "A frame is missing."}),
+            ("The recording. It shows the pages after the move.", {**full_run(), "recording": ""}),
+            ("The recording. It shows the pages after the move. The cause: The program that makes the video failed: No frame.",
+             {**full_run(), "recording": "", "recording_failure": "ffmpeg failed: No frame.\nConversion failed!"}),
+            ("The recording. It shows the pages after the move. The cause: The program that makes the video did not end after 60 seconds.",
+             {**full_run(), "recording": "", "recording_failure": "Command '['ffmpeg', '-y']' timed out after 60 seconds"}),
+            ("A part of the recording. It shows the pages after the move. The cause: A frame is missing: The page is closed.",
+             {**full_run(), "recording_failure": "A frame is missing: The page is closed."}),
             ("The picture absent.png: The Studio page", {**full_run(), "pictures": absent}),
             ("The pictures. They show the pages after the move.", {**full_run(), "pictures": []}),
             ("The outbox of parts 2 to 6. It shows the messages that these parts would send.", {**full_run(), "outbox": "absent.jsonl"}),
@@ -346,7 +351,9 @@ class ReportPageTests(unittest.TestCase):
         missing = '<span class="warn">Missing</span>'
         full["stop"][3]["measured_seconds"] = None
         page = self.page(full)
-        self.assertEqual(re.findall(numbers, page), [missing, "1 min 35 s"])
+        self.assertEqual(re.findall(numbers, page), ["1 min 35 s"])
+        self.assertIn('<p class="warn">The List stops. The page cannot give the time, because a measurement is missing.</p>'
+                      + "<p>Then it starts again with the new work queue.</p>", self.section(page, "If you say Go"))
         self.assertIn("The time in this run of step 4, Stage 5", self.section(page, "Missing results"))
         self.assertNotIn("56 s", self.section(page, "If you say Go"))
         full["stop"][3]["measured_seconds"] = 4
@@ -423,6 +430,14 @@ class ReportPageTests(unittest.TestCase):
                 full = full_run()
                 full["parts"][list(PARTS).index(key)] = PartResult(key=key, state="failed", seconds=3, failures=["It failed."])
                 self.assertEqual({title for state, title in groups(self.page(full)) if state}, opened | {"The six parts"})
+        with self.subTest("a part that did not run"):
+            full = full_run()
+            full["parts"][list(PARTS).index("owner_move")] = PartResult(key="owner_move", state="not run", seconds=None, failures=[])
+            self.assertEqual({title for state, title in groups(self.page(full)) if state}, {"Owner moves", "The six parts"})
+        with self.subTest("an early end with no other fault"):
+            page = self.page({**full_run(), "ended": ""})
+            self.assertIn("Not ready for Go: 0 failures, 0 missing results. The run ended early.", page)
+            self.assertEqual({title for state, title in groups(page) if state}, {"The six parts"})
         with self.subTest("a List operation"):
             results = [OperationResult(BUILT[0], {}, [], {}, {}, ("The page failed.",)), *map(passed, BUILT[1:])]
             self.assertEqual({title for state, title in groups(self.page(full_run(), results)) if state},
