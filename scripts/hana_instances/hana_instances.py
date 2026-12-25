@@ -492,9 +492,10 @@ def stop_checkout(checkout: Path, config: HanaInstancesConfig) -> None:
     remaining = _checkout_hanas(checkout, CheckoutScan(*collect_processes()))
     uses: CheckoutUseScan = CheckoutUsesSkipped()
     if not remaining:
-        from scripts.lint.folder_audit import process_uses
+        from scripts.lint import tmp_sweep
 
-        uses = _checkout_use_scan((checkout,), process_uses([checkout]))
+        uses = _checkout_use_scan((checkout,), tmp_sweep.process_uses_with_lsof(
+            tmp_sweep.PROC_DIR, (os.path.join(checkout.parent, ""),)))
     result = _check_checkout(checkout, remaining, uses, require_complete=False)
     if isinstance(result, CheckFailed):
         reason = result.reason if isinstance(remaining, CheckFailed) else f"{checkout}: {result.reason}"

@@ -69,7 +69,7 @@ class ChildPublicationTests(unittest.TestCase):
             "agents/detached_runs.py", "agents/shutdown.py", "copies/copies.py", "disks/cleanup_old_folders.py",
             "lib/build_copies.py", "lib/build_copy_wait.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
             "lib/removal_guard.py", "lib/scratch.py", "lib/session_folder.py", "lib/session_move.py",
-            "lint/folder_audit.py", "lint/sweep.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
+            "lint/sweep.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
             "mac_test/offload.py", "production/migrate_gate_words.py", "production/unit_move.py",
             "test_times/module_run.py", "worktree/worktree_links.py", "worktree/worktrees.py",
         )
@@ -1700,7 +1700,7 @@ for path in (original, staged, original.parent, staged / "child"):
     def test_clear_kept_copy_stays_out_of_inventory_and_removal(self) -> None:
         from scripts.hana_instances import hana_instances
         from scripts.lib import build_copies
-        from scripts.lint import folder_audit, tmp_sweep
+        from scripts.lint import tmp_sweep
         from scripts.production import staff
 
         copy = self.keep_test_copy()
@@ -1718,7 +1718,7 @@ for path in (original, staged, original.parent, staged / "child"):
 
         with (mock.patch.object(hana_instances, "check_checkout", side_effect=check_while_locked),
               mock.patch.object(hana_instances, "collect_processes", side_effect=AssertionError("read the process table")),
-              mock.patch.object(folder_audit, "process_uses", side_effect=AssertionError("scanned process paths"))):
+              mock.patch.object(tmp_sweep, "process_uses_with_lsof", side_effect=AssertionError("scanned process paths"))):
             row, = folders.kept_build_copies(root)
             self.assertEqual(row, copy)
             self.assertEqual(folders.recheck_kept_copy(row, scan), folders.Clear())

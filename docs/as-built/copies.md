@@ -74,7 +74,6 @@ The command refuses a folder name that a worktree of the same repo and unit has.
 The clone and its `target/` stay together, even when the caller has a session folder.
 The maker uses the `scratch` pattern. Each clone has one task hold.
 `scratch.py end` records the end in the hold and the task record. It keeps the folder for the manual removal list.
-The folder audit only lists task clones in the unit folders and directly in the build root. It keeps the clone and its `target/` even when the Mac needs space.
 `scratch.py new` still uses the session folder when the caller has one.
 Its Git children inherit the destination lease and busy lock.
 A Git child that only reads the source checkout takes no exclusive hold on it.
