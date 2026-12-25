@@ -20,6 +20,7 @@ from scripts.agents import detached_run_record, detached_runs, remote
 from scripts.lib import unit_runs
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.production import showrunners
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import showrunner_relationship, unit_membership
@@ -611,6 +612,18 @@ raise SystemExit(stall_watch.main())
             self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual({item.phase: item.reported for item in self.checkpoint_records()},
                          {"delivery": START + 120, "held": START + 180})
+
+    def test_a_checkpoint_report_that_the_courier_accepted_gets_no_second_send(self) -> None:
+        for result in (SAVED, SUBMITTED):
+            with self.subTest(text=result.text):
+                self.assertTrue(stall_watch.checkpoint_send_accepted(
+                    subprocess.CompletedProcess([], result.exit_code, result.text, "")))
+        _ = self.open_checkpoint()
+        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = SAVED.text
+        for at in (START, START + 60, START + 120):
+            self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual([item.reported for item in self.checkpoint_records()], [START + 60])
+        self.assertEqual(len(self.sent()), 1)
 
     def test_checkpoint_retries_every_group_member_after_send_times_out(self) -> None:
         record = self.open_checkpoint()
