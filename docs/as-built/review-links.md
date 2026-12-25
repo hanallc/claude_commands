@@ -1981,6 +1981,7 @@ The count line and bar show only states with members.
 Each member counts as **starting** after its stop is confirmed, even while other members stop.
 Each confirmed start on the target counts as **running**.
 **Elsewhere** counts a session that kept its account or started on a different destination.
+It also counts a worker that a later move kept stopped on a different account.
 The time estimate uses the same size and color as the count text.
 The card names the check of the session tabs while it holds a row and if the wait ends without a start.
 The page reads every `accounts_move_refresh_seconds` while a move runs.
