@@ -362,11 +362,10 @@ def item_view(item: Item) -> View:
     @contextmanager
     def view(page: Page) -> Generator[None]:
         record = item.record
-        index, event = next((index, change) for index, change in reversed(list(enumerate(record.log)))
-                            if not list_records.is_page_request_receipt(change))
+        index = validation.last_shown_entry(item.keeper, record)
         with page.open(page_frame.list_item_fragment(item.keeper, record.number)):
             page.wait(f"The page does not show the saved {item.identity}.", validation.CURRENT_ITEM,
-                      f'[data-list-item][data-key="{item.key}"]', index, event.time.isoformat(), "")
+                      f'[data-list-item][data-key="{item.key}"]', index, record.log[index].time.isoformat(), "")
             yield
     return view
 
