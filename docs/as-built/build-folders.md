@@ -378,7 +378,7 @@ In `.verify`, that place is no exception, so Git data there keeps the stage.
 A stage in a unit folder with other Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 A stage with content and no valid lock or lease also stays. Its row for a person has the reason `a stopped removal of this folder has content and no valid record`.
 A lock or lease that is a link or has a second link is not valid. A lock file of another user is not valid. A stage whose lock a program holds gets no row.
-A stage with a folder that the sweep user cannot open gets the same row for a person.
+A stage folder that the sweep user cannot open gets the same row for a person, also when a program of another user holds its lock.
 It lists each ready stage before it removes anything.
 In remove mode, it checks each stage again under its lock and completes one removal at a time.
 A stop request leaves the remaining stages for the next sweep.
