@@ -208,6 +208,8 @@ class RemovalSandbox:
 
     fixture: Path
     mount: BuildMount = BuildMount.REGULAR
+    binds: tuple[tuple[Path, Path], ...] = ()
+    """More mounts on Linux: a host folder and its path in the sandbox."""
 
     @property
     def checkout(self) -> Path:
@@ -251,7 +253,8 @@ class RemovalSandbox:
         return True
 
     def configure(self) -> None:
-        """Write the private roots, the staff record, each approval and the build output proof."""
+        """Write the private roots, the staff record, each approval, the build output proof and an empty queue view."""
+        from scripts.build_queue.queue_view_test_support import publish_queue_view
         from scripts.lint import sweep
 
         self.fixture.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -277,6 +280,7 @@ class RemovalSandbox:
         _ = self.outside.write_text("outside the removal fixture\n")
         self.approve(*removal_approval.RemovalKind)
         self.write_proof(sweep.BUILD_OUTPUT_RULE.record)
+        publish_queue_view(self.host_path(self.home / "buildlog"))
 
     def tab(self, session: str = PRODUCER, checkout: Path | None = None) -> ProducerTab:
         """Give the tab of a session in the sandbox. By default it is the producer in its own worktree."""
@@ -410,6 +414,8 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
         command.extend(("--bind", str(self.fixture), str(run)))
         if self.mount is BuildMount.BIND_UNIT:
             command.extend(("--bind", str(self.bind_source), str(self.build / "proof/unit")))
+        for source, target in self.binds:
+            command.extend(("--bind", str(source), str(target)))
         command.extend(("--ro-bind", str(self.checkout), str(LINUX_CHECKOUT), "--chdir", str(self.home)))
         for key, value in env.items():
             command.extend(("--setenv", key, value))

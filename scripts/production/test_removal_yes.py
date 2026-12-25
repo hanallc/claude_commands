@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shlex
 import subprocess
 import sys
@@ -580,12 +581,18 @@ class StopTests(YesCase):
         worktrees = [sweep.FinishedWorktree(path, path, path) for path in paths]
         sessions = session_sweep.SessionRows(folders=list(paths))
         copies = finished_output.FinishedBuildFolders(numbered_copies=tuple(map(finished_output.FinishedNumberedCopy, paths)))
-        with (mock.patch.object(sweep, "remove_finished_worktree", side_effect=remove(kinds[0], 0)),
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        with (mock.patch.object(sweep, "unfinished_worktree_ends", return_value=[]),
+              mock.patch.object(sweep, "finished_worktree_rows", return_value=worktrees),
+              mock.patch.object(sweep, "remove_finished_worktree", side_effect=remove(kinds[0], 0)),
+              mock.patch.object(plan, "publish"),
               mock.patch.object(session_sweep, "remove_ended_folder", side_effect=remove(kinds[1], "kept")),
               mock.patch.object(type(session_sweep.SESSION_RULE), "proved", return_value=True),
               mock.patch.object(finished_output, "remove_finished_numbered_copy", side_effect=remove(kinds[2], 0)),
               redirect_stdout(io.StringIO()) as printed):
-            self.assertEqual(sweep.remove_finished_kinds(copies, worktrees, sessions, 0, sweep.SweepNotices(),
+            self.assertEqual(sweep.end_finished_worktrees(plan, finished_output.ALL_SWEEP_FOLDERS, sweep.StepTimes(),
+                                                          removing=True), 0)
+            self.assertEqual(sweep.remove_finished_kinds(copies, sessions, 0, sweep.SweepNotices(),
                                                          sweep.StepTimes(), remove_copies=True), 0)
         self.assertEqual(removed, [worktrees[0], paths[0], copies.numbered_copies[0]])
         self.assertEqual(printed.getvalue().count("is stopped since"), 3)
@@ -733,6 +740,25 @@ class CommandTests(YesCase):
         self.assertEqual(status, 0, printed)
         self.listing.unlink()
         self.assertEqual((self.fault(BUILD), self.fault(RemovalKind.OLD_UNIT)), ("", ""))
+
+    def test_a_yes_starts_idle_worktree_output_and_cargo_berth_output(self) -> None:
+        for kind in (RemovalKind.IDLE_WORKTREE_OUTPUT, RemovalKind.CARGO_BERTH_OUTPUT):
+            with self.subTest(kind=kind):
+                reasons = sorted(sweep.proof_rules()[kind].reasons)
+                listing = self.publish("3a", *reasons)
+                printed = self.run_sweep("first-run", kind.value)[1]
+                for index, reason in enumerate(reasons):
+                    self.assertRegex(printed, rf"/build/p/u/{index}\b.*{re.escape(reason)}")
+                self.assertRegex(printed.splitlines()[-1],
+                                 rf"^{re.escape(kind.words)}: {len(reasons)} rows, .* \({kind.value} [0-9a-f]{{12}}\)$")
+                tab, lists = self.show(kind.value)
+                self.assertEqual(lists, [f"{kind.value}={listing}"])
+                self.assertNotEqual(self.fault(kind), "")
+                _ = tab.typed("yes")
+                status, printed = self.run_sweep("approve", "--words", "yes", *lists)
+                self.assertEqual(status, 0, printed)
+                self.assertTrue(removal_approval.yes_path(kind).is_file())
+                self.assertEqual(self.fault(kind), "")
 
     def test_one_fault_records_no_kind(self) -> None:
         tab, lists = self.show("build-output", "old-unit")

@@ -43,6 +43,8 @@ INITIAL_UID_MAP = ["0", "0", "4294967295"]
 
 class RemovalKind(Enum):
     BUILD_OUTPUT = "build-output"
+    IDLE_WORKTREE_OUTPUT = "idle-worktree-output"
+    CARGO_BERTH_OUTPUT = "cargo-berth-output"
     RETIRED_UNIT_BUILD = "retired-unit-build"
     FINISHED_WORKTREE = "finished-worktree"
     IDLE_COPY = "idle-copy"
@@ -64,6 +66,8 @@ class RemovalKind(Enum):
 KINDS_BY_NAME = {kind.value: kind for kind in RemovalKind}
 KIND_WORDS = {
     RemovalKind.BUILD_OUTPUT: "old build output on the build disk",
+    RemovalKind.IDLE_WORKTREE_OUTPUT: "unused build output of open worktrees",
+    RemovalKind.CARGO_BERTH_OUTPUT: "build output with test repositories of cargo-berth",
     RemovalKind.RETIRED_UNIT_BUILD: "build folders of retired units, with a hidden copy of commits that are not on main",
     RemovalKind.FINISHED_WORKTREE:
         "finished worktrees: the checkout, the build folder, the local branch and the branch on origin",
