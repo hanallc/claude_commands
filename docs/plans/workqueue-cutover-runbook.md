@@ -53,7 +53,8 @@ R1 is the commit of main at the start of this row.
    - ce49e7e01d1fa7111f8a06884bb533262aea9ac5: List 6410. The Description shows the words that filed the item.
    - 6b5069b6422b80f94bf8e44866257b908138f8cd: the copy tool approves only the Plan document that the operation wrote.
    - 12b82c009bb4461acc7be44a6f65e7dee3789e03: the picture step waits for a slow Studio page.
-   - bfee515f0cafacdc1c9c3dc6832b3e5f4da1e8b6: the cutover restarts and reads only the server on natedev. A Mac cannot stop it.
+   - 560c199b0f181c3fe44cc0e833ad73a9124981ba: the cutover restarts and reads only the server on natedev. A Mac cannot stop it.
+      A commit of only config files during the run does not restore the data.
    - f5c316e95cea9bd54a4071938646fdcc9a63fff5: the copy tool reads an item only after Studio shows its current details.
 6. Check each marked command against today's main before the stop. Run the scan start only in row 8.
 7. `APPROVED` is the first final run of happy, on commit 5c9b03a4e5413b2da65cb47e3646daeb63981be3. It has one folder for each part.
@@ -247,7 +248,7 @@ Expect one line, for natedev, and no error. Send these three values to workqueue
 `checkout` and `loaded` must both be the commit that `git rev-parse HEAD` prints.
 If the command gives an error or a value is different, the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
 After a repair, repeat row 0 from its first command.
-A line for a Mac means that commit bfee515f0c is not on main. Do not start row 2, and tell workqueue.
+A line for a Mac means that commit 560c199b0f is not on main. Do not start row 2, and tell workqueue.
 
 Row 0 does not replace the facts command of row 1B. Main can change between the two rows.
 
@@ -410,15 +411,30 @@ Use these steps directly before row 2 and directly before the release in row 7. 
    echo "changed files rc=$?"
    ```
 
-3. Look at each file. `changed_files.py` prints `READ` for each config file, also for a file that the List does not load. So use the list of sneezy:
-   - The files in `config/` that the List does not load: sneezy proves them, and this list is empty until then. A file that is not in this list counts as loaded.
-4. If each changed file is in that list, set `R="$NEW"` and read the facts. No run starts again, and the planned time stays.
+3. Look at each file. `changed_files.py` prints `READ` for each config file, also for a file that the List does not load. So use these lists.
+   sneezy made them from the code at 2fa7545970. A read with a computed key can be missing.
+   - The List does not load these files:
+     - `config/settings-orders.json` (each saved setting also changes it)
+     - `config/build_targets.conf`
+     - `config/cloud_gate.conf`
+     - `config/accounts.conf`
+     - `config/gate.conf`
+   - The List loads these files, but they change no validation result:
+     - `config/alerts.conf`
+     - `config/statusline.conf` (colors only)
+     - `config/models.conf` (the List reads only `[roles]`, for a promotion, a demotion or a change of director)
+   - The List loads these files, and they can change a validation result. A new run is necessary:
+     - `config/user_zone.conf`
+     - `config/producer_map.conf` (it can change the producer that gets a report)
+4. If each changed file is in the first or the second group, set `R="$NEW"` and read the facts. No run starts again, and the planned time stays.
    `checkout` must be the new R. `loaded` can still be the old R, because the page server does not restart for a config file. The run of row 2 restarts it.
    Send the new R to simone. simone gives the message of the row again with the new hash.
-5. In each other case, stop and tell workqueue at once. Before a release, the List stays stopped until simone decides.
+5. For `config/user_zone.conf`, `config/producer_map.conf` or any file that is not in these lists, stop and tell workqueue at once. Before a release, the List stays stopped until simone decides.
 
-If a config commit arrives while the run of row 2 is active, the run can end with "has a different revision". Then it restores the old data and opens the List.
-Use the steps above, and wait for a new "start on commit <hash>" of simone.
+If a config commit arrives while the run of row 2 is active, the run continues. It accepts a revision that differs from R only in `config/`.
+The section "Programs" of `report.md` shows the checkout and the loaded revision. If one is not R, look at the changed files before the release.
+For this, do the steps above. They also find `config/user_zone.conf` and `config/producer_map.conf`, which the run accepts.
+A commit with any other file still ends the run with "has a different revision". Then the run restores the old data and opens the List. Wait for a new "start on commit <hash>" of simone.
 
 ### Without that word
 
@@ -455,6 +471,15 @@ With such a file, a save of the List can wait for its own lock (List 6380).
 
 Write the start time of this row in the report. Row 7 has a limit of 15 minutes from this time.
 The director waits for the message of simone: "start on commit <hash>". The hash must be the current R. With another hash, or without the message, do not start. Tell simone and workqueue.
+A saved setting is live at once, but its commit comes later: from a job that runs about each 2 minutes, or with a merge.
+So directly before the start, compare main with R again. Both commands must print R:
+
+```sh
+git -C ~/.claude ls-remote origin refs/heads/main
+git -C ~/.claude rev-parse HEAD
+```
+
+If one prints another commit, do not start. Do the steps in "If main moved".
 Then the director sends the message to nate and starts one command for rows 2 through 6.
 Run it once. Use the commands in rows 3 through 6 to inspect the result.
 
@@ -534,7 +559,7 @@ The director checks the state. simone checks the program facts and the read resu
 scripts/lib/py scripts/list_stop/list_stop.py status
 ```
 
-Expect `switched`. The server on natedev must show R and a new start time.
+Expect `switched`. The server on natedev must show a new start time and R, or a commit that differs from R only in `config/`.
 The List and org chart must load. Each owner read must succeed.
 If the report shows a List page notice, simone checks the missing sources before the decision.
 A notice alone does not indicate a record fault.
@@ -569,7 +594,7 @@ Release only if all five conditions hold.
 1. The current `run` ended with status 0.
 2. The current `report.md` is complete.
 3. Its Faults section shows no fault.
-4. Main and the checkout show R. The server shows R, or the R of the run if only files changed that the List does not load.
+4. Main and the checkout show R. The server shows R, or the R of the run if "If main moved" set a new R after the run started.
 5. The message of simone is here: "release on commit <hash>". The hash is R. The director waits for this message.
 
 If the tool died or the report is incomplete, use `restore` in row 2.
@@ -686,9 +711,9 @@ If the file is `issues/question-*.md`, a proposal in `issues/` or a file in `cha
 
 ## 10. Move the owners sleepy and cables to the List
 
-This is step 32. Do it on Dec 26 after rows 8 and 9, planned at 16:00 +07. The time waits for simone.
+This is step 32. Do it on Dec 26 after rows 8 and 9, planned at 16:00 +07. simone accepted this time.
 The List stops two times, for about 1 minute each. The row takes about 10 minutes in total. Main can change in this row.
-A List stop starts only when nate is here and workqueue says so.
+A List stop starts only when workqueue says so.
 Before the first command, workqueue confirms the answer to point 6 of simone.
 If a program acts wrongly on the saved state of a Plan, its repair must be on main first.
 
