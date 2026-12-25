@@ -55,7 +55,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/happy.md and do its ste
 
 **Gotchas:** compare the type with `list_records.item_type`, not with the field `item_type`. A report and a question give their own type.
 
-### Phase 2 — The page words come from the definition (step 6B)  · status: todo
+### Phase 2 — The page words come from the definition (step 6B)  · status: done
 
 **Depends on:** none. Outside this plan: 5B and step 20 on main.
 
@@ -88,7 +88,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/happy.md and do its ste
 
 **Acceptance gate:** `scripts.production.test_workflow` and `scripts.review_links.test_list_page` pass, and the affected gate of the Delegation Context passes. On one sealed copy, the HTML of each List page is the same before and after the change. A changed word in the `workflow.conf` of the copy shows on the page.
 
-### Phase 3 — The List writes the count and the steps (step 21B, records)  · status: todo
+### Phase 3 — The List writes the count and the steps (step 21B, records)  · status: done
 
 **Depends on:** Phase 1. Outside this plan: step 20 and the List functions of step 22A on main.
 
@@ -123,7 +123,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/happy.md and do its ste
 
 **Acceptance gate:** `scripts.production.test_step_events` and `scripts.production.test_the_list` pass, and the affected gate of the Delegation Context passes. On a sealed copy with real histories, 20 units record steps at the same time; the report gives the lock time. The same run sends a repeated event, a late event and an event with an old count, and it repeats an event after a restart. The shown step stays correct in each case. With the switch off, a start, a close and a reopen write the same record as before.
 
-### Phase 4 — The List page shows the step (step 21B, page)  · status: todo
+### Phase 4 — The List page shows the step (step 21B, page)  · status: done
 
 **Depends on:** Phase 2, Phase 3
 
@@ -182,9 +182,9 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/happy.md and do its ste
 
 **Binds later work:** nothing stores the counted state, and nothing closes a plan by itself. "Was delivered" comes from the item log or from the stored state Delivered, so a later Close does not erase it.
 
-### Phase 6 — The approval of a Plan (step 22B, service)  · status: todo
+### Phase 6 — The approval of a Plan (step 22B, service)  · status: done
 
-**Depends on:** Phase 3, Phase 5. Outside this plan: the List functions of step 22A, and `scripts/direct/plan_sequence.py` of step 26A with the owner of each line, on main.
+**Depends on:** Phase 3, Phase 5. Outside this plan: the List functions of step 22A, and `scripts/direct/plan_sequence.py` of step 26A with the owner of each line.
 
 #### Work Order
 
@@ -243,9 +243,11 @@ The contract of the approval:
 - `scripts/production/plan_approval.py` — new module
 - `scripts/production/test_plan_approval.py` — the 11 cases, each button row with both buttons, a line that follows a later line, a line with no owner, and a stop after each write
 - `scripts/production/queue_order.py` — one operation that puts several items on top in their order
+- `scripts/production/the_list.py` — `part_of` in `ItemChanges`, and one write of `PlanApproved`
+- `docs/as-built/the-list.md` — the approval
 
 **Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/production/plan_approval.py`, `scripts/production/queue_order.py`
+- `impl` — `scripts/production/plan_approval.py`, `scripts/production/queue_order.py`, `scripts/production/the_list.py`, `docs/as-built/the-list.md`
 - `test` — `scripts/production/test_plan_approval.py`, from the two tables
 
 **State:** List records, queue order files, and one stored copy of each approved plan text.
@@ -254,7 +256,7 @@ The contract of the approval:
 
 **Acceptance gate:** `scripts.production.test_plan_approval` passes, and the affected gate of the Delegation Context passes. On a sealed copy, an approval that stops after each write and runs again gives the result of one full run, with no second item.
 
-### Phase 7 — A container becomes a Plan (step 22B, conversion)  · status: todo
+### Phase 7 — A container becomes a Plan (step 22B, conversion)  · status: done
 
 **Depends on:** Phase 5, Phase 6. Outside this plan: step 19 on main.
 
@@ -287,7 +289,7 @@ The contract of the approval:
 
 **Acceptance gate:** `scripts.production.test_the_list` passes, and the affected gate of the Delegation Context passes. On a sealed copy, the conversion of a real container changes no state, owner or place of its items.
 
-### Phase 8 — The Plan on the List page (step 22B, page)  · status: todo
+### Phase 8 — The Plan on the List page (step 22B, page)  · status: done
 
 **Depends on:** Phase 4, Phase 6, Phase 7
 
@@ -329,7 +331,7 @@ The contract of the approval:
 
 **Acceptance gate:** `scripts.production.test_workflow`, `scripts.production.test_plan_state`, `scripts.review_links.test_list_page` and `scripts.review_links.test_serve_plan_approval` pass, and the affected gate of the Delegation Context passes. In the browser of a sealed copy, the page shows each row of the counted state table, with "0 of 0" and with all items closed without delivery. Both buttons work, and a press during a List stop applies one time after the release. With the switch off, the page HTML is the same as before.
 
-### Phase 9 — The owner alone (step 25, page and work read)  · status: todo
+### Phase 9 — The owner alone (step 25, page and work read)  · status: done
 
 **Depends on:** Phase 8. Outside this plan: step 23B on main.
 
@@ -381,3 +383,171 @@ The contract of the approval:
 **Binds later work:** an item is open when it is not Delivered and not Closed. The producer reads the report and decides the owner. No owner changes by itself.
 
 **Ruled out:** a report that reads the meaning of the Next step. The Next step is free text.
+
+### Phase 11 — The other pages read the words from the file (step 6B, second part)  · status: done
+
+**Depends on:** Phase 2
+
+#### Work Order
+
+**Goal:** each console page except the Review page shows each List state, mark and type with the word from `config/workflow.conf`.
+
+**Spec:**
+1. New item dialog (`new_item_dialog.py`). `KINDS` names the `ItemType` member in place of the label text. `render_dialog` reads the definition one time and takes the `title` and the `aria-label` of each type button from `definition.word(...)`, escaped for HTML. The form values, `data-kind` and the icons do not change. Keep three fields in each `KINDS` row and the form value first, because `test_serve_new_items.py` reads them.
+2. Console (`console.py`). The phone link "Needs me" takes its word from the mark `needs_me`, escaped for HTML. `render` reads the definition one time and replaces a marker, as it does for the other markers.
+3. Org chart script (`studio_page.py`, `list_page.py`). `orgPart` makes a queue part at a press and shows the fixed state as its heading. The heading must show the word of the definition. Make `ORG_SCRIPT` a function that takes the JavaScript expression of the heading. `list_script` passes `pill_text('state')`. `data-org-part` and `ORG_PARTS` keep the fixed value.
+4. Search on the List page (`list_page.py`). The search text of a state and of a mark comes from the shown word, in Python (`eligible`) and in the browser (`stateSearchText`, `markSearchText`). The keys stay the fixed values. A search for the shown word finds the item. Pass the definition that the page build already read.
+5. Messages that the browser shows (`new_item_dialog.py`, `review_submissions.py`, `serve.py`, `list_question_delivery.py`). Each message below takes its state or type word from `workflow.read().word(...)` at the place that makes the message:
+   - "The Bug page data exceeds its size limit." and "Send page state from a console Bug dialog."
+   - "Send the instruction, start, and repeat for a Scheduled item."
+   - "This draft ID is for Scheduled. Start a new draft for this item type."
+   - "Cannot file the Proposal on the List: …"
+   - the "Studio Delivered pill", "Delivered token" and "Delivered item keys" messages
+   - "Scheduled run logs are unavailable." and "Could not confirm the Scheduled save. …"
+   - "Ask the question while the item is Working."
+6. With the present file, each page has the same bytes as before.
+7. These words stay fixed: stored titles such as "Feature: …", log lines on stderr, messages to agents, the status words of a page ("Paused", "Live"), alert states, `data-` attributes, form values and record keys.
+8. The For you page shows no state, mark or type word. Do not change it. Do not change the Review page (`review_page.py`), `the_list.py`, `list_records.py`, `org_chart.py` or `workflow.py`.
+9. Add no check, no guard and no refusal.
+
+**Files:**
+- `scripts/review_links/new_item_dialog.py` — the type buttons and three messages
+- `scripts/review_links/console.py` — the phone link
+- `scripts/review_links/studio_page.py` — the script of the org chart
+- `scripts/review_links/list_page.py` — the call of that script and the search text
+- `scripts/review_links/review_submissions.py` — two messages
+- `scripts/review_links/serve.py` — the messages of the Delivered pill and of the Scheduled runs
+- `scripts/review_links/list_question_delivery.py` — one message
+- `scripts/review_links/test_new_item_dialog.py` — tests
+- `scripts/review_links/test_console.py` — tests
+- `scripts/review_links/test_list_page.py` — tests
+
+**Workers:** 1 writer + 1 tester
+- `impl` — the seven production files
+- `test` — the three test files. With a private configuration folder that changes words: the type buttons of the dialog, the phone link, the heading in the script of the org chart, and a List search for a changed state word and a changed mark word (Python side). Extend the tests of Phase 2 where they cover the same behavior.
+
+**State:** none
+
+**Constraints from prior phases:** Phase 2 gives `workflow.read()`, `Definition.word()`, `workflow.FIXED`, and `list_script(definition)` with its helper `pill_text`. `pill_text` returns the expression unchanged when no word differs. Tests of Phase 2 use `CONF_DIR` for a private folder.
+
+**Acceptance gate:** the three test modules pass. The affected gate passes after the merge of main. On a sealed copy the pages are the same before and after, and changed words show.
+
+**Director's notes:**
+- This phase continues on the Phase 2 commit `949f9e2866`. Do not merge main.
+- Read `~/.claude/docs/console_pages.md` before you change a page.
+- No existing test changes its expected text.
+- Do not change the plan document or a file in `docs/as-built`.
+
+### Phase 12 — The List index holds the step and the Plan facts (steps 21B and 22B, records)  · status: done
+
+**Depends on:** Phase 3, Phase 5, Phase 6, Phase 7. Phases 4 and 8 depend on it.
+
+#### Work Order
+
+**Goal:** a List page can show the step of an item and the count of a Plan from the saved index, with no read of an item log.
+
+**Spec:**
+1. `ListSummary` holds the shown step, `part_of`, "was delivered while it is part of a Plan" and "the Plan is approved".
+2. The build of a saved row calculates these facts one time, from the full record.
+3. `plan_state.counted` accepts the summaries and gives the same result as with the full items.
+4. The index version becomes 8. The first start after the change reads the rows of versions 6 and 7 and makes no row again without a reason.
+5. No page changes.
+
+**Files:**
+- `scripts/production/list_records.py` — the facts in `ListSummary`, and `shown_step` on a summary
+- `scripts/production/plan_state.py` — `counted` on summaries
+- `scripts/production/the_list.py` — the facts in the saved row, and version 8
+- `scripts/production/test_plan_state.py` — tests
+- `scripts/production/test_the_list.py` — tests
+- `scripts/production/fixtures/list_rows/rows.json` — the saved example rows
+- `docs/as-built/the-list.md` — the facts in the index
+
+**Workers:** 1 writer + 1 tester — the summary and the count change together.
+- `impl` — `scripts/production/list_records.py`, `scripts/production/plan_state.py`, `scripts/production/the_list.py`, `docs/as-built/the-list.md`
+- `test` — `scripts/production/test_plan_state.py`, `scripts/production/test_the_list.py`, `scripts/production/fixtures/list_rows/rows.json`
+
+**State:** the List index, which the List can make again from the records.
+
+**Constraints from prior phases:** Phase 5 gives the counted state. Phase 6 and Phase 7 write `part_of`. Phase 3 writes the steps only with the switch on.
+
+**Acceptance gate:** `scripts.production.test_plan_state` and `scripts.production.test_the_list` pass, and the affected gate of the Delegation Context passes. On a sealed copy, the first read of the index after the change makes no row again for an item with no step, no Plan approval and no `part_of`, and each count from the summaries equals the count from the full items.
+
+### Phase 13 — The List saves the approval of a Plan from the page (step 22B, action)  · status: done
+
+**Depends on:** Phase 6, Phase 12. Phase 8 depends on it.
+
+#### Work Order
+
+**Goal:** a List page action approves one revision of a Plan, sends each start message and gives the result of each line.
+
+**Spec:**
+1. The List action `approve-plan` calls `plan_approval.approve` with the text of the revision that the form names. The text comes from the saved copy `plan_approval.approved_text(keeper, revision)`.
+2. The action uses the path of the other List actions: the form token, the hold for Undo, the List stop and the repeat with the same request.
+3. The action sends the saved start message of each item that the approval started.
+4. The producer of the Plan gets one message that lists the lines of `for_producer`. A repeated request sends no second message.
+5. The reply gives the result of each line, also when a line failed.
+6. No page shows the action. Phase 8 adds the buttons after nate's answer.
+
+**Files:**
+- `scripts/production/plan_approval.py` — the saved message to the producer
+- `scripts/review_links/list_page.py` — the action, its form fields, its delivery and its reply
+- `scripts/production/test_plan_approval.py` — tests of the message
+- `scripts/review_links/test_list_page_plan_approval.py` — tests of the action
+- `docs/as-built/the-list.md` — the action
+
+**Workers:** 1 writer + 1 tester — the message and the action change together.
+- `impl` — `scripts/production/plan_approval.py`, `scripts/review_links/list_page.py`, `docs/as-built/the-list.md`
+- `test` — `scripts/production/test_plan_approval.py`, `scripts/review_links/test_list_page_plan_approval.py`
+
+**State:** the items, the queue order and the Plan log, through `plan_approval.approve`, and one message in the log of the Plan.
+
+**Constraints from prior phases:** `plan_approval.approve` is safe to repeat with the same request and gives one result for each line. A Working item gives its saved notice again only for the same request.
+
+**Acceptance gate:** `scripts.production.test_plan_approval` and `scripts.review_links.test_list_page_plan_approval` pass, and the affected gate of the Delegation Context passes. On a sealed copy with the switch on, one request makes the items and saves the messages one time, a second run of the same request adds nothing, and a request that a List stop held applies one time after the release.
+
+### Phase 14 — A Plan names its document (step 26, link)  · status: done
+
+**Depends on:** Phase 6 and commit e20790ed4c of sleepy. Phase 8 and `plan_tool.py save` of sleepy use it.
+
+#### Work Order
+
+**Goal:** a Plan item holds the path of its document, and one function reads it.
+
+**Spec:**
+1. `plan_document.document(plan)` gives the full path of the document on this machine, or `NoDocument.ABSENT`.
+2. `plan_document.save_document(keeper, identity, document, run)` saves the path in `record_details["plan"]["document"]`. The saved text starts at the home folder (`~/...`), because both machines read the item.
+3. The same List write changes the design field to "ready" when it still names the run. When it names another run or no run, the design stays and the path is saved.
+4. A repeat changes nothing. Other keys in `record_details` stay.
+5. No real item gets the field before workqueue writes that the handover facts of e20790ed4c are complete.
+
+**Files:**
+- `scripts/production/plan_document.py` — the read and the save
+- `scripts/production/the_list.py` — the write beside `finish_design`
+- `scripts/production/test_plan_document.py` — the tests
+- `docs/as-built/the-list.md` — the field and its two functions
+
+**Workers:** 1 writer + 1 tester — the module and its tests are separate files.
+- `impl` — `scripts/production/plan_document.py`, `scripts/production/the_list.py`, `docs/as-built/the-list.md`
+- `test` — `scripts/production/test_plan_document.py`
+
+**State:** the header `record_details` and the design field of one Plan item.
+
+**Constraints from prior phases:** `list_design.finish` holds the rule of the design. `new_records.RecordDetails` is a dictionary by record key.
+
+**Acceptance gate:** `scripts.production.test_plan_document` and `scripts.production.test_record_details` pass, and the affected gate of the Delegation Context passes.
+
+### Phase 15 — The save commit  · status: done
+
+**Depends on:** the questions tip of sleepy, joined as `c228790712` of sneezy. It joins the last questions hash before its gate.
+
+#### Work Order
+
+**Goal:** a save that the server stored always finishes. When a message or an approval does not finish in one hour, the producer of the item gets one alert.
+
+**Spec:** `/session/happy/workqueue-happy-phase-15/implementation_prompt.md` holds the full Spec of both workers.
+
+**Workers:** 1 writer + 1 tester — the server code and its tests are separate files.
+- `impl` — the files in `/session/happy/workqueue-happy-phase-15/implementation_paths.txt`
+- `test` — the files in `/session/happy/workqueue-happy-phase-15/test_paths.txt`
+
+**Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes.
