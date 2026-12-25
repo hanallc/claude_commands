@@ -7376,7 +7376,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     if removing and full_linux:
         from scripts.lint import first_marks
 
-        # The marks come first: a later change in a folder would make its removal row stale.
+        # The marks come before the judgment: a later change in a folder would make its removal row stale.
         with steps.step("first marks"):
             first_marks.give_first_marks(root, stop_requested)
     retired = retired_units.free_names() if sys.platform != "darwin" else retired_units.CleanupNames(frozenset(), ())
