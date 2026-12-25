@@ -190,6 +190,7 @@ class KeptWorktree:
 @dataclass(frozen=True)
 class FinishedWorktree:
     path: Path
+    in_other_commits: bool = False
 
 
 def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
@@ -234,10 +235,14 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         # Only the sweep ends a worktree here. A settings file still makes a worktree not idle for make.
         generated = () if isinstance(keep_unfinished_work, SkipOpenWorkCheck) else settings_template.template_copies(path)
         reason = checkout_safety.checkout_keep_reason(path, read_directories=read_once, generated=generated)
+        in_other_commits = isinstance(keep_unfinished_work, OpenWork) and reason is WorktreeKeepReason.AWAITING_MAIN
+        if in_other_commits:
+            reason = checkout_safety.checkout_keep_reason(path, read_directories=read_once, generated=generated,
+                                                          accept_equal_changes=True)
         if reason is not None:
             rows.append(KeptWorktree(path, reason))
         else:
-            rows.append(FinishedWorktree(path))
+            rows.append(FinishedWorktree(path, in_other_commits))
     return tuple(rows)
 
 
@@ -411,7 +416,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if (in_use := gate_or_lock_keep(path)) is not None:
         return worktrees.Kept(path, in_use.value)
     heads = merged_branch.AdvertisedHeads(timeout)
-    found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(record, heads)
+    found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(
+        record, heads, accept_equal_changes=True)
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
         return found
     if reason := (worktrees.origin_retention(f"refs/heads/{record.branch}")
@@ -591,8 +597,8 @@ def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None 
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
-    return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
-                                          merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
+    pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes=True)
+    return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)
 
 

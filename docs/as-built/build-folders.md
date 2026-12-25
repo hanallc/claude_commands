@@ -677,7 +677,7 @@ Its numbered copy test in bubblewrap uses the real process check.
 
 In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
 Numbered copies use the same Git and process checks as finished worktrees before listing and under the removal claim.
-The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
+The sweep keeps a copy if HEAD is outside `origin/main`, also when main has equal changes, the checkout has changes, or a process works in it.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
 A saved removal can come from the hand command or the unit release, which make no Git check.
@@ -700,6 +700,7 @@ A worktree is finished when all of these are true:
    No ref under `refs/checkpoint-groups` points at its HEAD: such a checkout is on a merge tip. A ref check that fails keeps the worktree.
    No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
+   The sweep only: a HEAD outside `origin/main` passes when main has [equal changes](worktrees.md#equal-changes-on-main) for each of its commits.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
    The sweep only: an unchanged copy of the [settings template](worktrees.md#settings-template-copy) does not keep it.
 3. No process has its working folder in it.
@@ -713,17 +714,18 @@ A worktree is finished when all of these are true:
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+When only equal changes prove the worktree, the line in both modes says `finished worktree, its changes are on main in other commits`.
 In `remove` mode, the sweep ends each one with `finished_worktrees.finish`, the function of `worktrees.py finish`. It never uses `--discard`.
 Four parts go, in this order: the checkout, the build folder, the branch on origin and the local branch. The worktree record goes last.
-All checks of [Finish](worktrees.md#finish) apply, for example a free build folder and each branch tip on `origin/main`. A failed check before the checkout removal keeps all four parts.
+All checks of [Finish](worktrees.md#finish) apply, for example a free build folder and each branch tip on `origin/main` or with equal changes there. A failed check before the checkout removal keeps all four parts.
 A worktree without a record from `worktrees.py make` stays, and the sweep prints the reason.
 The sweep ends only the branch that the record names. A worktree with a detached HEAD, or with HEAD on another branch, stays with the reason.
-`worktrees.py finish` by hand can end a clean checkout on another branch when the tips of that branch are on main. It refuses a detached HEAD.
+`worktrees.py finish` by hand can end a clean checkout on another branch when the tips of that branch are on main or have equal changes there. It refuses a detached HEAD.
 A worktree outside the publication roots stays.
 Each Git command that reads origin for the sweep has the time limit `git_timeout_seconds` in `copies.conf`. The deletion on origin has a limit of 30 seconds.
 A read that reaches the limit is an origin that gives no answer. The sweep then prints one line for each other finished worktree of that repository, and leaves it for the next sweep.
 This rule also covers the marked ends. Another failed read stops only its own worktree.
-The check of another machine reads only the home worktree of a unit. A second worktree on that machine does not keep the branch on origin. Its pushed commits are on main, so no pushed commit is lost.
+The check of another machine reads only the home worktree of a unit. A second worktree on that machine does not keep the branch on origin. Its pushed commits or their equal changes are on main, so no pushed change is lost.
 Both modes print `kept <worktree>: <reason>` for each worktree that stays, for example a merge checkpoint's gate checkout.
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 The sweep checks the rule above again before `finish` reads origin, and again under the publication names of the checkout (`sweep.WorktreeEndCheck`).

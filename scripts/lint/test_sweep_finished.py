@@ -1423,6 +1423,39 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.parts(), (True, built, True, True))
         return landed
 
+    def commit_file(self, name: str) -> None:
+        """Commit a new file in the landed worktree, and push its branch."""
+        landed = self.workspace / "proof/unit/landed"
+        _ = (landed / name).write_text(CANARY)
+        self.git(landed, "add", name)
+        self.git(landed, "commit", "-q", "-m", f"Add {name}")
+        self.git(landed, "push", "-q", "origin", "landed")
+
+    def pick_landed(self, *, built: bool = False) -> Path:
+        """Put a new change of the landed worktree on main in another commit."""
+        landed = self.push_landed(built=built)
+        self.commit_file("picked")
+        self.git(self.source, "merge", "-q", "--ff-only", "origin/main")
+        self.git(self.source, "commit", "-q", "--allow-empty", "-m", "Other work")
+        self.git(self.source, "cherry-pick", "landed")
+        self.git(self.source, "push", "-q", "origin", "main")
+        return landed
+
+    def test_a_worktree_with_its_changes_on_main_in_other_commits_ends_and_its_line_says_so(self) -> None:
+        landed = self.pick_landed()
+        printed = self.sweep("remove")
+        self.assertIn(f"kept for a manual removal list: {landed} "
+                      + "(sweep, finished worktree, its changes are on main in other commits)\n", printed)
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+
+    def test_one_more_commit_on_the_origin_branch_keeps_a_worktree_with_its_changes_on_main(self) -> None:
+        landed = self.pick_landed(built=True)
+        self.commit_file("more")
+        self.git(landed, "reset", "-q", "--hard", "HEAD~1")
+        printed = self.sweep("remove")
+        self.assertIn(f"kept {str(landed)!r}: landed: work has not reached main (local, origin): ", printed)
+        self.assertEqual(self.parts(), (True, True, True, True), printed)
+
     def test_a_refused_deletion_on_origin_gives_a_notice_and_the_next_sweep_ends_the_branches(self) -> None:
         landed = self.push_landed()
         hook = self.base / "proof.git/hooks/pre-receive"
@@ -4493,6 +4526,23 @@ if mode != "again":
         if name in names:
             (units / name / ".claude").mkdir()
             (units / name / ".claude/settings.local.json").write_text(text)
+if mode in ("equal", "commits"):
+    # Main gets the work of each branch in another commit. Each branch also has a clean merge of main.
+    git(source, "merge", "-q", "--ff-only", "origin/main")
+    git(source, "commit", "-q", "--allow-empty", "-m", "Other work")
+    git(source, "push", "-q", "origin", "main")
+    for name in names:
+        (units / name / name).write_text(name)
+        git(units / name, "add", name)
+        git(units / name, "commit", "-q", "-m", f"Add {name}")
+        git(units / name, "merge", "-q", "--no-edit", "origin/main")
+        git(source, "cherry-pick", f"{name}^1")
+        if name == "unproved":
+            (units / name / "more").write_text("keep")
+            git(units / name, "add", "more")
+            git(units / name, "commit", "-q", "-m", "Work not on main")
+        git(units / name, "push", "-q", "origin", name)
+    git(source, "push", "-q", "origin", "main")
 if mode == "keeps":
     (units / "dirty/new.txt").write_text("keep")
     (units / "ignored/handoff.md").write_text("keep")
@@ -4550,6 +4600,21 @@ if mode == "stop":
         "from scripts.worktree import finished_worktrees\\n"
         "finished_worktrees.remove_output = lambda output: os._exit(9)\\n"
         "sweep.main(['--unused-folders'])\\n"), checkout]
+if mode == "commits":
+    # A commit is made after all checks of finish, directly before the removal checks the worktree again.
+    sweep = [sweep[0], "-c", (
+        "import subprocess, sys\\n"
+        "sys.path.insert(0, sys.argv[1])\\n"
+        "from scripts.lint import sweep\\n"
+        "from scripts.worktree import finished_worktrees\\n"
+        "remove = finished_worktrees.remove_checkout\\n"
+        "def commit_first(path, *arguments, **options):\\n"
+        "    (path / 'late').write_text('keep')\\n"
+        "    for command in (('add', 'late'), ('commit', '-q', '-m', 'Late work')):\\n"
+        "        subprocess.run(['git', '-C', str(path), *command], check=True)\\n"
+        "    return remove(path, *arguments, **options)\\n"
+        "finished_worktrees.remove_checkout = commit_first\\n"
+        "sys.exit(sweep.main(['--unused-folders']))\\n"), checkout]
 if mode == "changes":
     # The settings file changes after all checks of finish, in the release of the reservations.
     sweep = [sweep[0], "-c", (
@@ -4641,6 +4706,24 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         for part in (sandbox.home / "worktrees/proof/unit/landed", PRIVATE / "landed"):
             self.assertEqual(records.count(json.dumps(str(part))), 1, records)
+
+    def test_a_worktree_with_its_changes_on_main_in_other_commits_goes_and_one_with_more_work_stays(self) -> None:
+        sandbox = self.sandbox("picked", "unproved")
+        printed = self.run_sweep(sandbox, "equal", "picked", "unproved")
+        units = sandbox.home / "worktrees/proof/unit"
+        self.assertEqual(self.parts(sandbox, "picked"), (False, False, False, False), printed)
+        self.assertIn(f"{units / 'picked'} (sweep, finished worktree, its changes are on main in other commits)\n", printed)
+        self.assertEqual(self.parts(sandbox, "unproved"), (True, True, True, True), printed)
+        self.assertIn(f"kept {units / 'unproved'}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}\n", printed)
+        self.assertEqual(sandbox.host_path(units / "unproved/more").read_text(), "keep")
+
+    def test_a_commit_made_before_the_removal_keeps_all_four_parts(self) -> None:
+        sandbox = self.sandbox("picked")
+        printed = self.run_sweep(sandbox, "commits", "picked")
+        path = sandbox.home / "worktrees/proof/unit/picked"
+        self.assertIn(f"kept {str(path)!r}: it is no longer a finished worktree\n", printed)
+        self.assertEqual(self.parts(sandbox, "picked"), (True, True, True, True), printed)
+        self.assertEqual(sandbox.host_path(path / "late").read_text(), "keep")
 
     def test_a_worktree_in_use_or_with_work_keeps_all_four_parts(self) -> None:
         sandbox = self.sandbox("landed", *KEPT_PARTS)

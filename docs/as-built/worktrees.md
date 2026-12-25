@@ -90,7 +90,7 @@ Before it removes the checkout, it checks these conditions.
 - the checkout has no uncommitted or untracked file;
 - the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again. An unchanged copy of the [settings template](#settings-template-copy) does not keep the checkout;
 - the landed-record checks of `end_landed` pass, except the keep of a tree with no work of its own;
-- each local, origin and push tip of the branch is on the origin `main` tip;
+- each local, origin and push tip of the branch is on the origin `main` tip, or has [equal changes](#equal-changes-on-main) on it;
 - `origin_retention` and `branch_keep_reason` permit the branch delete;
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
@@ -123,6 +123,20 @@ If the checkout stays, the record names its first branch again.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.
 If output removal fails, retry `worktrees.py finish <checkout-path>` after you correct the cause.
+
+### Equal changes on main
+
+A cherry-pick or a new merge can put the changes of a branch on main in other commits. Then no tip of the branch is on main, but its work is.
+`equal_changes.on_main` accepts such a tip when each commit of the tip outside main has one of these proofs:
+
+- A commit with one parent: a commit on main outside the history of the tip has the exact same change. The files, the modes, the removed, added and context lines, the spaces and the binary content are equal.
+  In both commits, the lines that each hunk replaces are at only one place in the old file. If not, the same lines can be a change at another place.
+- A merge commit with two parents: Git makes the merge again with no conflict and gets the same tree. `git show --remerge-diff` makes it, and its new objects go to a temporary folder.
+
+All other cases keep the worktree: an empty commit, a commit without a parent, a merge of more than two parents, a shallow repository, a graft file, a `diff` or `merge` setting in the repository config, a Git message or error, and the time limit.
+One proof takes at most `git_timeout_seconds` in `copies.conf`. It does not read the Git config of the machine or the user, and it ignores replace refs.
+The proof runs only for a tip outside main. The sweep uses it for its list and for each check before the removal. `finish` without `--discard` uses it for each branch tip.
+`end_landed`, unit retirement, numbered copies and `make_worktree.sh` do not use it.
 
 ### Settings template copy
 
@@ -167,7 +181,7 @@ An uncovered target, an unread target, a rewritten target and an unknown Git obj
 Berth records the same line as `discarded.log` for its reason. Other release errors keep the checkout.
 
 A clean checkout can be on a branch other than its recorded branch.
-Without `--discard`, `finish` adopts that branch only when its tips are on main.
+Without `--discard`, `finish` adopts that branch only when its tips are on main or have [equal changes](#equal-changes-on-main) there.
 With `--discard`, `finish` adopts a branch named `<recorded branch>-<suffix>`.
 This checkout's HEAD reflog must show `checkout: moving from <recorded branch> to <branch>`.
 If the local tip does not hold the origin tip, the origin branch stays and the command says so.
@@ -210,7 +224,7 @@ If both branches are absent, the command requires a verified rescue ref for each
 
 ### Saved commits
 
-Each command that deletes a branch saves its commits in Git first, or proves that they are on main.
+Each command that deletes a branch saves its commits in Git first, or proves that they are on main. `worktrees.py finish` and the sweep also accept [equal changes](#equal-changes-on-main) on main.
 A saved tip is a hidden ref in the main repository on this machine: `refs/rescue/discarded/<branch>/<first 12 characters of the commit ID>`.
 Before the first removal, the command fetches a missing commit by ID, writes the ref and reads the ref and all its objects back.
 If this fails, the command stops and keeps the branch and the checkout.
@@ -253,7 +267,7 @@ It keeps a checkout with uncommitted changes or with commits that are on no remo
 For a kept checkout it returns one line with the path, the reason and the `worktrees.py remove` command.
 For an error it returns `<path> not removed: <first line of the error>`.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.
-Use `worktrees.py finish` for that removal: it proves that the branch is on main. With `--discard` and its approvals, it saves the commits first.
+Use `worktrees.py finish` for that removal: it proves that the branch, or each of its changes, is on main. With `--discard` and its approvals, it saves the commits first.
 `worktrees.py retire <unit>` reports each build folder for the unit.
 
 The removal helper releases the source pair after the checkout is absent.

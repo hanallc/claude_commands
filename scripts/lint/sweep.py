@@ -6618,7 +6618,8 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                     print(f"kept {path}: {assessment.reason.value}")
                     continue
                 rows.append(FinishedWorktree(source, unit_folder, path))
-                print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
+                proof = ", its changes are on main in other commits" if assessment.in_other_commits else ""
+                print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON}{proof})")
                 if isinstance(plan, removal_guard.RemovalList):
                     _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
     return rows

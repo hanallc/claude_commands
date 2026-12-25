@@ -341,7 +341,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assert_ended(tree, reason)
 
     def test_finish_removes_a_worktree_on_main_and_its_branches(self) -> None:
-        for name in ("landed", "no-own-commit"):
+        for name in ("landed", "no-own-commit", "picked"):
             with self.subTest(name=name):
                 if name != "landed":
                     self.setUp()
@@ -351,6 +351,11 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.make(tree, name)
                 if name == "landed":
                     _ = self.on_main(tree, name)
+                if name == "picked":
+                    checkpoint = self.commit(tree, "code.txt", "picked\n")
+                    self.publish(tree, name)
+                    _ = self.git(self.merge_tree, "cherry-pick", "-x", checkpoint)
+                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
 
                 result = self.finish_worktree(tree)
 
