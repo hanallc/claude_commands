@@ -6920,7 +6920,7 @@ class WorktreeEndCheck:
             row.source, row.unit_folder, row.unit_folder.name, snapshot, paths=(row.path,),
             keep_unfinished_work=work)
         if row.path not in still:
-            reason = finished_worktrees.open_work_keep_reason(row.path, work)
+            reason = finished_worktrees.open_work_keep_reason(row.path, row.unit_folder.name, work)
             detail = f" ({reason.value})" if reason is not None else ""
             return f"it is no longer a finished worktree{detail}"
         return ""
@@ -6928,7 +6928,8 @@ class WorktreeEndCheck:
     def under_lock(self) -> staff.StaffSnapshot | str:
         """Check the open work and HEAD again, then save the start of the end."""
         current = staff.authority_snapshot()
-        reason = finished_worktrees.open_work_keep_reason(self.row.path, finished_worktrees.open_work(current))
+        reason = finished_worktrees.open_work_keep_reason(
+            self.row.path, self.row.unit_folder.name, finished_worktrees.open_work(current))
         if reason is not None:
             return reason.value
         record = worktree_records.read_record(worktree_records.record_file(self.row.path))
