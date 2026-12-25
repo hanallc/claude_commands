@@ -5287,8 +5287,8 @@ class _SearchFolders:
         self._taken.add(path)
         return path
 
-    def checkout(self, path: Path, base: str) -> Path:
-        """Give the checkout at a path of this search. Make it when it does not exist."""
+    def checkout(self, path: Path, base: str) -> None:
+        """Clean the checkout at a path of this search. Make it when it does not exist."""
         with self.creating:
             if not path.exists():
                 search_checkouts.make_checkout(path, self.source, self.mark, base)
@@ -5296,7 +5296,6 @@ class _SearchFolders:
             # A search run that stopped can leave a merge or changed files. The checkout holds nothing else.
             _ = git(path, "merge", "--abort")
             _ = good(git(path, "reset", "-q", "--hard"), "search checkout")
-        return path
 
     @contextmanager
     def folder(self, tip: str, log: Path) -> Generator[Path]:
@@ -5304,7 +5303,7 @@ class _SearchFolders:
         with self._lock:
             path = self._take(1)
         # When the creation fails, the path stays taken, and the next run takes another number.
-        _ = self.checkout(path, tip)
+        self.checkout(path, tip)
         try:
             _ = good(git(path, "switch", "--detach", "--no-overwrite-ignore", tip), "search checkout")
             checkpoint_gate.restore_test_tree(path, tip, log, "Checkout before the search run")
@@ -5313,21 +5312,26 @@ class _SearchFolders:
             with self._lock:
                 self._taken.discard(path)
 
-    def end(self, rows: frozenset[str]) -> None:
+    def end(self, rows: frozenset[str], *, wait: bool) -> None:
         """Remove the checkouts. Those of a fixture stay, because a test removes a checkout only in bubblewrap."""
         if not self.fixture:
-            search_checkouts.end_checkouts(self.made, self.source, self.mark, rows)
+            search_checkouts.end_checkouts(self.made, self.source, self.mark, rows, wait=wait)
 
 
 @contextmanager
 def _search_folders(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> Generator[_SearchFolders]:
-    """Give the folders of one search, and end them when no run uses them."""
+    """Give the folders of one search, and end them when no run uses them.
+
+    Only the end after a normal search waits for a worktree move.
+    """
     folders = _SearchFolders(batch)
+    completed = False
     try:
         yield folders
+        completed = True
     finally:
         with cancellation.deferred_stops():
-            folders.end(frozenset(member.row.commit for member in group.members))
+            folders.end(frozenset(member.row.commit for member in group.members), wait=completed)
 
 
 def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merge_bisect.Run, scope: frozenset[str],
@@ -5341,8 +5345,8 @@ def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merg
 
     with ExitStack() as stack:
         with folders.prepare:
-            prepare = folders.checkout(folders.shared, run.base_commit)
-            merged = _merge_group_run(run, prepare, log, plan.row_commits, None)
+            folders.checkout(folders.shared, run.base_commit)
+            merged = _merge_group_run(run, folders.shared, log, plan.row_commits, None)
             if not isinstance(merged, _MergedRun):
                 return merged
             selected = _select_group_steps(_tree_production(merged.checkout, merged.log), tuple(sorted(scope)),

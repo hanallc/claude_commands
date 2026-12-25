@@ -59,7 +59,7 @@ def rows():
 
 
 def end(*names):
-    search_checkouts.end_checkouts([unit / name for name in names], source, "own-mark", rows())
+    search_checkouts.end_checkouts([unit / name for name in names], source, "own-mark", rows(), wait=True)
 
 
 def group_search():
@@ -73,7 +73,8 @@ def group_search():
 def use(folders):
     # Use the shared checkout and two test folders, as the runs of a search do.
     tip, log = git(source, "rev-parse", "main"), home / "search.log"
-    merge(build(folders.checkout(folders.shared, tip)), *ROWS[:2])
+    folders.checkout(folders.shared, tip)
+    merge(build(folders.shared), *ROWS[:2])
     with folders.folder(tip, log) as first, folders.folder(tip, log) as second:
         build(first)
         build(second)
@@ -163,10 +164,25 @@ commit(other)
 git(other, "worktree", "add", "-q", "--detach", "--lock", "--reason", "own-mark", str(unit / "other-repository"), "main")
 (record(make("moved")) / "gitdir").write_text(f"{unit}/new-place/.git\\n")
 (make("no-git-link") / ".git").unlink()
+make("mark-changed")
 """
 
 
 NOT_OWN_END = COMMON + """
+from unittest import mock
+
+own_record = search_checkouts.own_record
+
+
+def change_mark_after_read(path, *arguments):
+    found = own_record(path, *arguments)
+    if path.name == "mark-changed":
+        (found / "locked").write_text("other-mark")
+    return found
+
+
+with mock.patch.object(search_checkouts, "own_record", change_mark_after_read):
+    end("mark-changed")
 end("absent", "link", "broken-link", "other-run", "replaced", "no-mark", "mark-removed", "other-repository", "moved",
     "no-git-link", "own")
 """
@@ -264,8 +280,9 @@ class SearchCheckoutProofTests(unittest.TestCase):
         printed = self.assert_removes_only(sandbox, NOT_OWN_END, "own")
         # An absent path has no line.
         self.assert_kept(printed, {"link": "the path is a link", "broken-link": "the path is a link",
-                                   **dict.fromkeys(("other-run", "replaced", "no-mark", "mark-removed", "other-repository",
-                                                    "moved"), "its Git record does not show that this search made it"),
+                                   **dict.fromkeys(("other-run", "replaced", "no-mark", "mark-removed", "mark-changed",
+                                                    "other-repository", "moved"),
+                                                   "its Git record does not show that this search made it"),
                                    "no-git-link": "no .git entry"})
 
     def test_a_checkout_in_use_or_with_work_stays_with_one_line(self) -> None:

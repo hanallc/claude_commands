@@ -1643,7 +1643,8 @@ A search uses and removes only checkouts that it made (`search_checkouts.py`). A
 - Before the removal, `git reset --hard` discards the changes of tracked files in the checkout.
 - A temporary merge needs no ref: its second parent is a row of the group, and the mark names the search. The form of a merge does not prove its content. This is acceptable because only the search commits there.
 - One line on stderr names each checkout that stays. It does not change the result of the group.
-- The end waits for a worktree move, at most `disk_cleanup.lock_wait_seconds`. A stop ends the wait.
+- Only the end after a normal search waits for a worktree move, at most `disk_cleanup.lock_wait_seconds`. A stop ends the wait.
+- A stop during the end gives no line for the checkouts that remain.
 
 A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
 At a publication, only second runs of red rows can be live. The longest wait is one gate run.

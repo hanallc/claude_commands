@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import IO, cast, final
 from unittest.mock import Mock, call, patch
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import unittest
 
 from scripts.build_queue import first_step, placement
 from scripts.lib import code_pin, main_push_lock
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import (
     checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, promotion,
 )
@@ -283,14 +285,15 @@ if not changed.exists():
         # The folders that existed at each admission came from earlier admissions only.
         self.assertTrue(all(count <= index for index, count in enumerate(sorted(admitted))), admitted)
 
-    def search_with_recorded_ends(self) -> list[list[str]]:
-        """Run a search with no removal. Record the checkouts that each end call gets."""
+    def search_with_recorded_ends(self) -> list[tuple[bool, list[str]]]:
+        """Run a search with no removal. Record the wait and the checkouts that each end call gets."""
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
-        ends: list[list[str]] = []
+        ends: list[tuple[bool, list[str]]] = []
 
-        def end(folders: merge_checkpoint._SearchFolders, _rows: object) -> None:  # pyright: ignore[reportPrivateUsage]
-            ends.append([path.name.removeprefix(self.gate_checkout.name) for path in folders.made])
+        def end(folders: merge_checkpoint._SearchFolders,  # pyright: ignore[reportPrivateUsage]
+                _rows: object, *, wait: bool) -> None:
+            ends.append((wait, [path.name.removeprefix(self.gate_checkout.name) for path in folders.made]))
 
         with (self.gate(lambda call: self.red(GROUP_X) if "beta" in call.present else self.red()),
               patch.object(merge_checkpoint._SearchFolders, "end", autospec=True,  # pyright: ignore[reportPrivateUsage]
@@ -306,9 +309,10 @@ if not changed.exists():
         link.symlink_to("no-such-folder")
         ends = self.search_with_recorded_ends()
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
-        self.assertEqual(ends[0][:2], ["-search1", "-search3"])
+        self.assertTrue(all(wait for wait, _ in ends), ends)
+        self.assertEqual(ends[0][1][:2], ["-search1", "-search3"])
         # The fixture removes no checkout, so each later run of the search makes others.
-        made = [name for names in ends for name in names]
+        made = [name for _, names in ends for name in names]
         self.assertEqual(len(made), len(set(made)), ends)
         self.assertTrue({"-search0", "-search2"}.isdisjoint(made), ends)
         self.assertEqual([path.name for path in old.iterdir()], ["keep"])
@@ -318,8 +322,36 @@ if not changed.exists():
         stop = checkpoint_gate.Stop("batch", "failed", "The fixture stops the search.", "Repair the fixture.")
         with patch.object(merge_checkpoint, "_record_search_result", side_effect=stop):
             ends = self.search_with_recorded_ends()
-        self.assertEqual([names[0] for names in ends], ["-search0"], self.last_batch_output)
+        # A stop or a fault does not wait for a worktree move.
+        self.assertEqual([(wait, names[0]) for wait, names in ends], [(False, "-search0")], self.last_batch_output)
         self.assertIn("The fixture stops the search.", self.last_batch_output)
+
+    def test_a_stop_ends_each_live_run_before_the_search_ends_its_checkouts(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        failed = threading.Event()
+        order: list[str] = []
+
+        def verdict(call: GroupGateCall) -> tuple[int, str]:
+            if call.present == frozenset({"alpha"}):
+                # The search has a fault and waits for this run. The stop arrives during that wait.
+                self.assertTrue(failed.wait(TEST_HANG_GUARD_SECS) and callable(signal.getsignal(signal.SIGTERM)))
+                signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGTERM)
+                time.sleep(0.2)
+                order.append("run")
+            return self.red(GROUP_X) if "beta" in call.present else self.red()
+
+        def fail(*_: object) -> None:
+            failed.set()
+            raise ValueError("The fixture stops the search.")
+
+        def end(*_: object, **_options: object) -> None:
+            order.append("end")
+
+        with (self.gate(verdict), patch.object(merge_checkpoint, "_record_search_result", side_effect=fail),
+              patch.object(merge_checkpoint._SearchFolders, "end", end)):  # pyright: ignore[reportPrivateUsage]
+            _ = self.batch(alpha, beta)
+        self.assertEqual((order[0], order[-1], order.count("end")), ("run", "end", 1), self.last_batch_output)
 
     def test_green_group_with_a_filing_failure_does_not_push(self) -> None:
         alpha = self.row("alpha", 1)

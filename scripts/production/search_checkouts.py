@@ -36,29 +36,29 @@ def own_record(path: Path, source: Path, mark: str) -> Path:
     return record
 
 
-def end_checkouts(made: Iterable[Path], source: Path, mark: str, rows: frozenset[str]) -> None:
+def end_checkouts(made: Iterable[Path], source: Path, mark: str, rows: frozenset[str], *, wait: bool) -> None:
     """Remove the checkouts at the exact paths that the search made, and report each one that stays.
 
-    The rows are the commits that the group merges.
+    The rows are the commits that the group merges. With wait, a worktree move can hold the end for a limited time.
     """
     started = time.monotonic()
     for path in made:
         try:
-            kept = _end_after_move(path, source, mark, rows, started)
+            kept = _end_after_move(path, source, mark, rows, started, wait)
         except Exception as error:  # A fault in one checkout must not keep the others or change the result of the group.
             kept = str(error) or type(error).__name__
         if kept:
             print(f"kept {path}: {removal_guard.single_line(kept)}", file=sys.stderr)
 
 
-def _end_after_move(path: Path, source: Path, mark: str, rows: frozenset[str], started: float) -> str:
-    """Do all checks again after each worktree move that holds the move lock."""
+def _end_after_move(path: Path, source: Path, mark: str, rows: frozenset[str], started: float, wait: bool) -> str:
+    """With wait, do all checks again after each worktree move that holds the move lock."""
     while True:
         try:
             return _end_checkout(path, source, mark, rows)
         except worktrees.WorktreeMoveLockHeld:
             deadline = started + conf.read("lint").whole("disk_cleanup.lock_wait_seconds")
-            if not cancellation.interruptible(lambda: finished_worktrees.wait_for_move(deadline)):
+            if not wait or not cancellation.interruptible(lambda: finished_worktrees.wait_for_move(deadline)):
                 raise
 
 
