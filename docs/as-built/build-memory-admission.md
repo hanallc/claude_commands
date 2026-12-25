@@ -491,13 +491,13 @@ The tooltip keeps label words intact. Long values wrap or clip in the value colu
 In a running row with no recorded Folder and no program memory charts, the title stays on one line, and a long title ends in an ellipsis.
 In a waiting row with no recorded Folder, a long title wraps.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
+A step tooltip with a Folder or a program memory chart is as wide as its longest line, up to 36rem (List 1086).
 The longest line is the larger of the title with its status and the widest label plus the widest value.
 The title spans the label and value columns, so a long title does not widen the label column.
 The title and each label stay on one line in this tooltip.
-The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
+The chart draws again at the measured width, so its text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
-The tooltip has no `Program memory` line; `Past run` starts the chart group.
+The tooltip has no `Program memory` line. The color key starts the chart group. It shows `Past run · none recorded` when no run is recorded.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The Running tooltip uses space above, below, or beside the rows when the viewport has room.
 Machine names in the tooltip use its foreground color.
