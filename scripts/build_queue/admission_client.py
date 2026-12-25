@@ -1340,8 +1340,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
             if restarted:
                 continue
             outage: _NoRetry | None = _no_retry
-            if (outage is not None
-                    and isinstance(request, (wire.BuildHistoryRequest, wire.PlacementRequest, wire.PrerequisiteReport))
+            if (outage is not None and bound_outage
                     and not isinstance(configuration, wire.CleanupTiming)):
                 since: float = outage.since if outage.since is not None else time.time()
                 if time.time() - since >= configuration.unreachable_limit_seconds:
