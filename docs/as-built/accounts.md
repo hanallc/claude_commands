@@ -599,10 +599,20 @@ An account move ends an open switch between Claude and Codex before it moves the
 - It starts a destination that did not start yet on the target of the account move, when both use the same program. This also applies when the journal does not show the fence.
 - A worker that ends on the other program stays on the account of the switch, and its move is complete.
 - After a rollback, the old session moves to the target.
+- It ends a switch without a saved request from the claim, the journal and the model row of the worker. The worker lock proves that no other process runs the switch.
+  - The model row names the program that the worker gets. When the row names the old program before the switch finishes, the old session returns. A DONE that this session wrote before its stop is recorded first.
+  - When the new program does not start, the old session returns and the row gets the old settings from the journal.
+  - A switch that already failed ends with the reason in its journal. The move reports that reason, or continues when its target uses the old program.
+  - A switch with no journal and no work file (`.work.json`) did not change the worker. The move clears it. When only the journal is missing, the move refuses.
+- A switch that reserved a pane stays on its account until that account has quota.
 
 A group move also selects a worker whose old session ended, because its row names no program until the switch ends.
-The move refuses when another process runs the switch, the worker is paused or exited, the request is not saved, or a step fails.
-The refusal names the reason and the command that finishes the switch. No command finishes the switch of a paused or exited worker, or a switch whose request is not saved. Their refusals name none.
+The move refuses when another process runs the switch, the worker is paused or exited, the switch journal is damaged or missing, or a step fails.
+It also refuses the switch of a test worker when no saved request has the operation ID of its claim, because a group move of test workers releases the worker lock between two steps.
+A group move of test workers with two or more directors gives such IDs. A repeat of its `set-model` request finishes the switch.
+The refusal names the reason and the command that finishes the switch. Without a saved request, that command is `agents move <staff ID> <account>`. Its account is the pin of the worker, or the role account for the program of the model row.
+A `move` command in a refusal names a worker by its staff ID. Workers of different directors can have the same name.
+The refusal names no command for a paused or exited worker, a damaged or missing journal, or a test worker without a matching request.
 `agents move <worker> <account>` uses the same worker move for a Codex target or an open switch (`accounts._move_pane_worker`).
 It waits for the run lock. Then it reads the staff row and checks the program again.
 For a Codex worker, the account must be the workers role. The command refuses a Claude worker with a Codex target and no open switch, and names `agents set-model`.

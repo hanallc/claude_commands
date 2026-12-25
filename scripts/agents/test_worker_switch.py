@@ -8,7 +8,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -18,7 +18,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, role_map, test_accounts
-from scripts.agents import detached_runs, member_launch, restart, set_model, stop_results, stop_resume, worker_switch
+from scripts.agents import detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader, pass_notices, turn_end, worker_panes
@@ -220,11 +220,38 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             raise failure
 
         name = "fence_switch_owner" if at == "after the fence" else at
-        target = self.fixture.world if name == "prompt" else staff if name == "fence_switch_owner" else stop_resume
-        with patch.object(target, name, side_effect=failure if name == at else fence_and_stop):
+        if at == "prompt" and family == "claude":
+            name = "submit_opening_prompt"
+        target = (self.fixture.world if at == "prompt" else moves if name == "finish_member_move"
+                  else staff if name.endswith("_switch_owner") or name == "record_switch_source" else stop_resume)
+        with patch.object(target, name, side_effect=fence_and_stop if at == "after the fence" else failure):
             result = self.move(row, family, request)
         self.assertEqual(result.report.get("status"), "pending", result.report)
         self.assertTrue(moves.has_open_family_switch(row.id))
+
+    def leave_unsaved_switch(self, row: staff.StaffRow, family: staff.NativeFamily, at: str) -> None:
+        """Leave the change open at one step, and remove its saved request."""
+        self.stop_switch(row, family, at)
+        saved, = moves.profile_submissions()
+        cast(Callable[[str], Path], vars(moves)["_profile_submission_path"])(saved.request_id).unlink()
+
+    def switch_journal(self, row: staff.StaffRow) -> Path:
+        claim = moves.read_member_move_claims(row.id).admitted
+        assert isinstance(claim, moves.MemberMoveClaim)
+        return cast(Callable[[str, str], Path], vars(stop_resume)["_profile_switch_path"])(claim.request.operation, row.id)
+
+    def check_worker_runs(self, source: staff.StaffRow, account: str, profile: str, *, family: str = "") -> staff.StaffRow:
+        """Prove that no switch is open and that the worker runs on this account with its task and its model row."""
+        current = self.current(source)
+        self.assertEqual(moves.read_member_move_claims(source.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        self.assertEqual(current.home, staff.SessionHome(self.fixture.account_home(account)))
+        self.assertEqual(current.ownership, staff.LegacyOwnership())
+        world = self.fixture.world
+        self.assertEqual([kind for pane, (_, kind, _) in world.foreground.items() if world.locations[pane]["label"] == source.name],
+                         [family or profile.partition(":")[0]])
+        self.assertEqual(self.task(current)["status"], "active")
+        self.assertIn(f"worker.{source.id}={profile}", self.registry.read_text())
+        return current
 
     def check_group_move(self, row: staff.StaffRow, account: str, launches: int) -> accounts.SessionMoveOutcome:
         """Move the Codex group to codex2 and prove where the worker runs with its one open task."""
@@ -282,7 +309,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.stop_switch(source, "codex", "_reserve_profile_destination")
             with patch.object(stop_resume, "_reserve_profile_destination", side_effect=OSError("Fixture stop.")):
                 result = self.fixture.move("codex2")
-            command = f"To finish it, run `agents move {source.name} codex2`."
+            command = f"To finish it, run `agents move {source.id} codex2`."
             self.assertIn(command, result.stderr)
             self.assertIn(command, str(self.move(source, "codex", "stopped").report))
             _ = self.check_group_move(source, "codex2", 1)
@@ -659,6 +686,154 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertIn(f"The account move could not finish it: {reason}", result.stderr)
         self.assertEqual((moves.read_member_move_claims(source.id), len(self.fixture.world.requests)), (claims, launches))
 
+    def test_a_move_finishes_a_switch_with_no_saved_request_on_the_new_program(self) -> None:
+        for first, second, account, profile in (("claude", "codex", "codex2", "codex:gpt-test:high"),
+                                                ("codex", "claude", "claude2", "claude:opus:high")):
+            for at in ("fence_switch_owner", "after the fence", "stop", "_reserve_profile_destination",
+                       "publish_switch_owner", "prompt", "finish_member_move"):
+                with self.subTest(first=first, at=at), ExitStack() as scope:
+                    case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                    source = case.worker("codex" if first == "codex" else "claude")
+                    line = progress_history.dispatch_delivery(worker_panes.worker_pass(source, case.fixture.run_dir)).line
+                    with case.connected(source):
+                        case.leave_unsaved_switch(source, "codex" if second == "codex" else "claude", at)
+                        if account == "codex2":
+                            case.set_workers_role(account)
+                        result = accounts.move(source.name, account)
+                    self.assertIsInstance(result, accounts.MoveStarted, result)
+                    current = case.check_worker_runs(source, account, profile)
+                    self.assertNotEqual(current.current_session, source.current_session)
+                    self.assertEqual(case.fixture.world.stops.count(str(source.current_session)), 1)
+                    # A later account change tells the worker to continue, and it does not send the handoff again.
+                    self.assertEqual(sum(prompt.count(line) for prompt in case.prompts), 1, case.prompts)
+
+    def test_a_move_clears_a_switch_with_no_saved_request_that_did_not_change_the_worker(self) -> None:
+        for first, second, at, target, account, profile in (
+                ("claude", "codex", "record_switch_source", "codex2", "claude1", "claude:opus:high"),
+                ("claude", "codex", "record_switch_source", "claude2", "claude2", "claude:opus:high"),
+                ("claude", "codex", "fence_switch_owner", "claude2", "claude2", "codex:gpt-test:high"),
+                ("codex", "claude", "record_switch_source", "codex2", "codex2", "codex:gpt-test:high"),
+                ("codex", "claude", "fence_switch_owner", "codex2", "codex2", "claude:opus:high")):
+            with self.subTest(first=first, at=at, target=target), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                source = case.worker("codex" if first == "codex" else "claude")
+                with case.connected(source):
+                    case.leave_unsaved_switch(source, "codex" if second == "codex" else "claude", at)
+                    if target == "codex2":
+                        case.set_workers_role(target)
+                    result = accounts.move(source.name, target)
+                self.assertIsInstance(result, accounts.MoveStarted if account == target else accounts.MoveStartFailed, result)
+                if account != target:
+                    self.assertIn("writer runs claude: the switch did not change the worker", str(result))
+                current = case.check_worker_runs(source, account, profile, family=first)
+                self.assertEqual(current.current_session, source.current_session)
+
+    def test_a_move_gives_the_old_session_back_when_a_switch_with_no_saved_request_fails(self) -> None:
+        for first, second, target, account, profile in (
+                ("claude", "codex", "codex2", "claude1", "claude:opus:high"),
+                ("codex", "claude", "claude2", "codex1", "codex:gpt-test:high")):
+            for at in ("fence_switch_owner", "_reserve_profile_destination"):
+                with self.subTest(first=first, at=at), ExitStack() as scope:
+                    case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                    source = case.worker("codex" if first == "codex" else "claude")
+                    with case.connected(source):
+                        case.leave_unsaved_switch(source, "codex" if second == "codex" else "claude", at)
+                        if target == "codex2":
+                            case.set_workers_role(target)
+                        with patch.object(restart, "start_profile_destination", side_effect=case.refuse_first_start()):
+                            result = accounts.move(source.name, target)
+                    self.assertIsInstance(result, accounts.MoveStartFailed, result)
+                    self.assertIn(f"writer runs {first}: Fixture agent did not start", str(result))
+                    current = case.check_worker_runs(source, account, profile)
+                    self.assertEqual(current.current_session, source.current_session)
+
+    def test_a_move_gives_the_old_session_back_when_the_model_row_names_its_program_again(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.leave_unsaved_switch(source, "codex", "_reserve_profile_destination")
+            _ = write_registry(self.registry, {"roles": {f"worker.{source.id}": "claude:opus:high"}}, update=True)
+            self.set_workers_role("codex2")
+            result = accounts.move(source.name, "codex2")
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertEqual(len(self.fixture.world.requests), 1)
+        current = self.check_worker_runs(source, "claude1", "claude:opus:high")
+        self.assertEqual(current.current_session, source.current_session)
+
+    def test_a_move_reports_a_switch_with_no_saved_request_that_failed_before_the_move(self) -> None:
+        for at in ("publish_switch_owner", "finish_member_move"):
+            for target, account in (("codex2", "claude1"), ("claude2", "claude2")):
+                with self.subTest(at=at, target=target), ExitStack() as scope:
+                    case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                    source = case.worker("claude")
+                    with case.connected(source):
+                        # The old session runs again and the model row is the old one. Only the end of the rollback is open.
+                        with patch.object(restart, "start_profile_destination", side_effect=case.refuse_first_start()):
+                            case.leave_unsaved_switch(source, "codex", at)
+                        launches = len(case.fixture.world.requests)
+                        if target == "codex2":
+                            case.set_workers_role(target)
+                        result = accounts.move(source.name, target)
+                    if target == "codex2":
+                        self.assertIsInstance(result, accounts.MoveStartFailed, result)
+                        self.assertIn("writer runs claude: Fixture agent did not start", str(result))
+                        self.assertEqual(len(case.fixture.world.requests), launches)
+                    else:
+                        self.assertIsInstance(result, accounts.MoveStarted, result)
+                    current = case.check_worker_runs(source, account, "claude:opus:high")
+                    self.assertEqual(current.current_session, source.current_session)
+
+    def test_the_refusal_of_a_switch_with_no_saved_request_names_the_move_that_ends_it(self) -> None:
+        source = self.worker("claude")
+        assert isinstance(source.parent, staff.ReportsTo)
+        with self.connected(source):
+            self.leave_unsaved_switch(source, "codex", "_reserve_profile_destination")
+            self.set_workers_role("codex2")
+            with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)):
+                running = accounts.move(source.name, "codex2")
+            self.assertIn("dispatch lock is held", str(running))
+            self.assertEqual(self.fixture.world.requests, [])
+            with patch.object(stop_resume, "_reserve_profile_destination", side_effect=OSError("Fixture stop.")):
+                result = accounts.move(source.name, "codex2")
+            assert isinstance(result, accounts.MoveStartFailed), result
+            command = re.search(rf"is still open\. To finish it, run `agents (move {source.id} codex2)`\. "
+                                + r"The account move could not finish it: Fixture stop\.", result.stderr)
+            assert command is not None, result.stderr
+            self.assertEqual(shutdown.main(command[1].split()), 0)
+        _ = self.check_worker_runs(source, "codex2", "codex:gpt-test:high")
+
+    def test_a_switch_with_a_damaged_journal_stays_open_and_names_no_command(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.leave_unsaved_switch(source, "codex", "_reserve_profile_destination")
+            self.set_workers_role("codex2")
+            claims = moves.read_member_move_claims(source.id)
+            journal = self.switch_journal(source)
+            for damage, reason in (("", "the journal of the switch is missing"),
+                                   ("{", "Expecting property name enclosed in double quotes"),
+                                   ("{}", "profile switch source: expected a JSON object")):
+                with self.subTest(damage=damage):
+                    if damage:
+                        _ = journal.write_text(damage)
+                    else:
+                        journal.unlink()
+                    result = accounts.move(source.name, "codex2")
+                    assert isinstance(result, accounts.MoveStartFailed), result
+                    self.assertIn(f"is still open. The account move could not finish it: {reason}", result.stderr)
+                    self.assertEqual(moves.read_member_move_claims(source.id), claims)
+        self.assertEqual(self.fixture.world.requests, [])
+
+    def test_a_switch_whose_journal_is_lost_after_the_new_session_started_stays_open(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.leave_unsaved_switch(source, "codex", "prompt")
+            self.switch_journal(source).unlink()
+            self.set_workers_role("codex2")
+            claims, launches = moves.read_member_move_claims(source.id), len(self.fixture.world.requests)
+            result = accounts.move(source.name, "codex2")
+        assert isinstance(result, accounts.MoveStartFailed), result
+        self.assertIn("is still open. The account move could not finish it: the journal of the switch is missing", result.stderr)
+        self.assertEqual((moves.read_member_move_claims(source.id), len(self.fixture.world.requests)), (claims, launches))
+
     def test_the_done_of_the_new_session_counts_once(self) -> None:
         source = self.worker("claude")
         with self.connected(source), patch.object(pass_notices, "deliver") as deliver:
@@ -682,6 +857,21 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         notice.assert_called_once()
         self.assertIn("The worker has no open task.", self.prompts[0])
         self.assertNotIn("DONE dispatch-", self.prompts[0])
+
+    def test_a_done_before_the_stop_is_recorded_when_the_old_session_returns(self) -> None:
+        source = self.worker("claude")
+        self.write(source, "assistant", f"The work is complete.\nDONE dispatch-{source.name}")
+        with self.connected(source), patch.object(pass_notices, "retry_result") as notice:
+            # The source stopped, and the switch ended before it read the DONE.
+            with patch.object(worker_switch, "settle_finished_task", side_effect=OSError("Fixture stop.")):
+                self.leave_unsaved_switch(source, "codex", "_reserve_profile_destination")
+            _ = write_registry(self.registry, {"roles": {f"worker.{source.id}": "claude:opus:high"}}, update=True)
+            result = accounts.move(source.name, "claude1")
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        self.assertEqual(self.current(source).current_session, source.current_session)
+        self.assertEqual(self.task(source)["status"], "completed")
+        notice.assert_called_once()
+        self.assertFalse(any("Continue the saved dispatch" in prompt for prompt in self.prompts), self.prompts)
 
     def test_a_live_worker_with_no_open_task_gets_only_the_setting(self) -> None:
         source = self.worker("claude", open_task=False)

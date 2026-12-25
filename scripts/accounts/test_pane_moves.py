@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Callable
 from contextlib import ExitStack
 from uuid import uuid4
 from datetime import datetime, timezone
@@ -41,15 +42,18 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         self.assertEqual(moves.member_pin(row.id, "workers", test_member=False), pin)
 
     @staticmethod
-    def open_switch(row: staff.StaffRow, target: str) -> moves.MemberMoveRequest:
-        """Leave the claim of a change between Claude and Codex that stopped in the middle."""
+    def damaged_switch(row: staff.StaffRow, target: str) -> moves.MemberMoveRequest:
+        """Leave the claim and an empty journal of a change between Claude and Codex that stopped in the middle."""
         revision = moves.member_move_revision("workers", member=row.id, target=target, test_member=False)
         request = moves.MemberMoveRequest(uuid4().hex, revision, target, moves.ProfileFamilyMove.SWITCH)
         _ = moves.queue_member_move(row.id, request)
         _ = moves.admit_member_move(row.id, request, revision, source_account="codex1")
+        journal = cast(Callable[[str, str], Path], vars(stop_resume)["_profile_switch_path"])(request.operation, row.id)
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text("{}")
         return request
 
-    def test_an_open_switch_without_its_saved_request_refuses_the_move_without_a_command(self) -> None:
+    def test_an_open_switch_with_a_damaged_journal_refuses_the_move_without_a_command(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         row = fixture.worker(family="codex")
         fixture.dispatch(row)
@@ -57,11 +61,11 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         assert row is not None
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture selection.",
                                                      datetime.now(timezone.utc).isoformat()))
-        request = self.open_switch(row, "codex2")
+        request = self.damaged_switch(row, "codex2")
         before = moves.read_member_move_claims(row.id)
         result = pane_moves.move_worker(row, staff.snapshot(), "codex2", "Hand move.", fixture.run_dir)
         self.assertEqual(result, accounts.SessionMoveRefused(row.id, f"{row.name}: the move to codex2 is still open."
-            + " The account move could not finish it: the request of the switch is not saved"))
+            + " The account move could not finish it: profile switch source: expected a JSON object"))
         self.assertEqual(stop_resume.open_move_refusal(row, request), f"{row.name}: the move to codex2 is still open.")
         self.assertEqual(moves.read_member_move_claims(row.id), before)
         self.assertEqual(fixture.world.launches, [])
@@ -73,7 +77,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         fixture.dispatch(stayed)
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture selection.",
                                                      datetime.now(timezone.utc).isoformat()))
-        request = self.open_switch(stayed, "codex2")
+        request = self.damaged_switch(stayed, "codex2")
         moves.append_move({"kind": "requested", "scope": "group", "at": "2026-11-10T22:00:00Z", "tool": "codex",
                            "subject": "workers", "move_id": "group", "cause": "by hand", "why": "Hand move.",
                            "from": "codex1", "to": "codex2", "window": "unknown"})
@@ -86,7 +90,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         assert outcome["kind"] == "confirmed", outcome
         name = staff.snapshot().qualified_name(stayed)
         reason = (stop_resume.open_move_refusal(stayed, request)
-                  + " The account move could not finish it: the request of the switch is not saved")
+                  + " The account move could not finish it: profile switch source: expected a JSON object")
         self.assertEqual(outcome.get("unmoved"), {name: reason})
         lines = accounts._move_status_lines(entries, timezone.utc)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([line.endswith(f"; not moved: {name} ({reason})") for line in lines if " workers: " in line], [True, True], lines)
