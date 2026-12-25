@@ -7475,6 +7475,20 @@ with open(sys.argv[1], "a") as log:
             _ = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
         self.assertEqual(damage, [f"{source}:3: skipped a damaged transcript record."])
 
+    def test_a_checkpoint_with_a_line_number_at_offset_zero_starts_a_new_scan(self) -> None:
+        previous, current = str(uuid4()), str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text('{}\n{"type":"queue-operation","operation":"enqueue",\n')
+        info = source.stat()
+        checkpoint = self.root / "position.scan"
+        _ = checkpoint.write_text(json.dumps({f"{source}:{info.st_dev}:{info.st_ino}": {
+            "offset": 0, "number": 5, "enqueued": {}, "received": [], "damage": []}}))
+        damage: list[str] = []
+        with redirect_stderr(io.StringIO()):
+            _ = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
+        self.assertEqual(damage, [f"{source}:2: skipped a damaged transcript record."])
+
     def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
         self.session("recipient", "Reader")

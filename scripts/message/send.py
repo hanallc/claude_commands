@@ -17415,7 +17415,7 @@ class TranscriptPosition:
 
 
 class NoPosition(StrEnum):
-    """The reason that a scan has no position for its first record from the time of the restart or later."""
+    """The reason that a scan has no position for the first message record from the restart time or later."""
     NO_LATE_RECORD = "no late record"
     UNKNOWN = "unknown"
 
@@ -17452,13 +17452,13 @@ class UnreadScan:
     times: dict[str, str] = field(default_factory=dict)
     # The time of the last record that the scan read.
     at: str = ""
-    # The first record from the time of the restart or later. The new process holds its message.
+    # The first message record from the restart time or later. The new process holds its message.
     late: TranscriptPosition | NoPosition = NoPosition.NO_LATE_RECORD
     # The byte offset at which this try started.
-    begin: int = 0
+    start_offset: int = 0
 
     def next_start(self) -> TranscriptPosition | NoPosition:
-        """The next recovery must read the late record again."""
+        """The next recovery must read the first message record from the restart time or later again."""
         return TranscriptPosition(self.offset, self.number) if self.late is NoPosition.NO_LATE_RECORD else self.late
 
     def lines(self, source: Path) -> Generator[bytes]:
@@ -17494,23 +17494,22 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
         saved = as_dict(loads(checkpoint.read_text()))
         for key, data in saved.items():
             record = as_dict(data)
-            offset, number = record.get("offset"), record.get("number")
+            position = _saved_position(record)
             enqueued = as_dict(record.get("enqueued"))
             received = as_list(record.get("received"))
             damaged = as_list(record.get("damage"))
             times = as_dict(record.get("times"))
-            if (type(offset) is not int or offset < 0 or type(number) is not int or number < 0
-                    or not isinstance(record.get("enqueued"), dict)
+            if (not isinstance(position, TranscriptPosition) or not isinstance(record.get("enqueued"), dict)
                     or not isinstance(record.get("received"), list) or not isinstance(record.get("damage"), list)
                     or not all(isinstance(text, str)
                                for text in (*enqueued.values(), *received, *damaged, *times.values()))):
                 raise ValueError("Invalid scan position")
-            scans[key] = UnreadScan(offset, number, cast(dict[str, str], enqueued),
+            scans[key] = UnreadScan(position.offset, position.number, cast(dict[str, str], enqueued),
                                     cast(list[str], received), cast(list[str], damaged), cast(dict[str, str], times),
                                     as_str(record.get("at")),
-                                    # A checkpoint without this value cannot exclude an earlier late record.
+                                    # Without this value, an earlier message record from the restart time is possible.
                                     NoPosition.NO_LATE_RECORD if record.get("late") == NoPosition.NO_LATE_RECORD
-                                    else _saved_position(record.get("late")), offset)
+                                    else _saved_position(record.get("late")), position.offset)
     except FileNotFoundError:
         pass
     except (ValueError, TypeError):
@@ -17520,7 +17519,7 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
         return scan_unread_peers(previous, current, owner, damage, scans, recovery, live=live, restarted=restarted)
     except TimeoutError as error:
         write_atomic(checkpoint, json.dumps({key: asdict(scan) for key, scan in scans.items()}), new_file_mode=0o600)
-        if any(scan.offset > scan.begin for scan in scans.values()):
+        if any(scan.offset > scan.start_offset for scan in scans.values()):
             raise UnreadScanAdvanced(str(error)) from error
         raise
 
@@ -17599,7 +17598,7 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                 start = recovery.starts.get(key)
                 if start and (source.suffix == ".zst" or _starts_a_line(source, start.offset)):
                     # The records before the start position are older than the saved time.
-                    scans[key] = UnreadScan(start.offset, start.number, at=since, begin=start.offset)
+                    scans[key] = UnreadScan(start.offset, start.number, at=since, start_offset=start.offset)
                 else:
                     scans[key] = UnreadScan()
             scan = scans[key]

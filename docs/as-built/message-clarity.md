@@ -236,7 +236,7 @@ The worker removes the notice only after it saves the message and the delivery r
 A refusal can still stop delivery after this transfer.
 The worker checks its deadline during directory searches and between transcript records.
 After a timeout, it saves the byte position and the peer records for each transcript.
-It also saves the start of the first record from the restart time or later.
+It also saves the start of the first message record from the restart time or later.
 The next worker resumes the scan. A timeout does not count as a failure if the scan advanced and the worker saved its position.
 When the request is older than `session_batch_minutes`, each timeout counts.
 Thus a scan that does not finish still gives a notice. A compressed transcript requires decoding from the start.
