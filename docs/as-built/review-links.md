@@ -4003,10 +4003,11 @@ Words that the action does not send also keep the row. A row that stays keeps it
   A later answer stays unread and keeps the item in Answered. An owner update after the page load does not keep it there.
   A failed read does not refuse or repeat the action. The server writes the error to its log.
   The row comes back at once, and "The answer is still unread." shows above the rows with the item number until a read succeeds.
-  A reply that saves nothing, such as the reply for a lost Go, reads nothing.
+  A reply that saves nothing, such as the reply for a lost Go or for a refused Top with words, reads nothing.
   After a server stop, the repeat of the same request completes the read and does not save the action again.
   A question on a linked Change also reads the shown answers. The item moves to **Answering**.
-  The Go box in Needs me shows no linked Changes, so its Go and No read only the answers of the item.
+  A Go and a No in the Go box of Needs me send the same signed read. A request for the result of their send reads nothing.
+  They read only the updates that the List row shows. If the List row is not loaded, they read nothing.
   A tag removal reads the answers when its Undo time ends. Undo brings the row back unread.
   If the page closes before that Undo time ends, the answer stays unread.
   Words in the row do not keep it in Answered. The draft stays saved.

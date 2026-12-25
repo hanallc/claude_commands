@@ -317,9 +317,9 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  linkedItemSaves.add(key);
  startListSave();
  const answer=readEditedAnswer(key);
- let saved=false,applied=true;
+ let saved=false,applied=true,result;
  try{
-  const result=await (submit ? submit(body) : postListEdit(body,'The link could not be saved.'));
+  result=await (submit ? submit(body) : postListEdit(body,'The link could not be saved.'));
   if(result.applied===false){
    saved=true;applied=false;
    throw new Error(result.reason);
@@ -346,7 +346,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  }catch(error){if(!(error instanceof SendUndone)) showError?.(error.message,error.sequenceRestoreFailed);}
  finally{
   linkedItemSaves.delete(key);
-  answer.end(saved && applied);
+  answer.end(saved && applied,result);
   saving--;
   refreshAfterListSave(saved);
  }

@@ -5997,7 +5997,9 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
-    read = _mark_read_after_action(root, keeper, identity, shown, shown_read) if reads else None
+    # A refused Top does not save its words, so it reads nothing. It can have started the item.
+    read = (_mark_read_after_action(root, keeper, identity, shown, shown_read)
+            if reads and delivery is not RefusedPriorityWords.NOT_SAVED else None)
     if isinstance(read, list_records.ListItem):
         changed_item = read
     if isinstance(delivery, PlanApprovalDelivery) and delivery.pending:
@@ -11787,6 +11789,22 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
   applyListReply(row,result);
   if(typeof result.item_marks==='string') row.dataset.marks=result.item_marks;
   if(typeof result.open_ask==='string') row.dataset.openAsk=result.open_ask;
+ },
+ /** Read the shown answers with a Go or a No. The new list then shows the saved state. */
+ readShown:(data,listKey)=>{
+  const key=resolveListKey(content,listKey);
+  // The Go box can be newer than the List. Read only the update that the List row shows.
+  // A row that is not loaded has no signed request, so its answers stay unread.
+  const shown=shownRequest(key)?.request.match(/^[a-f0-9]{32}([a-f0-9]{64})/)?.[1];
+  if(shown) data.set('seen_update',shown);
+  else data.delete('seen_update');
+  startListSave();
+  const answer=startAnswerRead(data,key,answerRequest(key));
+  return (result,saved)=>{
+   answer.finish(result,saved);
+   saving--;
+   refreshAfterListSave(Boolean(result));
+  };
  },
  changed:({held,questions})=>{
   stopQuestions=new Set(questions.map(key=>resolveListKey(content,key)));

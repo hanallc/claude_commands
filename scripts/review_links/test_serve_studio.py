@@ -1399,6 +1399,53 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 state = list_page.saved_action_state(keeper.id, identity, status=self.server.delivery_status)
                 self.assertEqual(state["reply_chip"] == "answered", between == "new answer")
 
+    def recover_saved_action(self, path: str, form: str, attempt: str) -> None:
+        """Start the server again after the save of an action and before its read. The recovery completes the read."""
+        hold = send_hold.new_hold_id()
+        host = f"127.0.0.1:{self.port}"
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://{host}", "Host": host,
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        with self.server.send_holds.direct(path, headers, form.encode(), hold, token_checked=True) as stored:
+            self.assertIsInstance(stored, send_hold.DirectSave)
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        holds = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
+                                      send_hold.replay_to(self.server.bound_address, self.port))
+        self.server.send_holds = holds
+        holds.recover()
+        result = holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(result, send_hold.HeldResponse), result
+        self.assertEqual(result.status, 200, result.body)
+        self.assertIs(cast(dict[str, object], json.loads(result.body))["answer_read"], True)
+
+    def test_a_no_reads_the_shown_answer_after_an_owner_update(self) -> None:
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                keeper, _unit, item, ask, form = self.go_fixture()
+                self.answer_list_question(keeper, item.id, "The menu is ready.")
+                shown = the_list.unread_update(list_records.load(keeper.id, item.id))
+                assert isinstance(shown, list_records.UnreadUpdate)
+                form += "&" + urlencode({"seen_update": shown.fingerprint})
+                read = self.shown_answer_read(keeper, item.id)
+                _ = the_list.update(keeper.id, item.id, {"latest_status": "The tests pass."}, source="morty")
+                sent = ThreadingMock(return_value="")
+                with patch.object(list_page, "deliver_go_no", sent):
+                    if stopped:
+                        # The server stops after the save of the No and before its message.
+                        _ = list_page.save_go_no(self.root, form)
+                        self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, item.id)))
+                        self.recover_saved_action(go_ledger.GO_NO_PATH, form + read, uuid4().hex)
+                    else:
+                        code, reply = self.post(go_ledger.GO_NO_PATH, form + read)
+                        self.assertEqual(code, 200, reply)
+                        self.assertIs(cast(dict[str, object], json.loads(reply))["answer_read"], True)
+                    sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                    sent.assert_called_once()
+                saved = list_records.load(keeper.id, item.id)
+                self.assertFalse(next(row for row in saved.asks if row.ask_id == ask.ask_id).is_open)
+                self.assertFalse(list_records.unread_answer_ids(saved))
+                self.assertIsInstance(saved.unread_since, datetime, "The owner update stays unread.")
+                self.assertNotEqual(list_page.saved_action_state(keeper.id, item.id)["reply_chip"], "answered")
+
     def test_a_server_stop_before_the_read_completes_it_without_a_second_save(self) -> None:
         for action in ("card", "tell", "retry-words"):
             with self.subTest(action=action), capture_sender("send_to_staff") as sent:
@@ -1433,22 +1480,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     self.answer_list_question(keeper, identity, "The menu is ready.")
                     form += self.shown_answer_read(keeper, identity)
                 self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, identity)))
-                hold = send_hold.new_hold_id()
-                host = f"127.0.0.1:{self.port}"
-                headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://{host}", "Host": host,
-                           review_page.SAVE_ATTEMPT_HEADER: attempt}
-                with self.server.send_holds.direct(path, headers, form.encode(), hold, token_checked=True) as stored:
-                    self.assertIsInstance(stored, send_hold.DirectSave)
-                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
                 sends = sent.call_count
-                holds = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
-                                              send_hold.replay_to(self.server.bound_address, self.port))
-                self.server.send_holds = holds
-                holds.recover()
-                result = holds.result(hold, wait=TEST_HANG_GUARD_SECS)
-                assert isinstance(result, send_hold.HeldResponse), result
-                self.assertEqual(result.status, 200, result.body)
-                self.assertIs(cast(dict[str, object], json.loads(result.body))["answer_read"], True)
+                self.recover_saved_action(path, form, attempt)
                 saved = list_records.load(keeper.id, identity)
                 self.assertFalse(list_records.unread_answer_ids(saved))
                 words = ([question.words for question in saved.questions] if action == "card" else
