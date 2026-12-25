@@ -17,6 +17,7 @@ import math
 import os
 import resource
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -2890,6 +2891,19 @@ elif sys.argv[1] == 'over':
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
             self.assertEqual(worker_lifecycle.read_json_object(path).get("status"), "finished")
 
+    def test_the_stop_of_a_command_that_is_gone_ends_at_once(self) -> None:
+        command = subprocess.Popen(["true"])
+        identity = process_start.process_start(command.pid)
+        self.assertEqual(command.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        assert isinstance(identity, (process_start.Started, process_start.Zombie))
+        path = self.record(["true"])
+        self.update_record(path, command_pid=command.pid, command_group=command.pid, command_started=identity.start)
+        retried = AssertionError("the stop tried again for a command that is gone")
+        with patch.object(time, "sleep", side_effect=retried):
+            self.assertEqual(detached_runs.main(["stop-waiter-command", str(path)]), 0)
+        # The command can also end between TERM and KILL.
+        self.assertEqual(detached_runs.main(["escalate-stop", str(path), str(command.pid)]), 0)
+
     def test_explicit_group_stop_finishes_with_its_saved_status_and_reason(self) -> None:
         path = self.record(["fixture command"])
         self.update_record(path, command_pid=DEAD_PID, command_group=DEAD_PID, command_started="original")
@@ -4880,15 +4894,15 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     path = send.queue_path(send.staff_queue_key(row.id))
                     entry, = send.read_queue(path)
                     _ = entry.pop("kept_after_busy", None)
-                    send._rewrite_queue(path, [send._new_queue_row(entry)])
+                    write_text_atomic(path, json.dumps({"run_result_v1": entry}) + "\n")
                 review_hold.clear_kept_mark(row.id)
             self.assertEqual(send.release_entry(["check-reply-timers"]), 0)
             _ = send.drain_release_requests(inbox, retries={})
             with self.subTest(name="active"):
-                self.assertEqual([body for target, body in self.inputs], ["Detached run: active"])
+                self.assertEqual([body for _, body in self.inputs], ["Detached run: active"])
             for name in ("parked", "stopped"):
                 with self.subTest(name=name):
-                    self.assertTrue(any("Detached run: " + name in body for target, body in self.notices))
+                    self.assertTrue(any("Detached run: " + name in body for _, body in self.notices))
 
     def test_a_successful_second_result_does_not_delay_the_first(self) -> None:
         row = self.fixture.worker("pair", family="codex")
@@ -4909,7 +4923,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 send.release_kept(row.id, retries, ready=True)
             clock.return_value = at + timedelta(seconds=65)
             send.release_kept(row.id, retries, ready=True)
-            self.assertCountEqual([body for target, body in self.inputs], ["Detached run: B", "Detached run: A"])
+            self.assertCountEqual([body for _, body in self.inputs], ["Detached run: B", "Detached run: A"])
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
         for case in ("unowned", "launch", "restored-launch", "retry-launch", "changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
@@ -4944,22 +4958,22 @@ class PaneRunDeliveryTests(unittest.TestCase):
             peers = [self.fixture.worker(name, family="codex") for name in ("east", "west")]
             for peer in peers:
                 send.queue_run_result(peer.id, peer.name, "Detached run: " + peer.name)
-            retries: dict[staff.StaffId, float] = {}
+            peer_retries: dict[staff.StaffId, float] = {}
             at = send.now()
             with patch.object(send, "now", return_value=at) as clock:
                 with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)):
                     clock.return_value = at + timedelta(seconds=3)
-                    send.release_kept(row.id, retries, ready=True)
+                    send.release_kept(row.id, peer_retries, ready=True)
                     for peer in peers:
-                        send.release_kept(peer.id, retries, ready=True)
-                    self.assertCountEqual([target for target, body in self.inputs], [peer.id for peer in peers])
+                        send.release_kept(peer.id, peer_retries, ready=True)
+                    self.assertCountEqual([target for target, _ in self.inputs], [peer.id for peer in peers])
                     pending, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
                     self.assertFalse(pending.get("resume_failure"))
                     self.assertFalse(pending.get("result_director_accepted"))
                     self.assertFalse(self.notices)
-                clock.return_value = datetime.fromtimestamp(retries[row.id], timezone.utc)
-                send.release_kept(row.id, retries)
-                self.assertEqual([target for target, body in self.inputs].count(row.id), 1)
+                clock.return_value = datetime.fromtimestamp(peer_retries[row.id], timezone.utc)
+                send.release_kept(row.id, peer_retries)
+                self.assertEqual([target for target, _ in self.inputs].count(row.id), 1)
                 self.assertFalse(self.notices)
             return
         if case == "unowned":
@@ -4993,7 +5007,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 fcntl.flock(owner, fcntl.LOCK_EX)
                 self.assertEqual(send.release_entry(["check-reply-timers"]), 0)
                 _ = send.drain_release_requests(inbox, retries={})
-                self.assertEqual([target for target, body in self.inputs], [row.id])
+                self.assertEqual([target for target, _ in self.inputs], [row.id])
             return
         if case in ("launch", "restored-launch", "retry-launch"):
             inbox = self.fixture.root / case
@@ -5010,20 +5024,20 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 clock.return_value = send.now() + timedelta(seconds=seconds)
                 return []
 
+            launches = MagicMock(side_effect=OSError("worker launch failed"))
+            processes = SimpleNamespace(**{**vars(subprocess), "Popen": launches})
             with (patch.object(review_hold, "request_kept_delivery", self.real_request),
                   patch.object(review_hold, "start_kept_delivery", self.real_start),
                   patch.object(review_hold, "release_inbox", return_value=inbox),
                   patch.object(review_hold, "arm_kept_timer", return_value=False),
-                  patch.object(review_hold, "subprocess", wraps=subprocess) as processes,
+                  patch.object(review_hold, "subprocess", processes),
                   patch.object(send, "now", return_value=at) as clock,
-                  patch.object(send.selectors.DefaultSelector, "select", side_effect=advance),
+                  patch.object(selectors.DefaultSelector, "select", side_effect=advance),
                   patch.object(send, "send_worker_result", side_effect=attempt),
                   patch.object(send, "queue_run_result", wraps=send.queue_run_result) as admit):
-                processes.DEVNULL = subprocess.DEVNULL
-                processes.Popen.side_effect = OSError("worker launch failed")
                 self.assertEqual(finish(path, 23), 0)
                 admit.assert_called_once()
-                self.assertGreaterEqual(processes.Popen.call_count, 4 if case == "retry-launch" else 2)
+                self.assertGreaterEqual(len(launches.call_args_list), 4 if case == "retry-launch" else 2)
             (recipient, body), = self.inputs
             self.assertEqual(recipient, row.id)
             self.assertIn(record["run_id"], body)
@@ -5146,14 +5160,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     request_folder, _ = review_hold.release_request(review_hold.kept_command(director))
                     request_folder.mkdir()
                     with self.assertRaises(staff.StaffUnreadable):
-                        send.deliver_kept(row.id)
+                        _ = send.deliver_kept(row.id)
                     request_folder.rmdir()
                     self.assertFalse(send.take_kept_request(director))
                     with self.assertRaises(staff.StaffUnreadable):
-                        send.deliver_kept(row.id)
+                        _ = send.deliver_kept(row.id)
                     self.assertTrue(send.take_kept_request(director))
                     with self.assertRaises(staff.StaffUnreadable):
-                        send.deliver_kept(row.id)
+                        _ = send.deliver_kept(row.id)
                     self.assertFalse(send.take_kept_request(director))
                 notice, = send.read_queue(send.queue_path(address))
                 self.assertIn(record["run_id"], notice["text"])

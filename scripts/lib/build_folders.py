@@ -507,7 +507,7 @@ def _parent(parent: BuildFolderParent) -> Path:
     return parent.path
 
 
-BuildFolderKind = Literal["temporary", "gate", "standing", "editable", "main", "mirror", "target",
+BuildFolderKind = Literal["temporary", "gate", "standing", "editable", "main", "target",
                           "scratch", "legacy-unique", "legacy-stable", "tool", "copy", "fixed-repository"]
 
 
@@ -1497,6 +1497,15 @@ def pending_publication(purpose: str, names: Collection[PublicationName], *,
         return pending
 
 
+def held_publications() -> tuple[PublicationReservation, ...]:
+    """Find the journals of other requests when the caller holds each of their names."""
+    hold = folder_publication.publication_hold.get()
+    if not isinstance(hold, LockedPublicationHold):
+        raise ValueError("reading the held staff publications requires a hold")
+    return tuple(pending for pending in _publication_index(hold.state).entries
+                 if pending.operation not in _parent_publication.get() and all(map(hold.covers, pending.names)))
+
+
 def publication_removal_use(names: Collection[PublicationName]) -> str:
     """Check the indexed journals again after obtaining the removal leases."""
     keys = tuple(folder_publication.verify_publication_name(name).key for name in names)
@@ -2302,8 +2311,11 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
         output = target
     elif target.is_symlink():
         with suppress(OSError, RuntimeError):
-            linked_output = target.resolve(strict=True)
-            if linked_output.is_dir() and isinstance(parse_form(linked_output), (WorktreeOutput, MainOutput)):
+            linked_output = target.resolve()
+            form = parse_form(linked_output)
+            # A main checkout keeps its assignment after a cleanup removes its output. The run makes the folder again.
+            if (isinstance(form, (WorktreeOutput, MainOutput)) and linked_output.is_dir()
+                    or isinstance(form, MainOutput) and not linked_output.exists()):
                 output = linked_output
     if output is not None:
         if placement is TestRunPlacement.GATE:
@@ -2370,20 +2382,20 @@ def checkout_gate_test_runs_parent(checkout: Path, root: Path, *, machine: str) 
 
 
 def make_test_runs_parent(parent: Path) -> None:
-    """Retry if pruning removes an ancestor during mkdir."""
+    """Retry if pruning removes an ancestor, or another run makes the parent, during mkdir."""
     for attempt in range(3):
         try:
             if not parent.is_dir():
                 gate = gate_module_boundary(parent)
                 names = path_change_names((parent,), gate=gate)
                 publication = host_publications() if any(name.root == gate for name in names) else nullcontext()
-                with publication, hold_publication_names(names, extend=True):
+                with publication, hold_publication_names(names, extend=True, wait=True):
                     if gate is None:
                         parent.mkdir(parents=True, exist_ok=True)
                     else:
                         with authorized_removal_parent(parent / ".gate-parent", root=gate, create=True):
                             pass
-        except FileNotFoundError:
+        except (FileNotFoundError, PublicationNameHeld):
             if attempt == 2:
                 raise
         else:
@@ -2449,8 +2461,6 @@ def build_folder_path(spec: BuildFolderSpec) -> Path:
         pattern = "{showrunner}-{unit}/{work}-{purpose}"
     elif spec.kind == "editable":
         pattern = settings.text("patterns.editable")
-    elif spec.kind == "mirror":
-        pattern = "{repository}/{owner}-s{number}"
     else:
         pattern = settings.text(f"patterns.{spec.kind}")
     for field, value in (("repository", spec.repository), ("owner", spec.owner), ("purpose", spec.purpose)):
@@ -3910,15 +3920,16 @@ def numbered_copy_use_lease(path: Path) -> Generator[NumberedCopyUseLease | Numb
             directory = stack.enter_context(build_folder_lock.folder_parent(path, build_root(), create=False))
             inherited = next((str(fd) for fd, held in _locks.items() if held == path),
                              os.environ.get(NUMBERED_COPY_LOCK_ENV, ""))
-            descriptor = build_folder_lock.open_lock(path, directory, create=False)
-            _ = stack.callback(os.close, descriptor)
-            has_inherited_lock = False
+            descriptor = None
             if inherited.isdecimal():
                 with suppress(OSError, OverflowError):
                     if build_folder_lock.lock_current(path, directory, int(inherited)):
                         descriptor = os.dup(int(inherited))
-                        _ = stack.callback(os.close, descriptor)
-                        has_inherited_lock = True
+            has_inherited_lock = descriptor is not None
+            if descriptor is None:
+                # Open the lock last. A new descriptor can reuse a closed inherited number.
+                descriptor = build_folder_lock.open_lock(path, directory, create=False)
+            _ = stack.callback(os.close, descriptor)
             if not _take_lock(descriptor, fcntl.LOCK_EX, wait=False) or not build_folder_lock.lock_current(path, directory, descriptor):
                 raise BlockingIOError(f"{path}: numbered copy is busy")
             record = _numbered_copy_record(path, form, directory)
@@ -4475,7 +4486,7 @@ def _request_spec(request: _AllocationRequest) -> BuildFolderSpec:
 
 
 def _stable_folder(spec: BuildFolderSpec) -> bool:
-    return spec.kind in ("standing", "editable", "main", "mirror", "target", "legacy-stable", "copy",
+    return spec.kind in ("standing", "editable", "main", "target", "legacy-stable", "copy",
                          "fixed-repository")
 
 

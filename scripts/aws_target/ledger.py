@@ -35,6 +35,7 @@ from weakref import finalize
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast, overload, override
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.aws_cli import GateAwsCliCall as GateAwsCliCall
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib import atomic_file, conf, process_start
@@ -871,14 +872,6 @@ GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
 # The named local steps of the attempt before its box starts (List 781).
 GATE_LOCAL_STEPS_FIELD = 'local_steps'
 GATE_COST_LEDGER_LOCKS_FIELD = 'cost_ledger_locks'
-
-
-@dataclass(frozen=True)
-class GateAwsCliCall:
-    service: str
-    operation: str
-    started_at: float
-    ended_at: float
 
 
 @dataclass(frozen=True)
@@ -3393,7 +3386,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                      estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
                      complete_days: Sequence[CompleteDayAmount] = (),
                      gate_charges: dict[str, tuple[ChargedInterval, ...]] | None = None,
-                     only_day: date | Literal['all'] = 'all',
                      skip_days: frozenset[str] = _NO_KEPT_REPORT_DAYS) -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
@@ -3478,8 +3470,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         for kind, region in {(r.instance_type, r.region) for r in state.hana_compute if r.instance_type}}
     if hana:
         last = max(last, datetime.fromtimestamp(max(r.end for r in hana) - 1, zone).date())
-    if isinstance(only_day, date):
-        first, last = max(first, only_day), min(last, only_day)
     days: list[DailySpend] = []
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
@@ -3946,7 +3936,6 @@ class ReportDayInputs:
 class _ReportDayWindow:
     first: int
     attempts: Sequence[str] = ()
-    only_day: date | Literal['all'] = 'all'
     journal_ends: Mapping[str, int] = field(default_factory=dict[str, int])
 
 
@@ -4596,7 +4585,7 @@ def send_limit_event(event: LimitEvent) -> bool:
     result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--once-per-key", "--text",
                              notice, urgent=False), capture_output=True, text=True, timeout=event.timeout_s, check=False)
-    delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    delivered = send_result.handed_over(result.returncode, result.stdout, accept_skipped=True)
     if not delivered:
         outcome = send_result.send_outcome(result.returncode, result.stdout)
         delivered = (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
@@ -5366,7 +5355,10 @@ class CostLedger:
         state.gate_reservations = [booking.reservation]
         if not update(state):
             return
-        numbered = sorted((*record.bookings, *history.read(record)), key=lambda row: row.number)
+        priced_at = max(now, record.as_of)
+        spending = history.for_spending(record, read_settings(settings_path), priced_at, self.read_bills(),
+                                        set(_gate_trials(row.reservation for row in record.bookings)), state.reconciliations)
+        numbered = sorted((*record.bookings, *spending), key=lambda row: row.number)
         _read_hana_exclusions(state, self.directory)
         ended = history.closed_booking(record.epoch, booking)
         if ended is None:
@@ -5388,7 +5380,7 @@ class CostLedger:
                                    for row in numbered]
         del numbered
         updated = replace(record, revision=record.revision + 1, spending_inputs=inputs.spending_revision,
-                          as_of=max(now, record.as_of),
+                          as_of=priced_at,
                           bookings=tuple(row for row in record.bookings if row.number != booking.number),
                           quota_refusals=tuple(state.gate_quota_refusals))
         if version is None:
@@ -6077,8 +6069,7 @@ class CostLedger:
                         if day not in floor_days and day not in inputs.estimate_days
                         and bill.period_end <= earliest_open
                         and bill.period_start % 86400 == 0 and bill.period_end == bill.period_start + 86400
-                        and bill.period_start // 86400 < today
-                        and (window.only_day == 'all' or day == window.only_day.isoformat())}
+                        and bill.period_start // 86400 < today}
             if not eligible:
                 return ReportDaysNeedFullRead()
             # Price settings depend on the entire selected history, including days already kept.
@@ -6127,11 +6118,9 @@ class CostLedger:
             kept_days = {day for day, name in eligible.items() if name in kept}
             selected: list[_GateStartBooking] = []
             pruned: set[str] = set()
-            target = (None if window.only_day == 'all'
-                      else period_bounds(window.only_day, ZoneInfo('UTC'))[0] // 86400)
             for row in stored:
                 span = spans[row.number]
-                if all(day in kept_days for day in span) or (target is not None and target not in span):
+                if all(day in kept_days for day in span):
                     pruned.add(row.attempt)
                 else:
                     selected.append(history._booking(row.number, row.attempt, row.body,  # pyright: ignore[reportPrivateUsage]
@@ -6199,12 +6188,11 @@ class CostLedger:
             raise LedgerUnavailable(f'trial booking evidence is unavailable: {error}') from error
 
     def spend_days(self, settings: SpendingSettings, now: int, *,
-                   journal: GateLaunchHistory | None = None,
-                   only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
-        return retry_gate_spending(lambda: self._spend_days(settings, now, journal, only_day))
+                   journal: GateLaunchHistory | None = None) -> tuple[DailySpend, ...]:
+        return retry_gate_spending(lambda: self._spend_days(settings, now, journal))
 
-    def _spend_days(self, settings: SpendingSettings, now: int, journal: GateLaunchHistory | None,
-                    only_day: date | Literal['all']) -> tuple[DailySpend, ...]:
+    def _spend_days(self, settings: SpendingSettings, now: int, journal: GateLaunchHistory | None
+                    ) -> tuple[DailySpend, ...]:
         inputs = self.report_day_inputs(settings, now)
         readings = inputs.readings
         if journal is None:
@@ -6231,7 +6219,7 @@ class CostLedger:
                              known_launches=launches, price_settings=price_settings)
             gate_charges: dict[str, tuple[ChargedInterval, ...]] = {}
             raw_days = _gate_spend_days(state, settings, readings, now, reserve=False, estimate_days=estimate_days,
-                                       gate_charges=gate_charges, only_day=only_day, skip_days=skip_days)
+                                       gate_charges=gate_charges, skip_days=skip_days)
             days = _spend_parts(state, settings, readings, now, raw_days, estimate_days, gate_charges)
             runs = logged_runs.copy()
             runs.update(datetime.fromtimestamp(row.at, utc).date().isoformat() for row in state.gate_reservations
@@ -6242,7 +6230,7 @@ class CostLedger:
             return render(selection.evidence, selection.price_settings, frozenset(selection.kept))
 
         kept = self._render_kept_report(inputs, launch_index, kind='spend',
-            window=_ReportDayWindow(since, attempts, only_day),
+            window=_ReportDayWindow(since, attempts),
             extra=tuple((day, logged_runs[day]) for day in sorted(bills)), decode=_decode_kept_spend_day,
             encode=lambda day: cast(object, json.loads(json.dumps(asdict(day), default=str))),
             day_of=lambda day: day.day, render=render_selected)
@@ -8978,6 +8966,12 @@ class _GateSpendingCache(local):
 
 
 _gate_spending_cache = _GateSpendingCache()
+
+
+def forget_spending_reads() -> None:
+    """Drop the kept ledger and journal reads. The next spending check reads them again."""
+    global _gate_spending_cache
+    _gate_spending_cache = _GateSpendingCache()
 
 
 @dataclass(frozen=True)

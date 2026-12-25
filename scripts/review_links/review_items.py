@@ -1,7 +1,7 @@
 """Read the five review stores through one model of whose turn it is."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -24,6 +24,7 @@ from scripts.production import list_destination, list_settings
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
 if TYPE_CHECKING:
+    from scripts.production import list_records
     from scripts.production.update_registration import QuestionStaff
 
 from scripts.lib import conf, urgency
@@ -269,8 +270,6 @@ def guard_source(path: Path, sources: list[Path] | None, *,
         raise
     except Exception as error:
         source = error.path if isinstance(error, change_routing.ProductionPathUnreadable) else path
-        if isinstance(sources, LinkedReviewSourceStamps) and isinstance(error, change_review.ChangeReviewError):
-            raise
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped(source, entry, error, stage=stage, guard_path=path)
         elif change_list and isinstance(error, (change_review.ChangeReviewError, OSError, UnicodeError)):
@@ -411,6 +410,75 @@ def _read_change_delivery_fields(path: Path, sources: list[Path] | None) -> obje
         if sources is not None:
             raise
         return None
+
+
+def change_key(key: str) -> bool:
+    """Include the original numbered rows and the keys of changes on the List."""
+    return split_row_key(key) is not None or bool(
+        (item_changes.native(key) or re.fullmatch(r"hana/(?:A[1-9]|D[1-4])", key)) and item_changes.moved())
+
+
+def moved_change(key: str) -> bool:
+    return change_key(key) and item_changes.moved()
+
+
+def change_history_fields(path: Path, row: str, transport: object) -> object:
+    """Use the delivery file for attempts and the item for the saved exchange."""
+    if not path.name.startswith(change_review.PREFIX) or not item_changes.moved():
+        return transport
+    key = item_changes.row_key(path, row)
+    index = item_changes.index()
+    if key not in index.holders:
+        return transport
+    item = index.items[index.holders[key]].item
+    details = cast(new_records.ChangeDetails, item.record_details[key])
+    fields = dict(cast(dict[str, object], transport)) if isinstance(transport, dict) else {}
+    validation = details.get("validation", {})
+    for name in ("waiting_why", "handed_at", "completed_validation"):
+        _ = fields.pop(name, None)
+        if name in validation:
+            fields[name] = validation.get(name)
+    if pending := item_changes.pending_validation(details):
+        fields["validation"] = {k: v for k, v in pending.items()
+                                if k in ("attempt", "state", "feedback", "recipients")}
+    else:
+        _ = fields.pop("validation", None)
+    saved = fields.get("question")
+    if not isinstance(saved, dict):
+        for pair in reversed(item.filed_exchanges):
+            if (pair.source_key == key and pair.exchange_id.startswith("question:")
+                    and pair.answer is list_exchange.QuestionWithoutAnswer.OPEN):
+                saved = {"question_id": pair.exchange_id.removeprefix("question:"), "text": pair.question}
+                break
+    if isinstance(saved, dict):
+        question = dict(cast(dict[str, object], saved))
+        tag = str(question.get("question_id", ""))
+        _ = question.pop("kind", None)
+        if tag in details.get("feedback_ids", []):
+            question["kind"] = "feedback"
+        for pair in item.filed_exchanges:
+            if pair.source_key != key or pair.exchange_id != "question:" + tag:
+                continue
+            if pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED:
+                _ = fields.pop("question", None)
+                return fields or None
+            question["text"] = pair.question
+            if isinstance(pair.answer, list_exchange.ExchangeAnswer):
+                question["answer"] = pair.answer.text
+                _ = question.pop("delivery", None)
+                if isinstance(pair.answer.time, datetime):
+                    fields["answered_at"] = pair.answer.time.isoformat()
+                if isinstance(pair.answerer, str):
+                    fields["answered_by"] = pair.answerer
+            break
+        fields["question"] = question
+    return fields or None
+
+
+def change_slots(path: Path, row: str, delivery: Path, *, sources: list[Path] | None = None) -> delivery_state.DeliverySlots:
+    if not path.name.startswith(change_review.PREFIX) or not item_changes.moved():
+        return read_change_delivery(delivery, sources=sources)
+    return decode_change_delivery(change_history_fields(path, row, _read_change_delivery_fields(delivery, sources)))
 
 
 def read_change_delivery(path: Path, *, sources: list[Path] | None = None) -> delivery_state.DeliverySlots:
@@ -806,7 +874,7 @@ def investigation_state(item: investigation.Investigation) -> ReviewState:
 
 def change_delivery(root: Path, path: Path, row: str) -> delivery_state.DeliverySlots:
     try:
-        return read_change_delivery(change_routing.delivery_path(root, path, row))
+        return change_slots(path, row, change_routing.delivery_path(root, path, row))
     except OSError:
         return delivery_state.DeliverySlots(delivery_state.NoDelivery(), delivery_state.NoDelivery())
 
@@ -848,7 +916,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     filed = entry.since.replace(tzinfo=zone) if entry.since is not None else datetime(1970, 1, 1, tzinfo=zone)
     logs = [ReviewLog(filed, name(source, members), 'Filed for your check')]
     saved_log = dated_review_log(row.get('Review log', ''), zone)
-    words = {entry.words.casefold() for entry in saved_log}
+    words = {' '.join(entry.words.split()).casefold() for entry in saved_log}
     validating = state == ReviewState.VALIDATING
     validator_name = name(identity, members) if validating else ''
     validation_at = next((index for index in range(len(saved_log)-1, -1, -1)
@@ -907,9 +975,14 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         if isinstance(request, delivery_state.OpenQuestion) or any(
                 status_time.timestamp() <= stamp.timestamp() for stamp in boundary_times):
             status_time = question_path.NO_ANSWER_TIME
-    if row.get('Verdict') and row['Verdict'].casefold() not in words and not any(
-            entry.words.startswith('feedback sent:') for entry in saved_log):
-        logs.append(ReviewLog(filed, 'nate', row['Verdict']))
+    if verdict := row.get('Verdict', ''):
+        saved_forms = ('feedback sent:', *((change_review.WITHDRAWAL_PREFIX,) if verdict == change_review.WITHDRAWN else ()))
+        # The table strips the cell. The log keeps the white space of the form.
+        verdict_words = ' '.join(verdict.split()).casefold()
+        if words.isdisjoint((verdict_words, f'closed: {verdict_words}')) and not any(
+                event.words.startswith(saved_forms) for event in saved_log):
+            # The Verdict cell does not name its author. Only the log does.
+            logs.append(ReviewLog(filed, '', verdict))
     for index, event in enumerate(saved_log):
         if (index == answer_at and isinstance(request, delivery_state.AnsweredQuestion)
                 and event.words == 'Answer: ' + request.answer and (not validating or not isinstance(request, CompletedFeedback))):
@@ -924,7 +997,8 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     local = path.absolute() == current.absolute()
     return ReviewItem(item_changes.qualified(prefix, row['#']), shown, ReviewType.CHANGE, identity, source,
         row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
-        () if item_changes.native(row['#']) else ('question',) if retry_ask else ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
+        () if item_changes.native(row['#']) and not item_changes.moved() else ('question',) if retry_ask
+        else ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
         else ('works', 'not works', 'feedback') if state == ReviewState.WAITING and isinstance(
             request, delivery_state.OpenQuestion) and not isinstance(request, OpenFeedback) and not change_on_list(row)
         else ('question',) if state == ReviewState.VALIDATING and identity else (),
@@ -1012,7 +1086,9 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
         with guard_source(path, sources, change_list=document is not None, reports_load=True):
             if sources is not None:
                 sources.append(path)
-            selected_row = selection.key.rsplit('/', 1)[-1] if isinstance(selection, ExactReviewRecord) else ''
+            selected_row = selection.key if isinstance(selection, ExactReviewRecord) else ''
+            if not item_changes.native(selected_row):
+                selected_row = selected_row.rsplit('/', 1)[-1]
             selected_rows = (frozenset(key if item_changes.native(key) else key.rsplit('/', 1)[-1] for key in selection.paths[path])
                              if isinstance(selection, ReviewRecordPaths) else change_review.ALL_REVIEW_ROWS)
             snapshots[path] = read_change_list(path, sources, include_reviewed=ReviewState.DONE in states,
@@ -1055,6 +1131,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                         continue
                     fields = (_read_change_delivery_fields(delivery_path, sources)
                               if delivery_names is None or delivery_path.name in delivery_names else None)
+                    fields = change_history_fields(path, row['#'], fields)
                     slots = decode_change_delivery(fields)
                     state = change_state(row, slots)
                     retry_ask = False
@@ -1988,7 +2065,13 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             if owner in scopes.values() and selection.includes(saved.path):
                 on_list.append(saved)
     paths_by_scope: dict[Path, list[Path | staff.StaffId]] = {}
-    if own is None and not proposal_issue.moved():
+    on_disk = own is None and not proposal_issue.moved()
+    linked = isinstance(selection, ReviewRecordPaths)
+    if on_disk and linked:
+        # A List link holds the path, so this read searches no folder and no history. A prerequisite is in the same folder.
+        paths_by_scope = {path: list(scopes) for path in selection.paths
+                          if path.suffix == '.md' and record_store.in_record_scope(path)}
+    elif on_disk:
         folders: dict[Path, list[Path | staff.StaffId]] = {}
         for scope, owner in scopes.items():
             if exact:
@@ -2009,16 +2092,9 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                                                          strict=sources is not None, sources=sources,
                                                          history_scope=history_scope):
                     folders.setdefault(folder, []).append(scope)
-        if isinstance(selection, ReviewRecordPaths):
-            linked_scopes = {scope for folder, owners in folders.items()
-                             if any(path.parent == folder or any(path.is_relative_to(archive)
-                                    for archive in record_store.archive_folders((folder,))) for path in selection.paths)
-                             for scope in owners}
-            folders = {folder: [scope for scope in owners if scope in linked_scopes]
-                       for folder, owners in folders.items() if not linked_scopes.isdisjoint(owners)}
         for folder, owners in folders.items():
             for path in store_paths((folder,), sources):
-                if isinstance(selection, ReviewRecordPaths) or selection.includes(path):
+                if selection.includes(path):
                     paths_by_scope.setdefault(path, []).extend(owners)
 
     proposers = {owner:{owner, *(member.id for member in members.find(kind='unit', parent=owner))}
@@ -2029,7 +2105,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     linked_issues: list[Issue] = []
 
     def add_issue(issue: Issue, candidates: Iterable[Path | staff.StaffId]) -> None:
-        if (isinstance(selection, ReviewRecordPaths) and selection.includes(issue.path)
+        if (linked and selection.includes(issue.path)
                 and issue.value('record_type') != 'question'):
             linked_issues.append(issue)
         sent = isinstance(sent_proposal_origin(issue, sources), new_item_dialog.ReviewSubmission)
@@ -2057,6 +2133,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     fields = record_store.read_index_header(path, sources)
                 else:
                     fields = record_store.read_header(path, sources=sources, strict=sources is not None)
+                if linked and not {PROPOSAL_TAG, 'issue'}.intersection(fields.get('tags', ())):
+                    continue  # The path in a link can name a file that is no Proposal.
                 issue = Issue(path, fields)
                 add_issue(issue, candidates)
     else:
@@ -2070,7 +2148,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 if not readable:
                     continue
                 def prerequisite(path: Path, dependency: str) -> str:
-                    if exact:
+                    if exact or linked and on_disk:
                         return read_proposal_prerequisite(path, dependency, owner, proposers[owner],
                                                           retained_prerequisite, sources, members)
                     matching = references[scope].get(dependency, set())
@@ -2321,10 +2399,23 @@ class ApplyListHandoffs(Protocol):
                  sources: list[Path] | None = None, members: staff.StaffSnapshot) -> list[ReviewItem]: ...
 
 
+class ApplyPageHandoffs(Protocol):
+    def __call__(self, items: list[ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                 members: staff.StaffSnapshot, opened: Sequence[list_records.ScannedListRow] = ()) -> list[ReviewItem]: ...
+
+
 def apply_list_handoffs(items: list[ReviewItem], zone: ZoneInfo, *,
                          sources: list[Path] | None = None, members: staff.StaffSnapshot) -> list[ReviewItem]:
     apply = cast(ApplyListHandoffs, import_module("scripts.review_links.answer_sources").apply_review_handoffs)
     return apply(items, zone, sources=sources, members=members)
+
+
+def apply_page_handoffs(items: list[ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                        members: staff.StaffSnapshot,
+                        opened: Sequence[list_records.ScannedListRow] = ()) -> list[ReviewItem]:
+    """Apply the saved handoffs for a page request, which must not wait for a new handoff index."""
+    apply = cast(ApplyPageHandoffs, import_module("scripts.review_links.answer_sources").apply_page_handoffs)
+    return apply(items, zone, sources=sources, members=members, opened=opened)
 
 
 @item_changes.session
@@ -2371,7 +2462,7 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         kind = 'question' if number.startswith('Q') else 'investigation'
         value = f'{owner_id}/{number}'
     selected: list[ReviewItem] = []
-    if item_changes.native(key):
+    if item_changes.native(key) or moved_change(key):
         selected = records_by_key(root, key, members)
     elif kind in ('question', 'investigation'):
         identity, _, name = value.partition('/')
@@ -2587,7 +2678,7 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
             identity = staff.StaffId(owner)
             items = investigation_items(members, owners=(identity,), states=states, kinds=reports, zone=zone,
                                         linked_ids={identity: {filename}})
-    elif item_changes.native(key) and ReviewType.CHANGE in kinds:
+    elif ReviewType.CHANGE in kinds and (item_changes.native(key) or moved_change(key)):
         path = item_changes.path_for(change_review.lists_directory(), key)
         if path is not None:
             items = change_items(root, members, zone=zone, states=states, selection=ReviewRecordPaths({path: frozenset({key})}))

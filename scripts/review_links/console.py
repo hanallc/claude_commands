@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 from hashlib import sha256
 import hashlib
 import html
@@ -27,8 +27,8 @@ from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
-    review_legacy, review_submissions,
+    change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
+    review_legacy, review_submissions, save_outbox,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -267,7 +267,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
     return dict(state="pending" if pending else "saved" if admitted else "preview", members=result_rows,
                 preview_id=preview_id, request_id=request_id or report["request_id"],
                 operation_id=report.get("operation_id", ""), source=report["source"],
-                revision=report["revision"], reason=report["reason"])
+                revision=report["revision"], reason=report["reason"],
+                actual_account=report.get("actual_account", ""))
 
 
 def _read_move_report(text: str) -> moves.ModelPreview:
@@ -508,9 +509,10 @@ def accounts_move_data() -> dict[str, object]:
                                 account=account, profile=profile.triple.value() if profile else "",
                                 role=role, role_label=member_role, source=profile.key if profile else "", override=override, revision=revision,
                                 family=family))
-        editable = pilot_registry and bool(value)
+        editable = bool(value) and (pilot_registry or bool(group))
         needs_capacity |= bool(group) and editable
-        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable))
+        role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable,
+                                  live=not pilot_registry))
     needs_capacity |= bool(members)
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
@@ -565,8 +567,13 @@ class NewsRequest:
         return cast(T, self.results[function])
 
 
+class PageNotRead(Enum):
+    """The page exists, but its items have no result yet."""
+    NO_RESULT = auto()
+
+
 # A page's items function names the items that wait on the page, such as its waiting changes.
-ItemsFunction = Callable[[NewsRequest], frozenset[str]]
+ItemsFunction = Callable[[NewsRequest], frozenset[str] | PageNotRead]
 
 
 @dataclass(frozen=True)
@@ -658,13 +665,13 @@ def resolve_items(key: str, reference: str) -> ItemsFunction:
     return cast(ItemsFunction, function)
 
 
-type NewsItemSets = Mapping[str, frozenset[str]]
+type NewsItemSets = Mapping[str, frozenset[str] | PageNotRead]
 
 
 def read_news_items(root: Path, pages: tuple[ConsolePage, ...]) -> NewsItemSets:
     """Collect the waiting item keys for each available page."""
     request = NewsRequest(root)
-    item_sets: dict[str, frozenset[str]] = {}
+    item_sets: dict[str, frozenset[str] | PageNotRead] = {}
     for page in pages:
         if page.items is None or not isinstance(page.destination, AvailablePage):
             continue
@@ -683,10 +690,22 @@ class NewsItemInterval:
     finished_at: float
     item_sets: NewsItemSets
 
+    @property
+    def not_read(self) -> tuple[str, ...]:
+        return tuple(identity for identity, items in self.item_sets.items() if isinstance(items, PageNotRead))
+
 
 @dataclass(frozen=True)
 class NewsItemsUnread:
     """No news request has collected item sets yet."""
+
+
+@dataclass(frozen=True)
+class NewsAnswer:
+    """Name the pages with new items and the pages that have no result yet."""
+
+    new: tuple[str, ...]
+    not_read: tuple[str, ...]
 
 
 class NewsItemCache:
@@ -699,13 +718,13 @@ class NewsItemCache:
         self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
-               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
+               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> NewsAnswer:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
         def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
             view = record_store.list_view()
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages or self._view != view
+            if (isinstance(interval, NewsItemsUnread) or interval.not_read or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
                 interval = NewsItemInterval(pages, monotonic(), item_sets)
@@ -715,7 +734,7 @@ class NewsItemCache:
             self._view, self._interval = record_store.stable_list_read(collect)
             interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
-            return _record_news(self._root, pages, opened, interval.item_sets)
+            return NewsAnswer(_record_news(self._root, pages, opened, interval.item_sets), interval.not_read)
 
 
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
@@ -744,7 +763,7 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
 
 
-def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+def _unseen_items(seen: Mapping[str, frozenset[str]], scope: str, items: frozenset[str]) -> frozenset[str]:
     return items - seen.get(scope, frozenset())
 
 
@@ -826,6 +845,8 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
         for identity, items in item_sets.items():
+            if isinstance(items, PageNotRead):
+                continue
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
@@ -1004,8 +1025,11 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
                .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
                .replace("/* Tooltip style. */", console_theme.TOOLTIP_STYLE))
+    content = content.replace("/* Outage style. */", console_down.STYLE)
+    content = content.replace("<!-- OUTAGE -->", console_down.VIEW)
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
     settings = conf.read("review_links")
+    content = content.replace("/* Outage script. */", console_down.script(settings))
     content = content.replace("<!-- REBUILDS -->", f'data-url="{html.escape(rebuilds_path, quote=True)}"')
     content = content.replace("<!-- SHELL -->", f'data-refresh-seconds="{settings.number("page_refresh_seconds")}" '
                               + f'data-frame-retry-seconds="{settings.number("frame_retry_seconds")}" '
@@ -1030,7 +1054,7 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     if any(map(list_settings.is_moved, list_settings.Family)):
         content = content.replace('/* resolve old addresses */',
                                   "if (identity === 'review' || legacyTypes.has(identity)) return;")
-    content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace('<script>', '<script>'+save_outbox.SCRIPT+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     content = content.replace("/* Phone query */", PHONE_QUERY)
     return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
@@ -1189,6 +1213,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .frame-area{flex:1;min-height:0;position:relative}
 .frame-area iframe{position:absolute;inset:0;display:block;border:0;width:100%;height:100%;background:var(--page)}
 .frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}
+/* Outage style. */
 #page-unavailable{height:100%}
 #page-unavailable #review-new-item .new-item-page-capture{display:none}
 .unavailable-owners{position:absolute;inset:16px 24px auto;display:flex;justify-content:flex-end}
@@ -1250,6 +1275,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <div class="empty"><h3>Not available</h3><p>This page is not available. Try another page or open a new console link.</p></div>
 <!-- UNAVAILABLE OWNERS --></section></div></main>
 </div>
+<!-- OUTAGE -->
 <script>
 <!-- NAV BADGES SCRIPT -->
 (() => {
@@ -1260,6 +1286,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     return;
   }
   const shell = document.getElementById('console-shell');
+  /* Outage script. */
   const toggle = document.getElementById('nav-toggle');
   const mobileToggle = document.getElementById('mobile-nav-toggle');
   const phone = matchMedia('/* Phone query */');
@@ -1451,10 +1478,13 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       }
     });
     frame.addEventListener('console-document-ready', connectDocument);
+    const slowLoad = outage.watchLoad();
     frame.addEventListener('load', () => {
+      clearTimeout(slowLoad);
       let loaded = false;
       try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}
       if (!loaded) {
+        outage.check();
         // Retry a browser error page at the latest place.
         clearTimeout(retry);
         retry = setTimeout(() => {
@@ -1506,7 +1536,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     };
     view.fetch = (...request) => {
       const method = String(request[1]?.method ?? request[0]?.method ?? 'GET').toUpperCase();
-      return method === 'GET' || method === 'HEAD' ? send.apply(view, request) : countedSend(request);
+      return outage.watch(method === 'GET' || method === 'HEAD' ? send.apply(view, request) : countedSend(request));
     };
     doc.addEventListener('input', event => work.typed.add(event.target), true);
     doc.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') watchFrame(event.target); }, true);
@@ -1568,7 +1598,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         body: new URLSearchParams({open: opened})});
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const news = await response.json();
-      fresh = new Set(news.new);
+      // A page with no result yet keeps its mark.
+      fresh = new Set([...news.new, ...(news.not_read ?? []).filter(page => fresh.has(page))]);
       checkMenu(news.menu);
       unsaved = '';
     } catch (_) {
@@ -1671,6 +1702,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   });
   phone.addEventListener('change', () => collapse(phone.matches || desktopCollapsed));
   document.getElementById('nav-dismiss').addEventListener('click', () => collapse(true, true));
+  document.addEventListener('keydown', event => {
+    if (document.getElementById('console-down').open) event.stopImmediatePropagation();
+  }, true);
   document.addEventListener('keydown', event => { if (event.key === 'Escape') collapse(true, true); });
   // Space outside a control goes to the open page, so a page such as Builds can pause without a click in its frame first.
   document.addEventListener('keydown', event => {

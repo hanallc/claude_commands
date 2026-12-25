@@ -82,6 +82,8 @@ ITEM_LINE = re.compile(r"^(?:- |\d+\. )(?P<text>.+)$")
 ITEM_LEAD = re.compile(r"^\*\*(?P<title>.+?)\*\*")
 ITEM_KINDS = {"Also found": "also found", "Noted": "noted"}
 UNMEASURED_RANK = 2
+# Each report key of a candidate starts with this text.
+KEY_START = "efficiency/"
 # The name urgency.py pins the candidate /next showed under.
 QUEUE = "efficiency"
 
@@ -191,7 +193,8 @@ def list_candidates(identity: str = "") -> Iterator[ListCandidate]:
     """Read each candidate from its report. Keep the ledger order for equal gains on the same night."""
     if not moved():
         return
-    rows = list_records.scan_list_records(only_items=frozenset((identity,))) if identity else list_records.scan_list_records()
+    rows = (list_records.scan_list_records(only_items=frozenset((identity,))) if identity
+            else list_records.scan_list_records(naming=(KEY_START,)))
     found: list[ListCandidate] = []
     for row in rows:
         for report in list_records.item_reports(row.item):
@@ -408,12 +411,13 @@ def record(report: Path) -> int:
         for index, candidate in enumerate(entries_to_save):
             if candidate.head in recorded or _recorded_index(candidate, known) is not None:
                 continue
-            console_text.require((candidate.title, candidate.scope, candidate.gain_text),
-                                 "efficiency candidate")
             key = console_text.draft_key("nightly-candidate", str(ledger.resolve()), str(report.resolve()), str(index))
             draft = f"{candidate.scope}\n\n{candidate.gain_text}".strip()
-            outcome = console_text.check(draft, "efficiency candidate", key=key, title=candidate.title)
-            if reason := console_text.refusal_reason(outcome, "efficiency candidate"):
+            # The check of the draft counts only the sentences of the scope.
+            gain = console_text.fast_refusal(candidate.gain_text, "efficiency candidate")
+            outcome = console_text.check(draft, "efficiency candidate", key=key, title=candidate.title,
+                                         caller_refused=bool(gain))
+            if reason := "\n".join(filter(None, (console_text.refusal_reason(outcome, "efficiency candidate"), gain))):
                 reasons.append(f"{candidate.title}: {reason}")
             else:
                 reviewed.append((candidate._replace(by=by), key))
@@ -648,4 +652,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

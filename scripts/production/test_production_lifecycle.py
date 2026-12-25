@@ -34,7 +34,7 @@ from scripts.production import investigation
 from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
 from scripts.production import showrunners, worker as worker_command
 from scripts.herdr import herdr, worker_panes
-from scripts.agents import shutdown, stop_resume
+from scripts.agents import stop_resume, unit_retirement
 from scripts.production import showrunner_tree
 from scripts.production.fake_unit_host import HostedUnit
 
@@ -184,7 +184,7 @@ class LifecycleTests(LifecycleFixture):
                 member = record.by_id(holder.id)
                 assert member is not None
                 with self.assertRaises(staff.StaffRefused) as refusal:
-                    _ = staff.hand_over_retirement_duties(record, member, None)
+                    _ = staff.hand_over_retirement_duties(record, member)
                 before = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()
                 with mock.patch.object(showrunners, "tell_others") as tell:
                     result = self.run_lifecycle("wrap", "--no-ci")
@@ -533,7 +533,7 @@ class LifecycleTests(LifecycleFixture):
 
             self.assertEqual(production_lifecycle.capture_release("example").told, (parent.id, child_id))
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{current}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{parent.id}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; its recorded parent is retained for history.")
         self.assertEqual(json.loads(saved.read_text()), {
@@ -1416,7 +1416,7 @@ esac
 
                     def before_deletion(production: Production, unit: production_lifecycle.UnitRow,
                                         branch: production_lifecycle.RetirementBranch,
-                                        origin: shutdown.RetirementOrigin) -> None:
+                                        origin: unit_retirement.RetirementOrigin) -> None:
                         if branch.name == "alpha-branch":
                             if change == "before lookup":
                                 _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
@@ -1567,9 +1567,9 @@ esac
         refs = self.git("show-ref")
         production = read_production("example", staff.snapshot())
         row = unit_membership("example", "alpha")
-        unit = shutdown.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
+        unit = unit_retirement.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
         settings = conf.read("production")
-        with mock.patch.object(shutdown, "retirement_git", wraps=shutdown.retirement_git) as commands:
+        with mock.patch.object(unit_retirement, "retirement_git", wraps=unit_retirement.retirement_git) as commands:
             state = production_lifecycle.retirement_branch_state(unit, settings, protect_origin=True)
         self.assertIs(state.state, production_lifecycle.BranchMergeState.UNMERGED)
         self.assertIn("origin/alpha-branch has work absent", state.reason)
@@ -1629,7 +1629,7 @@ esac
         self.write(self.origin / "refs/heads/main", tag + "\n")
         production = read_production("example", staff.snapshot())
         row = unit_membership("example", "alpha")
-        unit = shutdown.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
+        unit = unit_retirement.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
 
         state = production_lifecycle.retirement_branch_state(
             unit, conf.read("production"), protect_origin=True, wrap_proof=production_lifecycle.WrapBranchProof())
@@ -2178,7 +2178,7 @@ esac
         self.assertRegex(result.stdout, r"(?m)^tree: ok — retained parent top; retained children kid; told top; "
                          + r"kid is not running: tell it when it starts$")
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{showrunners.owner_for('top').current_session}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{showrunners.owner_for('top').id}")
         self.assertEqual(sent[sent.index("--text") + 1], "example wrapped; its recorded parent is retained for history.")
         self.assertIn("wrapped", self.doc.read_text())
 
@@ -2301,6 +2301,17 @@ esac
             self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
             self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
 
+    def test_wrap_holds_while_a_child_showrunner_runs_on_codex(self) -> None:
+        self.showrunner("kid")
+        _ = self.reports_to("kid", "example")
+        _ = staff.set_home(self.owner_id("kid"), staff.SessionHome(self.root / ".codex2"))
+        membership = staff.snapshot()
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))),
+              self.assertRaisesRegex(production_lifecycle.LifecycleStop, "kid still reports to example")):
+            production_lifecycle.refuse_running_children("example", membership)
+        with mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()):
+            production_lifecycle.refuse_running_children("example", membership)
+
     def test_wrap_detaches_and_tells_a_style_child_without_retiring_its_work(self) -> None:
         self.merged_units()
         style = self.root / "checkout-style"
@@ -2335,7 +2346,7 @@ esac
         self.assertIsInstance(runner.doc, staff.WrappedDoc)
         self.assertIn("retained children kid", result.stdout)
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{child.current_session}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{child.id}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; kid keeps its recorded parent for history.")
         for path, content in preserved.items():

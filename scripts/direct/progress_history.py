@@ -32,7 +32,7 @@ from functools import cache
 from importlib import import_module
 from pathlib import Path
 from sys import platform
-from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeGuard, cast
 
 from scripts.production.development_roles import base_kind
 from scripts.agents import worker_lifecycle  # noqa: E402
@@ -47,6 +47,8 @@ from scripts.direct.pass_record import require_ordinary_review_run as require_or
 from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
 from scripts.lib import conf, file_lock, git_files, session_folder, unit_runs
+if TYPE_CHECKING:
+    from scripts.lib import models_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -3154,6 +3156,30 @@ def record_worker_park(run: Path, identity: staff.StaffId, instance: str, stage:
                 _ = passed.pop("parked_launch", None)
             else:
                 return True
+            pass_recorder.write_state(run, state)
+            return True
+    return False
+
+
+def rebind_pass(run: Path, identity: staff.StaffId, instance: str, session: str,
+                settings: models_registry.LaunchSettings, *, source_family: staff.NativeFamily) -> bool:
+    """Give the open pass to the worker's new session, unless that session already has it."""
+    with pass_recorder.recorder_lock_path(run).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = pass_recorder.read_state(run)
+        for passed in pass_recorder.open_passes(state).values():
+            if (passed.get("instance_id") != instance or passed.get("worker_id") != identity
+                    or passed.get("submitted_worker_thread") == session):
+                continue
+            stage = dispatch_delivery(passed).completion_id
+            passed["confirmed_delivery_ids"] = [item for item in pass_recorder.string_list(passed.get("confirmed_delivery_ids"))
+                                                if item != stage]
+            for name in ("submitted_worker_thread", "parked_completion_id", "parked_launch"):
+                _ = passed.pop(name, None)
+            # A retry of the saved launcher can name a model of this first program.
+            _ = passed.setdefault("launch_family", source_family)
+            passed["called_agent"] = {**(pass_recorder.object_dict(passed.get("called_agent")) or {}),
+                                      "family": settings.kind, "model": settings.model, "effort": settings.effort or "unset"}
             pass_recorder.write_state(run, state)
             return True
     return False
@@ -7614,8 +7640,19 @@ def _turn_supplier(state: dict[str, object], reason: str) -> NamedSupplier | NoN
     return _showrunner_supplier(state)
 
 
+def _codex_supplier(row: staff.StaffRow) -> NamedSupplier | NoNamedSupplier:
+    """Name a member on Codex unless its thread is proved stopped."""
+    from scripts.herdr import herdr
+
+    if isinstance(herdr.read_conversation(row.current_session, "codex"), herdr.StoppedConversation):
+        return NoNamedSupplier("supplier's Codex thread does not run")
+    return NamedSupplier("codex:" + row.current_session)
+
+
 def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | None = None) -> NamedSupplier | NoNamedSupplier:
     """Resolve the supplier alias at arrival, including a restarted showrunner."""
+    from scripts.lib.models_registry import member_family
+
     if identity.startswith("showrunner:"):
         from scripts.message import sessions
 
@@ -7623,6 +7660,8 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
         production = identity.removeprefix("showrunner:")
         records = {item["sessionId"]: item for item in sessions.live_sessions()}
         for row in staff.active(resolver.record, "showrunner"):
+            if row.name == production and member_family(row) == "codex":
+                return _codex_supplier(row)
             if row.name == production and row.current_session in records:
                 return NamedSupplier("uds:" + records[row.current_session]["messagingSocketPath"])
         return NoNamedSupplier("showrunner has no current address")
@@ -7638,7 +7677,7 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
             return NoNamedSupplier("worker alias has no current staff worker")
         for run in unit_runs.named_runs(run_id, os.environ.get("UNIT_RUN_ROOT")):
             try:
-                fields = worker_lifecycle.read_json_object(run / unit_runs.STATE_FILE)
+                fields = worker_lifecycle.read_json_object(unit_runs.run_record(run, run_id))
                 owner = unit_runs.run_owner(fields, membership)
                 if isinstance(owner, staff.StaffRow) and worker.parent == staff.ReportsTo(owner.id):
                     return NamedSupplier("codex:" + worker.current_session)
@@ -7658,6 +7697,8 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
     if len(owners) > 1:
         return NoNamedSupplier(f"supplier alias has {len(owners)} live addresses")
     if owners:
+        if member_family(owners[0]) == "codex":
+            return _codex_supplier(owners[0])
         reference = str(owners[0].current_session)
     else:
         try:

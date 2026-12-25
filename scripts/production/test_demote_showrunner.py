@@ -26,12 +26,12 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lint.memory_test_support import write_private_build_roots
-from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
+from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunner_parent, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
-from scripts.agents import pane_record, remote, shutdown, stop_resume
-from scripts.lib.test_models_registry import unchanged_profile
+from scripts.agents import member_launch, pane_record, remote, shutdown, stop_resume, unit_retirement
+from scripts.lib.test_models_registry import unchanged_profile, write_registry
 
 
 class DemoteShowrunnerTests(StaffTestCase):
@@ -216,6 +216,14 @@ class DemoteShowrunnerTests(StaffTestCase):
     def journal(self) -> Path:
         return demote.record_path(read_production(self.parent), self.child_name)
 
+    def save_open_promotion(self, worktree: Path) -> Path:
+        path = promote_showrunner.promotion_record(read_production(self.parent), "former-name")
+        path.parent.mkdir()
+        write_text_atomic(path, json.dumps({
+            "unit": "former-name", "session_id": self.child.current_session, "session": "fixture", "pane": "w1:p1",
+            "socket": "fixture.sock", "pid": "4242", "worktree": str(worktree), "unit_type": "merge"}))
+        return path
+
     def assert_no_actions(self, before: bytes) -> None:
         self.assertEqual(self.events, [])
         self.account.assert_not_called()
@@ -276,6 +284,66 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual((row.kind, row.parent, row.current_session),
                          ("unit", staff.ReportsTo(self.parent.id), self.child.current_session))
 
+    def test_agents_demote_brings_back_a_unit_whose_promotion_did_not_start(self) -> None:
+        self.unit_type = "merge"
+        _ = unit_config.write(self.child_tree, unit_config.UnitConfig(unit_config.PlanFile(self.plan_relative), self.port, ()))
+        self.observed.side_effect = None
+        self.observed.return_value = session_staff.SessionLabelObservations(())
+        code, _, err = self.agents_demote()
+        self.assertEqual(code, 2, err)
+        self.assertIn("cannot read the live pane", err)
+
+        promotion = self.save_open_promotion(self.child_tree)
+        showrunner_parent.save_notice(self.child_name, showrunner_parent.PendingParentNotice("attach", self.parent_name))
+
+        def detach(args: list[str]) -> int:
+            self.assertEqual(args, ["detach", self.child_name])
+            with mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery((), ())):
+                showrunner_parent.detach_parent(self.child_name)
+            self.events.append("detach")
+            return 0
+
+        def stop(name: str, _marked: unit_lookup.LabeledSession, claude: unit_lookup.LiveClaude) -> bool:
+            self.assertEqual((name, claude.session_id), (self.child_name, self.child.current_session))
+            self.events.append("stop")
+            return True
+
+        self.detach.side_effect, self.stop.side_effect = detach, stop
+        self.start.side_effect = None
+        self.start.return_value = 2
+        code, _, err = self.agents_demote()
+        self.assertEqual(code, 1, err)
+        self.assertTrue(promotion.exists())
+        self.start.side_effect = self.start_unit
+        code, out, err = self.agents_demote()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
+        self.assertFalse(promotion.exists())
+        self.assertFalse(self.journal().exists())
+
+    def test_demotion_from_an_open_promotion_keeps_another_unit_worktree_and_branch(self) -> None:
+        self.unit_type = "merge"
+        merge_tree, merge_branch = self.child_tree, self.child_branch
+        self.child_tree, self.child_branch = self.root / "unit-tree", "unit-branch"
+        _ = self.git("worktree", "add", "-q", "-b", self.child_branch, str(self.child_tree), merge_branch)
+        _ = unit_config.write(self.child_tree, unit_config.UnitConfig(unit_config.PlanFile(self.plan_relative), self.port, ()))
+        self.assertEqual(read_production(self.child).checkout, merge_tree)
+        promotion = self.save_open_promotion(self.child_tree)
+        self.observed.side_effect = None
+        self.observed.return_value = session_staff.SessionLabelObservations(())
+        self.stop.side_effect = None
+        self.stop.return_value = True
+        code, out, err = self.agents_demote()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.events, ["detach", "timer", "start", "place"])
+        self.stop.assert_called_once()
+        self.assertFalse(promotion.exists())
+        row = staff.by_id(self.child.id)
+        assert row is not None
+        self.assertEqual(row.worktree, staff.PresentWorktree(remote.local_machine(), self.child_tree))
+        self.assertEqual([self.git("-C", str(tree), "branch", "--show-current") for tree in (self.child_tree, merge_tree)],
+                         [self.child_branch, merge_branch])
+
     def test_agents_demotion_preview_keeps_a_finished_journal(self) -> None:
         journal = self.journal()
         demote.save(journal, {"source": self.child.to_json()}, demote.Step.PLACED)
@@ -305,7 +373,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.git("push", "origin", "main")
         base = self.git("rev-parse", "main")
         with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep"):
-            demote.finish_demotion(child, read_production(self.parent), self.checkout / self.plan_relative)
+            demote.finish_demotion(child, read_production(self.parent), self.plan_relative)
         tip = self.git("-C", str(self.root / "origin.git"), "rev-parse", "main")
         self.assertEqual(self.git("rev-parse", "main"), tip)
         self.assertEqual(self.git("diff", "--name-only", base, tip), "child.md")
@@ -425,7 +493,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             self.assertEqual(self.git("-C", str(self.child_tree), "status", "--porcelain", "--", "child.md"), "")
             head = self.git("-C", str(self.child_tree), "rev-parse", "HEAD")
             document = self.child_doc.read_bytes()
-            demote.finish_demotion(read_production(self.child), read_production(self.parent), self.plan)
+            demote.finish_demotion(read_production(self.child), read_production(self.parent), self.plan_relative)
             self.assertEqual(self.git("-C", str(self.child_tree), "rev-parse", "HEAD"), head)
             self.assertEqual(self.child_doc.read_bytes(), document)
         self.start.assert_called_once()
@@ -631,7 +699,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             path = production_lifecycle.wrap_branch_path(row)
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(row), "branch": "absent"}))
-        journal = shutdown.retirement_journal(row)
+        journal = unit_retirement.retirement_journal(row)
         journal.parent.mkdir(parents=True, exist_ok=True)
         _ = journal.write_text(json.dumps({
             "session": row.current_session, "worktree": str(self.root / row.name),
@@ -680,9 +748,9 @@ class DemoteShowrunnerTests(StaffTestCase):
             advertised = self.git("-C", origin, "commit-tree", f"{commit}^{{tree}}", "-p", commit, "-m", "Origin work")
             _ = self.git("update-ref", ref, local_tip)
             _ = self.git("-C", origin, "update-ref", ref, advertised)
-            retirement_git = shutdown.retirement_git
+            retirement_git = unit_retirement.retirement_git
 
-            def advance_origin(unit: shutdown.RetiringUnit, *args: str,
+            def advance_origin(unit: unit_retirement.RetiringUnit, *args: str,
                                settings: conf.ConfigRead) -> subprocess.CompletedProcess[str]:
                 result = retirement_git(unit, *args, settings=settings)
                 if args[0] == "ls-remote" and args[-1] == ref:
@@ -690,7 +758,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                     _ = self.git("-C", origin, "update-ref", ref, commit, advertised)
                 return result
 
-            with mock.patch.object(shutdown, "retirement_git", side_effect=advance_origin):
+            with mock.patch.object(unit_retirement, "retirement_git", side_effect=advance_origin):
                 code, _, errors = self.run_command("--dry-run")
             self.assertEqual(self.git("-C", origin, "rev-parse", ref), commit)
             self.assertEqual(code, 2, errors)
@@ -703,9 +771,11 @@ class DemoteShowrunnerTests(StaffTestCase):
         location = row.worktree
         assert isinstance(location, staff.RemovedWorktree)
         with (mock.patch.object(production_lifecycle, "local_machine", return_value="NateDev"),
-              mock.patch.object(shutdown, "local_machine", return_value="NateDev")):
+              mock.patch.object(shutdown, "local_machine", return_value="NateDev"),
+              mock.patch.object(unit_retirement, "local_machine", return_value="NateDev")):
             with (self.subTest(machine="natedev", hostname="NateDev"),
-                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                  mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                  mock.patch.object(unit_retirement, "other_machine", return_value="mac")):
                 local_row = staff.set_worktree(row.id, replace(location, machine="natedev"), expected=location)
                 before = self.staff_file.read_bytes()
                 code, _, errors = self.run_command("--dry-run")
@@ -714,10 +784,11 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assert_no_actions(before)
 
             with (self.subTest(machine="mac", hostname="NateDev"),
-                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                  mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                  mock.patch.object(unit_retirement, "other_machine", return_value="mac")):
                 remote_row = staff.set_worktree(row.id, replace(location, machine="mac"), expected=local_row.worktree)
                 before = self.staff_file.read_bytes()
-                with mock.patch.object(shutdown, "saved_retirement", wraps=shutdown.saved_retirement) as journal_reads:
+                with mock.patch.object(unit_retirement, "saved_retirement", wraps=unit_retirement.saved_retirement) as journal_reads:
                     code, _, errors = self.run_command("--dry-run")
                 self.assertEqual(code, 0, errors)
                 self.assertNotIn(mock.call(remote_row), journal_reads.call_args_list)
@@ -1085,6 +1156,74 @@ class DemoteShowrunnerTests(StaffTestCase):
                     self.assertEqual(self.timer.call_count, 1)
                 else:
                     self.assertFalse(self.journal().exists())
+
+    def test_restore_keeps_the_program_of_the_conversation_when_the_role_names_codex(self) -> None:
+        models = self.root / "restore-models.conf"
+        _ = write_registry(models, {"roles": {"showrunner": "codex:gpt-test:high"}})
+        _ = self.enterContext(cast(AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
+        self.start.side_effect = None
+        self.start.return_value = 2
+        self.assertEqual(self.run_command()[0], 1)
+        saved = models_registry.LaunchSettings("claude", "saved-model", "low", "")
+        with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(self.child.current_session)),
+              mock.patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              mock.patch.object(herdr, "shared_session", return_value="fixture"),
+              mock.patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                  "w1:p2", herdr.PromptSubmissionNotRequired())) as start):
+            self.assertEqual(demote.restore(self.journal()), 0)
+        configured = cast(member_launch.ConfiguredLaunch, start.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
+        self.assertIn("CLAUDE_CONFIG_DIR", cast(dict[str, str], start.call_args.args[4]))
+
+    def pending_codex_demotion(self) -> Path:
+        """Stop a live Codex showrunner whose restart as a unit fails."""
+        home = self.root / ".codex1"
+        self.child = staff.set_home(self.child.id, staff.SessionHome(home))
+        self.marked = replace(self.marked, claude=unit_lookup.ClaudeNotRunning(),
+                              process=session_staff.ProvedCodexPaneProcess(4242, "codex"))
+        self.stop.side_effect = None
+        self.stop.return_value = True
+        self.start.side_effect = None
+        self.start.return_value = 2
+        ready = mock.Mock(spec=herdr.PromptInputReady, idle=True)
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "prompt_input_state", return_value=ready))
+        _ = self.enterContext(mock.patch.object(accounts, "codex_home_label", return_value="codex1"))
+        code, output, errors = self.run_command()
+        self.assertEqual(code, 1, output + errors)
+        self.assertIn("unit restart failed", errors)
+        self.stop.assert_called_once_with(self.child_name, self.marked, promote_showrunner.BoundCodexDirector(
+            self.child_name, self.child.current_session, 4242, home))
+        return self.journal()
+
+    def test_pending_demotion_resumes_a_live_codex_session(self) -> None:
+        _ = self.pending_codex_demotion()
+        self.start.return_value = 0
+        self.observed.side_effect = None
+        self.observed.return_value = session_staff.SessionLabelObservations((self.marked,))
+        code, output, errors = self.run_command()
+        self.assertEqual(code, 0, output + errors)
+        arguments = cast(list[str], self.start.call_args.args[0])
+        self.assertEqual(arguments[arguments.index("--resume") + 1], self.child.current_session)
+        self.assertEqual(arguments[arguments.index("--account") + 1], "codex1")
+
+    def test_restore_starts_a_live_codex_showrunner_on_codex(self) -> None:
+        journal = self.pending_codex_demotion()
+        self.assertNotIn("profile_operation", cast(dict[str, object], json.loads(journal.read_text())))
+        session = self.child.current_session
+        saved = models_registry.LaunchSettings("codex", "saved-model", "low", "")
+        with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(session)) as stop,
+              mock.patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              mock.patch.object(herdr, "shared_session", return_value="fixture"),
+              mock.patch.object(herdr.Herdr, "native_session", return_value=session),
+              mock.patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                  "w1:p2", herdr.PromptSubmissionNotRequired())) as start):
+            self.assertEqual(demote.restore(journal), 0)
+        stop.assert_called_once_with(session, "codex")
+        configured = cast(member_launch.ConfiguredLaunch, start.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model), ("codex", "saved-model"))
+        self.assertEqual(start.call_args.args[5], "codex")
+        self.assertFalse(journal.exists())
 
 
 @final

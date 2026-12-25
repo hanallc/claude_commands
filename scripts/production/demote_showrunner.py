@@ -20,9 +20,9 @@ from scripts.herdr import herdr_types
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lib import build_folders, main_publish
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import add_showrunner, add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
+from scripts.production import add_showrunner, add_unit, production_lifecycle, promote_showrunner, showrunner_parent, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
-from scripts.agents import pane_record, remote, stop_resume
+from scripts.agents import code_mode, pane_record, remote, stop_resume
 from scripts.production.development_roles import base_kind, is_test_kind
 
 
@@ -81,19 +81,19 @@ def live_session(session: str, record: staff.StaffSnapshot) -> unit_lookup.UnitO
     return unit_lookup.checked_conversation(session, record=record)
 
 
-def child_plan(child: Production, plan: Path) -> Path:
+def child_plan(worktree: Path, plan: Path) -> Path:
     """Resolve the plan inside the child's checkout."""
     plan = plan.expanduser()
-    plan = (plan if plan.is_absolute() else child.checkout / plan).resolve()
+    plan = (plan if plan.is_absolute() else worktree / plan).resolve()
     try:
-        _ = plan.relative_to(child.checkout)
+        _ = plan.relative_to(worktree)
     except ValueError as error:
         raise Refusal("plan must be inside the child checkout") from error
     return plan
 
 
 def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault, record: staff.StaffSnapshot,
-            port: unit_config.AppPort | unit_config.NoAppPort, unit_type: staff.UnitType = "direct") -> Demotion:
+            port: unit_config.AppPort | unit_config.NoAppPort, unit_type: staff.UnitType | None = None) -> Demotion:
     try:
         row = showrunners.owner_for(name, record)
     except ValueError as error:
@@ -104,33 +104,45 @@ def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault,
     paths = add_unit.document_paths(child)
     if isinstance(paths, EnrolledPaths):
         child = replace(child, checkout=paths.integration)
+    worktree, unit_branch = child.checkout, child.merge_branch
+    promotion = promote_showrunner.open_promotion(parent, row.current_session)
+    observed = live_session(row.current_session, record)
+    stopped = isinstance(observed, unit_lookup.ProvedAbsentUnit)
+    if stopped and isinstance(promotion, promote_showrunner.OpenPromotion):
+        # The failed start left the unit in its own worktree and on its own branch.
+        worktree = Path(promotion.fields["worktree"])
+        if worktree != child.checkout:
+            unit_branch = add_unit.git(replace(child, checkout=worktree), "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        unit_type = unit_type or add_unit.saved_unit_type(promotion.fields)
     if isinstance(plan, unit_config.PlanDefault):
-        saved_plan = unit_config.default_plan(child.checkout, child.doc)
+        saved_plan = unit_config.default_plan(worktree, child.doc)
         if not isinstance(saved_plan, unit_config.PlanFile):
-            raise Refusal(f"plan default is missing; looked in {child.checkout / '.unit.toml'} and {child.doc}")
+            raise Refusal(f"plan default is missing; looked in {worktree / '.unit.toml'} and {child.doc}")
         plan = saved_plan.path
-    plan = child_plan(child, plan)
+    plan = child_plan(worktree, plan)
     if isinstance(port, unit_config.NoAppPort):
-        saved = unit_config.read(child.checkout, cleanup=False)
-        port = unit_config.default_port(child.checkout, saved.port if isinstance(saved, unit_config.UnitConfig) else port)
+        saved = unit_config.read(worktree, cleanup=False)
+        port = unit_config.default_port(worktree, saved.port if isinstance(saved, unit_config.UnitConfig) else port)
     add_unit.require_merge_branch(parent)
-    match live_session(row.current_session, record):
+    match observed:
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as marked):
             native = promote_showrunner.proved_director(marked, row, parent.owner)
         case unit_lookup.UnknownUnit(reason=reason):
             raise Refusal(f"{name}: {reason}")
+        case unit_lookup.ProvedAbsentUnit() if isinstance(promotion, promote_showrunner.OpenPromotion):
+            marked, native = promote_showrunner.saved_director(name, promotion.fields)
         case unit_lookup.ProvedAbsentUnit() | unit_lookup.ProvedLiveUnit():
             raise Refusal(f"{name}: cannot read the live pane")
-    worktree = child.checkout
-    relative_plan = plan.relative_to(child.checkout).as_posix()
+    checkout = replace(child, checkout=worktree)
+    relative_plan = plan.relative_to(worktree).as_posix()
     if not plan.is_file():
-        raise Refusal(f"plan {relative_plan} is missing in {child.checkout}")
-    tracked = add_unit.git(child, "ls-files", "--error-unmatch", "--", relative_plan, check=False)
+        raise Refusal(f"plan {relative_plan} is missing in {worktree}")
+    tracked = add_unit.git(checkout, "ls-files", "--error-unmatch", "--", relative_plan, check=False)
     if (tracked.returncode == 0
-            and add_unit.git(child, "cat-file", "-e", f"{child.merge_branch}:{relative_plan}", check=False).returncode != 0):
-        branch = add_unit.git(child, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            and add_unit.git(checkout, "cat-file", "-e", f"{unit_branch}:{relative_plan}", check=False).returncode != 0):
+        branch = add_unit.git(checkout, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         raise Refusal(f"plan {relative_plan} is committed only on {branch}; "
-                      + f"commit it on {child.merge_branch} or keep it untracked")
+                      + f"commit it on {unit_branch} or keep it untracked")
     retained = promote_showrunner.retained_director_run(row, parent.owner, native.session_id)
     if isinstance(retained, staff.OpenRun):
         children = tuple(child.id for child in record.rows if child.reports_to(row.id) and base_kind(child.kind) in ("unit", "showrunner"))
@@ -138,9 +150,9 @@ def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault,
             if isinstance(native, promote_showrunner.BoundCodexDirector):
                 raise Refusal(f"{name}: cannot read the live pane")
             retained = staff.NoRun()
-    promote_showrunner.check_director(name, marked, native, worktree, skip_path=plan, retained_run=retained)
+    promote_showrunner.check_director(name, marked, native, worktree, skip_path=plan, retained_run=retained, stopped=stopped)
     check_units(child, record)
-    return Demotion(parent, child, marked, native, worktree, child.merge_branch, plan, port, unit_type)
+    return Demotion(parent, child, marked, native, worktree, unit_branch, plan, port, unit_type or "direct")
 
 
 def saved_request(parent: Production, fields: dict[str, object]) -> Demotion:
@@ -196,7 +208,7 @@ def move_questions(request: Demotion) -> None:
 
 def launch(request: Demotion) -> int:
     record = staff.snapshot()
-    row = record.by_id(request.child.owner.id) if is_test_kind(request.child.owner.kind) else None
+    row = record.by_id(request.child.owner.id)
     session = row.current_session if row is not None else request.native.session_id
     codex = isinstance(request.native, promote_showrunner.BoundCodexDirector)
     match live_session(session, record):
@@ -289,7 +301,7 @@ def restore(path: Path) -> int:
             member = staff.authority_snapshot().by_id(source.id)
             if member is not None:
                 session = member.current_session
-        codex = tracked and fields.get("family") == "codex"
+        codex = fields.get("family") == "codex"
         if codex and "restore_pane" in fields:
             pending = cast(PendingCodexRestore, fields["restore_pane"])
             if pending["native"] != session:
@@ -320,12 +332,13 @@ def restore(path: Path) -> int:
             entry["session_id"] = session
         from scripts.agents import member_launch
 
-        configured = member_launch.configured_launch(source.id)
+        configured = member_launch.configured_launch(source.id, resume_family="codex" if codex else "claude")
         if codex and isinstance(restored.home, staff.SessionHome):
             label = accounts.numbered_account_label(accounts.codex_home_label(restored.home.path), "codex")
             configured = replace(configured, account=label, bound_home=restored.home.path)
         environment = {name: value for name, value in entry["environment"].items()
                        if name not in accounts.ACCOUNT_LAUNCH_VARIABLES}
+        environment = code_mode.launch_environment(code_mode.live_mode(None, environment), environment)
         environment.update(accounts.configured_launch_environment(configured))
         environment.update(berth_environment)
         host = herdr.shared_session()
@@ -346,12 +359,15 @@ def restore(path: Path) -> int:
 
 
 def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
-    """Remove the completed production's schedule and commit its ended document."""
+    """Remove the completed production's schedule and commit its ended document.
+
+    `plan` is relative to the unit's worktree.
+    """
     doc = child.doc
     lines = doc.read_text(encoding="utf-8").splitlines()
     if not any(line.startswith("> **Status: ended") for line in lines):
         status = DEMOTED.format(date=datetime.now(parent.zone).date().isoformat(), child=child.name,
-                                parent=parent.name, plan=plan.relative_to(child.checkout))
+                                parent=parent.name, plan=plan)
         for index, line in enumerate(lines):
             if line.startswith("> **Status:"):
                 lines[index] = status
@@ -373,7 +389,10 @@ def apply(request: Demotion, path: Path, fields: dict[str, object], record: staf
 
 def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     completed = saved_step(fields)
+    promotion = promote_showrunner.open_promotion(request.parent, request.native.session_id)
     if completed < Step.DETACHED:
+        if isinstance(promotion, promote_showrunner.OpenPromotion):
+            showrunner_parent.discard_attach(request.child.name)
         if showrunners.main(["detach", request.child.name]) != 0:
             return 1
         save(path, fields, Step.DETACHED)
@@ -424,8 +443,11 @@ def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], re
         transfer_unit.place_unit(request.child.name, transfer_unit.UnitTransfer(row, request.parent.owner, request.parent, row.name))
         save(path, fields, Step.PLACED)
     if completed < Step.CLEANED:
-        finish_demotion(request.child, request.parent, request.plan)
+        finish_demotion(request.child, request.parent, request.plan.relative_to(request.worktree))
         save(path, fields, Step.CLEANED)
+    if isinstance(promotion, promote_showrunner.OpenPromotion):
+        # The unit runs again, so a later promotion must start from the beginning.
+        promotion.path.unlink(missing_ok=True)
     path.unlink()
     print(f"{request.child.name} is now a unit of {request.parent.name}")
     return 0
@@ -489,12 +511,12 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.StaffParent,
         if saved_branch != parent.merge_branch:
             raise Refusal(f"{parent.checkout}: the pending demotion requires branch {saved_branch}")
         request = saved_request(parent, fields)
-        if ((isinstance(plan, Path) and child_plan(request.child, plan) != request.plan)
+        if ((isinstance(plan, Path) and child_plan(request.worktree, plan) != request.plan)
                 or (raw_port is not None and port != request.port)
                 or (unit_type is not None and unit_type != request.unit_type)):
             raise Refusal(f"{name}: the pending demotion uses {request.plan}, port {request.port}, and type {request.unit_type}")
     else:
-        request = checked(parent, name, plan, record, port, unit_type or "direct")
+        request = checked(parent, name, plan, record, port, unit_type)
     if (is_test_kind(request.child.owner.kind) and isinstance(request.native, unit_lookup.LiveClaude)
             and (not fields or saved_step(fields) < Step.STARTED)):
         if preview:

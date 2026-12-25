@@ -21,7 +21,7 @@ This document describes the implementation and its constraints.
 | `scripts/accounts/login_sittings.py` | Scheduled and safety reminders from stored Claude login end dates. |
 | `scripts/accounts/refusals.py` | Provider refusals and the freshness of usage readings. |
 | `scripts/accounts/moves.py` | Move outcomes, waits, assignment routing, and replay evidence. |
-| `scripts/accounts/unit_watchdog.py` | Recovery on the units group account from fresh session liveness. |
+| `scripts/accounts/unit_watchdog.py` | Recovery on the configured account of the unit's program, Claude or Codex, from fresh session liveness. |
 | `scripts/accounts/outage_alerts.py` | Durable alert claims for retained record-driven restart paths. |
 | `scripts/whoami/agent_accounts.py` | Account identity, Codex homes, worker selection, and credit policy. |
 | `scripts/whoami/note_file.py` | Numbered account notes and the shared notes-folder resolver. |
@@ -125,7 +125,6 @@ It runs in parallel with the other independent parts.
 In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second interval.
 `parts.logins.timeout_seconds` sets a 45-second process limit.
 The argument-free `agent_notes.main` path does not call this reminder.
-The Mac usage refresher does not call this reminder.
 The module reads dates and sends reminders only on `login_sitting_machine`.
 It reads the current login in each numbered Claude settings file.
 It uses the Accounts date reader to get that login's end date from stored usage.
@@ -355,6 +354,16 @@ A new worker, unit, or child showrunner uses its parent's kind to select the liv
 `accounts.py test-accounts submit` saves the test route. It refuses a Claude account that a live group uses, and an account of a live member pin.
 The Codex test account can be the account of the live workers.
 A saved unit launch checks the unit's kind, or its parent's kind before admission.
+A repeat of an interrupted start of a live unit or showrunner never refuses because a role or an account setting changed.
+If the start has a conversation or a process, the repeat continues it with the saved program, model and account.
+This repeat needs no `--resume`. It also accepts `--resume` with the conversation of that start.
+A Claude pane receives the saved model and account in a temporary file. The file ends with that start.
+If the start has no conversation and no process, the repeat drops it, prints one line, and uses the current role and account.
+The search for a conversation reads the folder of each Claude account.
+The repeat closes the pane of a dropped Codex start only if the pane has the saved terminal. Otherwise, it prints the pane and leaves it open.
+A new start also takes the staff row of a stopped Claude start that made no conversation.
+An unknown process read refuses, because a second copy of a conversation can start.
+A test member keeps the strict check of its saved profile and account.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
 The recovery records that fallback reason.
@@ -463,6 +472,10 @@ It ends when the group selection succeeds or the session move accepts its member
 Each member checks its own process and saves the recovery receipt before SIGTERM.
 A shared signal fence permits concurrent member signals.
 Stop Move closes the fence while it saves the stop request.
+An admitted move holds a claim file for its member.
+While the move runs, `moves.keep_member_move_claim_fresh` updates the file time at one third of `move.admitted_claim_lease_seconds` (600 seconds).
+The claim is fresh until its file time plus that lease. A move that ends without a release leaves a claim that expires.
+Recovery waits for a fresh claim and can continue after the claim expires.
 A member that has received SIGTERM resumes on the admitted destination.
 For an active Claude unit, the thread proves the destination process and account, then releases the row before it sends the resume message.
 Claude moves with a resume message allow up to 90 seconds for submission.
@@ -667,7 +680,9 @@ The command uses `--group` when the legacy report names a group.
 `retry` starts a new move for each saved request that still needs a move.
 It uses the current selection for a saved group.
 A workers swap also selects active local Codex showrunners, unit directors and producers without a pause request.
-The selector uses the recorded family and host. For legacy rows, it uses the launch settings and local document and worktree locations.
+The selector uses the recorded family and host.
+For a legacy showrunner or unit, it uses the account home, then the launch settings. For a legacy producer, it uses the producer profile.
+It also checks the local document and worktree locations of legacy rows.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
@@ -701,6 +716,7 @@ If a job takes a row lock after discovery, the automatic batch moves the free ro
 It retries each busy row in the same batch when the job releases the lock.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
+It also keeps a member on the account of its current pin. If it cannot read the pin, the next pass reads it again.
 Each new move request records a `scope` of `group` or `session`.
 Worker group requests and requests for their worker panes use `group`.
 The watcher treats legacy requests without `scope` as individual moves.
@@ -708,27 +724,9 @@ A group request keeps the member eligible for completion.
 A selection without a time is older than any individual move by hand.
 A later group selection lets the watcher complete the move for that member.
 A pending refusal stays eligible until its move completes or a detached batch accepts it.
-Each machine completes only the group members in its own session registry.
-On natedev, the refusal pass of the notes timer completes them.
-On the Mac, the `usage-only` job runs `refusal_watch.complete_local_groups` after its usage read.
-The Mac pass runs at most once in each `parts.refusals.interval_seconds`, less half a poll, also after a failed move.
-Its schedule history is `~/.local/state/agent-notes/group-completion/completed.json`.
-Natedev is the only authority on which groups a machine may complete.
-Each natedev refusal pass that is not a dry run or a proof writes `~/.local/state/accounts/completion_plan.json`.
-The plan holds the pass time `at` and, for each permitted group, `target`, `cause`, `why` and `selected_at`.
-The plan leaves out a skipped group, a legacy selection and a target with an unresolved refusal for the group's model family.
-The plan also leaves out a group whose selection changed or whose claim is busy.
-Legacy selections stay natedev's job, because natedev upgrades them in the role map.
-`accounts completion-plan-read` prints the plan on natedev, and the Mac reads it through the role map ssh transport.
-The Mac pass first reads its local group members and stops before ssh when no member is live.
-It then reads the plan fresh and does nothing when the plan is unreadable.
-It also does nothing when the plan is older than three `parts.refusals` intervals.
-Natedev runs its refusal part one interval after the last run ends, so two plans can be almost two intervals apart.
-The Mac completes only the planned groups, with the plan's target, cause and why.
-It applies the Mac journal check for moves by hand made after `selected_at`.
-It never writes the role map and never calls `set_group_account`.
+The refusal pass of the natedev notes timer completes the group members in the natedev session registry.
+No Mac job completes an account move.
 The move batch reads the group's current target again under the session row lock, so a later selection wins.
-The Mac pass uses the watch lock, the journal checks and detached moves, but no refusal placement or quota alerts.
 An in-progress result from another move keeps the refusal pending.
 The watcher saves the decision ID before it requests the move.
 A retry uses that decision ID when only some members still need to move.
@@ -967,8 +965,8 @@ On natedev, the quota pass calls `agent_notes.renew_logins` before it checks Cla
 It reads the clock again to include usage that the probe saves during the pass.
 The refusal watcher renews logins before it takes the watch lock.
 It reads the clock again before it checks due moves.
-On the Mac, `usage-only` starts `renew-logins` when an account needs renewal.
-All three callers use `login_renewals.probe.lock` in the accounts state directory.
+No Mac job renews a login.
+Both callers use `login_renewals.probe.lock` in the accounts state directory.
 The lock permits one probe at a time on each machine.
 Each caller reads usage and attempts after it takes the lock.
 The hourly limit permits one attempt per account.
@@ -1287,8 +1285,8 @@ The busy, idle, and total columns show counts for each role.
 A warning icon after the total names the paused and exited sessions of the role.
 The code mode column follows total.
 It counts live local sessions in Code Mode for each role and for all roles in the total row.
-`scripts/agents/code_mode.py` uses `resume_mode()` to read the staff setting, launch environment, or transcript.
-The page gives the reader the live process environment when available.
+The count shows the real mode of each conversation: `code_mode.live_mode()` reads the environment of its live process, or its launch record when that read fails. A conversation that left Code Mode starts without that variable, so the count leaves it out.
+The staff mark and the role setting give the mode of the next start, so they add no session to the count.
 Focus or hover on a nonzero count to see the names in the same tooltip style as the warning icon.
 `StatusRow.named_sessions_by_role` gives the name, activity, and code mode status of each local session of a role.
 It is filled only for local sessions, and only when the read uses `include_models=True`.
@@ -1501,7 +1499,7 @@ The flat fields `group`, `selection` and `label` show the last pin or the remain
 An older reader uses those fields. If an entry has no `families`, the reader uses the label to identify the family.
 A write updates only that member. A clear removes the entry when no pins remain.
 A configured launch uses the family pin while its group selection matches. A change to that selection ends the pin.
-A live resume ignores the pin. A live worker uses its unit account on resume.
+A resume of a live producer, showrunner or unit uses the pin under the same rule. A live worker uses its unit account on resume.
 A clear of the Codex pin also removes an older Codex profile pin for that member.
 Test members use the test account of each family and store pins under `test_member_pins`.
 A separate process expires test pins after a group move releases its lock.
@@ -1675,11 +1673,13 @@ Account and role changes preserve these boundaries:
 The **GitHub access** card appears above the Accounts table.
 The GitHub access, Moves, and Logins cards have the same width.
 The card has one line for each machine that needs attention.
-The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
+The natedev notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
 It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
+
+On the Mac, the `account-usage` job saves the Mac observation once in each `github_unlock_remote_read_minutes`.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
 The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
@@ -1693,8 +1693,8 @@ The page reads the local workstation first and the peer second.
 The page ignores files for other names.
 The page accepts a check time up to 60 seconds after its own time.
 Each saved check supplies the age for its machine.
-The timer checks this machine on each pass. Its check is late after 15 minutes.
-The other machine's check is late after three configured intervals.
+The natedev timer checks natedev on each pass. On the natedev page, the natedev check is late after 15 minutes.
+Each other check is late after three configured intervals.
 The server renders the card on each refresh.
 For a late check, the card shows its age and marks access as unknown.
 The **GitHub unlock** card in Settings uses the same limit for each machine.
@@ -1804,20 +1804,62 @@ A test member must use the test account for its family.
 An account move keeps the profile. A later group move replaces the account pin.
 A model or effort change saves a named profile.
 A role default change leaves that profile in effect.
-**Remove** deletes the named profile and restores the role default for the current family.
+**Remove** deletes the named profile and restores the role default. A live worker keeps its current family.
 Retirement removes the selected member’s pins and unshared named profile.
 A document job keeps its saved profile and has no member row.
 
+### Role moves
+
+**Move** on a producer, showrunner, unit or worker role changes the default of that role.
+The designer and reviewer rows have no button.
+The window has the model, the effort, the accounts of the selected program and the three times: **Now**, a reset or a percent.
+It names each live session that restarts. A session with its own profile is not named and does not change.
+**Save** does these steps:
+
+1. It saves the role default one time.
+2. If the account changes, it selects that account for the role.
+3. It restarts each live session that uses the role default at that time.
+   Each session stops one time and continues its conversation.
+
+The list in the window is a preview. The sessions of the role can change while the window is open.
+**Save** does not ask for a new preview.
+A new workers account applies to all workers. A named worker with its own profile then moves to that account and keeps its profile.
+**Save** refuses only if the selected model or account is not valid at that time.
+The page, the command and a scheduled move use the same rule.
+A session without work now uses the default at its next start. New sessions of the role also use it.
+An account move of a role with a live session on its own profile pins that session to its current account.
+Group completion leaves the pinned session there until a later group selection.
+If the role account does not change, a session with its own account restarts on its own account.
+All worker roles use one account for each program, so an account change in one worker window applies to all four worker rows.
+Claude workers without their own account use the account of the showrunners.
+**Save** with a Claude model gives the workers their own account, also when both accounts are the same.
+The workers then do not follow a later move of the showrunners.
+The window then says that the account changes for all four rows, and it names every worker in work on that program.
+That list includes workers with their own profile and Codex producers. They keep their profile.
+Without an account change, only the workers of that role restart.
+A worker of the role with an open task on the other program changes its program now and keeps that task.
+It uses the [program change of a worker](shutdown-and-restart.md#program-change-of-a-worker). The window names it.
+A worker with no open task changes at its next task.
+A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
+Units and showrunners accept only Claude models.
+
+If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
+If a change of program fails, the session returns to its old profile and keeps it as its own profile.
+If a session does not confirm its restart, the role row shows **Pending:** with the session and the reason.
+**Save** again, or the same command again, continues the open move. It restarts only the sessions that did not start again.
+Sessions on the Mac and sessions that Accounts cannot read do not restart. They use the default at their next start.
+`agents set-model ROLE MODEL EFFORT --account ACCOUNT` does the same move.
+Without `--account`, the command changes the model in the open sessions and does not restart them.
+
 ### Profile pilot
 
-Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to allow role default changes.
-The listener rejects the installed registry for pilot changes.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to change the defaults of test members.
+With the installed registry, the same window and requests change the live roles.
 
 **Next** in the Accounts table and **Move** on the Role profiles line open the same dialog for a pilot group of test members.
 When the roster has no group members, **Next** opens the account form.
 The Role profiles **Move** control still opens the shared dialog with an empty member list.
 For groups outside the pilot, including groups with live members, **Next** opens the account form immediately.
-**Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
 
 For test members, **Move to** lists the Claude and Codex destinations together.
@@ -1851,7 +1893,18 @@ The preview binds the member IDs, registry revision, and destination.
 Accounts stores the original request and result in `profile-move-requests` beside the move journal.
 A second listener can read the publication record to recover the request.
 The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
-If the result of a schedule is unavailable, **Save** checks the same request.
+If the server does not answer a scheduled save, the row keeps **Saving** and the browser repeats the same request.
+A repeat of a saved request changes nothing. If the server refuses the save, the row shows **Not moved:** and the reason.
+A new Accounts page shows a save that still waits.
+If a different page gets the refusal, the next Accounts page shows it one time.
+The browser also keeps and repeats **Cancel move**, **Clear** in **Earlier moves**, and **Save** of a group's next move.
+It also keeps and repeats a **Now** move of a group, **Stop move**, **Move back** and **Move <unit> again**.
+It also keeps and repeats a **Now** move from the profile window of a role or member.
+The server does each action of a group or a move one time. If the server stops during the action, it does not run the action again.
+It answers 409, and the page shows **The console did not finish this action. Read the page, then try again if it is necessary.**
+If one of these actions or **Clear** of a group's next move fails, the 409 reply has `"fault": true`. The page then sends one report to the `save-faults` duty.
+A refusal, such as no capacity or a move in progress, has no `fault` and sends no report.
+The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.

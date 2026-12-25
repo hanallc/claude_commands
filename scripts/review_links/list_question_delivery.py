@@ -58,7 +58,7 @@ def _prepared_question_receiver(path: Path, request: list_records.PageRequest, r
         return the_list.ListQuestionRoute.CURRENT
     prepared = saved.get("request")
     if prepared != the_list.request_fields(request):
-        raise list_records.ListError("this request already has a different action or words")
+        raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
     recipient = question_record.read_recipient(saved)
     if recipient is question_record.DefaultQuestionRecipient.PAGE:
         raise list_records.ListError("the prepared question has no recipient")
@@ -74,7 +74,7 @@ def ask_question(
     seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate | the_list.ReadCurrentUpdate = the_list.ReadCurrentUpdate.CURRENT,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Check the shown recipient and save the question before delivery."""
-    if request.action != "question" or not request.words.strip() or len(request.words) > 10000:
+    if request.action != "question" or not request.words.strip():
         raise question_record.AnswerRefused("Enter a question first.")
     request = replace(request, words=request.words.strip())
     from scripts.review_links.answer_sources import conversation_source, linked_conversation_question
@@ -96,7 +96,7 @@ def ask_question(
         repeat = saved_question(item, request.request)
         if repeat is not None:
             if repeat.words != request.words:
-                raise list_records.ListError("this request already has a different action or words")
+                raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
             return claim_saved_question(keeper, item, repeat, status, retry=back)
         previous = the_list.previous_page_request(item, request)
         if item.state == list_records.ItemState.CLOSED:
@@ -154,6 +154,8 @@ def ask_question(
             if back and item.conversation is not None:
                 for message in item.conversation.messages:
                     if message.local_question == pending.question_id and message.request.startswith(prefix):
+                        the_list.ListQuestionStore(keeper, request, ask_recipient=pending.recipient_id(keeper)).save_request(
+                            item, request, pending)
                         return claim_saved_question(keeper, item, message, status, retry=True)
                 continue
             if pending.recipient_id(keeper) == receiver.identity:
@@ -219,6 +221,11 @@ def work_questions(item: list_records.ListItem, key: str) -> tuple[question_reco
     return list_exchange.work_questions(item.questions, item.conversation, key)
 
 
+def work_request(key: str, attempt: str) -> str:
+    """Name the question of one press on this card."""
+    return list_exchange.work_prefix(key) + (hashlib.sha256(attempt.encode()).hexdigest() if attempt else secrets.token_hex(16))
+
+
 def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.StaffId,
              words: str, status: change_page.DeliveryStatus, *,
              attempt: str = "", replace_wait: bool = False, reserved_questions: tuple[str, ...] = ()
@@ -236,8 +243,7 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
             item = list_records.load(keeper, identity)
             if item.state is list_records.ItemState.CLOSED:
                 raise the_list.ActionChanged("This List item is closed.")
-            prefix = list_exchange.work_prefix(key)
-            request = prefix + (hashlib.sha256(attempt.encode()).hexdigest() if attempt else secrets.token_hex(16))
+            request = work_request(key, attempt)
             prior = saved_question(item, request)
             questions = work_questions(item, key)
             repeated = next((question for question in questions if question.answer is None

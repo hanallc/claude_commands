@@ -45,6 +45,7 @@ from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
@@ -138,7 +139,12 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                         "session", "pane", "socket", "pid", "worktree", "unit_type", "launched_at"])
                 return True
 
+            timers = case.root / "notifier"
+            timer = timers / f"showrunner-{case.parent.id}" / "conf"
+            timer.parent.mkdir(parents=True)
+            write_text_atomic(timer, f"TARGET=session:{case.parent.id}\n")
             with (mock.patch.object(unit_lookup, "labeled_session", return_value=pane),
+                  mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers),
                   mock.patch.object(production_lifecycle, "require_new_document"),
                   mock.patch.object(add_showrunner, "checked"),
                   mock.patch.object(promote_showrunner, "stop", side_effect=stop_promotion),
@@ -1590,6 +1596,7 @@ print(finished_output.staff_home_output_use(path, root))
             "anomaly: source (conversation unreadable); not blocking"])
 
     def test_unknown_folder_resume_continues_only_through_the_target_guard(self) -> None:
+        use_default_code_mode()
         client = herdr.Herdr("agents")
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         target = herdr.NewTab("w1", self.owner.name)

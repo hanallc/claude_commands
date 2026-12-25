@@ -448,6 +448,9 @@ Cleanup checks final states after these requests.
 Cleanup uses one deadline from `termination_timeout_s` for all boxes.
 Each API call uses the time that remains before this deadline.
 The service stop timeout adds twice `api_timeout_s` to this deadline duration.
+The coordinator gives its module processes the same duration to end their boxes (`aws_trial.module_cleanup_deadline`).
+It kills a module process that still runs, and cleanup then ends its box.
+After a service stop, `ExecStopPost` does this cleanup, because the service stop timeout has the same length.
 Cleanup records confirmed termination in the cost ledger.
 Confirmed termination is final for every later ledger outcome.
 Later running, absent, or terminated updates cannot change its end time or cost.
@@ -677,7 +680,6 @@ The AWS upload currently supplies times for test modules only.
 If the AWS box cannot install the checker, natedev runs the type check after the tests pass.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
-The AWS limit of the Builds page counts these slots.
 The route checks the cloud gate switch and lane before it reads deployment state.
 The worker checks both values again before it sends a launch request.
 
@@ -750,6 +752,29 @@ The worker owns the booking until it terminates the box and closes the booking.
 For a complete gate, `outcome.json` refers to the result in `remote-result.json`.
 After a stop, `cloud_gate.py --cleanup FOLDER` confirms termination and writes the receipt after the booking closes.
 Both commands require `--directory` and `--sidecar`.
+
+One process runs three programs in turn, so the long wait needs little memory.
+
+1. The controller (`cloud_gate.py` from `gate_fork_server.py`) books the box and starts it. When AWS names the box as running, it records this time in the ledger and saves `gate-wait.json`.
+2. The wait program (`gate_wait.py`) reads the box log for the Builds page. It uses less than 30 MB.
+3. The controller starts again with `--resume`, reads `gate-wait.json` and ends the run.
+
+Each program replaces the one before it with `os.execv`.
+The process keeps its pid, its start time, its file locks and the status pipe to the unit.
+So the booking has one owner at each moment, and the service stop and the Kill button find the same service.
+The wait program ends for each fact that the controller must handle:
+
+- a result, a boot error, the final log line or a Spot notice;
+- a box that AWS does not name as pending or running;
+- a time limit, or a box that is silent for too long;
+- an AWS failure that is not a short outage, or an error in the wait program.
+
+The controller reads the box again and decides. It does not go back to the wait program.
+If the controller cannot save `gate-wait.json` or start the wait program, it waits in its own program.
+A paired trial always waits in its own program.
+A stop signal ends each program at once, also during a change of program. The `--cleanup` command then ends the box.
+`gate-wait.json` holds no credentials.
+The wait program imports no ledger and no controller code. `test_gate_wait.py` checks its imports and its memory after the import.
 
 The worker lists the artifacts in S3 every `result_poll_s` seconds (default 2).
 It checks the box every `instance_check_s` seconds (default 30).
@@ -889,10 +914,12 @@ Failure reports that bwrap or unprivileged user namespaces do not work for `gate
 The boot log and the boot error record include this reason.
 A failed check prevents the gate box from running tests.
 A new disk loads each block from its snapshot at the first read, and the first Chromium start of a run can be slow.
-In the run of 2026-12-23 01:30 UTC, the box log shows `io_some_avg10` values of 15 to 29 for about 45 seconds, and the first Chromium test of four modules took 39 to 43 seconds.
-When the tools are ready, the boot script reads the Chromium files in parallel in the background.
-It then writes `browser files read` and their size to the boot log. This line is not a stage.
-The boot continues when Chromium or its files are absent.
+After the tool checks, a gate guest reads the files `chromium`, `resources.pak` and `icudtl.dat` in the background with four threads.
+The read starts after the tool checks, because the cold tools need the same disk.
+No test waits for the read, and the guest can end during the read.
+At the end, the guest writes `browser files read` with the size and the time to the boot log. This line is not a stage.
+The guest continues without this line when Chromium or its files are absent.
+Cargo gates and paired trials do not read the files early.
 The production EXIT handler attempts to send any boot error before it requests poweroff.
 The handler requests poweroff and keeps the boot session exit status even if it cannot write the boot error record.
 Cloud gates and paired trials use this boot script.
@@ -1914,6 +1941,9 @@ The index selects recent rows by time and matches outcomes to launches by attemp
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
 A run keeps no row in memory for each past start. It keeps only the journal rows after the indexed end.
+After the launch, the run drops its ledger and journal reads and returns free memory to the system.
+The server that starts the runs imports no gate runner and no staff code. An alert imports the staff code when it needs it.
+Its close reads only the ended boxes that affect spending, not the full history.
 An index with the old layout fails the read, and the next ranking read rebuilds it from the journal.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.
@@ -2375,7 +2405,7 @@ Regions that meet the offer rules remain eligible regardless of these estimated 
 
 ## Hana placement adapter
 
-`hana_placement.py` exports the GPU route: `read_execution_transport`, `gpu_setup`, `gpu_step` and `run_gpu_assignment`.
+`hana_placement.py` exports the GPU route: `read_execution_transport`, `gpu_setup`, `open_setup`, `gpu_step` and `run_gpu_assignment`.
 `hana_placement_adapter.py` implements them, with the GPU claims, lane limits, Spot caps and evidence reads.
 `target_config.read_execution_transport()` selects the transport before any connection settings or provider probes.
 
@@ -2422,6 +2452,9 @@ The target accepts the repository in `hana_gpu_repository`.
 `lanes.hana-gpu.hana` limits all Hana work on this target.
 `lanes.hana-gpu.hana.gpu_tests` also limits GPU tests.
 A GPU test counts in both lanes.
+When `lanes.hana-gpu.hana.gpu_tests` is 0, the machine watch reads the setup of the Hana checks.
+`build_targets.target_state` does the same.
+A GPU test on this target stays refused.
 `hana_gpu_runs_per_region` limits concurrent runs in each region.
 The queue records the job and pinned target on the remote step.
 Without a recorded job, the queue uses the Verify verb or the request kind, in that order.
@@ -2574,3 +2607,47 @@ The queue gets a settled refusal only after the exact claim is free.
 A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 A pinned call prints the refusal reason and exits with status 2.
 
+
+## Machines page
+
+Open `/machines` to edit the live build settings. The console uses the settings journal for each change.
+
+- **AWS usage** reads the matching `lanes.*` and `cap.*` keys in `build_targets.conf`.
+  Merge runs use `claude-aws.claude_commands`. Cargo runs use `cargo-aws.cargo-liner`.
+  Both Hana rows share `enabled.hana-gpu`.
+  The CPU row sets `lanes.hana-gpu.hana` for all Hana runs.
+  GPU tests also use `lanes.hana-gpu.hana.gpu_tests`. Each row has its own hourly cap.
+  The Trial cap uses `cap.trial` in `cloud_gate.conf`.
+- **Local lanes** shows the configured repositories and their limits on each local machine.
+  A lane count of zero stops new work. A positive whole number limits concurrent runs.
+  Each target switch writes `enabled.<target>` in `build_targets.conf` and keeps the placement order.
+  The page dims the lane controls when the target is off.
+  The console checks the displayed switch or lane value before each save.
+  The journal stores lane counts without leading zeros.
+- **machines** and **test_machines** show the ordered lists in `cloud_gate.conf`, including types that are off.
+  Each row shows the lowest current Spot price and its zone in the configured regions.
+  Only enabled types can start runs. Remove refuses a type that a running machine uses or a pending launch can select.
+  A pending gate can select another offer of the same kind. A size trial reserves one specific type.
+  Hana ignores CPU caps for types outside both lists.
+  Select a row and press minus to remove it. Switch the last row off to keep the list valid.
+- **Real Hana limits** come from `hana_lane_caps` in `hana_placement_adapter.py`. Placement uses the same function.
+  `hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` in `cloud_gate.conf` map types to caps.
+  The lower of the lane cap and the type cap applies.
+  When a type that the lane can use has a lower cap, the cap row shows **Real limit** below the lane cap.
+  The line names the types when one cap does not apply to all of them. The page reads the line again after each save that can change it.
+  When a map is present, Hana uses only the types in the map. If no enabled type is in the map, Hana refuses the run.
+  Only an absent map applies the lane cap to all types.
+  A machine that is on and outside the map shows **Hana does not use this machine**.
+- Press plus to search the AWS instance catalog. The search refreshes `instance_catalog.json` at most once a day.
+  A failed refresh keeps the previous results. Add CPU types to `machines` and GPU types to `test_machines`.
+  Hana GPU tests require at least eight vCPUs and a supported size in the g4dn, g5, g6 or g6e family.
+  Search shows why a type cannot join the list. The switch checks the same rule.
+- Add keeps the new type off. The deployment records the grants in `gate-deployment.json`.
+  The `instance_types` field grants all listed CPU types from both lists.
+  The `gpu_instance_types` field grants all listed GPU types from `test_machines`.
+  A type without its required grant shows **Needs deploy** and a disabled switch.
+  Add creates a Task for bob when the type needs a grant. Retries use the draft ID and List number in `deploy_items.json`.
+  If the Task closes before deployment, select **File task** to request another Task.
+- The page shows each edit immediately. It saves changes in order.
+  If a save fails, the page restores the saved value and shows the reason beside the item.
+  The server also keeps this order after a restart: a newer change waits for the retry of an older one.

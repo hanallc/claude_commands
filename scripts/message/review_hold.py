@@ -206,55 +206,77 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
-APPEND_KEY_CHANGES = False
+DAMAGED_KEYS = "keys.damaged"
 KEY_RETENTION = timedelta(days=7)
-EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:")
+EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:", "switched-input:")
 FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
+# Match a JSON key at the start of a line, including escaped quotes.
+KEY_PREFIX = re.compile(rb'\n"[^"\\]*(?:\\.[^"\\]*)*":')
+
+
+def _key_prefix(key: str) -> bytes:
+    return b"\n" + json.dumps(key).encode("ascii") + b":"
 
 
 def _key_line(key: str, value: object) -> bytes:
     return (json.dumps(key) + ":" + json.dumps(value, separators=(",", ":"))).encode("ascii")
 
 
-def _read_changes(path: Path) -> dict[str, object]:
+def _read_changes(path: Path) -> tuple[dict[str, object], bytes]:
+    """Return the readable changes and the damaged lines. One bad line must not stop every send."""
     try:
         stream = path.open("rb")
     except FileNotFoundError:
-        return {}
+        return {}, b""
     changes: dict[str, object] = {}
+    damaged = b""
     with stream:
         for line in stream:
             if not line.endswith(b"\n"):
                 break
-            row = cast(object, json.loads(line))
-            if not isinstance(row, dict):
-                raise ValueError(f"Invalid message key change in {path}")
-            changes.update(cast(dict[str, object], row))
-    return changes
+            try:
+                row = cast(object, json.loads(line))
+            except (ValueError, RecursionError):
+                row = None
+            if isinstance(row, dict):
+                changes.update(cast(dict[str, object], row))
+            else:
+                damaged += line
+    return changes, damaged
+
+
+def _save_damaged(directory: Path, lines: bytes) -> None:
+    """Keep the lines before a full write removes them. The next send reports this file."""
+    if not lines:
+        return
+    path = directory / DAMAGED_KEYS
+    try:
+        saved = path.read_bytes()
+    except FileNotFoundError:
+        saved = b""
+    if lines not in saved:
+        write_bytes_atomic(path, saved + lines, mode=0o600)
 
 
 class MessageKeyRecords(MutableMapping[str, object]):
     """Read a changed key first. Decode a base record only when a caller needs it."""
 
-    def __init__(self, text: bytes, changes: dict[str, object]) -> None:
+    def __init__(self, text: bytes, changes: dict[str, object], *, damaged: bool = False) -> None:
         self.text: bytes = text
         self.changes: dict[str, object] = changes
-        self.spans: dict[str, tuple[int, int]] = {}
+        self.damaged: bool = damaged
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
 
     def _locate(self, key: str) -> None:
         if key in self.before:
             return
-        if key in self.changes:
-            value = self.changes[key]
-        else:
-            prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
+        value = self.changes.get(key)
+        if key not in self.changes:
+            prefix = _key_prefix(key)
             start = self.text.find(prefix)
-            value = None
             if start >= 0:
                 end = self.text.index(b"\n", start + 1)
-                self.spans[key] = (start + 1, end + 1)
                 value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
         self.before[key] = value
         if value is not None:
@@ -290,63 +312,52 @@ class MessageKeyRecords(MutableMapping[str, object]):
     def __len__(self) -> int:
         return sum(1 for _ in self)
 
-    def _render_base(self) -> bytes:
-        # Each span includes the line separator. Remove the last separator only once.
-        parts: list[bytes | memoryview[int]] = [KEY_HEADER]
-        for key, value in self.loaded.items():
-            parts.extend((_key_line(key, value), b",\n"))
-        view = memoryview(self.text)
-        cursor = len(KEY_HEADER)
-        for start, end in sorted(self.spans.values()):
-            if start:
-                if cursor < start:
-                    parts.append(view[cursor:start])
-                cursor = end
-        if cursor < len(view) - len(KEY_FOOTER):
-            parts.append(view[cursor:-len(KEY_FOOTER)])
-        elif len(parts) > 1:
-            parts[-1] = parts[-1][:-2]
-        parts.append(KEY_FOOTER)
-        return b"".join(parts)
-
     def save(self, directory: Path) -> None:
         updates = {key: self.loaded.get(key) for key, old in self.before.items() if self.loaded.get(key) != old}
-        if not updates and APPEND_KEY_CHANGES:
+        if not updates:
             return
         base = directory / "keys.json"
         path = directory / "keys.changes"
-        # A stop after the rename can leave both files. They must agree on the last edit.
-        pending = APPEND_KEY_CHANGES or path.exists()
-        if not pending and self.text and not self.changes:
-            write_bytes_atomic(base, self._render_base())
-            self.before.update(deepcopy(updates))
-            return
-        size = _append_changes(path, updates) if pending and updates else 0
-        if not APPEND_KEY_CHANGES or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
-            text = base.read_bytes()
-            changes = _read_changes(path) if pending else updates
-            if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
-                data = _joined_keys(text, changes)
-                write_bytes_atomic(base, data)
-            else:
-                records = cast(dict[str, object], json.loads(text))
-                _apply_changes(records, changes)
-                write_text_atomic(base, json.dumps(records, separators=(",", ":")) + "\n")
-            if pending:
-                _remove_changes(path)
+        size = _append_changes(path, updates)
         self.before.update(deepcopy(updates))
+        try:
+            if self.damaged or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
+                # Another write under this lock can replace the base after our read.
+                changes, damaged = _read_changes(path)
+                _save_damaged(directory, damaged)
+                write_bytes_atomic(base, _joined_keys(base.read_bytes(), changes))
+                _remove_changes(path)
+                self.damaged = False
+        except (OSError, ValueError) as error:
+            print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
 
 
 def _joined_keys(text: bytes, changes: dict[str, object]) -> bytes:
-    """Decode only the key on each line. Copy unchanged records intact."""
-    decoder = json.JSONDecoder()
-    rows = [_key_line(key, value) for key, value in changes.items() if value is not None]
-    for line in text[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n"):
-        if line:
-            key, _ = cast(tuple[str, int], decoder.raw_decode(line.decode("ascii")))
-            if key not in changes:
-                rows.append(line)
-    return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+    """Replace the changed lines. Copy each range of unchanged lines once."""
+    if not (text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER)):
+        records = cast(dict[str, object], json.loads(text))
+        _apply_changes(records, changes)
+        return KEY_HEADER + b",\n".join(_key_line(key, value) for key, value in records.items()) + KEY_FOOTER
+    parts: list[bytes | memoryview[int]] = [KEY_HEADER]
+    for key, value in changes.items():
+        if value is not None:
+            parts.extend((_key_line(key, value), b",\n"))
+    prefixes = {_key_prefix(key) for key in changes}
+    view = memoryview(text)
+    cursor = len(KEY_HEADER)
+    for match in KEY_PREFIX.finditer(text):
+        if match[0] in prefixes:
+            start = match.start() + 1
+            if cursor < start:
+                parts.append(view[cursor:start])
+            cursor = text.index(b"\n", start) + 1
+    if cursor < len(view) - len(KEY_FOOTER):
+        parts.append(view[cursor:-len(KEY_FOOTER)])
+    elif len(parts) > 1:
+        # Each earlier part ends with a comma and a new line.
+        parts[-1] = parts[-1][:-2]
+    parts.append(KEY_FOOTER)
+    return b"".join(parts)
 
 
 def _apply_changes(records: dict[str, object], changes: dict[str, object]) -> None:
@@ -482,24 +493,29 @@ def prepare_message_keys(directory: Path, at: datetime) -> None:
         return
 
 
-def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
+def read_message_keys(directory: Path, *, require_readable: bool = False, state: Path | None = None) -> object:
+    """Name the state folder when its lock also protects the keys of another folder."""
     path = directory / "keys.json"
     try:
         for attempt in range(4):
             # The lock stops other writers, so the last read can finish.
-            with nullcontext() if attempt < 3 else lock_message_state(directory):
+            with nullcontext() if attempt < 3 else lock_message_state(state or directory):
                 try:
                     stream = path.open("rb")
                 except FileNotFoundError:
                     records: dict[str, object] = {}
-                    _apply_changes(records, _read_changes(directory / "keys.changes"))
+                    changes, _ = _read_changes(directory / "keys.changes")
+                    _apply_changes(records, changes)
                     if not path.exists():
                         return records
                     continue
                 with stream:
                     source = os.fstat(stream.fileno())
                     data = stream.read()
-                    changes = _read_changes(directory / "keys.changes")
+                    changes, damaged = _read_changes(directory / "keys.changes")
+                    if damaged and attempt < 2:
+                        # A writer can replace an incomplete line during this read. The caller can hold the lock.
+                        continue
                     try:
                         current = path.stat()
                     except FileNotFoundError:
@@ -507,13 +523,13 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
                     if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
                         continue
                     if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
-                        return MessageKeyRecords(data, changes)
+                        return MessageKeyRecords(data, changes, damaged=bool(damaged))
                     decoded = cast(object, json.loads(data))
                     if changes:
                         if not isinstance(decoded, dict):
                             raise ValueError(f"Invalid message keys in {path}")
                         _apply_changes(cast(dict[str, object], decoded), changes)
-                    return decoded
+                    return cast(object, decoded)
         raise OSError(f"Message keys changed during every read of {path}")
     except (OSError, ValueError):
         if require_readable:
@@ -529,7 +545,8 @@ def write_message_keys(directory: Path, keys: object) -> None:
     pending = path.exists()
     if pending:
         # A full snapshot includes the changes from its read. Keep replay safe until removal.
-        changes = _read_changes(path)
+        changes, damaged = _read_changes(path)
+        _save_damaged(directory, damaged)
         records = cast(dict[str, object], keys)
         edits = {key: records.get(key) for key, old in changes.items() if records.get(key) != old}
         if edits:
@@ -1313,8 +1330,13 @@ def kept_command(identity: StaffId) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
 
 
-def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "") -> None:
-    _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
+def unread_command(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> list[str]:
+    return [*kept_command(identity), "--unread", previous, *([host] if host else []),
+            *(["--restarted", restarted] if restarted else [])]
+
+
+def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "", restarted: str = "") -> None:
+    _ = _start_release(unread_command(identity, previous, host, restarted))
 
 
 def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> bool:
@@ -1330,11 +1352,11 @@ def wake_kept_at_turn_end(address: str) -> None:
 
     native = staff.StaffId(address)
     if kept_marker(native).exists():
-        start_kept_delivery(native)
+        _ = start_kept_delivery(native)
     with suppress(OSError, staff.StaffUnreadable, staff.StaffRefused):
         row = staff.local_by_current_session(address.partition(":")[2])
         if row is not None and kept_marker(row.id).exists():
-            start_kept_delivery(row.id)
+            _ = start_kept_delivery(row.id)
 
 
 def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
@@ -1400,19 +1422,19 @@ def _after_pause_lock_release(identity: StaffId) -> None:
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
-            _start_release(_release_command(key))
+            _ = _start_release(_release_command(key))
     wakes = _result_wakes.get().copy()
     if wake := wakes.pop(identity, None):
         _ = _result_wakes.set(wakes)
         _ = wake()
     elif kept_marker(identity).exists():
-        start_kept_delivery(identity)
+        _ = start_kept_delivery(identity)
     for mark in _director_release_marks(identity).glob("kept-*"):
         with suppress(OSError):
             mark.unlink()
             native = cast("StaffId", unquote(mark.name.removeprefix("kept-")))
             if kept_marker(native).exists():
-                start_kept_delivery(native)
+                _ = start_kept_delivery(native)
 
 
 class NoDirectorPause:
@@ -1933,7 +1955,7 @@ def kept_timer_active(identity: StaffId, deadline: float) -> bool:
 
 
 def start_reply_timer_check() -> None:
-    _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
+    _ = _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
 
 
 def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
@@ -1986,7 +2008,7 @@ def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
 
 def enqueue_old_timer(key: BatchRecipientKey, unit: str) -> None:
     """A timer from an older checkout has no launch gate."""
-    _start_release([*_release_command(key), unit])
+    _ = _start_release([*_release_command(key), unit])
 
 
 def now() -> datetime:
@@ -2006,11 +2028,13 @@ ReleaseWaitEntry = TypedDict("ReleaseWaitEntry", {
     "time": str, "machine": str, "from": str, "to": str, "key": None, "summary": str,
     "text": str, "outcome": Literal["pending", "measured"], "batch_receipt": str | None,
     "detail": str, "worker_pid": int, "next_retry": str | None, "wait_seconds": NotRequired[float],
+    "try_seconds": NotRequired[float], "kept_ids": NotRequired[list[str]],
 })
 
 
 def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
-                     inbox_ns: int | None = None, summary: str = "") -> None:
+                     inbox_ns: int | None = None, summary: str = "",
+                     failed_try: tuple[float, list[str]] | None = None) -> None:
     global _lost_release_rows
     # A busy message state lock can cause the wait. Append without taking that lock.
     at = release_clock()
@@ -2025,7 +2049,9 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
     if inbox_ns is not None:
         entry["summary"] = "Release inbox wait"
         entry["wait_seconds"] = max(0, system_time.time_ns() - inbox_ns) / 1_000_000_000
-    if entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
+    if failed_try is not None:
+        entry["try_seconds"], entry["kept_ids"] = round(failed_try[0], 3), failed_try[1]
+    if failed_try is not None or entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
         entry["outcome"] = "measured"
     directory = release_log_directory()
     try:
@@ -2033,6 +2059,11 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
     except OSError as error:
         _lost_release_rows += 1
         repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
+
+
+def log_failed_try(recipient: str, reason: str, seconds: float, kept_ids: list[str]) -> None:
+    """A failed try can delay the message. The later delivery row cannot show the cause."""
+    log_release_wait(recipient, None, reason, None, summary="Delivery try without an arrival", failed_try=(seconds, kept_ids))
 
 
 def report_release_error(recipient: str, detail: str) -> None:
@@ -2382,7 +2413,7 @@ def start_director_batch_release(identity: StaffId) -> None:
         arm_director_group_retry()
     finally:
         shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-        _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
+        _ = _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
@@ -2390,14 +2421,14 @@ def start_legacy_review_release(session: str, *, previous_session: str = "") -> 
     command = [sys.executable, str(send), "release-legacy-review", session]
     if previous_session:
         command.extend(("--previous-session", previous_session))
-    _start_release(command)
+    _ = _start_release(command)
 
 
 def release_after_unrecorded_clear(row: StaffRow, previous_session: str) -> None:
     """Release the hold with the session ID that the clear proved."""
     if isinstance(batch_wait(row.kind), BatchWait):
         command = _release_command(BatchRecipientKey(row.id))
-        _start_release([*command, "--previous-session", previous_session])
+        _ = _start_release([*command, "--previous-session", previous_session])
     else:
         start_legacy_review_release(row.current_session, previous_session=previous_session)
 
@@ -2419,7 +2450,7 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
                 for item in state.messages))
         _write_state(path, state)
         if ready or state.reservations or _pause_transfer_needs_recovery(key, state):
-            _start_release(_release_command(key))
+            _ = _start_release(_release_command(key))
         else:
             _ = _schedule_pending(key, state, at)
 
@@ -2442,7 +2473,7 @@ def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previ
         command = _release_command(key)
         if previous_session:
             command.extend(("--previous-session", previous_session))
-        _start_release(command)
+        _ = _start_release(command)
 
 
 def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:

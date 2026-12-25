@@ -15,20 +15,263 @@ from threading import Thread
 from typing import override
 from unittest.mock import patch
 
+from scripts.agents import remote
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.proof import Proof
-from scripts.production import family_move, family_move_proof, investigation, list_exchange, list_records, list_settings
-from scripts.production import record_store, staff, the_list, update_registration
+from scripts.production import change_move, change_routing, family_move, family_move_proof, investigation, list_exchange, list_records, list_settings
+from scripts.production import change_review, delivery_store, item_changes, record_store, staff, the_list, update_registration
+from scripts.production.item_refs import Visible
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
+from scripts.production.test_change_move import ANSWER, ASK, PICTURE, QUESTION, SLOT, row, table
 from scripts.for_you.action import ActionListItem
-from scripts.review_links import change_page, for_you, list_page, new_item_dialog, reply_tokens, review_items, review_submissions
-from scripts.review_links import send_hold
-from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
+from scripts.review_links import change_page, for_you, image_store, list_page, moved_saves, new_item_dialog, reply_tokens
+from scripts.review_links import review_events, review_items, review_submissions, send_hold
+from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OWNER, ListPageFixture
 
 
 class FamilyMoveTests(ListPageFixture):
+    def test_change_plan_protects_history_and_releases_deliveries_once(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
+        _ = write_config_fixture(self.root / "config/list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={self.root / 'backups'}\n"
+            f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json\n"))
+        admission.prepare()
+        shared = self.add("Keep both changes")
+        withdrawn = self.add("Keep the original withdrawn change")
+        task = self.add("Check the switch", list_records.ItemState.NEW, marks=frozenset({list_records.ItemMark.PAUSED}))
+        keys = ("sdlc/C1", "sdlc/C2")
+        _ = the_list.link(MORTY.id, shared.id, keys, source="nate")
+        the_list.apply_linked_change_fault(MORTY.id, shared.id, keys[0], "list-" + SLOT, "No light.")
+        _ = the_list.link(MORTY.id, task.id, ("sdlc/C3",), source="nate")
+        source = self.root / "change-reviews/change-review - sdlc.md"
+        source.parent.mkdir(exist_ok=True)
+        event = review_events.ReviewLog(NOW, "nate", "The first check passed.")
+        _ = source.write_text(table({**row("C1", shared, events=(event,), check=delivery_store.ENTRY_CHECK),
+                                     "Producer": MORTY.id}, row("C2", shared, verdict="works"),
+                                    {**row("C3", task, events=(ASK,)), "Image": PICTURE},
+                                    {"#": "C4", "Change": "Old layout", "Verdict": "withdrawn", "Date": "2026-11-14"},
+                                    row("C5", withdrawn, verdict="withdrawn")))
+        root = self.root / "reviews"
+        folder = root / image_store.CHANGE_FOLDER / PICTURE
+        folder.mkdir(parents=True)
+        manifest = folder / image_store.RECORD
+        image = folder / "switch.png"
+        open_slot = change_routing.delivery_path(root, source, "C1")
+        _ = open_slot.write_text(json.dumps({"question": {"question_id": SLOT, "text": QUESTION, "delivery": None}}))
+        slot = change_routing.delivery_path(root, source, "C3")
+        question = {"question_id": SLOT, "text": QUESTION, "answer": ANSWER}
+        slots = {"question": question, "validation": {"attempt": "one"}}
+        _ = slot.write_text(json.dumps(slots))
+        _ = manifest.write_text(json.dumps({"file": image.name}))
+        _ = image.write_bytes(b"blue")
+        changes = (
+            (slot, json.dumps({**slots, "question": {**question, "answer": "Use red."}}).encode(), "sdlc/C3: delivery slots"),
+            (slot, json.dumps({**slots, "validation": {"attempt": "two"}}).encode(), "sdlc/C3: delivery slots"),
+            (image, b"glue", f"{PICTURE}: picture files"),
+            (manifest, b"", f"{PICTURE}: picture files"),
+        )
+        self.assertEqual(list_page.delivered_seen(root), frozenset())
+        family = Family.CHANGES
+        text = source.read_text()
+        ambiguous = table(row("C1", task, verdict="withdrawn"))
+        _ = source.write_text(ambiguous)
+        with self.assertRaisesRegex(family_move.MoveFault, "sdlc/C1: ambiguous link"):
+            _ = family_move.make_plan(family)
+        _ = source.write_text(text)
+        plan = family_move.make_plan(family)
+        self.assertEqual(plan.delivered, (task.id,))
+        self.assertEqual(plan.logs[shared.id]["count"], 1)
+        self.assertEqual({entry["key"]: entry["item"] for entry in plan.records},
+                         {keys[0]: shared.id, keys[1]: shared.id, "sdlc/C3": task.id, "sdlc/C4": family_move.STORED,
+                          "sdlc/C5": withdrawn.id})
+        approved = self.root / "approved.json"
+        store = list_records.item_store(MORTY.id)
+        originals = {identity: store.path(identity).read_bytes() for identity in (shared.id, task.id, withdrawn.id)}
+        for field, wrong in (("delivered", replace(plan, delivered=())), ("logs", replace(plan, logs={}))):
+            with self.subTest(field=field):
+                family_move.write_map(wrong, approved)
+                with patch.object(list_stop.ListStop, "start_change", side_effect=AssertionError("Unexpected write")):
+                    with self.assertRaises(family_move.MoveFault):
+                        _ = family_move.move(family, approved)
+                for identity, content in originals.items():
+                    self.assertEqual(store.path(identity).read_bytes(), content)
+        family_move.write_map(plan, approved)
+        for moved in (False, True):
+            if moved:
+                self.assertTrue(family_move.move(family, approved))
+                self.assertEqual(family_move.make_plan(family).writes, ())
+            for path, data, reason in changes:
+                with self.subTest(moved=moved, path=path, data=data):
+                    original = path.read_bytes()
+                    try:
+                        if data:
+                            _ = path.write_bytes(data)
+                        else:
+                            path.unlink()
+                        if moved:
+                            checks = {line.name: line for line in family_move.check(family)}
+                            self.assertIn(reason, "\n".join(checks["source count"].faults))
+                        else:
+                            with self.assertRaisesRegex(family_move.MoveFault, reason) as fault:
+                                _ = family_move.move(family, approved)
+                            if path == slot:
+                                self.assertIn(f"{task.id}: planned history", str(fault.exception))
+                    finally:
+                        _ = path.write_bytes(original)
+        self.assertEqual(list_page.delivered_seen(root), frozenset())
+        delivered = list_records.load(MORTY.id, task.id)
+        self.assertIs(delivered.state, list_records.ItemState.DELIVERED)
+        self.assertEqual(delivered.marks, frozenset())
+        self.assertTrue(task.marks)
+        _ = source.write_text(ambiguous)
+        checks = {line.name: line for line in family_move.check(family)}
+        self.assertIn("ambiguous link", "\n".join(checks["route check"].faults))
+        _ = source.write_text(text)
+        expected = frozenset({list_page.ListRecord(MORTY.id, delivered).delivery_key})
+        reports = list_records.item_reports(list_records.load(MORTY.id, shared.id))
+        self.assertCountEqual([report.evidence_key for report in reports], keys)
+        fields, body = store.read(shared.id)
+        extra = the_list.moved_log_lines((list_records.ItemChange(NOW, "Unexpected note", "nate"),))
+        for fault, header, text in (
+            ("old log", fields, body.replace(shared.title, "Other title", 1)),
+            ("extra log", fields, body + "\n" + extra),
+            ("new log", fields, body.replace(event.words, "Other result")),
+            ("state", {**fields, "state": list_records.ItemState.NEW}, body),
+        ):
+            with self.subTest(fault=fault):
+                store.write(shared.id, header, text)
+                checks = {line.name: line for line in family_move.check(family)}
+                self.assertFalse(checks["inventory check"].passed)
+        store.write(shared.id, fields, body)
+        for line in family_move.check(family):
+            self.assertTrue(line.passed, line)
+        with patch.object(list_stop.ListStop, "release", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            _ = family_move.release(family)
+        self.assertTrue(admission.is_stopped())
+        self.assertTrue(list_settings.is_moved(family))
+        self.assertEqual(list_page.delivered_seen(root), expected)
+
+        def verdict() -> None:
+            result = change_review.record_verdict(source, "C1", "works", NOW.date(), self.root)
+            self.assertIsInstance(result, change_review.VerdictRecorded)
+
+        verdict()
+        checks = {line.name: line for line in family_move.check(family)}
+        self.assertIn(keys[0], "\n".join(checks["history check"].faults))
+        store.write(shared.id, fields, body)
+        self.assertTrue(family_move.release(family))
+        self.assertFalse(admission.is_stopped())
+        self.assertEqual(list_page.delivered_seen(root), expected)
+
+        def passes(case: str) -> None:
+            with self.subTest(case=case):
+                for line in family_move.check(family):
+                    self.assertTrue(line.passed, line.faults)
+
+        _ = change_review.edit_row(source, "C1", Visible("New switch", "Press it", "Green."), NOW.date(), self.root)
+        passes("changed text")
+        change_page.save_change_slots(source, "C1", {"question": {
+            "question_id": SLOT, "text": QUESTION, "answer": ANSWER}, "answered_by": OWNER.id, "answered_at": NOW.isoformat()})
+        passes("reply")
+        change_page.save_change_slots(source, "C1", {"question": {
+            "question_id": "abcdef0123456789abcdef02", "text": "Which page?",
+            "delivery": {"attempt": "ask", "state": "pending", "recipients": [OWNER.id]}}})
+        passes("new question")
+        change_page.save_change_slots(source, "C3", {"validation": {
+            "attempt": "two", "state": "sent", "feedback": "Try again.", "recipients": [OWNER.id]}})
+        passes("second validation")
+        _ = change_review.move_producer(MORTY.id, OWNER.id, write=True)
+        passes("producer")
+        verdict()
+        passes("verdict")
+        self.assertTrue(change_review.withdraw_row(source, "C2", "Old switch.", NOW, self.root))
+        passes("withdrawal")
+        item_changes.transfer(source, "C3", shared.id)
+        passes("transfer")
+        _ = item_changes.save(source, shared.id, "Another switch.", {
+            "check": "Press it.", "producer": OWNER.id, "merge": "", "listing": source.name, "live": "2026-12-21",
+            "image": "", "production": "Studio", "from_record": True, "urgency": "", "request": "another"}, False)
+        passes("new change")
+        _ = the_list.update(MORTY.id, task.id, {"state": list_records.ItemState.WORKING}, source="nate")
+        passes("state")
+
+        current = list_records.load(MORTY.id, shared.id)
+        fields, body = store.read(shared.id)
+        details = current.record_details
+        for case, key, header, content in (
+            ("event", keys[0], fields, body.replace(the_list.moved_log_lines((change_move.event(keys[0], event),)) + "\n", "", 1)),
+            ("reply", "sdlc/C3", {**fields, "conversation": fields["conversation"].replace(ANSWER, "Other.")}, body),
+            ("verdict", keys[1], {**fields, "record_details": json.dumps({
+                **details, keys[1]: {**details[keys[1]], "earlier_verdicts": []}})}, body),
+            ("validation", "sdlc/C3", {**fields, "record_details": json.dumps({
+                **details, "sdlc/C3": {**details["sdlc/C3"], "earlier_validations": []}})}, body),
+        ):
+            with self.subTest(lost=case):
+                try:
+                    store.write(shared.id, header, content)
+                    checks = {line.name: line for line in family_move.check(family)}
+                    self.assertRegex("\n".join(checks["history check"].faults), f"{key}:.*{case}")
+                finally:
+                    store.write(shared.id, fields, body)
+
+        item_changes.transfer(source, "C1", task.id)
+        passes("transfer with the original verdict receipt")
+        archived = change_move.read("sdlc/C4", source, list_records.load(MORTY.id, task.id), staff.snapshot())
+        change_move.save(MORTY.id, task.id, archived, NOW)
+        passes("a stored change now has an item")
+        original_table = source.read_bytes()
+        fields, body = store.read(shared.id)
+        item_changes.transfer(source, "C5", shared.id)
+        passes("transfer of a withdrawn change with the original Item cell")
+        self.assertEqual(source.read_bytes(), original_table)
+        target = moved_saves.destination("sdlc/C5")
+        assert isinstance(target, list_records.ScannedListRow)
+        self.assertEqual(target.item.id, shared.id)
+        store.write(shared.id, fields, body)
+        checks = {line.name: line for line in family_move.check(family)}
+        self.assertIn("sdlc/C5:", "\n".join(checks["route check"].faults))
+
+    def test_partial_publication_after_item_save(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        _ = self.add("Keep this item unchanged")
+        list_settings.write_routes(list_records.folder(MORTY.id), {Family.CHANGES: Route.MOVED})
+        source = self.root / "change-reviews/change-review - sdlc.md"
+        source.parent.mkdir(exist_ok=True)
+        _ = source.write_text(table())
+        production = self.root / "sdlc.md"
+        owner = replace(OWNER, doc=staff.LiveDoc(remote.local_machine(), production))
+        proof = Proof()
+        family_move_proof.retry_saved_publication(MORTY.id, source, production, staff.StaffSnapshot((owner, MORTY)), proof)
+        self.assertTrue(proof.passed)
+
+    def test_picture_evidence_and_item_verdict(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        item = self.add("Check the picture")
+        keys = ("sdlc/C1", "sdlc/C2", "sdlc/C3")
+        _ = the_list.link(MORTY.id, item.id, keys, source="nate")
+        source = self.root / "change-reviews/change-review - sdlc.md"
+        source.parent.mkdir(exist_ok=True)
+        missing = "abcdefabcdef"
+        _ = source.write_text(table({**row("C1", item), "Image": PICTURE},
+                                    {**row("C2", item, verdict="works"), "Image": PICTURE},
+                                    {**row("C3", item), "Image": missing}))
+        folder = self.root / "reviews" / image_store.CHANGE_FOLDER / PICTURE
+        folder.mkdir(parents=True)
+        _ = (folder / image_store.RECORD).write_text(json.dumps({"file": "switch.png"}))
+        image = folder / "switch.png"
+        _ = image.write_bytes(b"blue")
+        self.assertIn(f"2 picture IDs, 1 without a manifest: {missing}", change_move.picture_summary())
+        before = change_move.picture_files()
+        _ = image.write_bytes(b"red")
+        self.assertNotEqual(change_move.picture_files(), before)
+        plan = family_move.make_plan(Family.CHANGES)
+        inventory = family_move.inventory(plan)
+        inventory[item.id]["record_details"] = json.dumps({keys[0]: {"verdict": {"words": "failed"}}})
+        self.assertEqual(family_move_proof.original_verdicts(plan, inventory, change_move.source_verdicts()),
+                         {keys[0]: "failed", keys[1]: "works", keys[2]: ""})
+
     def test_investigations_keep_bug_destinations_history_and_writers(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
         family = Family.INVESTIGATIONS

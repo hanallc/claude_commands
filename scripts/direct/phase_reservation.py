@@ -86,6 +86,7 @@ from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
 from scripts.lib import berth_board, berth_release, build_folders, copy_record, git_files, session_folder, unit_runs
+from scripts.lib.berth_board import CHECK_TIMEOUT_SECONDS as CHECK_TIMEOUT_SECONDS
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.verify_script_pin import VerifyScriptPin, from_code_root
@@ -99,6 +100,7 @@ from scripts.direct.phase_paths import (
     EDIT_WORK_PREFIX as EDIT_WORK_PREFIX,
     PHASES_DIR as PHASES_DIR,
     WORKTREE_FILE as WORKTREE_FILE,
+    live_phase_run,
     phase_directory as phase_directory,
     phase_directory_name as phase_directory_name,
     phase_name as phase_name,
@@ -128,6 +130,9 @@ CHECKPOINT_RELEASED = frozenset({"released_after_checkpoint"})
 CHECKPOINT_RECORDED = CHECKPOINT_RELEASED | {"outstanding"}
 RELEASED_WITHOUT_CHECKPOINT = "released_without_checkpoint"
 RELEASED_LIFECYCLES = CHECKPOINT_RELEASED | {RELEASED_WITHOUT_CHECKPOINT}
+UNKNOWN_RESERVATION = "unknown_reservation"
+# The key under which a board answer keeps the reason for a failed read.
+BOARD_READ_FAILURE = "board_read_failure"
 HOLDS_RESERVATION = frozenset({ACTIVE, PENDING})
 # A checkpoint's display form.
 SHORT_COMMIT = 7
@@ -158,8 +163,8 @@ JOURNAL_FILE = "journal.ndjson"
 RESERVATION_FOLDER_FILE = "reservation_folder.json"
 # The journal events that set the folder of a reservation, with the field that names the folder.
 FOLDER_EVENTS = {"claim": "worktree_root", "relocate_worktree": "current_root", "rebind_worktree": "current_worktree_root"}
-# A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
-CHECK_TIMEOUT_SECONDS = 90
+# cargo-berth refuses a request above 16384 bytes. The rest is for the fields that berth adds to the scopes.
+CHECK_REQUEST_BYTES = 12 * 1024
 
 
 class Acquisition(NamedTuple):
@@ -173,6 +178,20 @@ class Acquisition(NamedTuple):
 class ReservedScope(TypedDict):
     kind: Literal["file", "tree"]
     path: str
+
+
+class BoundReleaseState(Enum):
+    RELEASED = "released"
+    RELEASED_BEFORE = "released before"
+    STAYS_HELD = "stays held"
+    NOTHING_TO_RELEASE = "nothing to release"
+
+
+class BoundRelease(NamedTuple):
+    """The result of a bound release. The detail names the reservation, or the reason for no release."""
+
+    state: BoundReleaseState
+    detail: str
 
 
 class _UnownedAcquisition(Enum):
@@ -479,8 +498,42 @@ def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list
 
 
 def check(root: Path, scopes: list[str], session_id: str) -> CheckAnswer:
-    """Run `cargo-berth check <scopes> --json` from the repository root as `session_id`."""
-    return _check_berth(root, scopes, session_id)
+    """Run `cargo-berth check <scopes> --json` from the repository root as `session_id`.
+
+    Berth limits the size of one request, so many scopes go in several checks with one answer (List 6215).
+    The later checks continue the reservation that the phase holds. The first answer that is not clear is the answer.
+    """
+    parts = _check_parts(scopes)
+    answer = _check_berth(root, parts[0], session_id)
+    for part in parts[1:]:
+        if answer.status != CLEAR:
+            break
+        # A `left_unmapped` answer can name the reservation of a sibling phase. No later check continues that one.
+        held = (answer.acquisition.reservation_id
+                if answer.acquisition is not None and answer.session_mapping != LEFT_UNMAPPED else "")
+        following = _check_berth(root, [*(["--reservation", held] if held else []), *part], session_id)
+        if following.status != CLEAR and held:
+            following = following._replace(
+                message=f"{following.message} (reservation {held} stays with the paths of the earlier checks)")
+        # The first acquisition says how the session holds the reservation. A later check only adds paths to it.
+        if following.status != CLEAR or not held:
+            answer = following
+    return answer
+
+
+def _check_parts(scopes: list[str]) -> list[list[str]]:
+    """Divide the scopes into requests that berth accepts. A normal check is one part."""
+    parts: list[list[str]] = [[]]
+    used = 0
+    for scope in scopes:
+        # Berth measures the JSON text of its scope records.
+        size = len(json.dumps({"kind": "file", "path": scope}, ensure_ascii=False).encode())
+        if parts[-1] and used + size > CHECK_REQUEST_BYTES:
+            parts.append([])
+            used = 0
+        parts[-1].append(scope)
+        used += size
+    return parts
 
 
 def _file_arguments(scopes: list[str]) -> list[str]:
@@ -607,6 +660,12 @@ def read_state(phase_dir: Path) -> dict[str, object]:
         return _object(cast(object, json.loads((phase_dir / STATE_FILE).read_text(encoding="utf-8"))))
     except (OSError, UnicodeError, ValueError):
         return {}
+
+
+def recorded_reservation(phase_dir: Path) -> str:
+    """The reservation that the phase record names. The text is empty when no record can be read."""
+    nested = (_object(value) for value in read_state(phase_dir).values())
+    return next((name for fields in nested if (name := _string(fields.get("reservation_id")))), "")
 
 
 def _state_phase(state: dict[str, object]) -> str:
@@ -1418,15 +1477,16 @@ def _code_root() -> Path:
 def _live_run_refusal(path: Path) -> str:
     """Tell why this code must not write to the path, or give an empty text.
 
-    Only the installed code writes to a live run folder. Code from another worktree can hold a fault (List 6018).
+    Only the installed code writes to a live run folder and its phase folders.
+    Code from another worktree can hold a fault (List 6018).
     """
     root = _code_root()
     installed = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude"
     if root == installed.resolve():
         return ""
-    run = session_folder.live_run(path)
-    # The closed copy puts a layer on the run folder, and the layer ends with the program.
-    if run is None or run.is_mount():
+    run = live_phase_run(path)
+    # The closed copy puts a layer on the run and its phase folders, and the layer ends with the program.
+    if run is None or session_folder.copy_layer(run).is_mount():
         return ""
     from scripts.list_copy.box import REAL_CODE
 
@@ -1442,7 +1502,7 @@ def _live_run_refusal(path: Path) -> str:
 
 
 def require_installed_code(path: Path) -> None:
-    """Refuse a write to a live run folder by code that is not installed."""
+    """Refuse a write to a live run folder or its phase folders by code that is not installed."""
     if refusal := _live_run_refusal(path):
         raise StateRefused(refusal)
 
@@ -1577,6 +1637,7 @@ def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None 
     """Record the checkpoint commit as a full object id.
 
     A pending checkpoint without a ticket can advance while berth still holds the reservation.
+    Another commit replaces it only when berth protects the reservation at exactly that commit.
     A style ticket holds its reservation until `release-held` runs at the ticket's merge."""
     worktree = repository_root(repo) if ticket and repo is not None else None
     if ticket and worktree is None:
@@ -1597,10 +1658,21 @@ def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None 
                     checkpoint = commit_id(repo, previous)
                 except StateRefused:
                     checkpoint = ""
-                if (checkpoint and checkpoint != commit and _is_ancestor(repo, checkpoint, commit)
-                        and lifecycle(repo, reservation) == ACTIVE):
-                    _write_state(location, {**state, PENDING_FIELD: {**pending, "checkpoint_commit": commit}})
-                    return
+                if checkpoint != commit:
+                    found = _lifecycle(repo, reservation)
+                    advances = bool(checkpoint) and _is_ancestor(repo, checkpoint, commit)
+                    if (advances and found.get("status") == ACTIVE) or _protects(found, commit):
+                        _write_state(location, {**state, PENDING_FIELD: {**pending, "checkpoint_commit": commit}})
+                        return
+                    if checkpoint and _is_ancestor(repo, commit, checkpoint):
+                        raise StateRefused(f"the record already names the later checkpoint {checkpoint}, "
+                                           + f"which contains {commit}. No step is needed.")
+                    if found.get("status") in (ACTIVE, "outstanding"):
+                        release = _phase_state_command(phase_dir, repo, "release", "--reservation", reservation)
+                        again = _phase_state_command(phase_dir, repo, "committed", "--commit", commit)
+                        raise StateRefused(f"the phase is {kind}, not active. Berth does not hold reservation "
+                                           + f"{reservation} at {commit}. With that commit checked out, run "
+                                           + f"`{release}`. Then run `{again}`.")
         raise StateRefused(f"the phase is {kind or 'not open'}, not active")
 
 
@@ -1680,7 +1752,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
 
     A state that owns no reservation clears at once. The pending release state clears only with
     `released`, the checkpoint commit whose release was confirmed: the recorded string itself, or any
-    name `repo` resolves to the recorded commit. The recorded commit remains in the release marker
+    name `repo` resolves to the recorded commit. Without `released`, Berth must show that the reservation ended,
+    and Git must show the recorded commit on the target branch. The recorded commit remains in the release marker
     until enrollment restores the phase. An `Active` record clears without a marker if Berth shows
     release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
     A Berth release whose disposition proves integration, rewritten or not, confirms it for any phase.
@@ -1723,15 +1796,26 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
                 return False
             released = ""
         elif kind == PENDING:
-            commit = _string(_object(state.get(PENDING_FIELD)).get("checkpoint_commit"))
+            pending = _object(state.get(PENDING_FIELD))
+            commit = _string(pending.get("checkpoint_commit"))
+            missing = ""
+            if not released and not pending.get(HELD_FOR_TICKET):
+                missing = _missing_target_proof(phase_dir, repo, _string(pending.get("reservation_id")), commit)
+                released = "" if missing else commit
             if not released or (released != commit and commit_id(repo, released) != commit):
-                raise StateRefused(f"the pending release names checkpoint {commit}; pass --released {commit} after its release")
+                detail = f"the pending release names checkpoint {commit}; pass --released {commit} after its release."
+                raise StateRefused(f"{detail} {missing}".strip())
             released = commit
         elif kind == ACTIVE and checkout_claim and not released:
             board = _reservation_board_data(repo, checkout_claim)
-            status = _string(_object(board.get("lifecycle")).get("status")) or _string(board.get("status"))
+            lifecycle_data = _object(board.get("lifecycle"))
+            status = _string(lifecycle_data.get("status")) or _string(board.get("status"))
             if board.get("reservation_id") != checkout_claim or status not in RELEASED_LIFECYCLES:
                 return False
+            # A discard abandons the reservation and skips the check, so a repeated discard skips it too.
+            abandoned = _object(lifecycle_data.get("disposition")).get("kind") == "abandoned"
+            if not abandoned and (reason := _open_phase_refusal(phase_dir, _string(lifecycle_data.get("protected_tip")))):
+                raise StateRefused(f"{phase_dir}: {reason}")
         elif kind == ACTIVE:
             if dropped_claim is None:
                 released = _active_release_checkpoint(phase_dir, repo, state, released)
@@ -1812,24 +1896,40 @@ def _berth(root: Path, *arguments: str, session_key: str = "") -> dict[str, obje
 
 
 def _reservation_board_data(root: Path, reservation_id: str) -> dict[str, object]:
+    """Berth's answer for this reservation. A failed read keeps the message of Berth in `BOARD_READ_FAILURE`."""
     answer = _berth(root, "board", "--reservation", reservation_id)
-    return _object(_object(answer.get("payload")).get("data"))
+    data = _object(_object(answer.get("payload")).get("data"))
+    message = _string(answer.get("message"))
+    if message and data.get("reservation_id") != reservation_id and not data.get("lifecycle"):
+        return {**data, BOARD_READ_FAILURE: f"Berth cannot read reservation {reservation_id}: {message}"}
+    return data
 
 
 def _lifecycle(root: Path, reservation_id: str) -> dict[str, object]:
-    return _object(_reservation_board_data(root, reservation_id).get("lifecycle"))
+    board = _reservation_board_data(root, reservation_id)
+    if failure := _string(board.get(BOARD_READ_FAILURE)):
+        raise StateRefused(failure)
+    return _object(board.get("lifecycle"))
 
 
 def lifecycle(root: Path, reservation_id: str) -> str:
     """The reservation's lifecycle status on berth's live board, such as `active`; empty when the
     board cannot be read."""
-    return _string(_lifecycle(root, reservation_id).get("status"))
+    try:
+        return _string(_lifecycle(root, reservation_id).get("status"))
+    except StateRefused:
+        return ""
 
 
 def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
     """Whether `ancestor` is `descendant` or a commit it contains; False for a name `repo` does not know."""
     return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant],
                           capture_output=True, check=False).returncode == 0
+
+
+def _protects(found: dict[str, object], commit: str) -> bool:
+    """Whether berth recorded this reservation's checkpoint at exactly `commit`."""
+    return _string(found.get("status")) in CHECKPOINT_RECORDED and found.get("protected_tip") == commit
 
 
 def _checkpoint_matches(repo: Path, found: dict[str, object], checkpoint: str, merged: str) -> bool:
@@ -1880,6 +1980,103 @@ def _missing_checkout_release(directory: Path, repo: Path | None, reservation: s
             + f"For active, follow these steps. {recovery} Keep the record if the query gives no proof.")
 
 
+def _phase_repository(directory: Path) -> Path | None:
+    """Find a checkout in the repository of the phase, also after its own checkout is gone."""
+    try:
+        root = phase_worktree_override(directory) or home_worktree(directory)
+    except (OSError, StateRefused):
+        return None
+    return root if root.is_dir() else _missing_home_repository(root)
+
+
+def _missing_target_proof(directory: Path, repo: Path, reservation: str, commit: str) -> str:
+    """Say why the record must stay. Empty text proves that its reservation ended and its commit is on the target.
+
+    Berth proves the end of the reservation. An unknown reservation counts only on the board of the phase's own
+    repository. `_missing_from_target` gives the Git proof.
+    """
+    if not commit:
+        return f"Phase {phase_name(directory)} has no recorded checkpoint commit."
+    own = _phase_repository(directory)
+    repo = own or repo
+    board = _reservation_board_data(repo, reservation)
+    if failure := _string(board.get(BOARD_READ_FAILURE)):
+        return failure
+    status = _string(_object(board.get("lifecycle")).get("status")) or _string(board.get("status"))
+    ended = status in RELEASED_LIFECYCLES or own is not None and status == UNKNOWN_RESERVATION
+    if board.get("reservation_id") != reservation or not ended:
+        return f"The Berth board of {repo} reports {status or 'no lifecycle'} for reservation {reservation}."
+    listed = berth_board.read_board(repo)
+    if isinstance(listed, berth_board.BoardUnavailable):
+        # The reservation can name another branch than the production.
+        return f"The Berth board of {repo} is not available ({listed.reason}). Try again."
+    target = _recorded_target(repo, directory, reservation, listed)
+    if not target:
+        return f"No source names the target branch of reservation {reservation}."
+    return _missing_from_target(repo, commit, target.removeprefix("refs/heads/"))
+
+
+def _open_phase_refusal(directory: Path, checkpoint: str) -> str:
+    """Say why the `Active` record of an open phase must stay. The text is empty for a phase that is not open.
+
+    An open phase can edit again after its checkpoint, and Berth can lose the reservation of those edits.
+    So its checkout must be clean at the checkpoint. With no checkpoint, it must only be clean.
+    """
+    run = run_directory(directory)
+    phase = next((name for record in recorder_state.read_open_phases(run)
+                  if phase_directory_name(name := _string(record.get("id"))) == phase_name(directory)), "")
+    if not phase:
+        return ""
+    root = phase_worktree(directory).root
+    if not root.is_dir():
+        reason = f"its checkout {root} is missing"
+    elif (status := worktree_records.git(root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
+                                         check=False)).returncode != 0:
+        reason = f"Git cannot read {root}: {failure_detail(status)}"
+    elif status.stdout:
+        reason = f"{root} has uncommitted changes"
+    elif checkpoint and (head := commit_id(root, "HEAD")) != checkpoint:
+        reason = f"HEAD {head} of {root} is not its checkpoint {checkpoint}"
+    else:
+        return ""
+    finish = shlex.join(["python3", str(Path(__file__).with_name("progress_history.py")), "finish-phase",
+                         "--session-dir", str(run), "--phase-id", phase, "--status", "completed"])
+    return f"Phase {phase} is open, and {reason}. Finish the phase with `{finish}`, then repeat."
+
+
+def _missing_from_target(repo: Path, commit: str, branch: str) -> str:
+    """Say why Git does not prove the commit on the branch. Empty text means that the branch contains it.
+
+    The fetched branch of the remote gives the proof. A production can push its local merge branch to the default
+    branch of the remote, so the local branch and that default branch together also give it.
+    A repository with no remote has only its local branch.
+    """
+    remotes = subprocess.run(["git", "-C", str(repo), "remote"], capture_output=True, text=True, check=False)
+    if remotes.returncode != 0:
+        return f"Git cannot read the remotes of {repo}: {failure_detail(remotes)}"
+    fetched = bool(remotes.stdout.strip())
+    target = f"refs/remotes/origin/{branch}" if fetched else f"refs/heads/{branch}"
+    contains = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", "--end-of-options", commit, target],
+                              capture_output=True, text=True, check=False)
+    if contains.returncode == 0:
+        return ""
+    unset = ""
+    if fetched and _is_ancestor(repo, commit, f"refs/heads/{branch}"):
+        default = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+                                 capture_output=True, text=True, check=False).stdout.strip()
+        if not default:
+            unset = f", and {repo} does not set origin/HEAD"
+        elif _is_ancestor(repo, commit, default):
+            return ""
+        elif default != target:
+            target = f"{target} or {default}"
+    if contains.returncode not in (0, 1):
+        return f"Git cannot compare {commit} with {target} in {repo}{unset}: {failure_detail(contains)}"
+    fetch = f" If the commit is merged, run `{shlex.join(['git', '-C', str(repo), 'fetch', 'origin'])}` and repeat." \
+        if fetched else ""
+    return f"Commit {commit} is not on {target}{unset}.{fetch}"
+
+
 def _finished_checkpoints(directory: Path, phase: str) -> list[str] | None:
     """Return None unless history and the open phase list confirm that the phase finished."""
     from scripts.direct import plan_history
@@ -1910,6 +2107,10 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
         if not repo.is_dir():
             repo = _missing_home_repository(root) or repo
     board = _reservation_board_data(repo, reservation)
+    if not _object(board.get("lifecycle")) and (own := _phase_repository(directory)) not in (None, repo):
+        # The caller can name another repository. The phase checkout names the one that holds the reservation.
+        repo = own
+        board = _reservation_board_data(repo, reservation)
     if board.get("reservation_id") != reservation:
         raise StateRefused(f"Berth board did not confirm the identity of reservation {reservation}")
     found = _object(board.get("lifecycle"))
@@ -1917,10 +2118,17 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
     if status == RELEASED_WITHOUT_CHECKPOINT:
         return ""
     if status not in CHECKPOINT_RELEASED:
+        missing = ""
+        if status == UNKNOWN_RESERVATION:
+            checkpoint = _recorded_checkpoint(directory, include_finished=True)
+            missing = (_missing_target_proof(directory, repo, reservation, checkpoint)
+                       or _open_phase_refusal(directory, checkpoint))
+            if not missing:
+                return checkpoint
         detail = f"Berth board reports {status or 'no lifecycle'} for reservation {reservation}. Release proof is missing."
         if status in (ACTIVE, "outstanding") and root is not None and not root.is_dir():
             detail += f" {_missing_checkout_release(directory, repo, reservation, board)}"
-        raise StateRefused(detail)
+        raise StateRefused(f"{detail} {missing}".strip())
     if phase_name(directory).startswith(EDIT_WORK_PREFIX) and _state_phase(state) == phase_name(directory):
         return _adhoc_release_checkpoint(repo, found, reservation, released)
     if (tip := _string(found.get("protected_tip"))) and _proves_integration(found):
@@ -1929,7 +2137,11 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
     phase = _state_phase(state)
     checkpoints = _finished_checkpoints(directory, phase)
     if checkpoints is None:
-        raise StateRefused(f"No phase history proves closure for reservation {reservation}")
+        checkpoint = _recorded_open_checkpoint(directory)
+        if missing := (_missing_target_proof(directory, repo, reservation, checkpoint)
+                       or _open_phase_refusal(directory, checkpoint)):
+            raise StateRefused(f"No phase history proves closure for reservation {reservation}. {missing}")
+        return checkpoint
     if not checkpoints:
         raise StateRefused(f"Phase {phase} has no recorded checkpoint for reservation {reservation}")
 
@@ -1937,7 +2149,9 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
         if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
                 and _checkpoint_matches(repo, found, checkpoint, merged)):
             return checkpoint
-    raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
+    if missing := _missing_target_proof(directory, repo, reservation, checkpoints[-1]):
+        raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}. {missing}")
+    return checkpoints[-1]
 
 
 def _proves_integration(found: dict[str, object]) -> bool:
@@ -2321,6 +2535,7 @@ def release_stopped(directory: Path) -> None:
     """Keep the work on its branch when the recorder stops a phase."""
     reservation = "unknown"
     try:
+        require_installed_code(directory)
         _, state = _read_located_phase_state(directory)
         if _string(state.get("kind")) not in HOLDS_RESERVATION:
             return
@@ -2352,6 +2567,7 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     later commit that `merged` contains. Only an `active` reservation is released. berth's
     release snapshots its worktree's HEAD, so a worktree that moved off the checkpoint keeps the
     reservation held, as does a board that shows another lifecycle or does not confirm the release."""
+    require_installed_code(phase_dir)
     path = phase_dir / STATE_FILE
     try:
         pending = _pending_release_record(path, _read_release_state(path))
@@ -2409,12 +2625,11 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
         if (reply.get("verb") == "release" and reply.get("reservations") == [reservation]
                 and payload.get("kind") == "release" and data.get("reservation_id") == reservation):
             disposition = _object(data.get("disposition"))
-            if outcome is berth_release.ReleaseResult.ENDED and status != "released":
-                return False
-            if outcome is berth_release.ReleaseResult.ENDED and data.get("status") in ("released", "already_settled"):
+            if outcome is berth_release.ReleaseResult.ENDED:
+                # The envelope status of an earlier release describes its evidence, not its disposition.
                 if disposition.get("kind") == "abandoned":
                     return True
-                if disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
+                if status != "released" or disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
                     return False
             if (outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options
                     and _pending_integration(data)):
@@ -2485,8 +2700,9 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path, *,
             # A previous attempt can abandon a claim before another release fails.
             board = _reservation_board_data(repository, claim)
             lifecycle_data = _object(board.get("lifecycle"))
-            if board.get("reservation_id") != claim or lifecycle_data.get("status") not in RELEASED_LIFECYCLES:
-                raise StateRefused(f"{directory}: cannot confirm release of reservation {claim}")
+            if ((board.get("reservation_id") != claim or lifecycle_data.get("status") not in RELEASED_LIFECYCLES)
+                    and (missing := _missing_target_proof(directory, repository, claim, checkpoint))):
+                raise StateRefused(f"{directory}: cannot confirm release of reservation {claim}. {missing}")
             was_abandoned = _object(lifecycle_data.get("disposition")).get("kind") == "abandoned"
         if root == checkout and was_abandoned:
             if not clear(directory, repo=repository, abandoned_claim=claim):
@@ -2508,90 +2724,180 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path, *,
                 _ = clear(directory, checkpoint, repository, checkout_claim=reservation, require_finished=True)
                 continue
         if root == checkout and checkpoint:
-            _ = release_bound_checkpoint(owner, phase, checkpoint, checkpoint, work=CheckpointWork(run, phase),
-                                         checkout=checkout, repository=repository)
+            release = release_bound_checkpoint(owner, phase, checkpoint, checkpoint, work=CheckpointWork(run, phase),
+                                               checkout=checkout, repository=repository)
+            if release.state is BoundReleaseState.STAYS_HELD:
+                raise StateRefused(f"{directory}: {release.detail}")
             if confirm_removal and claim:
                 _, remaining = _read_located_phase_state(directory)
                 if remaining.get("kind") in HOLDS_RESERVATION:
-                    raise StateRefused(f"{directory}: the phase still holds a reservation")
+                    raise StateRefused(f"{directory}: the phase still holds a reservation: {release.detail}")
+
+
+def _closed_release(directory: Path, checkpoint: str, repository: Path | None) -> BoundRelease:
+    """Say whether an earlier release covered this checkpoint. The phase has no open reservation record."""
+    marker = directory / RELEASED_FILE
+    released = marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
+    if not released:
+        return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"phase {phase_name(directory)} has no reservation record")
+    root = repository or _phase_repository(directory)
+    if released == checkpoint or (root is not None and _is_ancestor(root, checkpoint, released)):
+        return BoundRelease(BoundReleaseState.RELEASED_BEFORE,
+                            f"phase {phase_name(directory)} was released before at checkpoint {released}")
+    return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"phase {phase_name(directory)} was released at checkpoint "
+                        + f"{released}, which does not contain {checkpoint}")
+
+
+def _release_steps(directory: Path, root: Path, phase: str, checkpoint: str, *, recorded_kind: object,
+                   outstanding: str = "") -> str:
+    """The steps that release this checkpoint. An `Active` record must name the checkpoint first.
+    An `outstanding` reservation must first move to it."""
+    commands: list[str] = []
+    if recorded_kind == ACTIVE:
+        commands.append(_phase_state_command(directory, root, "committed", "--commit", checkpoint))
+    if outstanding:
+        commands.append(_phase_state_command(directory, root, "release", "--reservation", outstanding))
+    commands.append(shlex.join(["python3", str(Path(__file__).resolve()), "release-checkpoint", "--phase", phase,
+                                "--commit", checkpoint]))
+    return (f"in the unit session, while its run is open, check out {checkpoint} in {root}, then run "
+            + ", then ".join(f"`{command}`" for command in commands))
 
 
 def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str, merged: str, *,
                              work: CheckpointWork | None = None, checkout: Path | None = None,
-                             repository: Path | None = None) -> str:
-    """Release the checkpoint from its phase checkout. A surviving repository can confirm a prior release."""
+                             repository: Path | None = None) -> BoundRelease:
+    """Release the checkpoint from its phase checkout. A surviving repository can confirm a prior release.
+
+    Berth protects `HEAD` at a release. If the merged commit does not contain that commit, the reservation stays held."""
     if work is None:
         if not is_test_kind(owner.kind) or not isinstance(owner.run, staff.OpenRun):
-            return ""
+            return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"no recorded work of {owner.name} names {checkpoint}")
         work = CheckpointWork(owner.run.path, phase)
     binding = _phase_owner_binding(owner, work.run)
     if binding is None and is_test_kind(owner.kind):
-        return ""
+        return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"{owner.name} has no Berth owner binding")
     directory = phase_directory(work.run, work.phase)
     if not (directory / STATE_FILE).is_file() and not (work.run / STATE_FILE).is_file():
-        return ""
+        return _closed_release(directory, checkpoint, repository)
     with phase_lock(directory):
         if work.instance:
             active = _open_phase_instances(work.run).get(phase_name(directory)) or _last_phase_instance(directory)
             if active and active != work.instance:
                 # A phase can restart only after release of the previous instance.
                 _ = phase_session_for_owner(owner, work.run, work.phase, instance=work.instance)
-                return ""
+                return BoundRelease(BoundReleaseState.RELEASED_BEFORE,
+                                    f"phase {work.phase} was released before it started again")
         state: dict[str, object]
         location, state = _read_located_phase_state(directory)
+        recorded_kind = state.get("kind")
         home = Path(binding["work"]["home"]) if binding else (
             owner.worktree.path if not isinstance(owner.worktree, staff.WorktreeUnfilled) else None)
         root = phase_worktree_override(directory) or home
+        fields = _object(state.get(PENDING_FIELD))
+        claim = _recorded(state) or _string(fields.get("reservation_id"))
+        if root is None and checkout is None and claim and not fields.get(HELD_FOR_TICKET):
+            return BoundRelease(BoundReleaseState.STAYS_HELD,
+                                f"reservation {claim} of phase {work.phase} stays held: the phase has no checkout. "
+                                + _missing_checkout_release(directory, repository, claim, {}))
         if root is None or (checkout is not None and root != checkout):
-            return ""
+            return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"phase {work.phase} has no checkout here")
         root = root.resolve()
         if checkout is not None and _finished_checkpoints(directory, work.phase) is None:
             if state.get("kind") == ACTIVE and _recorded_checkpoint(directory, include_finished=True) != checkpoint:
-                return ""
-            if not _checkpoint_on_main(root if root.is_dir() else repository or root, checkpoint):
-                return ""
+                return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE,
+                                    f"phase {work.phase} does not record checkpoint {checkpoint}")
+            surviving = root if root.is_dir() else repository or root
+            if (not _checkpoint_on_main(surviving, checkpoint)
+                    and (missing := _missing_target_proof(directory, surviving, claim, checkpoint))):
+                return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, missing)
+            if state.get("kind") == ACTIVE and (reason := _open_phase_refusal(directory, checkpoint)):
+                raise StateRefused(f"{directory}: {reason}")
         if state.get("kind") == ACTIVE and (checkout is not None or work.instance):
             # Keep the original record until Berth confirms the checkpoint.
             state = {"kind": PENDING, PENDING_FIELD: {
                 **_object(state.get("active_phase_reservation")), "checkpoint_commit": checkpoint,
             }}
+        if state.get("kind") == ACTIVE:
+            steps = _release_steps(directory, root, work.phase, checkpoint, recorded_kind=recorded_kind)
+            return BoundRelease(BoundReleaseState.STAYS_HELD, f"reservation {claim} of phase {work.phase} stays held: "
+                                + f"its record names no checkpoint. To release it, {steps}.")
         if state.get("kind") != PENDING:
-            return ""
+            return _closed_release(directory, checkpoint, repository)
         fields = _object(state.get(PENDING_FIELD))
         pending = _pending_release_record(location / STATE_FILE, state)
-        if not isinstance(pending, PendingPhaseRelease) or pending.ticket:
-            return ""
+        if not isinstance(pending, PendingPhaseRelease):
+            return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"phase {work.phase} has no pending release")
+        if pending.ticket:
+            return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"ticket {pending.ticket} holds reservation "
+                                + f"{pending.reservation_id} until its merge")
         release_marker = directory / RELEASED_FILE
         if release_marker.is_file():
             if release_marker.read_text(encoding="utf-8").strip() != pending.checkpoint_commit:
                 raise StateRefused(f"{directory}: the release marker names a different checkpoint")
             _forget_released_work_name(directory, owner)
             (location / STATE_FILE).unlink()
-            return ""
+            return _closed_release(directory, checkpoint, repository)
         original = root
         if not root.is_dir():
             root = repository or home or root
         commit = commit_id(root, pending.checkpoint_commit)
         merged_checkpoint = commit_id(root, checkpoint)
         reservation = pending.reservation_id
-        found = _lifecycle(root, reservation)
+        unread = ""
+        try:
+            found = _lifecycle(root, reservation)
+        except StateRefused as refused:
+            if original == root:
+                raise
+            # The target proof below reads the board in the phase's own repository.
+            found, unread = {}, str(refused)
+        status, tip = _string(found.get("status")), _string(found.get("protected_tip"))
         if commit != merged_checkpoint:
-            if _is_ancestor(root, merged_checkpoint, commit) and found.get("status") == ACTIVE:
-                # The phase recorded a later checkpoint. The merge of that checkpoint releases the reservation.
-                return ""
-            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
+            if (_is_ancestor(root, merged_checkpoint, commit)
+                    and (status == ACTIVE or _checkpoint_matches(root, found, commit, tip))):
+                return BoundRelease(BoundReleaseState.NOTHING_TO_RELEASE, f"reservation {reservation} belongs to the later "
+                                    + f"checkpoint {commit}, which contains {merged_checkpoint}; Berth reports {status}")
+            if unread:
+                raise StateRefused(f"{directory}: {unread}")
+            if not _protects(found, merged_checkpoint) or _is_ancestor(root, merged_checkpoint, commit):
+                raise StateRefused(f"{directory}: the pending release names a different checkpoint")
+            # Berth protects the merged checkpoint, so the record still names a commit that it replaced.
+            commit = merged_checkpoint
+            pending = pending._replace(checkpoint_commit=commit)
+            state = {**state, PENDING_FIELD: {**fields, "checkpoint_commit": commit}}
+            _write_state(location, state)
         merged_commit = commit_id(root, merged)
-        if (not _checkpoint_matches(root, found, commit, merged_commit)
-                or (original != root and found.get("status") not in CHECKPOINT_RELEASED)):
+        confirmed = (_checkpoint_matches(root, found, commit, merged_commit)
+                     and (original == root or status in CHECKPOINT_RELEASED))
+        missing = ""
+        if not confirmed and status != ACTIVE:
+            missing = _missing_target_proof(directory, root, reservation, commit)
+            confirmed = not missing
+        if not confirmed:
             if original != root:
-                raise _missing_phase_checkout(directory, original, state, home=root)
+                refusal = _missing_phase_checkout(directory, original, state, home=root)
+                raise StateRefused(f"{refusal} {unread}".rstrip())
             key = phase_session_for_owner(owner, work.run, work.phase, instance=work.instance)
             pair = (reservation, _string(fields.get("coordination_run_id")))
-            if found.get("status") != ACTIVE or session_reservation(root, key) != pair:
-                raise StateRefused(f"{directory}: the bound reservation or its lifecycle changed")
-            head = commit_id(root, "HEAD")
-            if head != commit and not (_is_ancestor(root, commit, head) and _is_ancestor(root, head, merged_commit)):
+            outstanding = status == "outstanding"
+            held = (_is_ancestor(root, commit, tip) if outstanding
+                    else status == ACTIVE and session_reservation(root, key) == pair)
+            if not held:
+                raise StateRefused(f"{directory}: the bound reservation or its lifecycle changed. {missing}".rstrip())
+            # Berth protects the tip of an outstanding reservation. A release now protects HEAD.
+            protected = tip if outstanding else commit_id(root, "HEAD")
+            if not _is_ancestor(root, commit, protected):
                 raise StateRefused(f"{directory}: the bound checkout does not contain the checkpoint in the merged commit")
+            if protected != commit and not _is_ancestor(root, protected, merged_commit):
+                steps = _release_steps(directory, root, work.phase, commit, recorded_kind=recorded_kind,
+                                       outstanding=reservation if outstanding else "")
+                return BoundRelease(
+                    BoundReleaseState.STAYS_HELD,
+                    f"reservation {reservation} of phase {work.phase} stays {status}: "
+                    + (f"Berth protects {protected}" if outstanding else f"{root} is at {protected}")
+                    + f", which has commits after checkpoint {commit} that are not in the merged commit. "
+                    + f"The merge of the next checkpoint of phase {work.phase} releases it. "
+                    + f"If that phase has no further checkpoint, do this after the merge: {steps}.")
             answer = _berth(root, "release", reservation, session_key=key)
             if not _checkpoint_matches(root, _lifecycle(root, reservation), commit, merged_commit):
                 detail = _string(answer.get("message")) or "no confirmation"
@@ -2601,11 +2907,11 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         if phase_name(directory).startswith(EDIT_WORK_PREFIX):
             _forget_released_work_name(directory, owner)
             _remove_released_edit(directory)
-            return reservation
+            return BoundRelease(BoundReleaseState.RELEASED, f"released reservation {reservation}")
         write_text_atomic(release_marker, pending.checkpoint_commit + "\n")
         _forget_released_work_name(directory, owner)
         (directory / STATE_FILE).unlink()
-        return reservation
+        return BoundRelease(BoundReleaseState.RELEASED, f"released reservation {reservation}")
 
 
 def repair_command(session_dir: Path, phase: str, root: Path) -> str:
@@ -2832,8 +3138,7 @@ def _repair_to_reservation(session_dir: Path, directory: Path, root: Path, targe
         raise StateRefused(f"reservation {target} belongs to another worktree")
     if _reservation_claim_run(root, target) != run:
         raise StateRefused(f"reservation {target} belongs to another coordination run")
-    identity = (staff.caller_identity() if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
-                else os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    identity = staff.caller_identity() if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1" else staff.lead_identity()
     phase_session = phase_berth_session(session_dir, identity, phase)
     if not phase_session:
         raise StateRefused("phase session id is unavailable")
@@ -2959,8 +3264,9 @@ def changed_since_baseline(root: Path, baseline: str, *, target: str = "") -> li
 
     Only the branch's own commits count. A merge adds only a path its result changes from every
     parent, as a hand-resolved conflict: the paths it brings from another branch are not the phase's.
-    With a target, a committed path whose HEAD content the target already has is left out (List 3085):
-    a baseline kept from an earlier checkout otherwise names the target's own history.
+    With a target, a commit that the target has and a committed path whose HEAD content the target has are
+    left out (List 3085, List 6215): an old baseline otherwise names the target's own history.
+    A target that git cannot read leaves out nothing.
     """
     def names(*command: str) -> list[str]:
         result = subprocess.run(["git", "-C", str(root), *command], capture_output=True, text=True,
@@ -2969,29 +3275,75 @@ def changed_since_baseline(root: Path, baseline: str, *, target: str = "") -> li
             raise SystemExit(f"git {' '.join(command)} failed: {result.stderr.strip()}")
         return [line for line in result.stdout.splitlines() if line]
 
-    committed = names("log", "--first-parent", "--diff-merges=dense-combined", "--no-renames", "--name-only",
-                      "--format=", f"{baseline}..HEAD")
+    own = [f"{baseline}..HEAD"]
+    merged = ""
     if target:
-        differ = set(names("diff", "--name-only", "--no-renames", "--end-of-options", target, "HEAD"))
+        try:
+            merged = commit_id(root, target)
+            own.append(f"^{merged}")
+        except StateRefused as error:
+            print(f"phase reservation: every path since the baseline counts: {error}", file=sys.stderr)
+    committed = names("log", "--first-parent", "--diff-merges=dense-combined", "--no-renames", "--name-only",
+                      "--format=", *own)
+    if merged and committed:
+        differ = set(names("diff", "--name-only", "--no-renames", merged, "HEAD"))
         committed = [path for path in committed if path in differ]
     working = [*names("diff", "--name-only", "--no-renames", "HEAD"), *names("ls-files", "--others", "--exclude-standard")]
     return list(dict.fromkeys([*committed, *working]))
 
 
 def _worktree_reservations(root: Path) -> tuple[berth_board.Reservation, ...]:
-    """The reservations not yet released that this worktree holds; none when the board cannot be read."""
+    """The reservations not yet released that this worktree holds."""
     board = berth_board.read_board(root)
-    if isinstance(board, berth_board.BoardUnavailable) or not board.configured:
-        return ()
+    if isinstance(board, berth_board.BoardUnavailable):
+        # The worktree would get a second work name, and then a second reservation.
+        raise StateRefused(f"Cannot read the reservations of {root}: board unavailable ({board.reason})")
+    return _reservations_held_in(root, board)
+
+
+def _reservations_held_in(root: Path, board: berth_board.Board) -> tuple[berth_board.Reservation, ...]:
     here = root.resolve()
     return tuple(entry for entry in board.reservations()
                  if entry.holder_worktree_root.resolve() == here and entry.lifecycle != "released")
 
 
-def _worktree_target(root: Path) -> str:
-    """The one integration target of the reservations this worktree holds, or empty."""
-    targets = {entry.target for entry in _worktree_reservations(root)}
-    return targets.pop() if len(targets) == 1 else ""
+def _phase_target(root: Path, phase: OpenPhase, recorded: str) -> str:
+    """The branch that this phase merges into, or empty when no source names one.
+
+    The recorded reservation names it, also after its release. Then the reservations that this worktree holds
+    name it when they agree. A phase with no reservation uses the merge branch of its production.
+    The text is empty when the board is not available: a reservation can name another branch.
+    """
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.BoardUnavailable):
+        return ""
+    for entries in (_reservations_named(recorded, board), _reservations_held_in(root, board)):
+        if len(targets := {entry.target for entry in entries}) == 1:
+            return targets.pop()
+    return _production_target(root, phase.directory)
+
+
+def _recorded_target(root: Path, directory: Path, recorded: str, board: berth_board.Board) -> str:
+    """The branch that the recorded reservation names, or the merge branch of the unit's production.
+
+    `root` can be a surviving checkout of other work, so the reservations that it holds name no target here.
+    """
+    for entry in _reservations_named(recorded, board):
+        return entry.target
+    return _production_target(root, directory)
+
+
+def _reservations_named(reservation: str, board: berth_board.Board) -> tuple[berth_board.Reservation, ...]:
+    return tuple(entry for entry in board.reservations() if entry.reservation_id == reservation)
+
+
+def _production_target(root: Path, directory: Path) -> str:
+    record = staff.snapshot()
+    try:
+        unit = _run_unit(run_directory(directory), record)
+    except StateRefused:
+        return ""
+    return "".join(_claim_target(root, unit, record)[1:])
 
 
 def _worktree_work_name(phase: OpenPhase) -> str:
@@ -3065,8 +3417,8 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     if root is None or not baseline:
         raise SystemExit("phase reservation: no repository or no phase baseline to compare against")
     # Paths a sibling phase owns, or no phase owns, are that phase's or the director's to answer.
-    # Only a phase that moved into its own worktree can carry a baseline from another checkout.
-    target = _worktree_target(root) if phase_worktree_override(phase.directory) is not None else ""
+    # The working changes are the phase's own, so only commits since the baseline need the target.
+    target = _phase_target(root, phase, recorded) if commit_id(root, "HEAD") != baseline else ""
     attribution = attribute(phases, changed_since_baseline(root, baseline, target=target), root)
     if isinstance(attribution, NoOpenPhaseHere):
         print("phase reservation: no open phase in this worktree; nothing to record")
@@ -3076,11 +3428,14 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     if not scopes:
         if status == ACTIVE:
             return 0
+        every = attribute(phases, changed_since_baseline(root, baseline), root) if target else attribution
+        reason = ("the merge target already has every change of this phase to its paths since its baseline"
+                  if isinstance(every, Attribution) and every.by_phase.get(phase)
+                  else "nothing of this phase changed since its baseline")
         if recorded:
-            print(f"phase reservation: {stale}, and nothing of this phase changed since its baseline",
-                  file=sys.stderr)
+            print(f"phase reservation: {stale}, and {reason}", file=sys.stderr)
             return 1
-        print("phase reservation: nothing of this phase changed since its baseline; still awaiting first touch")
+        print(f"phase reservation: {reason}; still awaiting first touch")
         return 0
     session_id = staff.caller_identity()
     if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
@@ -3827,6 +4182,8 @@ def _migrate_work_names(runs: list[str], *, apply: bool, record: staff.StaffSnap
     for path in runs:
         try:
             run = Path(path).resolve(strict=True)
+            if apply:
+                require_installed_code(run)
             owner = _run_unit(run, record)
             binding = _phase_owner_binding(owner, run)
             handoff = binding["work"] if binding is not None else None
@@ -3987,9 +4344,13 @@ def main(argv: list[str]) -> int:
             owner = staff.local_snapshot().by_current_session(staff.caller_identity())
             if owner is None:
                 raise StateRefused("the bound checkpoint owner is unavailable")
-            commit = cast(str, args.commit)
-            reservation = release_bound_checkpoint(owner, cast(str, args.phase), commit, commit)
-            print(f"released reservation {reservation}" if reservation else "no bound reservation released")
+            if not isinstance(owner.run, staff.OpenRun):
+                raise StateRefused(f"{owner.name} has no open unit run")
+            phase, commit = cast(str, args.phase), cast(str, args.commit)
+            release = release_bound_checkpoint(owner, phase, commit, commit, work=CheckpointWork(owner.run.path, phase))
+            if release.state not in (BoundReleaseState.RELEASED, BoundReleaseState.RELEASED_BEFORE):
+                raise StateRefused(release.detail)
+            print(release.detail)
             return 0
         except (OSError, StateRefused) as refused:
             print(f"phase_reservation: {refused}", file=sys.stderr)

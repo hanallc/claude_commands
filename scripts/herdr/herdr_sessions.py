@@ -34,7 +34,7 @@ from scripts.whoami import account  # noqa: E402
 from scripts.production.development_roles import base_kind
 from scripts.production import staff  # noqa: E402
 from scripts.agents import code_mode, member_launch, remote
-from scripts.lib import claude_flags, models_registry
+from scripts.lib import claude_flags, models_registry, peer_reach
 from scripts.lib import names as display_names  # noqa: E402
 
 USAGE = "usage: herdr_sessions.py list [--on <host>] | sort-tabs | attach <name> | focus <name> | attach-remote <host> <name> | start [--name N] [--cwd D] [-- <claude args>] | resume <name> --session-id ID --cwd D [--config-dir D] [--restore] [--prompt-file P] [--attach] [-- <claude args>]"
@@ -54,10 +54,9 @@ class RemoteHost:
 
 def _remote_list(host: RemoteHost) -> int:
     try:
-        result = subprocess.run(
-            ["ssh", host.target, "~/.claude/scripts/lib/py", "~/.claude/scripts/herdr/herdr_sessions.py", "list"],
-            capture_output=True, text=True, check=False, timeout=REMOTE_LIST_TIMEOUT,
-        )
+        result = peer_reach.confirmed_process(
+            host.target, ("ssh", host.target), "~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py list",
+            lambda argv: subprocess.run(argv, capture_output=True, text=True, check=False, timeout=REMOTE_LIST_TIMEOUT))
     except subprocess.TimeoutExpired:
         print(f"herdr_sessions: {host.target}: remote list timed out after {REMOTE_LIST_TIMEOUT} seconds", file=sys.stderr)
         return 1
@@ -75,11 +74,10 @@ def _remote_list(host: RemoteHost) -> int:
 def _attach_remote(host: RemoteHost, name: str) -> int:
     """Restore the server if needed, focus the tab, and attach with the local client."""
     try:
-        result = subprocess.run(
-            ["ssh", host.target, "~/.claude/scripts/lib/py",
-             "~/.claude/scripts/herdr/herdr_sessions.py", "focus", shlex.quote(name)],
-            capture_output=True, text=True, check=False, timeout=REMOTE_FOCUS_TIMEOUT,
-        )
+        result = peer_reach.confirmed_process(
+            host.target, ("ssh", host.target),
+            "~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py focus " + shlex.quote(name),
+            lambda argv: subprocess.run(argv, capture_output=True, text=True, check=False, timeout=REMOTE_FOCUS_TIMEOUT))
     except subprocess.TimeoutExpired:
         print(f"herdr_sessions: {host.target}: remote focus timed out after {REMOTE_FOCUS_TIMEOUT} seconds",
               file=sys.stderr)
@@ -160,7 +158,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
     if owner is not None and owner.kind != "session":
         if values.keys() & {"--model", "--effort"}:
             raise ValueError("Staff starts do not take --model or --effort. Use /set_model, then restart.")
-        configured = member_launch.configured_launch(owner.id)
+        configured = member_launch.configured_launch(owner.id, resume_family="claude" if verb == "resume" else "assigned")
         if configured.account.tool != "claude":
             raise ValueError(f"{owner.name}: use the configured {configured.account.tool} launch")
         pane_environment = accounts.configured_launch_environment(configured)
@@ -210,7 +208,8 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     configuration=configuration))
         with ExitStack() as locks:
             switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
-            if owner is not None and isinstance(owner.code_mode, staff.CodeMode):
+            mode = code_mode.role_mode(owner) if owner is not None else staff.NoCodeMode()
+            if owner is not None and isinstance(mode, staff.CodeMode):
                 from scripts.agents import stop_resume
 
                 _ = locks.enter_context(herdr.reboot_lock())
@@ -226,12 +225,13 @@ def _launch(verb: str, arguments: list[str]) -> int:
                         _attach(resumed.pane_id)
                     return 0
                 home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
-                reading = code_mode.switch_for(owner, home)
-                if isinstance(reading, code_mode.TranscriptUnavailable):
-                    raise OSError(" ".join(reading.reason.splitlines()))
-                switch = reading
-                environment = code_mode.launch_environment(owner.code_mode, prepared.env)
-                prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
+                switch = code_mode.switch_for(owner, home)
+                if isinstance(switch, code_mode.ResumeConversation):
+                    mode = code_mode.resume_mode(owner, owner.current_session, {}, home.path)
+                environment = code_mode.launch_environment(mode, prepared.env)
+                unset = prepared.unset_environment
+                prepared = replace(prepared, env=environment, unset_environment=unset - {code_mode.CODE_MODE_ENV}
+                                   if isinstance(mode, staff.CodeMode) else unset)
                 code_mode.ensure_launch(environment)
                 claude_arguments = code_mode.fresh_arguments(claude_arguments)
                 name = owner.name
@@ -245,7 +245,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 publication = pane_record.publication_for_session(owner.current_session, record=record)
                 source = stop_resume.takeover_source_pane(publication)
                 opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch, source_pane=source)
-                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=True))
+                claude_arguments.extend(code_mode.launch_form(mode, name, remote_control=True))
                 destination = herdr.NewTab(herdr.row_workspace(owner, record, name), name)
                 launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude", claude_arguments,
                     opening, 90_000, agent=owner.current_session, agent_name=name, configured=configured)
@@ -259,8 +259,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     raise OSError(f"{owner.name}: the takeover session binding is unavailable")
                 pending.confirm()
             else:
-                identity = owner.current_session if owner is not None and isinstance(owner.code_mode, staff.CodeMode) else options.session_id
-                mode = owner.code_mode if owner is not None else staff.NoCodeMode()
+                identity = owner.current_session if owner is not None and isinstance(mode, staff.CodeMode) else options.session_id
                 claude_arguments.extend(["--resume", identity, *code_mode.launch_form(mode, name, remote_control=False)])
                 launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
                     kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,

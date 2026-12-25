@@ -259,7 +259,15 @@ def add_improvement(owner: staff.StaffId, title: str, members: staff.StaffSnapsh
     if not title or title != title.strip() or record_store.has_line_break(title) or proposals_table.BACKLOG_FILE.search(title):
         raise ValueError("Use one title without a file reference.")
     ledger = ledgers[0]
-    console_text.require(title, "proposal")
+    key = console_text.draft_key("improvement", str(ledger.resolve()), owner)
+    console_text.require(title, "proposal", identity=key)
+    destination = _save_improvement(ledger, owner, title, members)
+    console_text.clear_refusal(key)
+    return destination
+
+
+def _save_improvement(ledger: Path, owner: staff.StaffId, title: str,
+                      members: staff.StaffSnapshot) -> list_destination.ListDestination:
     _ = the_list.report_route(owner, members)
     zone = user_zone()
     today = datetime.now(zone).date().isoformat()
@@ -478,4 +486,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

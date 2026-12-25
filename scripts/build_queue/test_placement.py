@@ -41,7 +41,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import cloud_progress, limits_view, memory_feed, progress_profile
+from scripts.build_queue import cloud_progress, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, BUILD_QUEUE_ADDRESS, FixedSystemReader, GIB, only_admitted,
@@ -2239,10 +2239,6 @@ class PlacementTests(unittest.TestCase):
             # The run has no cloud row, but it holds one of the 16 slots.
             assert isinstance(reading, wire.CloudQueueRead), reading
             self.assertEqual((reading.cloud, reading.cloud_slots, reading.cloud_slots_used), ((), 16, 1))
-            saved = limits_view.Background(frozenset(), limits_view.Metric("money", 0, 5, "USD", "estimate"))
-            limits = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
-            used = next(metric for metric in limits.aws.shared if metric.label == "cloud")
-            self.assertEqual((used.used, used.limit), (1, 16))
 
     def test_scaler_reconciles_only_pending_expired_bookings_on_the_worker(self) -> None:
         self.check_worker_reconcile(guest=False)
@@ -2994,7 +2990,8 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply), view
             row, = view.reading.view.waiting
-            self.assertIsInstance(limits_view.waiting_cause(row), records.MemoryPressure)
+            cause = row.reason.cause if isinstance(row.reason, records.HeadAdmissionStatus) else row.reason
+            self.assertIsInstance(cause, records.MemoryPressure)
 
     def test_a_placement_wait_row_waits_for_a_machine_choice_not_a_reading(self) -> None:
         with PlacementFixture() as fixture:
@@ -3018,7 +3015,6 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(row.reason, records.MachineChoiceWait())
             self.assertEqual(records.reason_phrase(row.reason, (row,)), "waits for a machine choice")
             self.assertEqual(memory_feed.wait_why(row.reason), "machine choice")
-            self.assertEqual(limits_view.wait_words(limits_view.waiting_cause(row)).one, "1 run waits for a machine choice.")
 
     def test_a_guest_reading_after_backoff_can_restore_a_waiting_guest(self) -> None:
         configuration = self.enterContext(TemporaryDirectory())
@@ -6575,7 +6571,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             def claim(controller: offload.ProcessController, *_args: object,
                       **_kwargs: object) -> offload.FreshMacClaim:
                 controller.mac_repository = mirror.claim_repository()
-                return offload.FreshMacClaim(1)
+                return offload.FreshMacClaim()
 
             checkout = fixture.root / "build/hana/mac"
 

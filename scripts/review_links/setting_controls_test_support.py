@@ -90,6 +90,10 @@ accounts_quota_same_window_seconds=3600
 change_image_unclaimed_days=10
 # range: 0..
 accounts_page_seconds=30
+# range: 1..1440
+page_reader_minutes=5
+# range: 1..1440
+page_idle_build_minutes=15
 # range: 0..
 code_check_seconds=5
 # range: 0..
@@ -103,8 +107,6 @@ tailscale_timeout_seconds=10
 # whole: 0..65535
 server_port=0
 review_attachments_root=review-attachments
-# whole: 1..40000
-new_item.max_words_chars=40000
 # whole: 1..4
 new_item.max_images=4
 # whole: 1..5242880

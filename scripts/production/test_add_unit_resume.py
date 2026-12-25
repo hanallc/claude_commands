@@ -17,6 +17,7 @@ from typing import TypedDict, cast, final, override
 from unittest.mock import Mock, patch
 
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_models_registry import write_registry
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.production import add_unit
@@ -91,6 +92,30 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
         self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
         self.assertEqual(self.git("ls-files", ".unit.toml", cwd=worktree), "")
+
+    def check_kept_conversation_mode(self, mode: staff.CodeMode | staff.NoCodeMode) -> None:
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        worktree = self.unit_tree("alpha")
+        _ = self.git("worktree", "add", str(worktree), "-b", "alpha-worktree")
+        row = unit_membership("build-followups", "alpha")
+        row = staff.set_worktree(row.id, staff.PresentWorktree("natedev", worktree), expected=row.worktree)
+        source = Path(self.env["HOME"]) / ".claude5/projects/prior" / f"{row.current_session}.jsonl"
+        write_text_atomic(source, json.dumps({"type": "assistant", "message": {"model": "opus"}}) + "\n"
+                          + json.dumps({"type": "repl-mode", "replMode": isinstance(mode, staff.CodeMode)}) + "\n")
+        _ = self.successful("alpha", "--resume", row.current_session, "--cwd", str(worktree))
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+        self.assertEqual(self.pane_environment().get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"),
+                         "1" if isinstance(mode, staff.CodeMode) else None)
+        saved = staff.by_id(row.id)
+        assert saved is not None
+        self.assertEqual(saved.code_mode, mode)
+
+    def test_a_kept_ordinary_conversation_starts_without_code_mode(self) -> None:
+        self.check_kept_conversation_mode(staff.NoCodeMode())
+
+    def test_a_kept_code_mode_conversation_starts_in_code_mode(self) -> None:
+        self.check_kept_conversation_mode(staff.CodeMode())
 
     def test_unreadable_staff_refuses_resume_before_closing_its_stopped_pane(self) -> None:
         prior = self.root / "prior-session"
@@ -285,6 +310,48 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(self.staff.staff_state(), before)
         self.assertEqual(trace, ["stop", "launch"])
 
+    def check_cast_mode(self, mode: staff.CodeMode | staff.NoCodeMode) -> None:
+        _ = self.prepare_cast()
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        folder = self.plan.parent
+        identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        write_text_atomic(Path(self.env["HOME"]) / ".claude/projects/prior" / f"{identity}.jsonl",
+                          json.dumps({"type": "repl-mode", "replMode": isinstance(mode, staff.CodeMode)}) + "\n")
+        self.prepare_herdr_launch("alpha", "--attach", identity, "--cwd", str(folder))
+        result = self.cast_unit(folder=folder)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], identity)
+        self.assertEqual(self.pane_environment().get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"),
+                         "1" if isinstance(mode, staff.CodeMode) else None)
+        row = staff.initial_snapshot().by_current_session(identity)
+        assert row is not None
+        self.assertEqual(row.code_mode, mode)
+
+    def test_cast_keeps_an_ordinary_conversation_without_code_mode(self) -> None:
+        self.check_cast_mode(staff.NoCodeMode())
+
+    def test_cast_keeps_a_code_mode_conversation_in_code_mode(self) -> None:
+        self.check_cast_mode(staff.CodeMode())
+
+    def test_cast_closes_the_source_pane_after_the_unit_opens_in_another_pane(self) -> None:
+        _ = self.prepare_cast()
+        folder = self.plan.parent
+        identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        self.prepare_herdr_launch("alpha", "--attach", identity, "--cwd", str(folder))
+        command_terminal = herdr.Herdr.command_terminal
+
+        def terminal(client: herdr.Herdr, pane: str) -> str:
+            return "source-terminal" if pane == "w9:p9" else command_terminal(client, pane)
+
+        with (patch.object(agent_cast, "resolve", return_value=("w9:p9", identity, "alpha")),
+              patch.object(herdr.Herdr, "command_terminal", new=terminal),
+              patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close):
+            result = self.cast_unit(folder=folder)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertIn("tab alpha, pane w1:p1", result.stdout)
+        close.assert_called_once_with("w9:p9", terminal="source-terminal")
+
     def test_cast_codex_recovers_the_same_client_after_a_launch_interruption(self) -> None:
         self.check_cast_interruption("alpha", True, "before prompt")
 
@@ -393,7 +460,7 @@ class AddUnitResumeTests(AddUnitTestCase):
                     owner = models_registry.prospective_unit_owner(name, intent.parent_id, intent.intent_id, record)
                 else:
                     assert isinstance(member, staff.StaffRow)
-                    accounts.validate_unit_launch_account(intent, record=record, member=member)
+                    _ = accounts.validate_unit_launch_account(intent, record=record, member=member)
                     self.assertEqual(member_launch.configured_launch(member.id, intent=intent), configured)
                     owner = models_registry.resolve_profile_owner("unit", member.id, record)
                     assert isinstance(owner, models_registry.EnrolledProfileOwner)
@@ -464,6 +531,7 @@ class AddUnitResumeTests(AddUnitTestCase):
             _ = stack.enter_context(patch.object(herdr.Herdr, "readiness", return_value={"agent_status": herdr.AgentStatus.DONE, "interactive_ready": True}))
             _ = stack.enter_context(patch.object(herdr.Herdr, "_visible_screen", return_value=screen))
             _ = stack.enter_context(patch.object(accounts, "select_unit_codex_account", return_value=selected))
+            _ = stack.enter_context(patch.object(accounts, "checked_codex_account", return_value=selected))
             _ = stack.enter_context(patch.object(herdr, "read_conversation", side_effect=observe))
             _ = stack.enter_context(patch.object(sessions, "session_liveness", side_effect=liveness))
             def attach(session: str, pid: int) -> add_unit.RunningSessionHandoff:
@@ -557,8 +625,6 @@ class AddUnitResumeTests(AddUnitTestCase):
         command[command.index("--plan") + 1] = "./docs/plans/given.md"
         other = fixture_member("test_showrunner", name="other")
         _ = fixture_member("test_unit", name="alpha", parent=other.id, runtime_id=fixture_runtime_id("late-alpha"))
-        from scripts.lib.test_models_registry import write_registry
-
         _ = write_registry(self.agent_config, {"roles": {"unit.alpha": "claude:sonnet:high"}})
         self.prepare_herdr_launch("alpha", "docs/plans/given.md", "--unit-type", "style", "--resume", identity, "--cwd", str(folder))
         with patch.object(add_unit, "wait_for_remote_control"):
@@ -645,8 +711,6 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(opening.read_text(), saved)
         self.assertEqual(trace, [])
         opening.unlink()
-        from scripts.lib.test_models_registry import write_registry
-
         _ = write_registry(self.agent_config, {"roles": {"unit.alpha": "claude:sonnet:high"}})
         result = self.cast_unit(folder=self.plan.parent)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -688,8 +752,9 @@ class AddUnitResumeTests(AddUnitTestCase):
         identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
         prepared = add_unit.prepare_unit_profile
 
-        def other_profile(*args: object) -> add_unit.UnitProfilePreparation | None:
-            result = cast(Callable[..., add_unit.UnitProfilePreparation | None], prepared)(*args)
+        def other_profile(*args: object, family: models_registry.ProfileFamily) -> add_unit.UnitProfilePreparation | None:
+            self.assertEqual(family, "assigned")
+            result = cast(Callable[..., add_unit.UnitProfilePreparation | None], prepared)(*args, family=family)
             assert result is not None
             settings = models_registry.LaunchSettings("claude", "sonnet", "high", "")
             return result._replace(profile=result.profile._replace(settings=settings))

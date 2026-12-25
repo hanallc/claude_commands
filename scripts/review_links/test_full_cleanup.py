@@ -79,8 +79,9 @@ class PageCleanupTests(unittest.TestCase):
         return None if result is None else result.kind
 
     def started(self) -> None:
-        """Start, and read the size at the first quiet moment."""
+        """Start, and read the size at the first cleanup after the first pages."""
         self.cleanup.start()
+        self.readings.now += FIRST_PAGES_SECONDS
         self.assertIsNone(self.quiet_cleanup())
         with self.cleanup.request():
             pass
@@ -170,7 +171,10 @@ class PageCleanupTests(unittest.TestCase):
             result = self.cleanup.run_if_due()
         assert result is not None
         self.assertIs(result.kind, CleanupKind.LIMIT)
-        self.assertIn("full cleanup at the memory limit", self.cleanup.journal_lines(result)[0])
+        self.assertEqual(self.cleanup.journal_lines(result)[0], (
+            f"full cleanup at the memory limit: 0.00 s, {result.removed} objects removed, "
+            f"{int(FIRST_SIZE * LIMIT_GROWTH)} memory blocks at the start, {FIRST_SIZE} at last known size, "
+            f"{int(FIRST_SIZE * LIMIT_GROWTH)} stay"))
 
     def test_the_memory_has_a_limit_with_no_quiet_moment_after_the_start(self) -> None:
         self.cleanup.start()
@@ -181,6 +185,29 @@ class PageCleanupTests(unittest.TestCase):
             result = self.cleanup.run_if_due()
         assert result is not None
         self.assertIs(result.kind, CleanupKind.LIMIT)
+
+    def test_a_small_request_after_the_start_is_not_the_first_pages(self) -> None:
+        self.cleanup.start()
+        with self.cleanup.request():
+            pass
+        self.assertIs(self.quiet_cleanup(), CleanupKind.QUIET)
+        self.readings.blocks = int(FIRST_SIZE * LIMIT_GROWTH)
+        with self.cleanup.request():
+            pass
+        self.assertIs(self.quiet_cleanup(), CleanupKind.QUIET)
+
+    def test_a_quiet_moment_corrects_the_size_of_a_full_cleanup_at_a_peak(self) -> None:
+        self.started()
+        peak = int(FIRST_SIZE * LIMIT_GROWTH)
+        with self.cleanup.work():
+            self.readings.blocks = peak
+            result = self.cleanup.run_if_due()
+        assert result is not None
+        self.assertIs(result.kind, CleanupKind.LIMIT)
+        self.readings.blocks = FIRST_SIZE
+        self.assertIs(self.quiet_cleanup(), CleanupKind.QUIET)
+        self.readings.blocks = peak
+        self.assertIs(self.quiet_cleanup(), CleanupKind.LIMIT)
 
     def test_only_a_full_cleanup_removes_a_loop_of_old_objects(self) -> None:
         self.started()
@@ -202,14 +229,17 @@ class PageCleanupTests(unittest.TestCase):
 
     def test_the_short_cleanups_share_one_journal_line(self) -> None:
         self.started()
-        short = CleanupResult(CleanupKind.QUIET, SLOW_SECONDS / 2, 3, FIRST_SIZE)
+        short = CleanupResult(CleanupKind.QUIET, SLOW_SECONDS / 2, 3, FIRST_SIZE, FIRST_SIZE, FIRST_SIZE)
         self.assertEqual(self.cleanup.journal_lines(short), [])
-        slow = CleanupResult(CleanupKind.BUSY, SLOW_SECONDS, 0, FIRST_SIZE)
+        slow = CleanupResult(CleanupKind.BUSY, SLOW_SECONDS, 0, FIRST_SIZE, FIRST_SIZE, FIRST_SIZE)
         self.assertEqual(self.cleanup.journal_lines(slow), [slow.text()])
-        self.readings.now += REPORT_SECONDS - QUIET_SECONDS * 2
+        self.readings.now += REPORT_SECONDS - FIRST_PAGES_SECONDS - QUIET_SECONDS * 2
         self.assertEqual(self.cleanup.journal_lines(short), [
             "3 cleanups of the new objects in 60 minutes: 0.20 s together, longest 0.100 s, 6 objects removed"])
         self.assertEqual(self.cleanup.journal_lines(short), [])
+        self.assertEqual(self.cleanup.short_lines(), [
+            "1 cleanups of the new objects in 0 minutes: 0.05 s together, longest 0.050 s, 3 objects removed"])
+        self.assertEqual(self.cleanup.short_lines(), [])
 
 
 type TimedBuild = Callable[[object, str, Callable[[], object]], object]
@@ -298,6 +328,15 @@ class PageServerWorkTests(unittest.TestCase):
              self.assertRaises(InterruptedError):
             serve.ReviewLinksServer.service_actions(server)
         self.assertIn("full cleanup at the memory limit", str(journal.call_args))
+
+
+class RestartTests(unittest.TestCase):
+    def test_a_restart_first_writes_the_line_of_the_short_cleanups(self) -> None:
+        with patch.object(full_cleanup.PAGE_SERVER, "short_lines", return_value=["the short cleanups"]), \
+             patch.object(serve, "journal_line", side_effect=InterruptedError) as journal, \
+             self.assertRaises(InterruptedError):
+            serve.restart(MagicMock(spec=serve.ReviewLinksServer))
+        journal.assert_called_once_with("the short cleanups")
 
 
 class SourceDirectoriesTests(unittest.TestCase):

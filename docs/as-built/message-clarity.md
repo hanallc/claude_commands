@@ -148,6 +148,7 @@ The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
+If a staff row names an unknown mailbox owner, `session_send.py` refuses the send and gives that holder one notice for each wrong value.
 If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
 If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
 If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.
@@ -194,6 +195,23 @@ It sends the pending reader the file and line of each damaged enqueue that can c
 It reports an incomplete last record only after all previous processes ended.
 If the notice fails, the worker keeps the request and retries the notice.
 It keeps each remaining message in the staff mailbox and sends it to the current session.
+Each recovered message starts with a line that gives the date and time of its first arrival.
+The line says that the previous session did not read the message and asks for a check before an action.
+The transcript has no age limit, so a message can be some days old.
+
+A process restart that resumes the same session loses the messages in its queue.
+The session start hook asks Staff for a recovery when a Claude session of a staff member resumes.
+The request names that session and the time of the restart.
+The worker reads the transcript once and ignores each message that arrived after the restart.
+The new process holds those messages in its own queue.
+The worker then saves the restart time in `queue/<mailbox>.recovered`.
+A later recovery of that session skips the messages and the damage from before this time.
+Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
+Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
+A restart of all staff sessions together takes about 90 seconds of reading.
+A Codex restart uses the program change below.
+
+If a later session also does not read the message, the first line stays the same.
 The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
 Codex keeps the Sent time and group text but omits the Delivery ID from the message text.
@@ -222,7 +240,16 @@ At the limit, the worker reports a missing transcript, an invalid request or a r
 A stop between the staff commit and the request can prevent recovery.
 Missing receipt evidence can cause a second delivery.
 
-One release worker serves the timers and kept messages on each machine.
+A [program change](shutdown-and-restart.md#program-change) recovers the unread messages of a Codex source itself.
+Codex holds accepted messages in the queue of its daemon until their turns start.
+Before the stop, `switch_queue.read_source_queue` reads this queue and the switch journal saves the messages.
+After the new session is published, `switch_queue.keep_for_member` keeps each message once for the staff ID.
+After a way back, `switch_queue.without_received` first leaves out each message that the old session received.
+If the queue read fails, the change continues and prints one anomaly line.
+If the messages cannot be kept, they stay in the journal for a repeat of the command.
+Text typed into a Codex pane without a daemon has no queue. The new session does not get it if its turn did not start.
+
+One release worker serves the timers and kept messages on each machine. At a change of worker, two can run for a short time.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
 At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
@@ -238,6 +265,11 @@ The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
 A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
+At `release_worker_max_seconds`, a worker with open deliveries starts its successor at once.
+The successor takes the new requests. The first worker finishes its deliveries, then gives its retries to the successor.
+If the successor does not start, the first worker continues and tries again after its deliveries.
+Only one of the two workers runs the requests of a recipient at a time. The other worker waits, and the request stays on disk.
+At its limit, the first worker also runs its saved scan tasks. The mailbox lock and the conversation locks still permit only one delivery.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
@@ -256,16 +288,23 @@ Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 A scan of all records copies only the records that it can change.
 Send includes all changes in each full write of `keys.json`.
-With `APPEND_KEY_CHANGES` off, Send always writes the full file.
-With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
-Send appends one line under the shared lock.
+Send writes the full file when the base is smaller than `LARGE_KEY_FILE` or has all keys on one line.
+For a base with one key on each line at or above `LARGE_KEY_FILE`, Send appends one line to `keys.changes` under the shared lock.
+This rule also applies after a full read and when a delivery mark changes.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
 If the base changes during a read, the reader tries again up to three reads in total.
 If the base changes during all three reads, the reader takes the shared lock and reads one more time.
+The files in `notice-recovery` use the same shared lock as the main files.
 Readers ignore an incomplete final line. The next writer removes that part.
-A strict reader reports damage to a complete line.
-When the changes reach the limit, Send combines both files.
+If a complete line is damaged, the reader tries again, because a writer can replace that line during the read.
+A line that stays damaged stops no read and no write. The reader ignores it and applies all other lines.
+The next writer moves the damaged line to `keys.damaged` and joins the other lines with the base.
+The next send gives one notice to the holder of the message notices. It then renames the file and gives the new path in the notice.
+A message with a key in the damaged line can arrive twice or not at all.
+When the changes reach the limit, Send joins both files.
+The join reads the current base again, because an earlier step under the same lock can replace it.
+If that join fails after the append, Send reports a warning. The next write tries the join again.
 Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
 The same rules apply in `notice-recovery`.
 
@@ -273,7 +312,8 @@ Send uses the caller’s clock to check for old event keys.
 The modification time of the empty file `keys.pruned` beside `keys.json` records the last check.
 Send checks when this file is missing, its time is at least 24 hours old or its time is in the future.
 Send converts large files with the old layout even when the check is not due.
-Only keys with the prefixes `worker-completion:`, `producer-batch:` and `detached-run:` can expire.
+If Send cannot read the time of `keys.pruned` for another reason, it skips the check and the conversion.
+Only keys with the prefixes `worker-completion:`, `producer-batch:`, `detached-run:` and `switched-input:` can expire.
 Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
 Send permits `pending` only when it contains an empty object. It keeps even resolved entries in `pending`.
 Send also permits `once_accepted` and `once_confirmed`. Each flag must be true if present.
@@ -283,7 +323,7 @@ It replaces the file only if it can take the lock immediately and the original f
 Send retries on the next call if the lock is busy or the file changes during the check.
 Send records a completed check even if no key expires or the data is unreadable.
 It leaves `keys.json` intact unless it removes a key or converts the layout.
-The normal reader reports damaged data. Readers still use the latest edit in `keys.changes`.
+A strict reader reports a damaged `keys.json`. Readers still use the latest edit in `keys.changes`.
 
 For an immediate release, Send saves the urgent producer message and releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
@@ -291,7 +331,7 @@ If the wait expires, the producer keeps the group for retry.
 The producer release holds the conversation lock during the relay.
 A slow relay can delay other sends to that producer until the relay returns.
 Send checks staff records and relay transcripts outside the shared lock.
-The relay excludes descriptors for the shared lock when it passes the session folder descriptor.
+The relay inherits no lock descriptor.
 A standalone release receives only the conversation lock on standard input.
 Send explicitly unlocks shared state before it closes the file.
 The group saves the sender’s staff ID so the notice follows the sender to a new session.
@@ -540,6 +580,10 @@ The worker delivers other older rows without `kept_notice_at` without a late not
 The worker checks the notice deadline even if the conversation lock stays busy.
 At each saved deadline, the worker attempts one notice to the sender if the row is still late.
 The same rule for late group messages prevents repeated attempts.
+The command `send.py received NAME HH:MM` prints again a message that the calling Claude session read.
+It reads the transcript of that session and changes nothing. For a group, it prints only the entry of that sender.
+The Sent time has no date, so the first line of each result gives the date and time when the session read it.
+If the transcript has no usable time, the result has no such line.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
 It releases both locks before it prints the messages.
@@ -1014,6 +1058,8 @@ New escalate holds retain their registered template and values.
 - `scripts/notify/push_texts_reviewed.json` has the form `{text_id: {example_name: {sha256, time, reviewer, objections?}}}`:
   - It is read only through `review.text_approvals()`.
   - `texts --approve` writes approvals for examples that pass review or have a current user approval.
+    After the reviews, it reads the file again under `text-approvals.lock` and changes only the entries of this run.
+    Thus two runs at the same time keep the approvals of both.
   - `texts --ask --id X` saves one request per pane under `text-asks` in the notify state folder.
     The command saves the request before it shows the examples. If the save fails, the command clears the request for the pane.
   - `text_asks.answer()` accepts a typed approval from the focused pane and session that made the request.
@@ -1227,6 +1273,7 @@ If the operating system kills the owner, the file can remain until the next owne
 | `pushover.jsonl` (fixed path) | Each post or refusal: time, source, priority, title, posted message, outcome and detail |
 | `review.jsonl` | Each review verdict |
 | `review.lock` | Hold state lock |
+| `text-approvals.lock` | Lock for writes to `push_texts_reviewed.json` |
 | `review_off` | The user's switch |
 | `held/` (`.json`, `.sending`, `.cancel`, `.held`, `bad/`, `delivered/`) | Legacy holds |
 | `failed/<session_id>.json`, `failed/.lock` | Fallback markers |

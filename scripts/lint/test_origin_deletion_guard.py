@@ -257,7 +257,7 @@ class OriginDeletionGuardTests(unittest.TestCase):
             ('```bash\n# Delete the release branch\ngit push origin :release-$VERSION\n```', "markdown", (3,)),
             ('```bash\n# Comment\ngit push origin \\\n --delete refs/heads/topic\n```', "markdown", (3,)),
             ('```python\nsubprocess.run(["git", "push", "origin", "--delete", branch])\n```', "markdown", (2,)),
-            ('Use `~/.claude/scripts/lib/py ~/.claude/scripts/lib/origin_deletion.py "$PWD" origin ' +
+            ('Use `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/delete_origin_branch.py "$PWD" origin ' +
              'refs/heads/topic "$EXPECTED_COMMIT"`.', "markdown", ()),
             ('Do not run git push origin --delete topic.', "markdown", ()),
             ('```text\nRun `git push origin --delete topic`.\n```', "markdown", ()),

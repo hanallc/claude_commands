@@ -109,7 +109,7 @@ class MirrorScriptTests(unittest.TestCase):
 
     def assert_control_scripts_skip_selectors(self, repositories: tuple[eligibility.KnownRepository, ...]) -> None:
         config = eligibility.read_config(self.settings.source)
-        paths = [offload.remote_mirror(repository) for repository in repositories]
+        path = offload.remote_mirror()
         patterns = [command_pattern(scope) for scope in (*repositories, offload_folder_record.ALL_MIRRORS)]
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         fence = offload.start_fence_relative(identity, "mac").with_suffix(".lock")
@@ -147,7 +147,7 @@ class MirrorScriptTests(unittest.TestCase):
             cleanup = offload.remote_cleanup_command(config, request, repository)
             observe = offload.leftover_check_script(
                 repository, fence=fence, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root)
-            fetch_size = offload.fetch_size_command(repository, "mac", 1, offload.FetchFolder("target/shots"))
+            fetch_size = offload.fetch_size_command(offload.FetchFolder("target/shots"))
             receiver = copies.remote_rsync(CONFIG, mirror, CONFIG / "exclude", offload.ssh_options(config.connection))
             sender = ["rsync", f"{mirror.host}:{mirror.path}/target/shots/", str(CONFIG)]
             receive_path = next(word for word in offload.mac_floor_rsync(mirror.path, receiver)
@@ -155,7 +155,7 @@ class MirrorScriptTests(unittest.TestCase):
             send_path = next(word for word in offload.mac_floor_rsync(mirror.path, sender)
                              if word.startswith("--rsync-path="))
             repository_scripts = {
-                "probe": offload.probe_script(repository),
+                "probe": offload.probe_script(),
                 "observation": observe,
                 "watched fence release": offload.start_fence_command(
                     identity, "mac", settle=True, report_holders=True, leftover_observation=(observe, 1.0, machine),
@@ -174,8 +174,7 @@ class MirrorScriptTests(unittest.TestCase):
             self.assertRegex(run, command_pattern(repository))
         for name, script in scripts.items():
             with self.subTest(script=name):
-                for path in paths:
-                    self.assertNotIn(path, script)
+                self.assertNotIn(path, script)
                 for pattern in patterns:
                     self.assertNotRegex(script, pattern)
 
@@ -208,7 +207,7 @@ class MirrorScriptTests(unittest.TestCase):
         request = offload.OffloadRequest(CONFIG, repository.name, "script-test", offload.NO_RESULT_FILE, (),
                                          owner="verify", holder_session="fixture-session")
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
-        checks = (self.host_probe_script(), mac_test.mac_activity_script(), offload.probe_script(repository),
+        checks = (self.host_probe_script(), mac_test.mac_activity_script(), offload.probe_script(),
                   offload.leftover_check_script(repository, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root),
                   offload.remote_cleanup_command(config, request, repository),
                   offload.start_fence_command(identity, "mac", settle=True, report_holders=True))

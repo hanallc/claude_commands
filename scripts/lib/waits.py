@@ -2,6 +2,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import dropwhile
 import os
 from pathlib import Path
 import shlex
@@ -56,6 +57,20 @@ def exec_wait(arguments: Sequence[str], finish: Sequence[str], environment: Mapp
     _ = sys.stdout.flush()
     _ = sys.stderr.flush()
     os.execvpe("bash", ["bash", str(WAIT_SHELL), *arguments, "--finish", shlex.join(finish)], dict(environment))
+
+
+def finish_command(arguments: Sequence[str]) -> Sequence[str]:
+    """The command that a wait.sh process runs at the end of its wait, without its env assignments.
+
+    Return no words when the arguments name no readable finish command.
+    """
+    try:
+        words = shlex.split(arguments[arguments.index("--finish") + 1])
+    except (ValueError, IndexError):
+        return ()
+    if words[:1] == ["env"]:
+        return tuple(dropwhile(lambda word: "=" in word, words[1:]))
+    return tuple(words)
 
 
 def stop_status(end: str) -> int | None:

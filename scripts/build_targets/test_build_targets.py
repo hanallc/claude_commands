@@ -900,17 +900,15 @@ class StatusTests(IsolatedBuildTargetTest):
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, FIXTURE_STATUS, ""))
 
     def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
-        from scripts.build_queue import limits_view
-
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
         mark = self.mac_state / "failed_probe"
         _ = mark.write_text("failed\n")
         now = NOW.timestamp()
-        for enabled, until, state, status in (
-                ("on", now + 1, "Unreachable", "unreachable — failed probe"),
-                ("off", now + 1, "off", "off"),
-                ("off", now, "off", "off"),
-                ("on", now, "On", "free")):
+        for enabled, until, status in (
+                ("on", now + 1, "unreachable — failed probe"),
+                ("off", now + 1, "off"),
+                ("off", now, "off"),
+                ("on", now, "free")):
             with self.subTest(enabled=enabled, until=until), mock.patch.object(time, "time", return_value=now):
                 _ = self.write_config(
                     "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
@@ -921,7 +919,6 @@ class StatusTests(IsolatedBuildTargetTest):
                 if enabled == "off":
                     with mock.patch.object(offload, "probe_reachability", side_effect=AssertionError("Mac is off")):
                         self.assertEqual(self.capture_status(probe=True), expected)
-                self.assertEqual(limits_view.mac_state(targets.target_snapshots(), timezone.utc), state)
                 with redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(mac_test.command_target_status(mac_test.state_paths("mac")), 0)
                 self.assertEqual(output.getvalue(), status.replace(" — ", ": ") + "\n")
@@ -1092,7 +1089,7 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         saved = offload.fixed_folder_record(claim_state.claim_identity(record), "mac", "hana")
-        cleanup.assert_called_once_with(connection, "test-mac", offload_folder_record.ALL_MIRRORS, "mac", 1, saved_folder=saved,
+        cleanup.assert_called_once_with(connection, "test-mac", offload_folder_record.ALL_MIRRORS, "mac", saved_folder=saved,
                                         identity=claim_state.claim_identity(record))
         release.assert_not_called()
 
@@ -1447,19 +1444,6 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                       mock.patch.object(build_targets, "read_targets", return_value=tuple(target for target, _ in ordered)),
                       mock.patch.object(build_targets, "ssh_target_eligibility", side_effect=list(results.values()))):
                     self.assertEqual(self.kind_answer("test", "portable"), "any_target\n")
-
-    def test_unresolved_probe_excludes_target_as_busy(self) -> None:
-        target = targets.SshTarget("mac", "macos", self.settings)
-        with mock.patch.object(offload, "probe_mac", return_value=offload.UnresolvedSlotStartup()) as probe:
-            result = build_targets.mac_target_eligibility(
-                target, self.root, "portable", "test", targets.AnyEligibleTarget(),
-            )
-        self.assertIsInstance(result, targets.ExcludedTarget)
-        assert isinstance(result, targets.ExcludedTarget)
-        self.assertEqual(result.target, target)
-        self.assertIn("busy", result.reason)
-        self.assertNotIn("unreachable", result.reason)
-        probe.assert_called_once()
 
     def test_unreadable_workspace_cannot_be_sent_to_the_mac(self) -> None:
         _ = (self.root / "Cargo.toml").write_text("[")

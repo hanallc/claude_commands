@@ -34,7 +34,7 @@ import threading
 import time
 import uuid
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
+from typing import TYPE_CHECKING, Callable, Protocol, cast, override
 
 from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
@@ -554,6 +554,15 @@ class SourceAlertJob:
     entry: SourceAlert | SourceAlertClear
     future: Future[bool] | None = None
 
+    @property
+    def delivered(self) -> bool:
+        return (self.future is not None and self.future.done()
+                and self.future.exception() is None and self.future.result())
+
+    @property
+    def failed(self) -> bool:
+        return self.future is not None and self.future.done() and not self.delivered
+
 
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
@@ -895,7 +904,7 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
         row.get("token_left_at", TokenNotLeft()),
         queue_identity=gate.queue_life_identity(row), move_id=row.get("move_id", ""),
         ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row),
-        item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
+        github_run=records.waiter_github_run(row), item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
 
 
 
@@ -1004,6 +1013,8 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
         row["repo_identity"] = record.repo_identity
     if record.shape:
         row["shape"] = record.shape
+    if record.cargo_profile:
+        row["cargo_profile"] = record.cargo_profile
     if not isinstance(record.test_phase_need, gate.NoTestPhaseNeed) or record.test_phase_need.reason != "not_recorded":
         row["test_phase_need"] = gate.test_phase_need_record(record.test_phase_need)
     if not isinstance(record.finalization, NoFinalizationIntent):
@@ -2015,6 +2026,15 @@ class MacOffProbe:
     controller: offload.ProcessController
     thread: threading.Thread
     result: Future[MacOffReading | None]
+
+
+@dataclass
+class MacOffWatch:
+    """The probe and the return alert of one Mac while its switch is off."""
+    reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading)
+    probe: MacOffProbe | None = None
+    probe_discarded: bool = False
+    delivery: Future[bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -3234,6 +3254,7 @@ class ServiceEstimatedAdmission(wire.AdmitRequest):
     """Keep the runner separate from the unit of the run."""
     runner: str = field(kw_only=True)
     job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
+    github_run: records.CiGitHubRun = field(default=records.GITHUB_RUN_NOT_RECORDED, kw_only=True)
 
 
 def wait_line_name(waiting: WaitingAdmission) -> str:
@@ -3475,10 +3496,7 @@ class AdmissionServer:
         # A failed install starts again only after a change: new main inputs, a Mac return or a service start (L5639).
         self.mac_berth_stopped_inputs: MacBerthInputs | None = None
         self.mac_berth_outage_at: float | None = None
-        self.mac_off_reading: MacOffReading | NoMacOffReading = NoMacOffReading()
-        self.mac_off_probe: MacOffProbe | None = None
-        self.mac_off_probe_discarded: bool = False
-        self.mac_return_delivery: Future[bool] | None = None
+        self.mac_off_watches: dict[str, MacOffWatch] = {}
         self.mac_disk_recoveries: dict[str, MacDiskRecovery] = {}
         self.mac_disk_shortages: dict[str, MacDiskShortage] = {}
         self.mac_disk_retry_at: dict[str, float] = {}
@@ -3695,7 +3713,7 @@ class AdmissionServer:
             for slot in tuple(self.verify_run_slots.values()):
                 self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
-            self.mac_off_reading = state.mac_off_reading
+            self.mac_off_watches = {name: MacOffWatch(reading) for name, reading in state.mac_off_readings.items()}
             self.pending_guest_cleanup_actions.update(state.pending_guest_cleanup_actions)
             self.guest_reconcile_starts = {key: started for key, started in state.guest_reconcile_starts.items()
                 if (saved := self.assignments.get(key)) is not None and _holds_consumed_guest_slot(saved)}
@@ -3847,15 +3865,7 @@ class AdmissionServer:
             return
         if self.moves.moves or self.moves.refusals:
             self._prune_moves()
-        pending_alerts: list[SourceAlertJob] = []
-        for job in self.source_alert_jobs:
-            future = job.future
-            if future is not None and future.done():
-                if future.exception() is None and future.result():
-                    continue
-                job.future = None
-            pending_alerts.append(job)
-        self.source_alert_jobs = pending_alerts
+        self.source_alert_jobs = [job for job in self.source_alert_jobs if not job.delivered]
         now = self.clock.now()
         live_callers: dict[str, str] = {}
         for key, version in self.caller_versions.items():
@@ -3888,7 +3898,7 @@ class AdmissionServer:
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
             machine_permissions=self.machine_permissions, pinned_episodes=self.pinned_episodes, run_steps=self.run_steps,
-            placement_request_digests=self.placement_request_digests, mac_off_reading=self.mac_off_reading)
+            placement_request_digests=self.placement_request_digests, mac_off_readings=self.mac_off_readings)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -4021,15 +4031,27 @@ class AdmissionServer:
                 continue
             folders.add(pending.prefix)
             # Persist this entry's completion before starting the next entry for the folder.
-            if job.future is not None:
-                continue
-            if isinstance(pending, SourceAlert):
-                action = partial(admission_alerts.deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
-            else:
-                action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
-            future = self.alerts.submit(action)
-            job.future = future
-            future.add_done_callback(self._wake_for_source_alert)
+            if job.future is None:
+                self._submit_source_alert(job)
+
+    def _submit_source_alert(self, job: SourceAlertJob) -> None:
+        pending = job.entry
+        if isinstance(pending, SourceAlert):
+            action = partial(admission_alerts.deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
+        else:
+            action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
+        future = self.alerts.submit(action)
+        job.future = future
+        future.add_done_callback(self._wake_for_source_alert)
+
+    def _retry_failed_source_alerts(self) -> None:
+        """Send each failed alert again. Only the source check calls this, so its interval is the wait.
+
+        A new entry waits for persist, which saves it before the sender can run it.
+        """
+        for job in self.source_alert_jobs:
+            if job.failed:
+                self._submit_source_alert(job)
 
     def _wake_for_source_alert(self, job: Future[bool]) -> None:
         if job.exception() is None and job.result():
@@ -4191,6 +4213,8 @@ class AdmissionServer:
                     row = {**row, "run_kind": place.run_kind}
                 if isinstance(place.ci_job_start, records.JobStart):
                     row = {**row, "ci_job_start": place.ci_job_start}
+                if isinstance(place.github_run, records.GitHubRun):
+                    row = {**row, "github_run": place.github_run}
                 ranked = gate.rank_waiter({**row, "move_id": place.move_id,
                     "order_since": self._order_since(place.since, place.run, place.ci_job_start)})
                 key = records.waiter_owner(row) if grant is not None else place.move_id
@@ -5133,6 +5157,8 @@ class AdmissionServer:
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
                 row["ci_job_start"] = request.job_start
+            if isinstance(request.github_run, records.GitHubRun):
+                row["github_run"] = request.github_run
         if isinstance(place, WaiterPlace) and not isinstance(place.token_left_at, TokenNotLeft):
             row["token_left_at"] = place.token_left_at
             if isinstance(request, wire.AdmitRequest) and request.token_back_at:
@@ -5672,7 +5698,7 @@ class AdmissionServer:
             return self.configuration
         config = self.configuration.config
         self.last_usable_configuration = config
-        mac_return = self._check_mac_off_probe() if self.watch_mac_return else None
+        mac_returns = self._check_mac_off_probes() if self.watch_mac_return else {}
         self.next_source_check = min(self.next_source_check,
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
@@ -5751,8 +5777,8 @@ class AdmissionServer:
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
         self.last_result = self._waits_after_starts(result, inputs) if starts else result
         self.persist()
-        if mac_return is not None:
-            self.mac_return_delivery = self.alerts.submit(partial(self._send_mac_return_alert, mac_return))
+        for name, reading in mac_returns.items():
+            self.mac_off_watches[name].delivery = self.alerts.submit(partial(self._send_mac_return_alert, name, reading))
         self._retry_guest_cleanup_actions()
         full_order = self._full_queue_order(captured.ranked_waiters)
         visible_order = self._visible_queue_order(full_order)
@@ -6449,7 +6475,7 @@ class AdmissionServer:
                 row.get("step", ""), row.get("folder", ""), row["since"], row["need"],
                 reason, row.get("unit", ""), route=records.waiter_route(row),
                 job=row.get("job", GATE_JOB_NOT_RECORDED), ci_runner=row.get("ci_runner", ""),
-                ci_job_start=records.waiter_job_start(row),
+                ci_job_start=records.waiter_job_start(row), github_run=records.waiter_github_run(row),
                 verify=row.get("verify", records.NotVerifyCall()), placement_targets=targets,
                 placement_candidates=candidates if "gate_targets" in row else (),
                 gate_targets=row.get("gate_targets"),
@@ -6748,7 +6774,8 @@ class AdmissionServer:
             profile.scope, step_estimator.test_package(list(request.argv)), tuple(step_estimator.test_filters(list(request.argv))),
             shape, run=request.run, place=request.place, cargo_folder=cargo_folder,
             gate_job=waiting.row.get("job", GATE_JOB_NOT_RECORDED), trace_sampling=request.trace_sampling,
-            plan=request.plan, plan_ended=plan_ended, landing_merge=isinstance(waiting.landing, LandingTest))
+            plan=request.plan, plan_ended=plan_ended, landing_merge=isinstance(waiting.landing, LandingTest),
+            cargo_profile=step_estimator.test_cargo_profile(request.argv))
         self.writes.register(record)
         if cloud:
             return record
@@ -7309,36 +7336,51 @@ class AdmissionServer:
                 return MAC_BERTH_INSTALL_PENDING
         return pending.reason
 
+    @property
+    def mac_off_readings(self) -> dict[str, MacOffReading]:
+        """The saved part of the watch of each Mac with its switch off."""
+        return {name: watch.reading for name, watch in self.mac_off_watches.items() if isinstance(watch.reading, MacOffReading)}
+
     def _observe_mac_switch(self) -> None:
         with suppress(conf.Unusable):
             registry = conf.read("build_targets")
-            if not target_config.target_enabled(registry, "mac"):
-                self._mark_mac_berth_return("off")
-            elif self.watch_mac_return:
-                self._clear_mac_off_reading()
+            for name in target_config.macos_names(registry):
+                if target_config.target_enabled(registry, name):
+                    if self.watch_mac_return:
+                        self._clear_mac_off_watch(name)
+                elif name == target_config.MAC_TARGET:
+                    self._mark_mac_berth_return("off")
 
-    def _clear_mac_off_reading(self) -> None:
-        self.mac_off_reading = NoMacOffReading()
-        self.mac_return_delivery = None
-        if (active := self.mac_off_probe) is not None:
-            if active.result.done():
-                self.mac_off_probe = None
-            else:
-                self.mac_off_probe_discarded = True
+    def _clear_mac_off_watch(self, name: str) -> None:
+        watch = self.mac_off_watches.pop(name, None)
+        if watch is not None and watch.probe is not None and not watch.probe.result.done():
+            # Keep the probe until its thread ends. Its result does not count.
+            self.mac_off_watches[name] = MacOffWatch(probe=watch.probe, probe_discarded=True)
 
-    def _check_mac_off_probe(self) -> MacOffReading | None:
+    def _check_mac_off_probes(self) -> dict[str, MacOffReading]:
+        """Return the alert that is due for each Mac that answers again while its switch is off."""
+        try:
+            names = target_config.macos_names(_provider_configuration().read("build_targets"))
+        except (OSError, ValueError):
+            return {}
+        for name in self.mac_off_watches.keys() - set(names):
+            self._clear_mac_off_watch(name)
+        returned = {name: self._check_mac_off_probe(name) for name in names}
+        return {name: reading for name, reading in returned.items() if reading is not None}
+
+    def _check_mac_off_probe(self, name: str) -> MacOffReading | None:
         """Collect the result and start the next due probe outside the loop."""
         from scripts.mac_test import eligibility, offload
 
         try:
             configuration = _provider_configuration()
             registry = configuration.read("build_targets")
-            if target_config.target_enabled(registry, "mac", missing=conf.UseConfiguredValue.CURRENT):
-                self._clear_mac_off_reading()
+            if target_config.target_enabled(registry, name, missing=conf.UseConfiguredValue.CURRENT):
+                self._clear_mac_off_watch(name)
                 return None
             if self.host != named_machines.local_machine():
                 return None
-            target = configuration.registered_target("mac")
+            target = configuration.registered_target(name)
             if not isinstance(target, target_config.SshTarget) or target.platform != "macos":
                 return None
             settings = eligibility.probe_settings(configuration.read(target.settings), registry)
@@ -7346,66 +7388,68 @@ class AdmissionServer:
             interval = settings.unreachable_backoff_s
         except (OSError, ValueError):
             return None
-        active = self.mac_off_probe
+        watch = self.mac_off_watches.setdefault(name, MacOffWatch())
+        active = watch.probe
         if active is not None:
             if not active.result.done():
                 return None
-            self.mac_off_probe = None
+            watch.probe = None
             answer = active.result.result()
-            if not self.mac_off_probe_discarded and answer is not None and answer.host == host:
-                previous = self.mac_off_reading
+            if not watch.probe_discarded and answer is not None and answer.host == host:
+                previous = watch.reading
                 returned = answer.answered and isinstance(previous, MacOffReading) and previous.host == host and not previous.answered
-                self.mac_off_reading = replace(answer, pending_alert=returned)
-        previous = self.mac_off_reading
+                watch.reading = replace(answer, pending_alert=returned)
+        previous = watch.reading
         if isinstance(previous, MacOffReading) and previous.host != host:
-            self.mac_off_reading = previous = NoMacOffReading()
-            self.mac_return_delivery = None
+            watch.reading = previous = NoMacOffReading()
+            watch.delivery = None
         if isinstance(previous, MacOffReading) and previous.pending_alert:
-            if self.mac_return_delivery is None:
+            if watch.delivery is None:
                 return previous
-            if not self.mac_return_delivery.done():
+            if not watch.delivery.done():
                 return None
-            self.mac_off_reading = previous = replace(previous, pending_alert=False)
-            self.mac_return_delivery = None
+            watch.reading = previous = replace(previous, pending_alert=False)
+            watch.delivery = None
         if isinstance(previous, MacOffReading) and self.clock.now() < previous.finished_at + interval:
             return None
         controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
         result: Future[MacOffReading | None] = Future()
-        thread = threading.Thread(target=self._read_mac_off_probe, args=(settings, host, controller, result),
-                                  name="mac-off-probe", daemon=True)
-        self.mac_off_probe_discarded = False
+        thread = threading.Thread(target=self._read_mac_off_probe, args=(settings, name, controller, result),
+                                  name=f"{name}-off-probe", daemon=True)
+        watch.probe_discarded = False
         try:
             thread.start()
         except RuntimeError as error:
-            print(f"memory admission: cannot start the Mac probe: {error}", file=sys.stderr)
+            print(f"memory admission: cannot start the probe of {name}: {error}", file=sys.stderr)
         else:
-            self.mac_off_probe = MacOffProbe(controller, thread, result)
+            watch.probe = MacOffProbe(controller, thread, result)
         return None
 
-    def _read_mac_off_probe(self, settings: eligibility.SshProbeSettings, host: str, controller: offload.ProcessController,
+    def _read_mac_off_probe(self, settings: eligibility.SshProbeSettings, name: str, controller: offload.ProcessController,
                             result: Future[MacOffReading | None]) -> None:
         from scripts.mac_test import offload
 
         try:
             with controller.own_captures():
-                probe = offload.probe_mac_host(controller, settings, "mac", (), record_result=False)
+                probe = offload.probe_mac_host(controller, settings, name, (), record_result=False)
         except command_capture.CaptureStopped:
             result.set_result(None)
         except Exception as error:
-            print(f"memory admission: cannot probe the Mac: {error}", file=sys.stderr)
+            print(f"memory admission: cannot probe {name}: {error}", file=sys.stderr)
             result.set_result(None)
         else:
-            result.set_result(MacOffReading(host, self.clock.now(), isinstance(probe, offload.MacHostProbeSnapshot)))
+            result.set_result(MacOffReading(settings.host, self.clock.now(), isinstance(probe, offload.MacHostProbeSnapshot)))
 
-    def _send_mac_return_alert(self, reading: MacOffReading) -> bool:
-        if not switch.allowed(MAC_RETURN_ALERT) or not target_config.live_machine_switched_off("mac"):
+    def _send_mac_return_alert(self, name: str, reading: MacOffReading) -> bool:
+        if not switch.allowed(MAC_RETURN_ALERT) or not target_config.live_machine_switched_off(name):
             return False
         recipient = duty_alert.recipient(staff.Duty.MACHINE_OUTAGE_ALERTS)
         if recipient.missing_duty is not None:
             return False
+        shown = "Mac" if name == target_config.MAC_TARGET else name
         return self.mac_return_alert_send.send(recipient.address,
-            MAC_RETURN_TITLE + "\nAsk nate if the Mac switch goes on.",
-            once_key=f"mac-answers-while-off:{reading.finished_at}")
+            MAC_RETURN_TITLE + f"\nAsk nate if the {shown} switch goes on.",
+            once_key=f"mac-answers-while-off:{name}:{reading.finished_at}")
 
     def _mark_mac_berth_return(self, reason: str) -> None:
         """Require a new install after an off switch or a transport failure."""
@@ -7982,8 +8026,7 @@ class AdmissionServer:
                 placement.ClaimHolderIdentity(self.host, record["pid"], record["proc_start"]),
                 session, record["remote_host"], record.get("instance_generation", "")))
             execution = (self._mac_claim_execution(shared, claim, record) if isinstance(shared, _MacHostReading)
-                         else self._observe_provider_execution(request, destination, claim.path,
-                                                               record, paths.platform, configuration))
+                         else self._observe_provider_execution(destination, record, configuration))
             executions.append((reference, execution))
         observed_at = shared.observed_at if isinstance(shared, _MacHostReading) else self.clock.now()
         evidence = (key, observed_at, generation, eligibility, tuple(adopted), tuple(cleanup),
@@ -8043,9 +8086,7 @@ class AdmissionServer:
             return placement.HostEvidenceUnavailable(key, started_at, str(error))
         return MacLinuxProbeEvidence(key, started_at, "", placement.AllowedHost(), route=route, probe_answered=True)
 
-    def _observe_provider_execution(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
-                                    claim_path: Path, record: RemoteJobClaim,
-                                    platform: Literal["linux", "macos"],
+    def _observe_provider_execution(self, destination: placement.PlacementDestination, record: RemoteJobClaim,
                                     config: conf.ConfigRead) -> execution_identity.ExecutionEvidence:
         """Read existing mirror process evidence without invoking provider cleanup."""
         from scripts.mac_test import eligibility, offload, claim_state
@@ -8054,17 +8095,11 @@ class AdmissionServer:
             raise command_capture.CaptureStopped
         if isinstance(eligibility.read_backoff(time.time(), destination.target), eligibility.ActiveBackoff):
             return execution_identity.ExecutionEvidenceUnavailable("provider retry backoff is active", self.clock.now())
-        if platform == "macos":
-            saved = claim_state.saved_mac_repository(record)
-            if not isinstance(saved, claim_state.MacMirrorIdentity):
-                return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
-            repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-        else:
-            repository = self.repository_identities.identity(request.constraints.repository)
-            if not isinstance(repository, eligibility.KnownRepository):
-                return execution_identity.ExecutionEvidenceUnavailable("repository execution scope is unavailable", self.clock.now())
-        slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1
-        script = offload.mirror_selector_script(repository, destination.target, slot) + r'''
+        saved = claim_state.saved_mac_repository(record)
+        if not isinstance(saved, claim_state.MacMirrorIdentity):
+            return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
+        repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
+        script = offload.mirror_selector_script(repository, destination.target) + r'''
 placement_pids=$(select_leftovers) || exit 1
 for placement_pid in $placement_pids; do
     placement_start=$(ps -p "$placement_pid" -o lstart=) || continue
@@ -11189,24 +11224,25 @@ done
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
         peer = _peer_pid(connection)
-        placing = request if isinstance(request, wire.PlacementRequest) else None
-        # A repeat send of the bytes that passed at the first send asks for nothing new: the rule and its
-        # configuration reading run once per episode, and a later configuration change cannot refuse it (producer 22:29, K1, K2).
-        if placing is not None and self._repeat_send(placing, connection):
-            # The repeat passes as the first send did, with the route and candidates that the rule gave it then (producer 00:54, point 2).
-            kept = self.placement_requests[placing.episode]
-            return replace(placing, route=kept.route, constraints=replace(
-                placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
-        if placing is None:
+        if isinstance(request, wire.AdmitRequest):
             return request
+        placing = request
+        kept = self.placement_requests.get(placing.episode)
+        if kept is not None and kept.owner == placing.owner:
+            kept = self._unpin_closed_machine(kept, placing, peer)
+            # A repeat send of the bytes that passed at the first send asks for nothing new: the rule runs once per
+            # episode, and a later configuration change cannot refuse the repeat (producer 22:29, K1, K2).
+            if self._repeat_send(placing, connection):
+                # The repeat passes as the first send did, with the kept route and candidates (producer 00:54, point 2).
+                return replace(placing, route=kept.route, constraints=replace(
+                    placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
         if isinstance(placing.constraints.command_kind, placement.CommandKindNotSent):
             # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
             return wire.Refused(named_machines.NO_COMMAND_KIND)
-        made = self._queue_made(replace(placing, route=named_machines.field_route(placing)), peer)
+        made = self._unpinned_request(placing, peer)
         if isinstance(made, wire.Refused):
             return made
-        # The page shows the fixed local reason when the configuration excludes every other machine.
-        placing = replace(made, route=named_machines.field_route(made))
+        placing = made
         fact = named_machines.request_fact(placing)
         unreadable = named_machines.unreadable_step(placing) if placing.identity.gate_targets is None else ""
         if fact != target_config.StepFact.MACOS and not unreadable and not self.machine_permissions:
@@ -11227,9 +11263,15 @@ done
         # A tree write and an admit stay on natedev, and a step with no run of its own holds no permission.
         if permission is None or named_machines.writes_tree(placing) or named_machines.admit_only(placing):
             return placing
+        if kept is not None and not isinstance(kept.constraints.selection, placement.PinnedHost):
+            # The run waits with no pin and keeps its first constraints, so it takes no permission now (List 2754).
+            return placing
         pinned = named_machines.pinned_request(self.permitted_candidates(placing, permission), permission)
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
+            return placing
+        if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned):
+            # The machine takes no such run now, so the run goes where it goes with no permission (List 2754).
             return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
@@ -11238,6 +11280,55 @@ done
                 self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
         return pinned
+
+    def _unpinned_request(self, request: wire.PlacementRequest, peer: int) -> wire.PlacementRequest | wire.Refused:
+        """The request with the route, candidates and selection that the queue gives it with no permission."""
+        made = self._queue_made(replace(request, route=named_machines.field_route(request)), peer)
+        # The page shows the fixed local reason when the configuration excludes every other machine.
+        return made if isinstance(made, wire.Refused) else replace(made, route=named_machines.field_route(made))
+
+    def _unpin_closed_machine(self, kept: wire.PlacementRequest, sent: wire.PlacementRequest, peer: int
+                              ) -> wire.PlacementRequest:
+        """The kept request, with its pin removed when it waits for a machine that takes no such run now (List 2754).
+
+        The run keeps its episode and its arrival time, so it keeps its place. A permission that no run took is free again.
+        """
+        if (not isinstance(kept.constraints.selection, placement.PinnedHost) or not self._machine_takes_no_run(kept)
+                or not self._placement_waiting(kept)):
+            return kept
+        made = self._unpinned_request(sent, peer)
+        if isinstance(made, wire.Refused):
+            # No other machine takes the run now, so it keeps its pin and its place.
+            return kept
+        free = replace(kept, route=made.route, constraints=replace(
+            kept.constraints, candidates=made.constraints.candidates, selection=made.constraints.selection))
+        if free == kept:
+            return kept
+        self.placement_requests[kept.episode] = free
+        key = self.pinned_episodes.pop(kept.episode, None)
+        if key in self.machine_permissions and key not in self.pinned_episodes.values():
+            permission = self.machine_permissions[key]
+            if permission.pinned == _permission_holder(kept):
+                self.machine_permissions[key] = replace(permission, pinned=wire.NO_RUN)
+        self._schedule_pass()
+        self.persist()
+        return free
+
+    def _machine_takes_no_run(self, pinned: wire.PlacementRequest) -> bool:
+        """True for a gate or a hand command whose pinned machine is off or has no open lane for it.
+
+        A verify step keeps its pin: verify.sh reads the same permission, and both must name one machine.
+        A configuration read error proves nothing, so the pin stays.
+        """
+        if pinned.identity.gate_targets is None and pinned.constraints.command_kind != placement.HAND_MADE_KIND:
+            return False
+        try:
+            lanes = [self._lane_eligibility(pinned, candidate.destination) for candidate in pinned.constraints.candidates]
+        except conf.Unusable:
+            return False
+        return all(isinstance(lane, placement.FixedExclusion)
+                   or isinstance(lane, placement.TemporaryExclusion) and lane.reason in placement.CLOSED_MACHINE_REASONS
+                   for lane in lanes)
 
     def permitted_candidates(self, request: wire.PlacementRequest, permission: wire.MachinePermission
                              ) -> wire.PlacementRequest:
@@ -11687,7 +11778,8 @@ done
         return ServiceEstimatedAdmission(request.episode, request.owner, request.argv, request.cwd, request.since,
             request.sidecar, identity, records.NoCallRecord(), request.test_width, estimate.profile,
             isinstance(estimate.cache, records.FreshTest), route=request.route, code_version=request.code_version,
-            runner=request.runner, job_start=self._request_job_start(request))
+            runner=request.runner, job_start=self._request_job_start(request),
+            github_run=self._request_github_run(request))
 
     def _request_job_start(self, request: wire.ServiceEstimateRequest) -> records.CiJobStart:
         """Use the sent job start, or find it for a CI request from an older front that sent none.
@@ -11700,6 +11792,14 @@ done
         if place is not None and place.episode == request.episode and isinstance(place.ci_job_start, records.JobStart):
             return place.ci_job_start
         return self.job_start_reader(request.owner)
+
+    def _request_github_run(self, request: wire.ServiceEstimateRequest) -> records.CiGitHubRun:
+        """Use the sent GitHub run, or the one saved with the place of the same episode."""
+        if isinstance(request.github_run, records.GitHubRun):
+            return request.github_run
+        place = self.places.get(_place_key(request.owner, request.since))
+        return (place.github_run if place is not None and place.episode == request.episode
+                else records.GITHUB_RUN_NOT_RECORDED)
 
     @staticmethod
     def _stored_caller(session: str, name: str, unit: str, *,
@@ -12742,6 +12842,7 @@ done
         return True
 
     def _check_sources(self) -> None:
+        self._retry_failed_source_alerts()
         configuration = self.last_usable_configuration
         changed = self._record_source_changes()
         now = self.clock.monotonic()
@@ -13041,9 +13142,10 @@ done
         if self.alerts.thread is not None:
             # A ledger or action write that runs at close ends before close returns.
             joins.append(self.alerts.thread)
-        if self.mac_off_probe is not None:
-            self.mac_off_probe.controller.close_captures()
-            joins.append(self.mac_off_probe.thread)
+        for watch in self.mac_off_watches.values():
+            if watch.probe is not None:
+                watch.probe.controller.close_captures()
+                joins.append(watch.probe.thread)
         if berth_install is not None:
             berth_install.controller.close_captures()
             joins.append(berth_install.thread)

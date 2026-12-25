@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from scripts.agents import worker_lifecycle
 from scripts.lib import conf
+from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
 
 _KEY_MARKS = "keys"
@@ -144,7 +145,12 @@ def typed_by_script(pane: str, text: str) -> bool:
 
 
 def typed_here(text: str) -> bool:
-    """Consume matching pane and session evidence under the record lock."""
+    """Consume matching pane and session evidence under the record lock.
+
+    A script types each prompt of a probe session, so its marker is the evidence.
+    """
+    if os.environ.get(PROBE_ENV) == "1":
+        return True
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     identities = [os.environ.get("HERDR_PANE_ID", ""), "session:" + session if session else ""]
     with locked():

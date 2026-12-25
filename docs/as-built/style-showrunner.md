@@ -346,6 +346,10 @@ A request for `selection=python` gives exit 2 before refill changes state.
 3. Withdraw superseded tickets, complete finished proposals and discard phases for merged or dropped tickets.
 4. Restore assigned phases. Restore their workers when the command has `--session-dir`.
 5. Pass the unit settings to `cargo style next`. Supply the board and held paths when selection needs them.
+   When the List holds the proposals, also supply their live fields and text. The selector then reads no proposal file.
+   On the Mac, `live_proposals.py` gets these values from natedev.
+   Each style command reads its proposals through this module. On the Mac, it asks natedev one time for each list of proposals.
+   Without an answer from natedev, the command stops.
 6. Verify the reply against the current Git tips, rule pins, ledger revision and decision inputs.
 7. Apply the reply's effects. Publish the selected phase and restore its worker when applicable.
 8. Repeat selection while the unit has capacity and the selector finds work.
@@ -821,9 +825,10 @@ It skips both the ledger command and the acknowledgment.
 
 - Delivery state is computed from git each run, never stored: `NotMerged | MergedNotPushed(merge_head) | MergedAndPushed(merge_head)`. A marker in Git’s `checkpoint-tests-pending/<checkpoint>` is written before merging and removed only after tests pass, so an interrupted merge reruns its tests before pushing. A pushed hand-off retries configured promotion until `checkpoint-completed/<merge>/handoff-promotion` records success; this receipt is written only after all promotion destinations finish. The completion log is restored without duplicating its entry. A retry pushes an unpushed merge before any acknowledgment; an already merged hand-off prints `hand-off <hash7> already merged as <merge7>` and acknowledges again (exit 0). `undo_failed_push` aborts a half merge and resets only when origin is unchanged.
 - Git ancestry identifies a merged hand-off. The receipt stores its merge commit. Unit checkpoint records supply CI counts.
-- Wrap: `production_lifecycle.wrap` detaches running style children (`refuse_running_children -> RunningStyleChildren`, `detach_style_children`) only after promotion, unit retirement and notifier removal, and tells each `<parent> wrapped, so you are a root now: run style_sync.py resume and merge your own hand-offs (docs/style_production.md, Merging back).` Any other running child holds the wrap. `retire_reservations` reads `read_board`, prints `retire skipped: board unavailable (<reason>)` on `BoardUnavailable`, and releases nothing for an unconfigured repo.
-  Unit retirement requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
-  An unavailable board or a release error stops retirement before checkout removal. An unconfigured repository needs no release.
+- Wrap: `production_lifecycle.wrap` detaches running style children (`refuse_running_children -> RunningStyleChildren`, `detach_style_children`) only after promotion, unit retirement and notifier removal, and tells each `<parent> wrapped, so you are a root now: run style_sync.py resume and merge your own hand-offs (docs/style_production.md, Merging back).` Any other running child holds the wrap. `retire_reservations` reads `read_board`, stops the wrap with `retire: failed — board unavailable (<reason>)` on `BoardUnavailable`, and releases nothing for an unconfigured repo.
+  Before it removes a unit checkout, wrap requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
+  An unavailable board or a reservation that stays open stops the wrap before checkout removal. The line names the reservation and the reason.
+  An unconfigured repository needs no release.
 
 ### Style report
 

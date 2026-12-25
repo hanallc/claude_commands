@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 from scripts.lib import cancellation, conf, conf_reads
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
+from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES, TEST_STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -109,6 +109,7 @@ class SelectionNotRun:
 
 class EvidenceKind(str, Enum):
     CHANGED_MODULE = "changed module"
+    TEST_RUNNER_FILE = "test runner file"
     IMPORT = "import"
     FIXTURE_IMPORT = "fixture import"
     NAMED_PATH = "named path"
@@ -1741,6 +1742,11 @@ class AffectedEvidence:
     has_content_records: bool
 
     @cached_property
+    def changed_runner_files(self) -> frozenset[str]:
+        """The changed files that every test process loads through its runner or its Python startup."""
+        return frozenset(TEST_RUNNER_FILES) & self.changed
+
+    @cached_property
     def changed_module_names(self) -> dict[str, str]:
         return {path: path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
                 for path in self.changed if path.endswith(".py")}
@@ -1750,6 +1756,11 @@ class AffectedEvidence:
             if evidence is SKIP_EVIDENCE:
                 return True
             evidence.append(SelectionMatch(EvidenceKind.CHANGED_MODULE, path, path, ""))
+        if self.changed_runner_files:
+            if evidence is SKIP_EVIDENCE:
+                return True
+            evidence.extend(SelectionMatch(EvidenceKind.TEST_RUNNER_FILE, target, path, "")
+                            for target in self.changed_runner_files)
         if self.removed and (historical := self.old_imports.get(path, set()) & self.removed):
             if evidence is SKIP_EVIDENCE:
                 return True

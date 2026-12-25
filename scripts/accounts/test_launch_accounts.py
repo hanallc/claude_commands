@@ -438,6 +438,32 @@ class ExecLaunchShellTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[1], ["/fixture/codex", "--no-daemon", "--model", "gpt-test",
             "-c", 'model_reasoning_effort="high"', "argument with spaces"])
 
+    def test_a_resume_in_its_own_pane_gives_a_codex_director_its_staff_id(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        cases: tuple[tuple[member_launch.Family, str, staff.Kind, str | None], ...] = (
+            ("codex", "codex2", "producer", identity), ("codex", "codex2", "showrunner", identity),
+            ("codex", "codex2", "unit", identity), ("codex", "codex2", "test_unit", identity),
+            ("codex", "codex2", "worker", None), ("codex", "codex2", "test_worker", None),
+            ("claude", "claude2", "unit", None))
+        for tool, label, kind, expected in cases:
+            member = staff.StaffRow(identity, kind, "fixture-member", staff.STAFF_ROOT, current_session=identity)
+            configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(label, tool),
+                member_launch.ModelId("fixture-model"), member_launch.Effort("high"))
+            # The resume command removes the inherited id before it starts the agent in its own pane.
+            environment = staff.child_environment({**os.environ, "STAFF_ID": "inherited"})
+            self.assertNotIn("STAFF_ID", environment)
+            _ = environment.pop("HERDR_AGENT_PANE", None)
+            with (self.subTest(tool=tool, kind=kind), patch.object(member_launch, "launch_member", return_value=member),
+                  patch.object(member_launch, "configured_launch", return_value=configured),
+                  patch.object(accounts, "prepare_claude_launch", return_value=accounts.PreparedAccount({}, frozenset())),
+                  patch("scripts.herdr.herdr.trust_claude_launch"),
+                  redirect_stderr(io.StringIO()), patch.object(os, "execvpe") as launch):
+                arguments = ["resume", identity] if tool == "codex" else ["--resume", identity]
+                _ = accounts.exec_prepared_agent(tool, f"/fixture/{tool}", arguments, environment)
+                started = cast(dict[str, str], launch.call_args.args[2])
+                self.assertEqual((started.get("STAFF_ID"), started.get("HERDR_AGENT_PANE")),
+                                 (expected, "1" if expected else None))
+
     def test_plain_and_prepared_codex_starts_disable_the_daemon_only_for_local_interactive_sessions(self) -> None:
         interactive: tuple[list[str], ...] = ([], ["--model", "fixture"], ["resume", str(self.launch_id)],
                                               ["resume", "--last"], ["write a test"])

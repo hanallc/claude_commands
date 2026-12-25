@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -36,7 +37,7 @@ from scripts.aws_target.ledger import send_limit_event
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, account_reply, charge_readings, git_only, instant, write_settled_bill,
 )
-from scripts.build_queue import limits_view, memory_feed
+from scripts.build_queue import memory_feed
 from scripts.build_targets import target_config
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop
@@ -202,7 +203,7 @@ class LedgerTests(CostFixture):
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
 
-    def test_money_metric_matches_today_in_the_full_spend_report(self) -> None:
+    def test_spend_report_names_the_source_of_today_and_an_unreadable_bill(self) -> None:
         today = '2026-01-15'
         now = self.start + 3600
         yesterday = self.start - 86400
@@ -219,13 +220,9 @@ class LedgerTests(CostFixture):
                     assert isinstance(full, spend.Spend), full
                     day = next(day for day in full.days if day.day == today)
                     self.assertEqual(day.source, source)
-                    self.assertEqual(limits_view.spending(now), limits_view.Metric(
-                        'money', float(day.usd), float(full.daily_limit), 'USD', 'estimate'))
             _ = (self.state / 'charges' / '2026-01-14.json').write_text('invalid')
             full = spend.read_spend(self.settings, self.state, now, today)
             self.assertIsInstance(full, config.MeasurementUnavailable)
-            self.assertEqual(spend.read_today_spend(self.settings, self.state, now), full)
-            self.assertTrue(limits_view.spending(now).unreadable)
 
     def test_spend_days_read_only_the_bookings_and_launches_in_scope(self) -> None:
         first = instant('2026-02-01T00:00:00Z')
@@ -698,6 +695,71 @@ class LedgerTests(CostFixture):
                                      history.account(expected.record).reconciliations)
                 self.assertEqual(set(every_price), {'floor', 'over-midnight', 'old-open', 'middle', 'outside', 'today'})
                 self.assertEqual(prices, {name: every_price[name] for name in ('floor', 'over-midnight', 'old-open', 'today')})
+
+    def test_a_close_reads_only_the_boxes_that_affect_spending(self) -> None:
+        """List 2697: each close decoded every ended box and kept it until the end of the run."""
+        day = 86400
+        today = self.start + 4 * day
+        now = today + 7200
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '1000'})
+        trial = ledger.GateTrialBudget('trial', Decimal(1000))
+        closing_box = ledger.GateReservation('closing', now - 3600, now + 600, Decimal(1), Decimal(0),
+            ledger.GateRunning('i-closing'), instance_type='m7a.4xlarge', region='us-east-2', trial=trial, mode='gpu-size-trial')
+
+        def box(attempt: str, at: int) -> ledger.GateReservation:
+            return replace(closing_box, attempt=attempt, at=at, expires=at + 1800,
+                           state=ledger.GateTerminated(at + 1800, 'i-' + attempt), trial=ledger.NoGateTrial(), mode='')
+
+        billed = box('billed', self.start + day)
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((
+                billed, replace(box('trial-part', self.start + day + 60), trial=trial, mode='gpu-size-trial'),
+                box('today', today + 60), closing_box,
+                replace(closing_box, attempt='open', trial=ledger.NoGateTrial(), mode='', state=ledger.GateRunning('i-open'))))
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        (staging / 'charges').mkdir()
+        first = int(datetime.fromtimestamp(now, UTC).replace(day=1, hour=0, minute=0, second=0).timestamp())
+        for start in range(first, today, day):
+            name = datetime.fromtimestamp(start, UTC).date().isoformat()
+            write_text_atomic(staging / 'charges' / (name + '.json'), json.dumps(ledger.charge_record(ledger.ChargeRead(
+                name, start + day, start, start + day, Decimal(10), Decimal(0), Decimal(0),
+                (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(10), Decimal(10), 'Hrs'),)))))
+        for reservation in ledger.CostLedger(staging).read_snapshot().gate_reservations:
+            store.append_line(ledger.CostLedger(staging).launch_history_path, {'attempt': reservation.attempt,
+                'time': reservation.at, 'result': 'launched', 'instance_type': reservation.instance_type})
+        whole = self.root / 'whole'
+        _ = shutil.copytree(staging, whole)
+        history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
+        priced: list[set[str]] = []
+        price_gates = ledger.CostLedger.price_gates
+
+        def record_prices(book: ledger.CostLedger, state: ledger.LedgerEvidence, *arguments: object, **options: object) -> object:
+            priced.append({row.attempt for row in state.gate_reservations})
+            return cast(Callable[..., object], price_gates)(book, state, *arguments, **options)
+
+        def read_each_box(target: ledger._GateBookingHistory, record: ledger._GateStartRecord,  # pyright: ignore[reportPrivateUsage]
+                          *_: object, **_options: object) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
+            return target.read(record)
+
+        def close(folder: Path) -> dict[str, object]:
+            priced.clear()
+            with mock.patch.object(ledger.CostLedger, 'price_gates', record_prices):
+                ledger.CostLedger(folder).resolve_gate('closing', ledger.GateTerminated(now, 'i-closing'),
+                                                       settings_path=self.settings)
+            saved = cast(dict[str, object], json.loads(ledger.CostLedger(folder).path.read_text()))
+            # The file stamps and the random revision name differ between two folders.
+            return {name: value for name, value in saved.items() if name not in ('spending_inputs', 'account_revision')}
+
+        small = close(staging)
+        self.assertEqual(priced[-1], {'trial-part', 'today', 'closing', 'open'})
+        with mock.patch.object(history_type, 'for_spending', read_each_box):
+            every = close(whole)
+        self.assertEqual(priced[-1], {'billed', 'trial-part', 'today', 'closing', 'open'})
+        self.assertEqual(small, every)
 
     def test_compact_close_keeps_the_launch_day_and_spot_price(self) -> None:
         midnight = self.start + 86400

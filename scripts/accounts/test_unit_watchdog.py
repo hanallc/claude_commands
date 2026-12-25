@@ -34,6 +34,7 @@ from scripts.lint.memory_test_support import copy_config_file_fixture, write_con
 from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
 from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import sessions as reader_sessions
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import (
@@ -59,7 +60,7 @@ from scripts.lib import conf, limit_stops, process_supervisor, script_prompts
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.notify.push_texts import user_send_argv
 from scripts.maintenance.settings import settings
-from scripts.whoami import agent_accounts
+from scripts.whoami import account as whoami_account, agent_accounts
 NOW = fixtures.NOW
 
 
@@ -187,6 +188,65 @@ class QualifiedRecoveryTests(StaffTestCase):
                                                        to=None)
                     else:
                         resume.assert_not_called()
+
+    def test_live_unit_recovers_on_the_program_and_account_of_its_row(self) -> None:
+        parent = fixture_member("showrunner", name="fixture-live-parent")
+        absent = session_staff.LabeledProductions({}, members={parent.name: ("claude-unit", "codex-unit")})
+        cases: tuple[tuple[staff.NativeFamily, str, str | None], ...] = (
+            ("claude", "claude2", "claude2"), ("codex", "codex1", None))
+        for family, account, target in cases:
+            row = fixture_member("unit", name=f"{family}-unit", parent=parent.id,
+                                 worktree=staff.PresentWorktree("natedev", self.root / family))
+            if family == "codex":
+                record = staff.snapshot()
+                row = replace(row, ownership=staff.RecordedOwnership(1, family, "natedev"))
+                write_text_atomic(self.staff_file, replace(
+                    record, rows=tuple(row if member.id == row.id else member for member in record.rows)).encode())
+            with (self.subTest(family=family),
+                  patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+                  patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(accounts, "role_account",
+                               return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
+                  patch.object(pane_record, "launch_for_session", return_value={"ended": False}),
+                  patch.object(unit_watchdog, "_fresh_units", return_value=absent),
+                  patch.object(accounts, "exhausted_account", return_value=accounts.AccountHasQuota()) as quota,
+                  patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()) as codex_liveness,
+                  patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()) as claude_liveness,
+                  patch.object(stop_resume, "resume", return_value=stop_results.ClaudeUp(
+                      row.current_session, "w1:p1", account)) as resume):
+                source = sources()[parent.name, row.name]
+                assert isinstance(source, unit_watchdog.RecoverySource)
+                self.assertEqual((source.family, source.label, source.generation), (family, account, 0))
+                self.assertEqual(restart(source.label, row.id, row.id), "")
+                self.assertEqual(quota.call_args.args[0], account)
+                resume.assert_called_once_with(row.current_session, why=unit_watchdog.RECOVERY_REASON, to=target)
+                self.assertEqual((codex_liveness.called, claude_liveness.called), (family == "codex", family == "claude"))
+                if family == "codex":
+                    codex_liveness.return_value = herdr.LiveConversation("codex", (123,))
+                    self.assertEqual(restart(source.label, row.id, row.id), "")
+                    resume.assert_called_once()
+                    self.check_live_codex_account(parent.name, source, account)
+
+    def check_live_codex_account(self, production: str, source: unit_watchdog.RecoverySource, account: str) -> None:
+        """A recovered Codex unit reports the account of its process."""
+        unit = source.session["unit"]
+        pane = session_staff.LabeledSession(
+            unit, session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p1"),
+            process=session_staff.ProvedCodexPaneProcess(123, "codex"),
+            identity=session_staff.LiveSession(source.session["session_id"]))
+        home = self.root / f".{account}"
+        with (patch.object(unit_watchdog, "_fresh_units", return_value=session_staff.LabeledProductions(
+                  {production: {unit: pane}}, members={production: (unit,)})) as live,
+              patch.object(whoami_account, "process_codex_home",
+                           return_value=whoami_account.ProcessCodexHome(home)),
+              patch.object(accounts, "codex_home_label", return_value=account) as label):
+            observations = unit_watchdog._recovery_observations  # pyright: ignore[reportPrivateUsage]
+            token = observations.set(live)
+            try:
+                self.assertEqual(unit_watchdog._live_account(production, unit, source), account)  # pyright: ignore[reportPrivateUsage]
+                label.assert_called_once_with(home)
+            finally:
+                observations.reset(token)
 
     def test_watchdog_restarts_after_an_unusable_claim_expires(self) -> None:
         groups = checked_groups_file(role_map.groups_file())
@@ -525,7 +585,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         first_delivery = f"{prefix}-notice-1"
         options = send.parse(["--announcement", "--from", parent.name, "--to", f"staff:{director.id}",
                               "--delivery-id", first_delivery, "--text", "Fixture notice"])
-        with (patch.object(send, "STATE", self.root / "message"),
+        with (real_exit_codes(), patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session, "natedev")),
               patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
@@ -1704,7 +1764,7 @@ class UnitWatchdogTests(unittest.TestCase):
         state, result = self.finished_recovery()
         checks: list[str] = []
 
-        def confirm(_doc: Path, _unit: str) -> str:
+        def confirm(_production: str, _unit: str, _source: unit_watchdog.RecoverySource) -> str:
             checks.append("checked")
             self.assertEqual(result.read_text(), '"fixture evidence"')
             self.assertEqual(unit_watchdog._read_state(), state)  # pyright: ignore[reportPrivateUsage]
@@ -1722,7 +1782,7 @@ class UnitWatchdogTests(unittest.TestCase):
         state, result = self.finished_recovery()
         checks: list[str] = []
 
-        def confirm(_doc: Path, _unit: str) -> str:
+        def confirm(_production: str, _unit: str, _source: unit_watchdog.RecoverySource) -> str:
             checks.append("checked")
             self.assertEqual(result.read_text(), '"fixture evidence"')
             return ""

@@ -13,6 +13,7 @@ from scripts.agents import remote_control
 from scripts.agents import restart_support
 from scripts.agents import shutdown
 from scripts.agents.test_support import ShutdownSendLeaf, ShutdownTestCase
+from scripts.mac_test.mac_ssh_test_support import answer
 
 
 LOGIN = "owner@example.com"
@@ -95,7 +96,7 @@ class SendGuardTests(ShutdownTestCase):
             command: list[str], **_kwargs: object
         ) -> subprocess.CompletedProcess[str]:
             commands.append(command)
-            return subprocess.CompletedProcess(command, 0, "fixture output\nrc=0\n", "")
+            return answer(0, "fixture output\nrc=0\n")
 
         class AllowedRemote(ShutdownTestCase):
             def test_remote(self) -> None:

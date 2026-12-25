@@ -501,7 +501,7 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
                             "--receiver-tip-bg:#e4eaf4;--receiver-tip-ink:#10151e",
                             "--receiver-tip-bg:#fff;--receiver-tip-ink:#000") + setting_controls.SWITCH_STYLE + '</style>'
 
-SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
+SCRIPT = (page_frame.HELD_SEND_SCRIPT + page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
           + latest_save.SCRIPT) + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';
 const FOLD={expand:''' + repr(EXPAND_ALL + "Expand all") + ",collapse:" + repr(COLLAPSE_ALL + "Collapse all") + r'''};
@@ -593,11 +593,15 @@ function updateReceivers(duty,recipient,name){
  hideReceiverTip();apply();
 }
 // The control shows the choice at the press (pageLatestSave). A failed save shows the saved state again.
-async function saveAlert(values){
+async function saveAlert(values,buttonName){
  saving++;generation++;active=false;pageRefresh.abandon();
  let saved=false;
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),body:new URLSearchParams(values)});
+  const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
+   slot:values.duty ? 'receiver/'+values.duty : 'alert/'+values.alert,replace:true,
+   itemName:document.getElementById('alert-'+values.alert).querySelector('.name').textContent.trim(),
+   buttonName,hasWords:false,
+   body:new URLSearchParams(values)});
   const reply=await pageSaveReply(response);
   saved=true;noteSaveSuccess('Alerts');
   return reply;
@@ -679,7 +683,10 @@ function bind(){
   const turn=pageLatestSave({
    saved:button.getAttribute('aria-checked')==='true',
    show:on=>button.setAttribute('aria-checked',String(on)),
-   send:async on=>{await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'});return on;},
+   send:async on=>{
+    const result=await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'},button.getAttribute('aria-label'));
+    return result.replaced ? result : on;
+   },
    failed:failure=>showSaveFailure(status,'Alerts',failure),
   });
   button.addEventListener('click',()=>{
@@ -714,8 +721,10 @@ function bind(){
     saved:receiverCells(duty),
     // A function is the saved state from before the first save; an object is a receiver.
     show:value=>typeof value==='function' ? value() : updateReceivers(duty,value.recipient,value.name),
-    send:async value=>({recipient:value.recipient,
-     name:(await saveAlert({alert:value.alert,duty,recipient:value.recipient})).receiver}),
+    send:async value=>{
+     const result=await saveAlert({alert:value.alert,duty,recipient:value.recipient},value.name);
+     return result.replaced ? result : {recipient:value.recipient,name:result.receiver ?? value.name};
+    },
     failed:error=>showSaveFailure(entry.failure,'Alerts',error),
    });
    receivers.set(duty,entry);

@@ -757,7 +757,7 @@ def _trial_entry(folder: Path, path: Path) -> Path:
 
 
 def trial_target(name: str) -> build_folders.BuildFolderSpec:
-    return build_folders.BuildFolderSpec(kind='target', parent=build_folders.unit_folder('claude', '.aws'),
+    return build_folders.BuildFolderSpec(kind='target', parent=aws_config.gpu_trial_build_folder(),
                                         purpose=name, suffix_length=0)
 
 

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -450,6 +451,23 @@ PASTED_IMAGE_NAME = re.compile(r"[0-9a-f]{20}\.(?:png|jpeg|gif|webp)")
 def save_pasted_image(media_type: str, base64_data: str) -> Path:
     """Check one image pasted into a words box and save it under the start of its digest. Return the saved file."""
     upload, = _decode_images((PastedImage(media_type, base64_data),), new_item_dialog.read_new_item_limits())
+    return _store_checked_image(upload)
+
+
+def save_picture_bytes(media_type: str, data: bytes) -> Path:
+    """Use the same file and format checks as an inline paste."""
+    extension = IMAGE_FORMATS.get(media_type)
+    if extension is None:
+        raise SubmissionError("Paste PNG, JPEG, GIF or WebP images.")
+    limit = new_item_dialog.read_new_item_limits().image_bytes
+    if len(data) > limit:
+        raise SubmissionError(f"The picture exceeds {limit} bytes.")
+    if not data:
+        raise SubmissionError("The browser could not read the picture.")
+    return _store_checked_image(_ImageUpload(ImageReference("000000000001", f"image.{extension}"), extension, data))
+
+
+def _store_checked_image(upload: _ImageUpload) -> Path:
     _validate_image(upload)
     return _store_pasted_image(upload.data, upload.extension)
 
@@ -1616,9 +1634,25 @@ class PendingInitialDelivery:
     evidence_origin: str
 
 
-def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> Iterator[PendingInitialDelivery]:
+def initial_marker(address: SubmissionAddress) -> Path:
+    return first_message_marker(address.request_id)
+
+
+def first_message_marker(request_id: str) -> Path:
+    return _request_folder(request_id) / "first-message.json"
+
+
+def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False,
+                               paths: Iterable[Path] | None = None,
+                               failed: Callable[[Path, Exception], None] | None = None) -> Iterator[PendingInitialDelivery]:
     """Read the first messages that have no durable claim yet."""
-    for path in _attachment_root(root).glob("*/first-message.json"):
+    if paths is None:
+        try:
+            folders = tuple(_attachment_root(root).iterdir())
+        except FileNotFoundError:
+            return
+        paths = (folder / "first-message.json" for folder in folders if folder.is_dir())
+    for path in paths:
         if stopping():
             return
         try:
@@ -1633,7 +1667,10 @@ def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lam
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f"Review first message {path}: {error}", file=sys.stderr)
+            if failed is None:
+                print(f"Review first message {path}: {error}", file=sys.stderr)
+            else:
+                failed(path, error)
 
 
 def clear_initial_delivery(address: SubmissionAddress) -> None:
@@ -2527,7 +2564,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id or filing.refusal is not None:
             return ListDraftReplay()
         evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
-        words = new_item_dialog.request_words(request, limits.words_chars)
+        words = new_item_dialog.request_words(request)
         screenshot = filing.screenshot
         committed = _committed_list_preview(folder)
         requested = send.preview
@@ -2544,7 +2581,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         saved_digest = item.destination.payload_hash
         if item.destination.request_id.startswith(send.request_id + "-"):
             command_send = isinstance(request.notice, new_item_dialog.SubmissionNotice) and request.notice.from_command
-            candidates = ((words, new_item_dialog.request_words(request, limits.words_chars, nate_requested=False))
+            candidates = ((words, new_item_dialog.request_words(request, nate_requested=False))
                           if command_send and request.mockup_first else (words,))
 
             def matches_saved(payload: NewItemRequest) -> bool:
@@ -2794,11 +2831,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         elif command.words is new_item_dialog.FilingWords.FILER:
             raise SubmissionConflict("The command filer has no current owner proof.")
         nate_requested = command.words is new_item_dialog.FilingWords.NATE
-    words = new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested)
+    words = new_item_dialog.request_words(request, nate_requested=nate_requested)
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
-        legacy_words = words if nate_requested else new_item_dialog.request_words(request, limits.words_chars)
+        legacy_words = words if nate_requested else new_item_dialog.request_words(request)
         previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, legacy_words, uploads, members,
                                                     request=request, capture_target=capture_target)
         if previous is not None:
@@ -3110,14 +3147,40 @@ def read_attached_page_screenshot(target: ScopedSubmissionKey, request: new_item
     return new_item_dialog.PageScreenshot(image, new_item_dialog.PageViewport(request.width, request.height, request.dark))
 
 
-def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
-    """Find the current native note and get its proof for a saved delivery."""
+def _located_reply(key: str) -> LocatedSubmission:
+    """Find the current native note for a saved delivery."""
     scoped = read_submission_key(key)
     address = _request_address(scoped.kind, scoped.recipient_id, scoped.request_id)
     located = locate_native_submission(address, _request_hint(address))
     if not isinstance(located, LocatedSubmission) or located.destination.id != scoped.item_id:
         raise reply_tokens.UnavailableReplyToken("Cannot find the note for this reply token.")
-    proof = located.details.reply_proof
+    return located
+
+
+@dataclass(frozen=True)
+class QuestionReply:
+    """The first agent that can answer a New item question, and its answer command. It has no reply code."""
+    receiver: staff.StaffId
+    command: str
+
+
+def list_question_reply(key: str) -> QuestionReply | None:
+    """Return the reply of a question that waits on the List. Each other item type keeps its reply code."""
+    if read_submission_key(key).kind is not SubmissionKind.QUESTION:
+        return None
+    path = _located_reply(key).destination.path
+    # With no active List producer the question has no List item, so the answer command cannot find it.
+    if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
+        return None
+    newest_reply = cast(Callable[[Path], tuple[staff.StaffId, str] | None],
+                        import_module("scripts.production.the_list").newest_question_reply)
+    found = newest_reply(path)
+    return QuestionReply(*found) if found is not None else None
+
+
+def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
+    """Get the proof of the current native note."""
+    proof = _located_reply(key).details.reply_proof
     if not isinstance(proof, reply_tokens.ReplyTokenProof):
         raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
     return proof
@@ -3144,6 +3207,57 @@ def renew_legacy_reply(located: LocatedSubmission) -> SavedSubmission:
             if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
                 raise reply_tokens.UnavailableReplyToken("Cannot read the renewed reply proof.")
         return replace(saved, path=target.path, owner=target.owner, record=current.record, details=current.details)
+
+
+def attach_picture(scoped: ScopedSubmissionKey, number: int, source: Path) -> None:
+    """Add one numbered upload. Keep the filing digest and all earlier inline receipts."""
+    reference = ImageReference(f"{number:012x}", "image" + source.suffix)
+    with scoped_submission(scoped) as located:
+        target = located.destination
+        lock = (update_registration.wrap_question_locks(target.owner) if target.kind == SubmissionKind.QUESTION
+                else proposal_issue.issue_lock(target.path) if target.kind == SubmissionKind.PROPOSAL
+                else nullcontext())
+        with lock:
+            current = _read_native_submission(target.address, target.path, target.owner)
+            if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
+                raise SavedSubmissionMissing("The item changed.")
+            origin = current.details
+            folder = image_folder(origin)
+            path = folder / reference.id / reference.file
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            if any(item.id == reference.id for item in origin.images):
+                if reference in origin.images and dict(origin.image_digests).get(reference.id) == digest:
+                    return
+                raise SubmissionError("The item already has another picture at this number.")
+            limits = new_item_dialog.read_new_item_limits()
+            used = sum((folder / item.id / item.file).stat().st_size for item in origin.images)
+            if len(origin.images) >= limits.images or used + source.stat().st_size > limits.total_image_bytes:
+                raise SubmissionError("The pictures exceed the attachment limits.")
+            if not path.is_file():
+                # The filing lock excludes another try for this picture.
+                prefix = image_store.DRAFT_PREFIX + reference.id
+                for draft in folder.glob(prefix + "*"):
+                    if draft.name == prefix or draft.name.startswith(prefix + "-"):
+                        shutil.rmtree(draft)
+                _ = image_store.register_file(source, folder, owner=target.owner, subject="Review request " + origin.request_id,
+                                              identity=reference.id, private=True)
+                atomic_file.sync_folder(folder)
+                atomic_file.sync_folder(folder.parent)
+            elif hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise SubmissionError("The stored picture has different data.")
+            details = replace(origin, images=tuple(sorted((*origin.images, reference), key=lambda item: item.id)),
+                              image_digests=tuple(sorted((*origin.image_digests, (reference.id, digest)))))
+            record = current.record
+            if isinstance(record, update_registration.QuestionRecord):
+                record.item["review_submission"] = new_item_dialog.stored_submission(details)
+                update_registration.write_question_record(record)
+            elif isinstance(record, Issue):
+                text = proposal_issue.read_issue(target.path)
+                fields = {"review_submission": json.dumps(new_item_dialog.stored_submission(details))}
+                text, _ = proposal_issue.set_fields(text, fields, target.path)
+                proposal_issue.write_issue(target.path, text)
+            else:
+                _write_investigation_submission(current, details)
 
 
 def _with_screenshot(details: ReviewSubmission, owner: staff.StaffId,
@@ -3544,10 +3658,109 @@ def _question_proof_owners(path: Path, roots: Mapping[staff.StaffId, tuple[Path,
                  any(path.is_relative_to(archive) for archive in record_store.archive_folders(folders)))
 
 
+# Increase this number when the move can find a proof that the version before it left in a note.
+_PROOF_MOVE_VERSION = 1
+# The kernel sets the change time of a file from a clock that advances only at each tick, at most 10 ms late.
+# One second is above that, and it adds only the notes of one second.
+_CHANGE_TIME_MARGIN_NS = 1_000_000_000
+
+
+def _clock_ns() -> int:
+    return time.time_ns()
+
+
+def proof_move_fact_path() -> Path:
+    """This file says that a complete move or check left no legacy proof to move in the stores of this state folder."""
+    return record_store.state_root() / "review-reply-proofs-moved.json"
+
+
+def _proof_move_coverage() -> dict[str, object]:
+    """Name what a complete move covers. The state folder needs no name, because it holds the file."""
+    return {"version": _PROOF_MOVE_VERSION, "vaults": [str(vault) for vault in record_store.configured_review_vaults()]}
+
+
+def _new_proof_move_fact() -> dict[str, object]:
+    """Make the fact before the scan. A note or a vault that changes during the scan is then newer than the fact."""
+    return {**_proof_move_coverage(), "checked_ns": _clock_ns() - _CHANGE_TIME_MARGIN_NS}
+
+
+def _save_proof_move_fact(fact: dict[str, object]) -> None:
+    try:
+        atomic_file.write_text_atomic(proof_move_fact_path(), json.dumps(fact) + "\n")
+    except OSError as error:
+        # The scan is complete. Without this fact, the next start does the move again or reads more notes.
+        print(f"review-links reply proof fact: {error}", file=sys.stderr)
+
+
+def _proofs_moved_before() -> int | None:
+    """Return the start time of the last complete move or check of these vaults, or None without a usable fact."""
+    try:
+        saved = cast(object, json.loads(proof_move_fact_path().read_bytes()))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    coverage = cast(dict[str, object], saved)
+    checked = coverage.pop("checked_ns", None)
+    # A time in the future shows that the clock went back, so it cannot tell which notes are newer.
+    if not isinstance(checked, int) or isinstance(checked, bool) or checked > _clock_ns():
+        return None
+    return checked if coverage == _proof_move_coverage() else None
+
+
+def reply_proofs_moved() -> bool:
+    """Tell if a complete move or check covered these vaults."""
+    return _proofs_moved_before() is not None
+
+
+def _has_legacy_reply_proof(since: int, stopping: Callable[[], bool]) -> bool:
+    """Open only the notes that changed at this time or later. A restored note gets a new change time."""
+    with record_store.collect_skipped_production_backups() as skipped:
+        for path in record_store.local_review_paths():
+            if stopping():
+                return False
+            with record_store.review_scan_input(path):
+                try:
+                    if path.stat().st_ctime_ns >= since and _proof_move_header(path).fields:
+                        return True
+                except FileNotFoundError:
+                    # A note that a writer removes now and makes again is newer than the time of this look.
+                    continue
+    if skipped:
+        # A skipped backup can hide a note, so the look is not complete.
+        raise record_store.ReviewScanRefusal(min(skipped))
+    return False
+
+
+def legacy_reply_proof_returned(*, stopping: Callable[[], bool]) -> bool:
+    """Look at the changed notes without the transfer lock. A legacy proof or a failure removes the saved fact."""
+    try:
+        fact = _new_proof_move_fact()
+        returned = _has_legacy_reply_proof(_proofs_moved_before() or 0, stopping)
+    except Exception:
+        proof_move_fact_path().unlink(missing_ok=True)
+        raise
+    if returned:
+        proof_move_fact_path().unlink(missing_ok=True)
+    elif not stopping():
+        # A stopped look is not complete, so it keeps the earlier time.
+        _save_proof_move_fact(fact)
+    return returned
+
+
+def proof_failure_detail(error: Exception) -> str:
+    """Name the failed path. Another error can contain field values, so it gives no detail."""
+    return f" {error}" if isinstance(error, (ProofMoveNoteFailure, record_store.ReviewScanRefusal)) else ""
+
+
 def move_reply_proofs(discovery: staff.StaffSnapshot | LocalProofMove, *, dry_run: bool) -> tuple[int, int]:
+    """Move the proofs. A complete move of the local stores saves the fact that no legacy proof is left to move."""
+    fact = _new_proof_move_fact()
     report = _run_reply_proof_move(discovery, dry_run=dry_run)
     if report.refusals:
         raise OSError("\n".join(map(str, report.refusals)))
+    if isinstance(discovery, LocalProofMove) and not dry_run and not report.skipped_backups:
+        _save_proof_move_fact(fact)
     return report.summary.notes, report.summary.fields
 
 

@@ -1107,6 +1107,11 @@ def member_family(row: staff.StaffRow) -> ProfileFamily:
     return "assigned"
 
 
+def conversation_family(row: staff.StaffRow) -> Literal["claude", "codex"]:
+    """Read the program of the current conversation. A start on Codex always records its owner or its account home."""
+    return "codex" if member_family(row) == "codex" else "claude"
+
+
 def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase, *,
                           requested_family: ProfileFamily = "assigned",
                           cache: ProfileSettingsCache | None = None) -> ResolvedProfile:
@@ -1381,11 +1386,12 @@ def _profile_after_edit(edit: ConditionalProfileRows, keys: tuple[str, ...],
 
 
 def prepare_unit_rekey(owner: ProspectiveUnitOwner,
-                       snapshot: LaunchModelConfiguration | RegistryEditBase) -> ConditionalUnitRekey:
+                       snapshot: LaunchModelConfiguration | RegistryEditBase, *,
+                       requested_family: ProfileFamily = "assigned") -> ConditionalUnitRekey:
     """Preserve an existing unit's bare profile before a namesake enrolls."""
     keys = _owner_profile_keys("unit", "", owner)
     edit = _unit_rekey_rows(owner, snapshot, keys)
-    return ConditionalUnitRekey(owner, edit, _profile_after_edit(edit, keys))
+    return ConditionalUnitRekey(owner, edit, _profile_after_edit(edit, keys, requested_family))
 
 
 def apply_unit_rekey(edit: ConditionalUnitRekey,
@@ -3115,7 +3121,7 @@ def main() -> int:
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
             profile = parse_role_profile(arguments.value)
-            if isinstance(owner, EnrolledProfileOwner) and not is_test_kind(owner.kind):
+            if isinstance(owner, EnrolledProfileOwner) and owner.kind == "worker":
                 from scripts.production import staff
 
                 member = staff.initial_snapshot().by_id(staff.StaffId(owner.staff_id))

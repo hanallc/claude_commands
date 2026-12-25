@@ -28,7 +28,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from enum import Enum
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 from scripts.agents import code_mode, member_launch
 from scripts.herdr import herdr_types, pane_launch  # noqa: E402
 from scripts.lib import legacy_identity, models_registry
-from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
+from scripts.lib.transcripts import transcript_lines_from_end, transcript_paths, transcript_source
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -221,22 +221,6 @@ def claude_resume_settings(preferred: ClaudeTurnSettings | NoClaudeTurn | Claude
                                 preferred.effort or fallback.effort)
 
 
-def _transcript_lines_from_end(path: Path) -> Iterator[bytes]:
-    """Read newest entries first without loading the whole conversation."""
-    with open_transcript(path) as stream:
-        offset = stream.seek(0, os.SEEK_END)
-        pending = b""
-        while offset:
-            size = min(offset, 65536)
-            offset -= size
-            _ = stream.seek(offset)
-            lines = (stream.read(size) + pending).split(b"\n")
-            pending = lines[0]
-            yield from reversed(lines[1:])
-        if pending:
-            yield pending
-
-
 def claude_turn_settings(session_id: str, *config_dirs: Path) -> ClaudeTurnSettings | NoClaudeTurn:
     """Read the latest real assistant turn across the session's Claude homes.
 
@@ -251,7 +235,7 @@ def claude_turn_settings(session_id: str, *config_dirs: Path) -> ClaudeTurnSetti
     for path in matches:
         try:
             modified = transcript_source(path).stat().st_mtime_ns
-            for line in _transcript_lines_from_end(path):
+            for line in transcript_lines_from_end(path):
                 if b'"assistant"' not in line:
                     continue
                 try:

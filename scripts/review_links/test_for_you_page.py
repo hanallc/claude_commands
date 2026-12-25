@@ -28,6 +28,7 @@ from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, WordDecision
 from scripts.lib import conf
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -40,6 +41,7 @@ from scripts.review_links import (
 from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters, requester_chain
 from scripts.review_links.browser_test_support import MarionetteFirefox
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
+from scripts.review_links.test_page_question import question_outcome
 from scripts.statusline import rebuild_row
 
 
@@ -185,15 +187,24 @@ class ForYouPageTests(unittest.TestCase):
                          dedupe_key="hana-word-release")
         legacy = for_you_page.card(for_you.action_row(word, "fixture"), zone=zone)
         manual = for_you_page.card(replace(row, title="Release waits for your Go", command="Go", tab="Release"))
-        for markup, message in ((auto, "Closes by itself when GitHub access works on the Mac."),
+        cleanup = for_you_page.card(replace(row, title="End the guest", completion="automatic",
+                                            command="end-guest", reason="See https://example.org/report\n\n```\ncheck-guest\n```"))
+        self.assertIn('<a href="https://example.org/report" target="_top">', cleanup)
+        self.assertIn(page_frame.copy_code_block("check-guest"), cleanup)
+        for markup, message in ((cleanup, "Automatic"),
+                                (auto, "Closes by itself when GitHub access works on the Mac."),
                                 (legacy, "You clear this card when it is done."),
                                 (manual, "You clear this card when it is done.")):
             self.assertIn(f"<dt>Then</dt><dd>{message}</dd>", markup)
+            self.assertNotIn("<dt>Completion</dt>", markup)
             self.assertLess(markup.index("data-for-you-clear"), markup.index(message))
             self.assertIn("data-for-you-clear>Clear</button>", markup)
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
+        self.assertIn("<dt>Machine</dt><dd>natedev</dd>", legacy)
+        self.assertIn("<dt>Working directory</dt><dd>/fixture/repo</dd>", legacy)
+        self.assertIn("Nov 18, 2026, 20:00 EST</time>", auto)
         self.assertIn('data-stop-at="1795050000.0"', auto)
         self.assertIn('<span class="stop-pill stop-command">Command for you</span>', auto)
 
@@ -313,6 +324,8 @@ class ForYouStudioTests(ListPageFixture):
                 self.assertIn(f"Producer {names.html(MORTY.id, MORTY.name)}", chain)
                 self.assertEqual(card.count('class="stop-chain"'), 1)
                 self.assertIn(">#3184</a>", facts)
+                if kind in ("manual", "GitHub", "word"):
+                    self.assertIn("data-action-roles", card)
                 if kind == "refusal":
                     self.assertIn("<dt>Then</dt><dd>Workshop continues its work</dd>", facts)
                 self.assertIn(href.replace("&", "&amp;"), card)
@@ -347,21 +360,48 @@ class ForYouStudioTests(ListPageFixture):
             card = for_you_page.card(service, names=names)
             self.assertIn('<span class="stop-owner">price-service</span>', card)
             self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
-            self.assertIn("no List item", chain_of(card))
+            self.assertEqual(card.casefold().count("no list item"), 1)
         with self.subTest(kind="rebuild"):
-            request = RebuildRequest("mac", "", unit.name, "", "", unit.id)
-            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
+            request = RebuildRequest("mac", "Install <tools>.", unit.name, "2026-11-19T01:00:00+00:00", "", unit.id)
+            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id,
+                            reason="", created_at="2026-11-19T02:15:00+00:00")
             rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
                                        "", "open", "automatic", requests=(request, request, other))
-            comparison = replace(rebuild, requests=())
+            rebuild = replace(rebuild, reason="Two changes since the last rebuild.", created_at=request.created_at)
+            comparison = replace(rebuild, requests=(), reason="", running_revision="abc")
             self.assertIn("Found by the system check", chain_of(for_you_page.card(comparison)))
-            card = for_you_page.card(rebuild, names=names, requesters=requesters)
+            system = for_you_page.card(comparison)
+            self.assertIn("<dt>Working directory</dt><dd>Not recorded</dd>", system)
+            self.assertIn("Changes not read yet", system)
+            self.assertNotIn("The running revision is unknown.", system)
+            card = for_you_page.card(rebuild, names=names, requesters=requesters, zone=ZoneInfo("America/New_York"))
+            history = card.split("<h3>Why</h3>")[1].split("</section>")[0]
+            self.assertEqual(history.count("Install &lt;tools&gt;."), 2)
+            for entry, who, reason, when in zip(history.split("<li>")[1:], (unit, unit, MORTY),
+                                               ("Install &lt;tools&gt;.", "Install &lt;tools&gt;.", "No reason given"),
+                                               ("20:00", "20:00", "21:15"), strict=True):
+                self.assertIn(reason, entry)
+                self.assertIn(names.html(who.id, who.name), entry)
+                self.assertIn(f"Nov 18, {when} EST</time>", entry)
+            self.assertIn("Two changes since the last rebuild.", history)
+            self.assertIn("The running revision is unknown.", card)
+            self.assertIn('href="/console/?page=rebuilds" target="_top">Rebuild details</a>', card)
+            self.assertNotIn("<dt>Completion</dt>", card)
             chain = chain_of(card)
             self.assertEqual(chain.count("Workshop"), 1)
             self.assertIn(OWNER.name, chain)
             self.assertEqual(chain.count(MORTY.name), 2)
             self.assertIn("<dt>Then</dt><dd>The row closes by itself</dd>", card)
             self.assertIn('<span class="stop-pill stop-rebuild">Rebuild</span>', card)
+            for stamp in ("", "9999-12-31T23:59:59-23:59"):
+                with self.subTest(created_at=stamp):
+                    unnamed = replace(request, requested_by="", requester_reference="", created_at=stamp)
+                    mixed = replace(rebuild, requests=(unnamed, other), requested_by=MORTY.name)
+                    card = for_you_page.card(mixed, names=names, requesters=requesters, zone=ZoneInfo("America/New_York"))
+                    self.assertIn(f'<span class="stop-owner">{names.html(MORTY.id, MORTY.name)}</span>', card)
+                    first, second = card.split("<li>")[1:]
+                    self.assertIn("Not recorded · Not recorded</small>", first)
+                    self.assertIn("Nov 18, 21:15 EST</time>", second)
 
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()
@@ -598,10 +638,11 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
                 probe = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const card=cards.querySelector('[data-stop-refusal]'), fetchPage=window.fetch.bind(window);
-let release;
+let release,reads=0;
 const answer=new Promise(resolve=>release=resolve);
 window.fetch=async(url,options)=>{
  if(typeof url==='string' && url.startsWith('/console/studio/card?')){
+   if(++reads===1) return Response.json({code:'starting'},{status:503});
   await answer;
   return new Response('',{status:404});
  }
@@ -619,14 +660,14 @@ release();
 function finish(){
  clearTimeout(timer);observer.disconnect();
  const status=card.querySelector('[data-refusal-status]');
- done({press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
+ done({reads,press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
   enabled:!choice.disabled,title:card.querySelector('h2').textContent});
 }
 """
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
-                    "press": {"hidden": True, "count": "0 things need you", "chip": "0"}, "hidden": False,
+                    "reads": 2, "press": {"hidden": True, "count": "0 things need you", "chip": "0"}, "hidden": False,
                     "status": "This question is no longer available.", "enabled": True,
                     "title": "Move the file?",
                 })
@@ -687,11 +728,12 @@ const studio_url='/console/studio.html#item=keeper%2FL37';
 window.fetch=async(url,options)=>{
  const response=await fetchPage(url,options);
  if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
- if(typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
+ if(options?.method!=='POST' && typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
     response.headers.get('X-Send-Hold')!=='pending'){
   const result=await response.clone().json();
   wordsSaved=result.words_saved===true;
-  return Response.json({...result,studio_url});
+  return Response.json({...result,studio_url},{status:response.status,
+   headers:{'X-Send-Hold-Outcome':response.headers.get('X-Send-Hold-Outcome')}});
  }
  if(wordsSaved && !partial && url===rowsPath && response.ok){
   const link=document.querySelector('[data-report-receipt] a');
@@ -904,6 +946,62 @@ section.querySelector('[data-go-box-form="go"] button').click();
                         self.assertEqual(result["value"], [True, True, "1"])
                         unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id, "A1")
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the row of a question.")
+    def test_a_question_keeps_its_go_row_away_until_a_complete_read(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions")}))
+        _ = self.enterContext(fsync_skipped())
+        item = self.add("Start the report", number=1)
+
+        def ask_nate(kind: list_records.AskKind) -> None:
+            _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Start the report.",
+                                 why="The meeting needs it.", config=False, requester=MORTY.id, source=MORTY.name)
+
+        with patch.object(the_list, "now", return_value=NOW - timedelta(days=1)):
+            ask_nate(list_records.AskKind.GO)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(r"""
+ window.goRow=()=>document.querySelector('[data-stops-now] article:has([data-go-box-form])');
+ window.shown=node=>Boolean(node?.getClientRects().length);
+ window.words=()=>dialog.querySelector('textarea:is([name=words],[name=feedback])');
+ window.partial=true;window.partialReads=0;
+ const send=window.fetch,rows=document.querySelector('[data-stops-now]').dataset.stopsPath;
+ window.fetch=async(url,options)=>{
+  const response=await send(url,options);
+  if(url!==rows || !partial) return response;
+  // This read has no Go rows, because their source failed.
+  let page=(await response.text()).replace('<div data-for-you-cards','<div data-for-you-cards data-keep-rows="list-go"');
+  // After the save, a different source has a new request of the same item.
+  if(window.savedAt!==undefined) page=page.replace(/<div data-for-you-cards[^>]*>/,cards=>cards+
+   '<article data-action="question/new" data-card-revision="new" data-list-key="'+goRow().dataset.listKey+'">Which date?</article>');
+  partialReads++;
+  return new Response(page);
+ };
+""")
+            self.studio_wait("shown(goRow())")
+            self.studio_review_check(r"""
+ [...goRow().querySelectorAll('a')].find(link=>link.textContent==='Ask a question').click();
+""")
+            self.studio_wait("dialog.open && shown(words())".replace("dialog", "document.querySelector('[data-list-review-dialog]')"))
+            self.studio_review_check(r"""
+ words().value='Which totals?';words().dispatchEvent(new Event('input',{bubbles:true}));
+ [...dialog.querySelectorAll('button')].find(button=>shown(button) && button.textContent==='Ask question').click();
+ check(!shown(goRow()),'The press takes the row away.');
+""")
+            self.studio_wait("!document.sendActive()")
+            self.studio_review_check("window.savedAt=partialReads;setInterval(()=>dispatchEvent(new Event('focus')),200);")
+            # The third read starts after the page applied a read that has the saved question.
+            self.studio_wait("partialReads>=savedAt+3")
+            self.assertEqual(self.studio_evaluate("[Boolean(goRow()),shown(goRow()),"
+                                                  + "shown(document.querySelector('[data-stops-now] [data-action=\"question/new\"]'))]"),
+                             [True, False, True])
+            self.studio_review_check("window.partial=false;")
+            self.studio_wait("!goRow()")
+            ask_nate(list_records.AskKind.APPROVAL)
+            self.studio_wait("shown(goRow())")
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:
         unit, draft = self.refusal_draft()
@@ -930,6 +1028,15 @@ section.querySelector('[data-go-box-form="go"] button').click();
                     return response["value"]
 
                 opening = r"""
+const originalFetch=window.fetch;
+let starting=true;
+window.fetch=async(url,options)=>{
+ if(starting && String(url).includes('/studio/card?') && String(url).includes('body=')){
+  starting=false;
+  return Response.json({code:'starting'},{status:503});
+ }
+ return originalFetch(url,options);
+};
 const done=arguments[0], link=document.querySelector('[data-stops-now] .stop-number a');
 const dialog=document.querySelector('[data-list-review-dialog]');
 const overlay=dialog.querySelector('[data-list-linked-overlay]');
@@ -939,7 +1046,8 @@ function check(){
  const form=overlay.querySelector('[data-studio-question-card] [data-review-form]');
  if(!dialog.open || !form?.querySelector('[data-refusal-answer="Keep it"]')) return;
  clearTimeout(timer);observer.disconnect();
- done({open:dialog.open,item:overlay.querySelector('[data-list-item]')?.dataset.key ?? ''});
+ window.fetch=originalFetch;
+ done({retried:!starting,open:dialog.open,item:overlay.querySelector('[data-list-item]')?.dataset.key ?? ''});
 }
 observer.observe(dialog,{subtree:true,childList:true,attributes:true});
 link.focus();
@@ -947,7 +1055,7 @@ link.click();
 check();
 """
                 expected = parse_qs(urlsplit(row.question_href).fragment)["item"][0]
-                self.assertEqual(run(opening), {"open": True, "item": expected})
+                self.assertEqual(run(opening), {"retried": True, "open": True, "item": expected})
                 escape = r"""
 const done=arguments[0], dialog=document.querySelector('[data-list-review-dialog]');
 const link=document.querySelector('[data-stops-now] .stop-number a');
@@ -958,7 +1066,7 @@ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',b
 """
                 self.assertEqual(run(escape), {"closed": True, "focus": True,
                                                "location": page_frame.STUDIO_PAGE_PATH, "show": "needs-me"})
-                self.assertEqual(run(opening), {"open": True, "item": expected})
+                self.assertEqual(run(opening), {"retried": True, "open": True, "item": expected})
                 submit = r"""
 const done=arguments[0], dialog=document.querySelector('[data-list-review-dialog]');
 const form=dialog.querySelector('[data-studio-question-card] [data-review-form]');

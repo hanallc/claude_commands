@@ -4486,7 +4486,7 @@ Checkpoint 2cfdd87f1. Changed `scripts/message/test_notifier.py` (launcher stubs
 
 - Gate copies become reused slots; the largest copy held 11.2 GB of gate results in 472 folders of .git/cloud-gates.
 - `record.keep_result` keeps a result gzipped at `<place>/results/<YYYY-MM>/<record id>.json.gz` in the buildlog store (`store.RESULTS_DIR`). A cloud gate result goes under `aws`, beside its gate run record. `keep_log` and `keep_result` share `_keep_compressed`.
-- `cloud_gate.import_record` keeps the imported row after the record append, deletes `remote-result.json` from the gate folder and names the stored file in imported.json `result`. A store write failure is reported with `report_not_written` and leaves the folder file.
+- `cloud_gate_run.import_record` keeps the imported row without its `record` field after the record append, deletes `remote-result.json` from the gate folder and names the stored file in imported.json `result`. A store write failure is reported with `report_not_written` and leaves the folder file.
 - Commit ce1875a45. Production change.
 
 ### Phase 306 — verify.sh reads a runner result in its helper, and tests check the reading in process  · status: done

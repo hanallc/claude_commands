@@ -212,7 +212,7 @@ from scripts.production.list_destination import ListDestination
 from scripts.production.land_queue import BatchStopped as BatchStopped, BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, ssh_connect
-from scripts.lib import waiting_rows
+from scripts.lib import unit_runs, waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -1811,7 +1811,22 @@ class NoBatchGateRun(NamedTuple):
 NO_BATCH_GATE_RUN = NoBatchGateRun()
 
 
-def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_reservation.CheckpointWork | None:
+def _report_run_folders(work: phase_reservation.CheckpointWork, commit: str, folders: tuple[Path, ...]) -> None:
+    """Say that the release can miss the reservation, because the history names no single run folder."""
+    reservations: list[str] = []
+    for folder in folders:
+        with suppress(OSError, ValueError, recorder_snapshot.OldRecorderState):
+            reservations.append(phase_reservation.recorded_reservation(
+                phase_reservation.phase_directory(folder, work.phase)))
+    found = ("folders with this run: " + ", ".join(map(str, folders)) if folders
+             else "no run root and no unit folder holds this run")
+    checkpoint_gate.report("record", "warning", f"phase {work.phase}, checkpoint {commit[:7]}: reservation "
+                           + (", ".join(sorted(set(filter(None, reservations)))) or "unknown")
+                           + f" can stay active; searched {work.run}; {found}")
+
+
+def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow, *,
+                     report_folders: bool = False) -> phase_reservation.CheckpointWork | None:
     from scripts.direct import plan_history
 
     checkout = request.production.checkout
@@ -1826,7 +1841,7 @@ def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_rese
                       if isinstance(plan_history.read_run_history(path), plan_history.IncompleteRunHistory)]
         location = ", ".join(incomplete) or str(history)
         raise phase_reservation.StateRefused(f"{location}: {unreadable} unreadable checkpoint records for lookup of {commit}")
-    matches: set[phase_reservation.CheckpointWork] = set()
+    matches: dict[phase_reservation.CheckpointWork, tuple[Path, ...]] = {}
     for event in events:
         if event.get("phase_id") != request.phase or event.get("checkpoint_commit") != commit:
             continue
@@ -1840,13 +1855,18 @@ def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_rese
             continue
         if not isinstance(run, str) or not Path(run).is_absolute() or not isinstance(instance, str):
             raise phase_reservation.StateRefused(f"{history}: checkpoint {commit} has an invalid phase record")
-        matches.add(phase_reservation.CheckpointWork(Path(run), request.phase, instance))
+        folders = unit_runs.present_runs(Path(run), run_id if isinstance(run_id := event.get("run_id"), str) else "")
+        folder = folders[0] if len(folders) == 1 else Path(run)
+        matches[phase_reservation.CheckpointWork(folder, request.phase, instance)] = folders
     if len(matches) > 1:
         if (any(phase_reservation.checkpoint_has_berth_record(owner, work) for work in matches)
                 or phase_reservation.retained_checkpoint_key(owner, request.phase)):
             raise phase_reservation.StateRefused(f"{history}: more than one phase instance recorded checkpoint {commit}")
         return None
-    return next(iter(matches), None)
+    work = next(iter(matches), None)
+    if report_folders and work is not None and len(matches[work]) != 1:
+        _report_run_folders(work, commit, matches[work])
+    return work
 
 
 def _checkpoint_work_name(request: MergeRequest) -> str:
@@ -3121,11 +3141,13 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
              if request.staff_record is not None else None)
     if owner is not None and (is_test_kind(owner.kind) or isinstance(request.kind, CodeCheckpoint)):
         try:
-            work = _checkpoint_work(request, owner)
-            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head,
-                                                           work=work, repository=request.production.checkout)
+            work = _checkpoint_work(request, owner, report_folders=True)
+            release = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head,
+                                                                 work=work, repository=request.production.checkout)
         except (OSError, ValueError) as error:
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
+        if release.state is phase_reservation.BoundReleaseState.STAYS_HELD:
+            checkpoint_gate.report("record", "warning", release.detail)
     record(request, merge_head, tests_green)
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)

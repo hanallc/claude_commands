@@ -4,7 +4,7 @@ from scripts.build_queue.test_memory_feed_render import FIXTURE_MACHINE as FIXTU
 from scripts.build_queue import admission_state
 from scripts.build_targets import execution_transport
 from scripts.copies import remote_copy_records
-from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement
+from scripts.build_queue import admission_records, admission_service, execution_identity, placement
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ, PidNotReported, RemoteUse, UnknownUse
 import functools
 import json
@@ -26,7 +26,7 @@ from typing import Literal, TypedDict, cast, override
 from unittest import mock
 from scripts.aws_target import aws_cli, gate_dispatch, ledger
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.buildlog import aws_costs, charts, cost_actions, costs, machine_facts, store
+from scripts.buildlog import aws_costs, charts, cost_actions, costs, store
 from scripts.build_queue import (
     admission_client, admission_protocol as wire, memory_feed, step_estimator, progress_profile,
     queue_view, queue_snapshot, target_availability,
@@ -45,7 +45,7 @@ from scripts.build_queue.scope_activity import (
     RunningServiceJob, LiveBuildRun, NoLiveBuildRun, ScopeProcess, ScopeProcesses,
 )
 from scripts.lint import test_memory_admit as memory_tests
-from scripts.lib import atomic_file, background_read, conf, process_start, test_hang_guard
+from scripts.lib import atomic_file, background_read, process_start, test_hang_guard
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.review_links import console_theme
@@ -323,7 +323,6 @@ class MemoryFeedFixture(unittest.TestCase):
         page = memory_feed.page_document(seconds)
         self.assertIn(console_theme.TOKENS, page)
         self.assertIn(f"const SECONDS = {json.dumps(seconds)};", page)
-        self.assertIn(f"const buildLimitIcons = {json.dumps(memory_feed.build_limit_icons())};", page)
         self.assertNotRegex(page, r"__[A-Z_]+__")
         return page
 
@@ -926,11 +925,11 @@ process.stdout.write(JSON.stringify({
               mock.patch.object(charts, "page_data", return_value=report_fixture()) as provider,
               mock.patch.object(aws_costs, "read_saved_costs", return_value=fixed_costs),
               mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", return_value=timeline) as scheduled,
-              # Each cycle reads the clock for the loop, token dump, Mac source, and limits source.
+              # Each cycle reads the clock for the loop and the token dump.
               mock.patch.object(time, "monotonic", side_effect=(
-                  0.0, 0.0, 0.0, 0.0,
-                  100.0, 100.0, 100.0, 100.0,
-                  301.0, 301.0, 301.0, 301.0,
+                  0.0, 0.0,
+                  100.0, 100.0,
+                  301.0, 301.0,
               )) as clock,
               mock.patch.object(time, "sleep", side_effect=advance),
               mock.patch.object(memory_feed, "write_text_atomic", wraps=atomic_file.write_text_atomic) as write):
@@ -943,7 +942,7 @@ process.stdout.write(JSON.stringify({
             with self.assertRaises(FeedStopped):
                 _ = memory_feed.main([])
         self.assertEqual(queue.call_count, 3)
-        self.assertEqual(clock.call_count, 12)
+        self.assertEqual(clock.call_count, 6)
         self.assertEqual(report_calls_per_cycle, expected)
         self.assertEqual(scheduled_calls_per_cycle, expected)
         self.assertEqual(provider.call_args_list, [mock.call(7, n=3), mock.call(7, n=3)])
@@ -1090,9 +1089,12 @@ process.stdout.write(JSON.stringify({
                                  else placement.AllowedHost())
             destination = placement.PlacementDestination("mac", "mac", "mac", step_scope)
             candidate = placement.CandidateEligibility(destination, eligibility_state)
+            local = placement.PlacementDestination("local", "natedev", "natedev", step_scope)
+            candidates = (candidate,) if mac_only else (
+                placement.CandidateEligibility(local, placement.AllowedHost()), candidate)
             eligible = ("mac",) if mac_only else ("natedev", "mac")
             placed = rows if recorded_scope else rows[:1]
-            rows = tuple(replace(row, placement_candidates=(candidate,), placement_targets=eligible)
+            rows = tuple(replace(row, placement_candidates=candidates, placement_targets=eligible)
                          for row in placed) + rows[len(placed):]
         reading = replace(reading, view=replace(reading.view, waiting=rows))
         hold = targets.Held("fixture owner", "fixture hold", datetime.fromtimestamp(reading.explanation.now - 60, UTC),
@@ -1296,77 +1298,6 @@ process.stdout.write(JSON.stringify({
         _, table = self.render_assignment_table(payload)
         return output.getvalue().strip(), table, event
 
-    def lane_limits_page(self, *, gpu_slots: str = "3", mac_rules_unavailable: bool = False,
-                         aws_gpu_running: bool = False, target_switches: bool = False) -> memory_feed.MemoryPage:
-        names = ("claude_commands", "hana", "cargo-liner", "bevy_brp", "nateroids", "obsidian_knife")
-        settings = conf.path("build_targets")
-        original = settings.read_bytes() if settings.exists() else None
-        switches = ("enabled.hana-gpu=on\nenabled.natedev=on\nenabled.mac=on\nenabled.mac-linux=off\n"
-                    + "enabled.claude-aws=on\nlanes.mac-linux.claude_commands=1\nlanes.hana-gpu.hana=4\n"
-                    + "# whole: 0..1\nlanes.mac.hana=1\n"
-                    if target_switches else "")
-        _ = settings.write_text(switches + "lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
-            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=99\n"
-            + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
-            + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
-        try:
-            base = captured_reading()
-            policy = replace(base.explanation.policy,
-                gpu_tests=admission_records.GpuTestSlots(4, frozenset({"hana"})),
-                repository_runs=admission_records.RepositoryRunLimits({f"natedev.{name}": 1 for name in names[:3]}))
-            inputs = replace(base.explanation.decided_from, verify_run_owners={"hana": frozenset({"verified-hana"}),
-                "claude_commands": frozenset({"verified-commands"})})
-            local = gate.queue_read_from(inputs, policy)
-            waits = tuple(admission_records.WaitingStep(200 + index, f"hana-{index}", "builds", "nextest",
-                "/fixture/hana", 100 - index, admission_records.GIB, admission_records.RunLimitWait(1, 1, "hana", machine),
-                project="hana") for index, machine in enumerate(("natedev", "natedev", "mac")))
-            gpu_wait = replace(waits[0], pid=203, reason=admission_records.GpuSlotWait(4, 4))
-            local = replace(local, explanation=replace(local.explanation,
-                local_occupancy=admission_records.LocalAdmissionOccupancy((), inputs.verify_run_owners)),
-                view=replace(local.view, waiting=(*waits, gpu_wait)))
-            cloud = cloud_reading(local)
-            template = cloud.cloud[0]
-            origins = {name: f"https://example.invalid/team/{name}" for name in names}
-            cloud_runs = tuple(replace(template, owner=replace(template.owner, pid=template.owner.pid + index),
-                identity=replace(template.identity, folder=f"/fixture/{name}", session_id=f"cloud-{index}"))
-                for index, name in enumerate(("claude_commands", "cargo-liner")))
-            reading = replace(cloud, cloud=cloud_runs, cloud_slots=8, cloud_slots_used=4)
-            if aws_gpu_running:
-                step = admission_records.RunningStep("hana-gpu-session", "Hana GPU tests", "nextest", "/fixture/hana",
-                    0, admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
-                    pid=admission_records.PidNotRecorded(), started_at=inputs.now - 60,
-                    assignment_host="hana-gpu", assignment_target="hana-gpu")
-                clippy = replace(step, session_id="hana-clippy-session", session_name="Hana Clippy", step="clippy")
-                steps = (step, clippy)
-                runs = tuple(admission_records.ExplainedRunningStep(work, admission_records.AdmissionTimeNotRecorded(),
-                    0, 0, 0, owner=work.session_id) for work in steps)
-                reading = replace(reading, view=replace(reading.view, running=steps),
-                    explanation=replace(reading.explanation, running=runs))
-            gpu_claims = int(aws_gpu_running)
-            background = limits_view.Background(frozenset(origins.values()),
-                limits_view.Metric("money", 2.0, 50.0, "USD"), routes=limits_view.RoutesRead(),
-                aws_targets=frozenset({"hana-gpu"}),
-                origins=limits_view.Origins(resolved={f"/fixture/{name}": origin for name, origin in origins.items()}),
-                hana_gpu=limits_view.HanaGpuCapacity(target_config.CappedLane(4),
-                    limits_view.HanaGpuClaims(2 * gpu_claims, gpu_claims)))
-            mac_rules = {".claude": 1, "hana": 1, "bevy_brp": 1, "cargo-liner": 1}
-            mac = limits_view.MacReading(limits=limits_view.ReadingState.UNAVAILABLE if mac_rules_unavailable else mac_rules,
-                                         claims_readable=True)
-            snapshots = (snapshot(NATEDEV, targets.Running(())), snapshot(MAC, targets.Free()))
-            facts: machine_facts.SavedFacts = {"version": machine_facts.VERSION, "written": inputs.now, "machines": {
-                "natedev": machine_facts.facts("read", load=13.8, cpus=32, battery={"percent": 100, "mains": True}),
-                "mac": machine_facts.facts("read", link_ms=9, load=2.8, cpus=12, battery={"percent": 81, "mains": False}),
-                "aws": machine_facts.facts("box_running")}}
-            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
-                  mock.patch.object(machine_facts, "read_facts", return_value=facts),
-                  mock.patch.object(target_availability, "read_snapshots", return_value=snapshots)):
-                return memory_feed.reading(limit_source=lambda _: background, mac_source=lambda _: mac)
-        finally:
-            if original is None:
-                settings.unlink(missing_ok=True)
-            else:
-                _ = settings.write_bytes(original)
-
     def cloud_owner_page(self, step: str, owner: unit_labels.UnitLabels | None = None, *,
                          identity: wire.Identity | None = None) -> memory_feed.MemoryPage:
         """Use the same identity for running and waiting cloud steps."""
@@ -1412,8 +1343,7 @@ process.stdout.write(JSON.stringify({
             return memory_feed.reading()
 
     def owner_machine_page(self, owner: unit_labels.UnitLabels, *, ci: bool = False,
-                           local_what: str = "",
-                           limit_background: limits_view.Background | None = None) -> memory_feed.MemoryPage:
+                           local_what: str = "") -> memory_feed.MemoryPage:
         """Use the same owner across the local, Mac, and cloud rows."""
         reading = cloud_reading(with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission()))
         if local_what:
@@ -1434,8 +1364,6 @@ process.stdout.write(JSON.stringify({
               mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(
                   reading.explanation.now, (build,))),
               mock.patch.object(memory_feed, "mac_build_units", return_value={build.pid: owner})):
-            if limit_background is not None:
-                return memory_feed.reading(limit_source=lambda _: limit_background, mac_source=lambda _: None)
             return memory_feed.reading()
 
     def merge_group_fixture(self, changes: int = 3, *, keeper: str = "",
