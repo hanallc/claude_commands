@@ -252,6 +252,15 @@ os.execvp(program, [program, {str(self.remote)!r}])
         self.assertIn("the merged branches are not known: ", errors)
         self.assertIn("; the timer sweep covers all folders\n", errors)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires a file name that is not UTF-8")
+    def test_an_unreadable_branch_name_does_not_stop_the_tips_submission(self) -> None:
+        commit = self.next_commit()
+        _ = subprocess.run([b"git", b"-C", os.fsencode(self.repo), b"update-ref", b"refs/heads/bad-\xff", commit.encode()],
+                           check=True, capture_output=True, timeout=30)
+        submissions, errors = self.push_and_capture(commit)
+        self.assertEqual(submissions, [self.tips_landed_submission()])
+        self.assertIn("the merged branches are not known: ", errors)
+
     def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
         commit = self.next_commit()
         linked = self.linked_worktree("phase", commit)

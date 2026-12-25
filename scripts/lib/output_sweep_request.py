@@ -181,7 +181,7 @@ def _submit_merged_branches(repository: Path, *, merged: MergedCommits | Unknown
     else:
         try:
             branches = merged_worktree_branches(repository, merged)
-        except (OSError, subprocess.SubprocessError, worktree_records.Refused) as error:
+        except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
             reason = f"the merged branches are not known: {removal_guard.single_line(error)}"
     if branches:
         _submit_repository_sweep(repository, *branches)

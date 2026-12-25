@@ -255,6 +255,7 @@ class SessionSweepProofTests(unittest.TestCase):
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         if records == "order":
             sandbox.write_proof(session_sweep.SESSION_RULE.record)
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
             _ = output(sandbox.host_path(Path("/build")), "gone")
         outside = sandbox.outside.read_bytes()
         git = shutil.which("git")
@@ -312,6 +313,8 @@ class SessionSweepProofTests(unittest.TestCase):
                                  "remove_finished_numbered_copy"], printed)
         for path in (Path("/build/proof/unit/gone"), ENDED, Path("/build/proof/unit/7")):
             self.assertFalse(sandbox.host_path(path).exists(), printed)
+        folder = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY)
+        self.assertIn(json.dumps(str(ENDED)), (folder / (folder / sweep.FULL_SWEEP_REPORT).read_text().strip()).read_text())
 
 
 @final

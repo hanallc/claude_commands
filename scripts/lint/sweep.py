@@ -7537,9 +7537,6 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             return sweep_idle_outputs(finished, plan, cutoff, notices, removing=False)
         listing = plan.publish()
         print(f"removal list: {listing}")
-        if isinstance(scope, finished_output.AllSweepFolders):
-            write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
-                               mode=0o600)
         if removing:
             with steps.step("outputs"):
                 if finished.worktree_outputs:
@@ -7559,9 +7556,13 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         # The search for Git borrowers has a time limit of use. The removals of the sessions and of the copies follow
         # this judgment directly, so one search can serve all three (List 6305).
         session_rows = judge_sessions(plan, scope, cutoff, steps)
+        # The published list names each session folder before its removal.
+        _ = plan.publish()
+        if isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
+            # The first-run review reads this list, so the list has the session rows before it becomes the newest one.
+            write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
+                               mode=0o600)
         if removing:
-            # The published list names each session folder before its removal.
-            _ = plan.publish()
             status |= remove_finished_kinds(finished, session_rows, cutoff, notices, steps,
                                             remove_copies=remove_copies)
         judged = JudgedOutputs() if judge_all else JudgedOutputs.read()

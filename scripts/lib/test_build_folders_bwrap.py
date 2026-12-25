@@ -603,7 +603,7 @@ def stop(event, args):
     if event != "os.rmdir" or args[0] != stage.name:
         return
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    listing = folder / (folder / sweep.FULL_SWEEP_REPORT).read_text().strip()
+    listing = max(folder.glob("*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
     rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
     assert any(row.path == stage and sweep.row_kind(row) is None for row in rows), rows
     signal.raise_signal(signal.SIGTERM)
