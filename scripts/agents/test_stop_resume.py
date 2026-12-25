@@ -6011,6 +6011,8 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(result, stop_resume.ProfileSwitchPending(
                             f"{world.member.name}: the session runs, but the unread messages {messages} of " +
                             f"{world.member.current_session} are not saved: fixture staff is unreadable"))
+                        assert isinstance(result, stop_resume.ProfileSwitchPending), result
+                        self.assertEqual(result.short_reason, "The session runs, but its unread messages are not saved.")
                         self.assertEqual((kept, len(world.running)), ([], 1))
                         self.assertIsInstance(world.claim, moves.MemberMoveClaim)
                         result = world.switch("claude", case)
@@ -6233,7 +6235,7 @@ class StopResumeTests(unittest.TestCase):
                     refused = world.switch("codex", "refused")
                     assert isinstance(refused, stop_resume.ProfileSwitchPending), refused
                     self.assertIn("the move to codex1 is still open", refused.reason)
-                    self.assertEqual(refused.short_reason, "an earlier move to codex1 is not complete")
+                    self.assertEqual(refused.short_reason, "An earlier move to codex1 is not complete.")
                     self.assertEqual(world.row, before)
                 self.assertEqual((world.stopped, world.launches), ([], []))
 

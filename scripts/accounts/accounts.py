@@ -5073,21 +5073,41 @@ def move_result_line(result: SessionMoveOutcome) -> str:
     return stop_results.claude_up_line(result)
 
 
-def move_result_short_reason(result: SessionMoveOutcome) -> str:
-    """Tell the row of the session why its move waits. The line of the result also has the session ID and the command."""
+# A reason can start with one of these commands. A command keeps its small letters.
+_COMMAND_NAMES = frozenset(("agents", "git", "herdr", "ssh"))
+# A first word with a digit, a colon or a different sign can be a name, for example codex1, morty: or w1:p1.
+_PLAIN_FIRST_WORD = re.compile(r"[a-z]+(?=[ ,]|$)|(?:anomaly|unconfirmed)(?=:)")
+
+
+def _reason_sentence(reason: str) -> str:
+    """Start the reason with a capital and end it with a period. A name keeps its first letter."""
+    text = reason.strip()
+    first = _PLAIN_FIRST_WORD.match(text)
+    if first is not None and first[0] not in _COMMAND_NAMES:
+        text = text[0].upper() + text[1:]
+    return text if not text or text.endswith((".", "?", "!", "…")) else f"{text}."
+
+
+def move_result_short_reason(result: SessionMoveOutcome | str) -> str:
+    """Tell the row of the session why its move waits. The line of the result also has the session ID and the command.
+
+    A text is the reason of a move that has no outcome here, for example from an older version on the other machine.
+    """
+    if isinstance(result, str):
+        return _reason_sentence(result)
     if isinstance(result, SessionMoveRefused):
-        return result.reason
+        return _reason_sentence(result.reason)
     if isinstance(result, stop_results.ResumePending):
-        return f"the session stopped and waits to start on {result.account}"
+        return f"The session stopped and waits to start on {result.account}."
     if isinstance(result, moves.MoveInProgress):
-        return f"a move to {result.account} already runs"
+        return f"A move to {result.account} already runs."
     if isinstance(result, moves.MoveWaitingForRow):
-        return "another operation uses this session now"
+        return "Another operation uses this session now."
     if isinstance(result, stop_results.MoveHandedOff):
-        return "the move runs now"
+        return "The move runs now."
     if isinstance(result, SessionIdlePaneClosed):
-        return "the next task starts the session"
-    return f"the session runs on {result.account}"
+        return "The next task starts the session."
+    return f"The session runs on {result.account}."
 
 
 @dataclass(frozen=True)

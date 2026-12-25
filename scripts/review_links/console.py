@@ -257,8 +257,9 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
             row.update(state=state, operation_id=item["operation_id"] or report.get("operation_id", ""),
                        request_id=request_id or report["request_id"], preview_id=preview_id)
             if state == "pending" and status == "confirmed" and not item["reason"]:
-                row["reason"] = "the page cannot confirm the selected model and account"
-            if short := item.get("short_reason"):
+                row["reason"] = "The page cannot confirm the selected model and account."
+            short = accounts.move_result_short_reason(item.get("short_reason") or str(row["reason"]))
+            if short != row["reason"]:
                 row["short_reason"] = short
             if proved:
                 row["proof"] = dict(profile=desired, account=observed_account, revision=revision)

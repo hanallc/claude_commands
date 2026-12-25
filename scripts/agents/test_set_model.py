@@ -1349,7 +1349,7 @@ unit.director=flex
             first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
             self.assertEqual((first.exit_code, first.report.get("status")), (1, "pending"), first)
             self.assertEqual({item["member"]: item.get("short_reason") for item in first.report.get("members", [])},
-                             {"brain": None, "desk": "the session stopped and waits to start on claude1"})
+                             {"brain": None, "desk": "The session stopped and waits to start on claude1."})
             _ = self.registry.write_text(self.registry.read_text() + "# A later edit.\n")
             second = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
         self.assertEqual(calls, [("staff-brain", "staff-desk"), ("staff-desk",)])
@@ -1698,7 +1698,7 @@ unit.director=flex
             preview = accounts.preview_move(scope, target, request)
             first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
             self.assertEqual(first.report.get("status"), "pending")
-            self.assertEqual([item.get("short_reason") for item in first.report.get("members", [])], ["Offline"])
+            self.assertEqual([item.get("short_reason") for item in first.report.get("members", [])], ["Offline."])
             capacity.return_value = accounts.ProfileAccountCapacity("", ())
             retry = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
             self.assertIn("no capacity for fable", retry.report["reason"])
@@ -1779,9 +1779,9 @@ unit.director=flex
             self.assertNotEqual(retry.report.get("observed_account"), "claude2")
 
             fixture.account_home = self.root / ".claude1"
-            busy = "another operation uses this session now"
+            busy = "Another operation uses this session now."
             for outcome, words, short, older in (
-                    (accounts.SessionMoveRefused(row.id, "Offline"), "not moved", "Offline", False),
+                    (accounts.SessionMoveRefused(row.id, "Offline"), "not moved", "Offline.", False),
                     (moves.MoveWaitingForRow(row.id, "Offline"), "move pending", busy, False),
                     (accounts.SessionMoveRefused(row.id, "Offline"), "not moved", None, True)):
                 request = uuid4().hex
@@ -2383,7 +2383,7 @@ unit.director=flex
             self.assertEqual((code, text), (1, "the member paused during the switch. To finish the move, "
                                                + f"run `agents resume {world.member.name}`."))
             [member] = report.get("members", [])
-            self.assertEqual(member.get("short_reason"), "the session paused during the move")
+            self.assertEqual(member.get("short_reason"), "The session paused during the move.")
             options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(options.command, "resume")
 
@@ -3130,7 +3130,7 @@ unit.director=flex
                 outcomes = {item["owner"]: item for item in pending.report.get("members", [])}
                 self.assertEqual([outcomes[row.id]["status"] for row in workers], ["confirmed", "confirmed", "pending"])
                 self.assertIn("is still open. To finish it, run `agents ", outcomes[workers[2].id]["reason"])
-                self.assertRegex(outcomes[workers[2].id].get("short_reason", ""), r"^an earlier move to \w+ is not complete$")
+                self.assertRegex(outcomes[workers[2].id].get("short_reason", ""), r"^An earlier move to \w+ is not complete\.$")
                 self.assertEqual(imports, [row.id for row in workers[:2]])
                 self.assertEqual(resumed, imports)
                 finish.assert_not_called()

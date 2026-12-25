@@ -3073,7 +3073,7 @@ background:var(--card);color:var(--ink-2)}
 [data-pilot-profiles] [data-move-running]{margin-left:0}
 button.move-failed[data-workers-move]{width:9rem}
 [data-accounts] button.move-failed,.role-profiles button.move-failed,.role-profiles [data-pilot-profiles] button.move-failed{display:-webkit-box;
--webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin:4px 0 0;
+-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;margin:4px 0 0;
 border:0;padding:0;background:none;color:var(--error);font:inherit;font-size:.82rem;text-align:left;
 white-space:normal;overflow-wrap:anywhere;cursor:pointer}
 [data-accounts] button.move-failed.warning,.role-profiles button.move-failed.warning{color:var(--warning)}
@@ -3507,7 +3507,7 @@ async function moveReply(action,response){
  try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
  if(!response.ok){
   const failure=response.status<500 ? new PageSaveRefusal(result.reason) : new Error(result.reason);
-  throw Object.assign(failure,{reason:result.reason,refused:result.state==='refused'});
+  throw Object.assign(failure,{reason:result.reason,short_reason:result.short_reason,refused:result.state==='refused'});
  }
  if(action!=='preview' && result.state!=='moving') noteAccountSuccess('Accounts');
  return result;
@@ -4214,7 +4214,7 @@ function memberMoveState(id,move,again){
  return again;
 }
 function moveFailureText(move){
- return (move.state==='pending' ? 'Pending: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.short_reason || move.reason || 'the move result is unavailable');
+ return (move.state==='pending' ? 'Pending: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.short_reason || move.reason || 'The move result is unavailable.');
 }
 function moveRowValues({role,member,profile_key}){
  const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
@@ -4870,7 +4870,8 @@ async function refreshMoveReceipts(version){
    if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
    else if(move.lost){
     const error=move.lost;
-    move.lost=null;move.state='failed';move.reason=error.reason || 'the server did not answer; try again';
+    move.lost=null;move.state='failed';move.reason=error.reason || 'The server did not answer. Try again.';
+    move.short_reason=error.short_reason;
     void showAccountFailure(document.createElement('span'),'Accounts',error,moveFailureText(move));
    }else if(moves.some(other=>other.state==='moving' && moveScopeKey(other.scope)===key) ||
     (move.row ??= moveRowValues(move.scope))!==moveRowValues(move.scope)) pressedMoves.delete(key);
@@ -5300,7 +5301,7 @@ async function finishMove(move,reply){
  try{
   await reply;
  }catch(error){
-  if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
+  if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;move.short_reason=error.short_reason;}
   // The server can have this request. The next read of the moves shows if it does.
   else move.lost=error;
  }

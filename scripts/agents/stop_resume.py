@@ -1785,7 +1785,7 @@ class OpenMoveRefused(ValueError):
 
     def __init__(self, row: StaffRow, request: moves.MemberMoveRequest) -> None:
         super().__init__(open_move_refusal(row, request))
-        self.short_reason: str = f"an earlier move to {request.account} is not complete"
+        self.short_reason: str = f"An earlier move to {request.account} is not complete."
 
 
 def _pending_after_error(error: Exception) -> ProfileSwitchPending:

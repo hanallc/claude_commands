@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import NamedTuple, cast
 
+from scripts.accounts import accounts
+
 
 class MoveRunState(StrEnum):
     MOVING = "moving"
@@ -51,11 +53,11 @@ class MoveReply(NamedTuple):
         """Give the text that the row shows for this reason. Several reasons give the number of sessions."""
         reasons = self._member_reasons(state, "short_reason")
         if len(reasons) > 1:
-            return f"{len(reasons)} sessions"
-        return "".join(reasons) or reason
+            return f"{len(reasons)} sessions wait." if state == MoveRunState.PENDING else f"{len(reasons)} sessions."
+        return "".join(reasons) or accounts.move_result_short_reason(reason)
 
     def _reason(self) -> str:
-        return str(self.payload.get("reason") or "the move result is unavailable")
+        return str(self.payload.get("reason") or "The move result is unavailable.")
 
 
 @dataclass(frozen=True)

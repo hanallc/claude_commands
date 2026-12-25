@@ -7195,7 +7195,7 @@ window.fetch=async(path,options)=>{
   rejectSubmit=true;field('[data-move-submit]').click();await flush();
   await flush();
   const failed=()=>row().querySelector('button[data-move-member-mark]');
-  check(!dialog.open && failed()?.textContent==='Not moved: the server did not answer; try again' &&
+  check(!dialog.open && failed()?.textContent==='Not moved: The server did not answer. Try again.' &&
    JSON.stringify(submits.at(-1).target)==='{"account":"claude1"}','Show a lost account move.');
   failed().click();await flush();
   check(dialog.open && field('[name=target][value=claude1]').checked,'The failure opens the saved account.');
@@ -7558,12 +7558,12 @@ window.fetch=async(path,options)=>{
   const openMove={scope:{group:'producers',member:'producer-1'},target:{account:'claude2',profile:'claude:sonnet:xhigh'},
    request_id:'open-member',state:'pending'};
   const fullReason='producer-1: move pending: another operation holds this row. Run again: agents move producer-1 claude2';
-  runs=[{...openMove,reason:fullReason,short_reason:'another operation uses this session now'}];
+  runs=[{...openMove,reason:fullReason,short_reason:'Another operation uses this session now.'}];
   receipts=[{...getRows(openMove)[0],...openMove,preview_id:'open-member-preview',operation_id:'open-member-op'}];
   await refreshMoves();
   document.querySelector('[data-role-toggle=producer]').click();
   const memberMark=()=>document.querySelector('[data-profile-member=producer-1] [data-move-member-mark]');
-  check(memberMark()?.textContent==='Pending: another operation uses this session now' && memberMark().title===fullReason,
+  check(memberMark()?.textContent==='Pending: Another operation uses this session now.' && memberMark().title===fullReason,
    'The session row shows a short reason. Its title has the full reason.');
   check(!sameColor(memberMark(),'error') && sameColor(memberMark(),'warning'),'A pending session row has the warning color.');
   const weight=getComputedStyle(memberMark()).fontWeight;
@@ -7577,8 +7577,8 @@ window.fetch=async(path,options)=>{
   runs=[{...openMove,state:'failed',reason:longReason}];
   await refreshMoves();
   const lines=memberMark().getBoundingClientRect().height/parseFloat(getComputedStyle(memberMark()).lineHeight);
-  check(lines>1.5 && lines<2.2 && memberMark().scrollHeight>memberMark().clientHeight && memberMark().title===longReason,
-   'A long reason has two lines in the row. Its title has the full reason.');
+  check(lines>2.5 && lines<3.2 && memberMark().scrollHeight>memberMark().clientHeight && memberMark().title===longReason,
+   'A long reason has three lines in the row. Its title has the full reason.');
   runs=openRuns;receipts=openReceipts;
   await refreshMoves();
   const asked=requests.length;
@@ -7636,7 +7636,7 @@ Object.defineProperty(window,'saveOutbox',{get:()=>store,set(outbox){
  try{
   releaseMoveData();await flush();await flush();
   check(submits.length===2 && mark('producer')==='Saving' && mark('showrunner')==='Saving','Show the saves that wait.');
-  answers['timed-producer'](Response.json({state:'refused',reason:'The account is full.'},{status:409}));
+  answers['timed-producer'](Response.json({state:'refused',reason:'the account is full',short_reason:'The account is full.'},{status:409}));
   answers['timed-showrunner'](Response.json({state:'scheduled'}));
   await flush();await flush();
   check(mark('producer')==='Not moved: The account is full.','The row shows the reason of the server.');

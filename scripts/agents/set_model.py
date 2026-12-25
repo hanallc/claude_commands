@@ -2110,7 +2110,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                 if claim.request.operation in (operation.id, operation.previous):
                     pending = stop_resume.ProfileSwitchPending(
                         f"the member paused during the switch. To finish the move, run `agents resume {row.name}`.",
-                        "the session paused during the move")
+                        "The session paused during the move.")
                 else:
                     refusal = stop_resume.OpenMoveRefused(row, claim.request)
                     pending = stop_resume.ProfileSwitchPending(str(refusal), refusal.short_reason)
