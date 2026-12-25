@@ -680,7 +680,6 @@ The AWS upload currently supplies times for test modules only.
 If the AWS box cannot install the checker, natedev runs the type check after the tests pass.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
-The AWS limit of the Builds page counts these slots.
 The route checks the cloud gate switch and lane before it reads deployment state.
 The worker checks both values again before it sends a launch request.
 
@@ -2646,7 +2645,7 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   A lane count of zero stops new work. A positive whole number limits concurrent runs.
   Each target switch writes `enabled.<target>` in `build_targets.conf` and keeps the placement order.
   The page dims the lane controls when the target is off.
-  Builds and Machines check the displayed switch or lane value before each save.
+  The console checks the displayed switch or lane value before each save.
   The journal stores lane counts without leading zeros.
 - **machines** and **test_machines** show the ordered lists in `cloud_gate.conf`, including types that are off.
   Each row shows the lowest current Spot price and its zone in the configured regions.
@@ -2674,5 +2673,4 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   If the Task closes before deployment, select **File task** to request another Task.
 - The page shows each edit immediately. It saves changes in order.
   If a save fails, the page restores the saved value and shows the reason beside the item.
-- Known limit: the server can retry an old add, remove, on or off after a restart and a failed first retry.
-  That retry can undo a newer opposite action on the same machine.
+  The server also keeps this order after a restart: a newer change waits for the retry of an older one.

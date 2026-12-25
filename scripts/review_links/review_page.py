@@ -45,6 +45,7 @@ from scripts.nightly_review import candidates
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
+from scripts.review_links.start_order import StartJob
 from scripts.review_links.studio_cache import PageReaders, SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
@@ -2070,6 +2071,7 @@ class ReviewSnapshotCache:
     _stop: threading.Event = field(default_factory=threading.Event,init=False)
     _busy: bool = field(default=False,init=False)
     _first_build_failed: bool = field(default=False, init=False)
+    _news_waits_for_first_build: bool = field(default=False, init=False)
     _initialization_requested: bool = field(default=False,init=False)
     _generation: int = field(default=0,init=False)
     readers: PageReaders = field(default_factory=PageReaders, init=False)
@@ -2124,6 +2126,7 @@ class ReviewSnapshotCache:
         """Allow a short first build to finish before the browser needs a retry."""
         with self._condition:
             if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive() and self.initialize_on_start:
+                self.readers.start_order.need(StartJob.REVIEW)
                 # A failed build waits for the idle deadline until a page reads.
                 self.readers.review.read()
                 if not self._condition.wait_for(
@@ -2140,18 +2143,27 @@ class ReviewSnapshotCache:
         return self.retained()
 
     def read_news(self) -> None:
-        """Wait for the check that ends a quiet period."""
+        """Wait for the check that ends a quiet period. Only one request at a time waits for the first build."""
         reader = self.readers.review
         with self._condition:
             reader.read()
             resumed = reader.resumed
             if reader.checked >= resumed or not self._thread.is_alive():
                 return
-            if not self._initialization_requested and isinstance(self._snapshot, SnapshotUnavailable):
-                self._initialization_requested = True
-                self._request_check()
-            _ = self._condition.wait_for(
-                lambda: reader.checked >= resumed or self._stop.is_set(), timeout=10)
+            first_build = isinstance(self._snapshot, SnapshotUnavailable)
+            if first_build:
+                if self._news_waits_for_first_build:
+                    return
+                self._news_waits_for_first_build = True
+            try:
+                if first_build and not self._initialization_requested:
+                    self._initialization_requested = True
+                    self._request_check()
+                _ = self._condition.wait_for(
+                    lambda: reader.checked >= resumed or self._stop.is_set(), timeout=10)
+            finally:
+                if first_build:
+                    self._news_waits_for_first_build = False
 
     def current(self) -> ReviewSnapshot:
         """Wait for one source check after a save before listing open items."""
@@ -2188,6 +2200,7 @@ class ReviewSnapshotCache:
         self._check_failed = failed
         self.readers.review.checked = resumed
         self._condition.notify_all()
+        self.readers.start_order.finish(StartJob.REVIEW)
         if wake_studio:
             self.on_review_publication()
 
@@ -2200,6 +2213,7 @@ class ReviewSnapshotCache:
 
         with self._condition:
             if not ready() and self._thread.is_alive():
+                self.readers.start_order.need(StartJob.REVIEW)
                 if isinstance(self._snapshot, ReviewSnapshot) or (not self._busy and not self.initialize_on_start):
                     self._initialization_requested = True
                     self._request_check()
@@ -2669,6 +2683,8 @@ class ReviewSnapshotCache:
         return self._timed_build(cause, self._build_from_stores)
 
     def _update(self) -> None:
+        if not self.readers.start_order.wait_turn(StartJob.REVIEW):
+            return
         last_failure: str | None = None
         retry_build = False
         full_build_requested = False
@@ -3177,7 +3193,7 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
                  else inputs.names.html(entry.who, actor_label))
         rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
                        +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                       +html.escape(words)+' <small>— '+actor+'</small></span></li>')
+                       +html.escape(words)+(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
     if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         return ''.join(reversed(rows.values()))
     asks = change_page.native_asks(item.log)
@@ -4508,6 +4524,7 @@ const reviewWordsUnsent='Saved. Your words are still unsent.';
 const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' ? result.send_failure : '';
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewUnreadableSave=''' + json.dumps(page_frame.UNREADABLE_SAVE) + r''';
+const reviewUnconfirmedSave=''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''';
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function createReviewSaveReports(drafts,requestSignal,changed){
@@ -4558,9 +4575,13 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    }
    const alertPending=result.alert_pending===true;
    if(!alertPending) removeReport(attempt);
+   const foundSaved=result.outcome==='saved' && typeof result.words_saved==='boolean' && !reviewReplyDeliveryFailure(result);
+   if(foundSaved){
+    report.foundSaved?.(result);
+    delete report.foundSaved;
+   }
    if(report.confirmItemWords){
-    if(result.outcome==='saved' && typeof result.words_saved==='boolean' && !reviewReplyDeliveryFailure(result))
-     report.confirmItemWords();
+    if(foundSaved) report.confirmItemWords();
     return;
    }
    const key=report.body.get('row'),draft=drafts.get(key);
@@ -4975,7 +4996,7 @@ async function reviewFetch(url,options){
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
- unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished
+ unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
@@ -4997,7 +5018,7 @@ async function saveReviewAction(data,{
    draft.failureAttempt=failedAttempt;
    reviewDraftsChanged();
   }
-  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords});
+  reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords,foundSaved});
  };
  try{
   const later=action==='later';
@@ -5055,7 +5076,7 @@ async function saveReviewAction(data,{
   if(typeof result?.answer!=='string' || typeof result.words_saved!=='boolean'){
    hold.restore();
     if(carriesOptionalWords) offerFeedbackRetry();
-   unconfirmed('');
+   unconfirmed(reviewUnconfirmedSave);
    noteFailure(reviewUnreadableSave,true);
    return;
   }
@@ -5084,7 +5105,7 @@ async function saveReviewAction(data,{
    const refusedAttempt=typeof result?.failure_attempt==='string' ? result.failure_attempt : undefined;
    if(lostReply && !refusedAttempt){
     if(carriesOptionalWords) offerFeedbackRetry();
-    unconfirmed('');
+    unconfirmed(reviewUnconfirmedSave);
     noteFailure(error.message,true);
     return;
    }
@@ -5346,7 +5367,8 @@ function bindCard(row,zone,settings){
     finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
    },
    failed:report,
-   unconfirmed:report,
+   // Show no reason while the page checks the outcome of the save.
+   unconfirmed:()=>report(''),
    deliveryFailed:report,
    undone:message=>{
     report(message);
@@ -6072,9 +6094,10 @@ function bindForm(row){
     else applySaved();
    },
    failed:showFailure,
-   unconfirmed:message=>{
+   unconfirmed:()=>{
     if(draftAtSubmit?.draft.feedback) retainDeliveryCard();
-    showFailure(message);
+    // Show no reason while the page checks the outcome of the save.
+    showFailure('');
    },
    deliveryFailed:message=>{
     retainDeliveryCard();

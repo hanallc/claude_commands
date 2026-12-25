@@ -1033,6 +1033,30 @@ class ListPageTests(ListPageFixture):
                                                  review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertIn('Changes · 1 of 5 closed', withdrawn)
 
+    def test_a_closed_change_names_only_the_one_who_closed_it(self) -> None:
+        item, page, status = self.linked_change_records()
+        reason, earlier = 'The change is obsolete.', merge_records.EARLIER_VERDICT
+        with patch.object(change_review, '_commit'), patch.object(change_review, 'append_row_review_log'):
+            # A verdict of nate from before the log has only the Verdict cell.
+            for row, verdict in (('C1', 'works'), ('C3', change_review.WITHDRAWN), ('C4', earlier)):
+                result = change_review.record_verdict(page.review_list, row, verdict, NOW.date(), page.production)
+                self.assertIsInstance(result, change_review.VerdictRecorded)
+        with patch.object(change_review, '_commit'), patch.object(change_review, '_caller_name', return_value='sdlc'):
+            self.assertTrue(change_review.withdraw_row(page.review_list, 'C2', reason, NOW, page.production))
+            change_review.record_review_log(page.review_list, 'C4', f'closed: {earlier}', page.production,
+                                            who=change_review.BACKFILL_CLOSER)
+
+        changes = review_page.read_linked_changes(status.root, {f'sdlc/C{number}' for number in range(1, 5)},
+                                                  staff.snapshot(), zone=user_zone())
+        self.assertEqual({key: [(event.who, event.words) for event in change.log[1:]] for key, change in changes.items()}, {
+            'sdlc/C1': [('nate', 'works')],
+            'sdlc/C2': [('sdlc', f'Withdrawn: {reason}')],
+            'sdlc/C3': [('', change_review.WITHDRAWN)],
+            'sdlc/C4': [(change_review.BACKFILL_CLOSER, f'closed: {earlier}')],
+        })
+        card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', 'sdlc/C3')
+        self.assertIn('<span>withdrawn</span></li>', card)
+
     def test_item_keeps_a_logged_fault_open_in_both_backfill_orders(self) -> None:
         item, page, status = self.linked_change_records()
         earlier = merge_records.EARLIER_VERDICT
@@ -1880,7 +1904,7 @@ class ListPageTests(ListPageFixture):
    const draft=capture();
    return {...draft,clear:()=>{draft.clear();confirmReceipt();}};
   };
-  const changeRow='sdlc/C'+number;
+  const changeRow='sdlc/C'+number,notice=()=>change(number)?.querySelector('[data-change-notice]')?.textContent;
   window.fetch=async(url,options)=>{
    if(url===reviewSaveFailurePath && new URLSearchParams(options.body).get('row')===changeRow){
     const response=await fetchPage(url,{...options,headers:[...options.headers,['X-Fixture-Change','C'+number]]});
@@ -1901,7 +1925,7 @@ class ListPageTests(ListPageFixture):
   };
   try{
    thumb(number,'not works').click();
-   await ready(()=>!change(number).querySelector('[data-change-notice]').textContent,'an empty notice');
+   await ready(()=>notice()==='The server did not confirm the save.','the reason that the save is not confirmed',null);
    check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
    if(newer) edit(itemWords(),newer);
    const receipt=await receiptReady;
@@ -1914,6 +1938,7 @@ class ListPageTests(ListPageFixture):
    form.captureWords=capture;
    window.fetch=fetchPage;
   }
+  await ready(()=>notice()==='','no reason after the check found the save',null);
   await refreshList();
   await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
   await openChange(number);

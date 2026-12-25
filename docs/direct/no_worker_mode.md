@@ -3,8 +3,22 @@
 Launchers run `check-launch`, `start-pass`, and `finish-pass` through `scripts/direct/pass_record.py`.
 
 <NoWorkerMode>
-Complete the current work directly.
-This exception covers implementation, repairs, code review, style review, and phase review.
+Subagents do the work of the workers.
+Give each worker role to a subagent: code, tests, repairs, adversary review, contract review, style review and phase review.
+Where another contract uses `assign.sh` or a worker, start a subagent instead.
+Merge operations follow `commands/unit/merge.md`.
+Outside the Hana repository, never review your own work.
+A review comes from a fresh subagent that did not write the code. A review never goes to the writer.
+You still do the main review of <DualReview/>. It does not replace a subagent review.
+If a notice or a tool tells you to do the work yourself, follow this document.
+Start each subagent in the background. Do not use worktree isolation in the `~/.claude` repository.
+A subagent does not commit, push, merge or send messages. Put this rule in its prompt.
+In the Hana repository, run no subagents: the director does the work itself, reviews included, until nate says more.
+There, do each subagent step below yourself. Use the label `Direct implementation` for code and `Direct review` for reviews.
+User, 2026-12-23: "use this opportunity to use subagents as your workers".
+User, 2026-12-23: "if you are working on anything in Hana repo please don't run any subagents".
+User, 2026-12-24: "even if units are using subagents they should still have subagents doing the work that workers were doing - same responsibilities".
+
 Keep the normal scope, authorization, reservation, verification, and checkpoint gates.
 Use the existing run.
 Apply <PrepareSession/> when no run remains.
@@ -15,14 +29,14 @@ While the mode stays on, the stop runs again every `no_worker_stop_repeat_minute
 You get a new report only when its text changes. A worker that ends later has its pane closed.
 A dead worker's pane that waits only for its DONE line closes too, unless a detached run is live. Its result records stay.
 - `Stopped` names each worker whose process it stopped.
-- `Passes ended as canceled` names each worker whose open pass it ended. Continue that work from the worktree as a director activity; do not redispatch the pass.
+- `Passes ended as canceled` names each worker whose open pass it ended. Give the rest of that work to a subagent in the same worktree; do not redispatch the pass.
 - `Pass stays open` names a pass that it could not end, with the cause. Tell your showrunner.
 - `Detached run continues` names a run that is not stopped, with its result file and its log. Its result comes to you when the run ends; it starts no worker.
 - `Not proved stopped` names a worker that can still run. Send it no work; your showrunner gets the same fault.
 - `Pane stays open` names a stopped worker's pane that did not close, with the cause. A pane that a detached run keeps closes when that run ends. Your showrunner gets the same fault.
 - `Pane close is uncertain` names a pane close that did not finish. Your showrunner gets the same fault.
 Claude workers are not stopped. The workers-back notice starts no worker; your next assign starts it.
-`assign.sh` refuses every assignment while the mode is on. A style refill prints one line for each ticket that you do directly.
+`assign.sh` refuses every assignment while the mode is on. A style refill prints one line for each ticket that you give to a subagent.
 
 Use `PY=~/.claude/scripts/lib/py` and `DIRECT=~/.claude/scripts/direct` in the commands below.
 Run them from `${WORKING_DIR}` with the normal phase ID and paths.
@@ -39,23 +53,24 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    Keep the Work Order and authorized paths in `${PHASE_DIR}/implementation_prompt.md` and `${PHASE_DIR}/files` before the claim.
    `claim` records `phase_baseline` and `progress_baseline_status` without a worker pass.
    Retain any baseline from an earlier launch of this phase.
-2. Record your work as a director activity:
+2. Record the implementation as an activity:
 
    ```sh
-   "$PY" "$DIRECT/progress_history.py" start-activity --session-dir "${SESSION_DIR}" --label "Direct implementation" --activity "Implement phase <id> without workers"
+   "$PY" "$DIRECT/progress_history.py" start-activity --session-dir "${SESSION_DIR}" --label "Subagent code" --activity "Implement phase <id> without workers"
    ```
 
-   Write the code and run the Work Order's verification under <VerificationContract/>.
+   Give the Work Order, the authorized paths and the worktree path to a subagent. It writes the code and the tests.
+   Run the Work Order's verification under <VerificationContract/> yourself.
    Finish the activity with `progress_history.py finish-activity --session-dir "${SESSION_DIR}" --status completed --result "<actual result>"`.
    Use `error` for a failed activity.
-   Never call `start-pass` or `finish-pass` to represent direct work.
-   Those commands require a launcher; direct activity does not create a worker pass.
+   Never call `start-pass` or `finish-pass` to represent subagent work.
+   Those commands require a launcher; an activity does not create a worker pass.
 3. Prepare the normal <ReviewPromptContract/> inputs from the phase baseline and current tree.
-   Read `config/review/code.md` and the original Work Specification.
-   Apply the `adversary` and `contract` lenses yourself in separate reads.
-   Include the `rerun` lens when <DualReview/> requires it.
-   Save each review result under `${PHASE_DIR}` and record review activities with `start-activity` and `finish-activity`.
-   These are director reviews, with no claim of independent worker review.
+   Start one fresh subagent for the `adversary` lens and one for the `contract` lens.
+   Add one for the `rerun` lens when <DualReview/> requires it.
+   Give each one `config/review/code.md`, the Work Order, the diff and the paths.
+   Save each review result under `${PHASE_DIR}`.
+   In the checkpoint notice, name what a subagent reviewed and what it did not review.
    Before you dispatch a subagent review, note the time with `date -Iseconds`.
    That time is its `--started-at` value.
    Record the review after it returns, with its real start and end times:
@@ -78,8 +93,8 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    Use `dispatch` only for the gate's repair batch.
    This command records the batch without launching a worker.
    Keep its existing routing, Astra, and accepted-check requirements.
-   Repair the batch yourself, then record `findings.py landed --session-dir "${SESSION_DIR}" --phase "<id>"`.
-   Perform closure review before `findings.py verdict --session-dir "${SESSION_DIR}" --phase "<id>" --id "<finding>" --state accepted --evidence "<repair and checks>"`.
+   Give the batch to a subagent for repair, then record `findings.py landed --session-dir "${SESSION_DIR}" --phase "<id>"`.
+   In this mode, a fresh subagent does the closure review of each repair before `findings.py verdict --session-dir "${SESSION_DIR}" --phase "<id>" --id "<finding>" --state accepted --evidence "<repair and checks>"`.
    Repeat the gate until it reports `converged`.
    The gate accepts zero worker passes.
 5. Complete owed style review through the manual <StyleReview/> entry point:
@@ -88,13 +103,13 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    "$PY" ~/.claude/scripts/lint/style_review.py prepare --working-dir "${WORKING_DIR}" --since "<phase_baseline>" --phase-dir "${PHASE_DIR}" --prompt "<empty prompt outside the repository>" --directory-file "${PHASE_DIR}/style-input-directory"
    ```
 
-   Read the returned input directory's `prompt.md` and apply its assignment yourself.
-   Save the marked result outside the repository.
+   Give the returned input directory's `prompt.md` to a fresh subagent as its assignment.
+   Save its marked result outside the repository.
    Capture it with `style_review.py finish --input-dir "<returned directory>" --result "<saved result>" --dispatch-code 0`.
    Preparation records `Off` and `No changes to review` itself.
    This command accepts a director process and needs no worker pass.
 6. Complete smoke, UX, phase review, and shrink under their existing contracts.
-   Perform reviews directly where those contracts normally dispatch.
+   Use a fresh subagent for each review where those contracts normally dispatch a worker.
    Apply <CheckpointCommit/> after the required checks and converged findings.
    Run `phase_reservation.py record-active --session-dir "${SESSION_DIR}" --phase "<id>"` before its reservation checks.
    Stage the final tree and run `verify.sh doc` immediately before each Cargo checkpoint.

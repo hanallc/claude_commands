@@ -127,6 +127,42 @@ def write_fixture_closure(arguments: Sequence[str], *, stdout: BinaryIO,
 
 
 @final
+class LiveGpuClaimTests(unittest.TestCase):
+    def test_a_claim_keeps_its_slot_until_the_owner_ends_and_the_cleanup_has_proof(self) -> None:
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.dict(os.environ, {'CONF_DIR': directory, 'BUILD_TARGETS_STATE_DIR': directory})):
+            root = Path(directory)
+            _ = write_config_fixture(root / 'cloud_gate.conf')
+            _ = write_config_fixture(root / 'build_targets.conf',
+                'targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n')
+            paths = claim_state.state_paths('hana-gpu')
+            paths.directory.mkdir()
+            owners: dict[int, process_start.ProcessStart] = {
+                1: process_start.Started('start'), 2: process_start.Gone(), 3: process_start.Gone(),
+                4: process_start.Gone(), 5: process_start.Unreadable('fixture read failed'),
+            }
+            claims: list[claim_state.HeldClaim] = []
+            for pid in owners:
+                claim = f'{pid:032x}'
+                record: claim_state.RemoteJobClaim = {'claim_id': claim, 'episode': claim, 'attempt': claim,
+                    'remote_host': 'fixture-host', 'submitting_session': '', 'pid': pid, 'proc_start': 'start',
+                    'what': 'Hana GPU test', 'since': '', 'worktree': directory, 'cleanup_pending': pid in (3, 4, 5)}
+                path = root / f'{pid}.json'
+                path.touch()
+                claims.append(claim_state.HeldClaim(claim_state.WHOLE_MAC, path, record))
+            with (mock.patch.object(claim_state, 'read_claims', return_value=tuple(claims)),
+                  mock.patch.object(process_start, 'process_start', side_effect=owners.__getitem__),
+                  mock.patch.object(gpu_trial_records, 'assigned_gpu_cleanup_confirmed',
+                                    side_effect=[True, False]) as cleanup,
+                  claim_state.locked(paths.lock)):
+                kept = gpu_trial_records.live_gpu_claims(paths)
+            self.assertEqual(cleanup.call_args_list,
+                             [mock.call(f'{pid:032x}', holder_ended=True) for pid in (3, 4)])
+            self.assertEqual([claim.record['pid'] for claim in kept], [1, 4, 5])
+            self.assertEqual([claim.path.exists() for claim in claims], [True, False, False, True, True])
+
+
+@final
 class GpuTrialTests(unittest.TestCase):
     root: Path = Path()
     @override
