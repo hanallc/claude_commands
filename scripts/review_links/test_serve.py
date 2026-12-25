@@ -597,6 +597,39 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn(words, str(item))
         self.assertTrue(image_store.is_removed(picture))
 
+    def test_mac_passes_on_the_older_presses_of_a_press(self) -> None:
+        keeper = self.configure_list_keeper()
+        mac = self.mac_server(self.root.parent / "mac")
+        _ = self.enterContext(patch.object(review_link, "review_root", return_value=self.root))
+        _ = self.enterContext(patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+
+        def press(item: list_records.ListItem, action: str) -> bytes:
+            request = uuid4().hex
+            return urlencode(dict(keeper=keeper.id, id=item.id, request=request, action=action, words="",
+                                  until="2099-12-02" if action == "park" else "",
+                                  token=list_page.request_token(mac.root, keeper.id, item.id, request))).encode()
+
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                item = the_list.add(keeper.id, "Fix the view", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+                late, newer = send_hold.new_hold_id(), send_hold.new_hold_id()
+                body = press(item, "park")
+                form = {"Content-Type": "application/x-www-form-urlencoded"}
+                headers = {**form, "Origin": f"http://127.0.0.1:{self.port}", "X-Save-Older": late}
+                if stored:
+                    _ = mac.send_holds.hold(studio_page.PAGE_PATH, headers, press(item, "unpark"), 60, request_id=newer)
+                    self.assertTrue(mac.send_holds.send_now(newer))
+                    status, _, reply = self.held_result(f"{send_hold.HOLD_PATH}/{newer}")
+                else:
+                    status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, press(item, "unpark"),
+                                                      headers={**headers, send_hold.REQUEST_HEADER: newer})
+                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+                status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body,
+                                                  headers={**form, send_hold.REQUEST_HEADER: late})
+                self.assertEqual((status, reply.get("applied")), (200, False), reply)
+                self.assertIs(list_records.load(keeper.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
+
     def test_mac_stored_not_fixed_press_ends(self) -> None:
         """natedev answers this press with a hold, also when the hold has its result. The Mac reads that result."""
         endpoint, fields, _ = self.held_repair()
