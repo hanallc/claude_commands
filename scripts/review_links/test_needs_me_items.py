@@ -1401,7 +1401,7 @@ window.reloadRetries=async row=>{
         names = staff_names.StaffNames(staff.snapshot())
         decision, = needs_me_items.decisions(MORTY.id, row.studio.display, names)
         self.assertIsInstance(decision, needs_me_items.MissingQuestionText)
-        _, markup = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
+        _, markup, _asks = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
             owner_name=str, text=list_page.item_text_html)
         words = " ".join(re.sub(r"<[^>]+>", " ", markup).split())
         self.assertIn("This item has no question text. Open it to read it. Open Ask a question", words)

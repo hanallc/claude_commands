@@ -51,7 +51,7 @@ Older records have NULL module times because they did not record them.
 Results from older cloud boxes can omit these times.
 A cloud row with only one of the two times records neither.
 Jobs that never start also omit them.
-Index schema 40 rebuilds from the JSON lines without changing them.
+A new index schema rebuilds from the JSON lines without changing them.
 
 Order the latest run's module attempts with this query:
 
@@ -665,6 +665,19 @@ A CPU-slot wait that reaches the deadline uses the same stop.
 For AWS, the controller on natedev records the stop when it accepts the box result or creates a deadline result.
 A request that expires before launch uses the cloud request lifetime limit.
 The build queue client writes one line when its configured `unreachable_limit_seconds` stops or refuses work.
+
+### Indexes outside the schema hash
+
+`UNHASHED_INDEXES` in `scripts/buildlog/index.py` lists the indexes that are not in the schema hash.
+The next index update adds a missing one to the current file, so the file is not built again.
+That update holds the update lock until the index is complete. Other updates wait for the lock.
+A reader gives the same rows without these indexes, but it reads more data.
+
+- `gate_modules_passing_history` and `gate_runs_passing_history` serve the gate time limits.
+- `steps_cost_window` holds each field in `COST_STEP_COLUMNS`. The cost query selects the same list, so the search does not read the large step rows.
+- `tests_failed` holds only the failed and timed out tests.
+- `gate_runs_cloud_files` names the log files that hold cloud gate runs.
+- `steps_first_event` and `calls_first_event` give the first event of each monthly log.
 
 ### The gate script
 
@@ -1841,11 +1854,11 @@ Quota reminders run in `scripts/whoami/test_quota_alert.py` and nine subject mod
 
 **`scripts/lib/release_waiter.py`**
 - `local_release_waiter(holders, release) -> LocalReleaseEvents | IntervalReleasePolling`. `LocalReleaseEvents` watches the directories and their existing parents through inotify via ctypes, re-arms replaced directories, and treats queue overflow as a change. `IntervalReleasePolling` sleeps the caller's interval; it is used where libc has no inotify (macOS) or the call returns ENOSYS/ENOTSUP.
-- `queue_place.py`, `gate.py`, `wait_for_test_state.py`, `copy_watch.py`, `build_targets.py` and `local_release_wait.py` import it.
+- `gate.py`, `wait_for_test_state.py`, `copy_watch.py`, `build_targets.py`, `scripts/build_queue/memory_feed.py` and `scripts/build_queue/memory_files.py` import it.
 
 **`scripts/direct/local_release_wait.py`**
-- `wait_for_local_release(seconds, call_id)` arms the watch before reading target state.
-  It returns when the hold ends or the deadline is reached.
+- `check_local_release(call_id, episode)` makes one check and does not wait. It returns None when the run must ask the queue again.
+  If not, it prints the paths to watch (the holder directory and its files, and queue files where the wait needs them), their stamps, and `refresh <seconds>`: half of `estimate_refresh_seconds`. The shell loop of `verify.sh` waits.
   `verify.sh` calls its script; `VERIFY_LOCAL_RELEASE_WAIT_SCRIPT` overrides the path.
 
 **`scripts/direct/wait_for_test_state.py`**
