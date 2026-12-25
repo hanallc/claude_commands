@@ -1932,7 +1932,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    const summary=repair?.state==='accepted' && !result.send_failure
     ? (result.delivery_pending ? 'Saved. Delivery is pending.' : 'Saved. The sender has not confirmed delivery.')
     : response?.ok && result && !result.send_failure
-     ? (result.no_message ? 'Saved.' : sent)
+     ? (result.no_message || receiver===null ? 'Saved.' : sent)
      : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
    countdown.cancel();toast.hidden=false;
@@ -2019,7 +2019,7 @@ function includesTypedWords(body,control){
  return [...boxes].some(box=>box.value.trim() && submitted.getAll(box.name).includes(box.value));
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,keepRefusal,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,group,keepRefusal,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -2039,7 +2039,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
   undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
  const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
-  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal,hasWords ?? includesTypedWords(init.body,control));
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal,hasWords ?? includesTypedWords(init.body,control),group);
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});
@@ -2161,8 +2161,12 @@ function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
    const key=CSS.escape(card.dataset.key);
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
-  card.toggleAttribute('data-send-held',held);
-  motion?.toggleAttribute('data-send-held',held);
+  // Only the latest hold of a card shows it again.
+  if(held) card.latestHold=setHeld;
+  if(card.latestHold===setHeld){
+   card.toggleAttribute('data-send-held',held);
+   motion?.toggleAttribute('data-send-held',held);
+  }
   changed?.(held);
   return true;
  }

@@ -3460,7 +3460,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             request_id = request_ids[0] if request_ids else ""
             settings = conf.read("review_links")
             seconds = 0 if picture_delete else settings_page.undo_seconds(server.store_folder, settings)
-            existing = bool(request_id and server.send_holds.has_hold(request_id))
+            try:
+                existing = bool(request_id and server.send_holds.has_hold(request_id))
+            except send_hold.StoreError as error:
+                print(f"review-links send hold {request_id}: {error}", file=sys.stderr)
+                self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
+                return
             if picture_delete or seconds or existing or stopped or route.path in LIST_ACTION_PATHS:
                 allow_direct = route.path in LIST_ACTION_PATHS and not (picture_delete or seconds or existing or stopped)
                 if allow_direct:
@@ -5248,6 +5253,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         continuation = self.headers.get("X-Studio-Refresh")
         deadline = math.inf if continuation is None else self.refresh_deadline(request_started)
         headers: dict[str, str] = {}
+        steps: item_details.DetailSteps | None = None
         try:
             detail = server.kept_item_detail(key) if copy else None
             if detail is not None:
@@ -5258,12 +5264,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 source = (item_details.DetailSource.STILL_READING if isinstance(detail, studio_cache.PendingRefresh)
                           else item_details.DetailSource.DISK if isinstance(detail, item_details.MissingItem)
                           else detail.source)
+                steps = detail.steps if isinstance(detail, item_details.ItemDetail) else None
         except (OSError, ValueError, studio_cache.StudioClosed) as error:
             self.log_error("Studio detail build failed for %s: %s", key, error)
             content = change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>")
             self.send_detail(key, content, request_started, status=503)
             return
-        item_details.report_slow(key, time.monotonic() - request_started, source)
+        item_details.report_slow(key, request_started, source, steps)
         if isinstance(detail, studio_cache.PendingRefresh):
             self.pending_refresh(detail)
         elif isinstance(detail, item_details.MissingItem):
@@ -7383,7 +7390,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(404, {"reason": "No such send."})
             return
         expected = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
-        hold_id = server.send_holds.canonical_hold_id(hold_id)
+        try:
+            hold_id = server.send_holds.canonical_hold_id(hold_id)
+        except send_hold.StoreError as error:
+            self.browser_failure(503, "The server could not read the hold.", error)
+            return
         if action == "confirm":
             try:
                 with server.list_store_access(wait=True):
@@ -9162,23 +9173,28 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Render the detail of one List item from its current file."""
         keeper_id, _, identity = key.partition("/")
         keeper = staff.StaffId(keeper_id)
-        with self.studio_cache.readers.start_order.item_read(), self.list_store_access(), self.staff_read_scope():
+        with (item_details.measured_read() as steps, self.studio_cache.readers.start_order.item_read(),
+              self.list_store_access(), self.staff_read_scope()):
+            item_details.end_step("access")
             try:
                 stamp = item_details.item_stamp(key)
                 item = list_records.load(keeper, identity)
             except (FileNotFoundError, list_records.ListError):
                 return item_details.MissingItem()
+            item_details.end_step("item file")
             records = self.list_review_records()
             held_unlinks = self.send_holds.sequence_unlinks()
+            item_details.end_step("kept records")
             with form_nonce.recording() as forms:
                 body = list_page.render_item_detail(self.root, list_page.ListRecord(keeper, item),
                                                     status=self.delivery_status, review_records=records,
                                                     held_unlinks=held_unlinks)
+            item_details.end_step("page")
         return item_details.ItemDetail(
             body, forms,
             item_details.DetailSource.DISK if records is list_page.LinkedReviewRead.FROM_DISK
             else item_details.DetailSource.KEPT_RECORDS,
-            stamp, bool(review_page.review_detail_keys(item)), held_unlinks)
+            stamp, bool(review_page.review_detail_keys(item)), held_unlinks, steps)
 
     def kept_item_detail(self, key: str) -> item_details.ItemDetail | None:
         """Return the last detail of this item if it shows each save of the user."""

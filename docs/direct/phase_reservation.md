@@ -223,11 +223,11 @@ Do not dispatch until this contract reaches one of its four persisted states.
    One example is a path that no files list covers.
    It reads the board. When only another worktree holds a changed path, this is an overlap.
    An overlap does not stop the worker, and both changes stay in the file. The hook records no claim and no order.
-   The notice names the paths, the other unit, its branch and its reservation. The worker sends this to the director.
+   The notice names the paths, the holder, its branch and its reservation. The worker sends this to the director.
    The director decides the order with item 2, or with `cargo-berth claim --reservation` for an active phase.
    The next shell command checks these paths again, so the notice repeats until the order is recorded.
-   `berth.foreign_held_files` names the changed files that another unit protects now.
-   The hook also checks such a file when an earlier command checked it, so a file that another unit takes later gives a notice.
+   `berth.foreign_held_files` names the changed files that other work protects now.
+   The hook also checks such a file when an earlier command checked it, so a file that other work takes later gives a notice.
    An older cargo-berth does not state this list. Then a file that the hook checked before gives no notice.
    This is the same in each repository.
    With a `default_answer` in its `berth.toml`, a `cargo-berth check` that meets another holder is clear.
@@ -236,7 +236,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The edit hooks, `record-active` and `claim` give this notice too.
    With this key, the first claim of a phase records that this work merges after each holder without a requested order.
    The edit hooks and `claim` give one notice of that order too.
-   Each notice about files that another unit holds has at most `berth_notice_max_chars` characters (`config/production.conf`). A longer one uses a short form.
+   Each notice about files that other work holds has at most `berth_notice_max_chars` characters (`config/production.conf`). A longer one uses a short form.
    The short form names each file that fits with the number of its holders, then the number of the other files.
    A holder that the board does not show for the file is not in this number. A file with no other holder has no number.
    A file also has no number when only a message of cargo-berth names its holders.

@@ -30,8 +30,8 @@
     <key>Umask</key>
     <integer>63</integer>
     <key>StandardOutPath</key>
-    <string>/tmp/hanadocs-prioritize/launchd.stdout.log</string>
+    <string>/Users/natemccoy/.local/state/hanadocs-prioritize/launchd.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/hanadocs-prioritize/launchd.stderr.log</string>
+    <string>/Users/natemccoy/.local/state/hanadocs-prioritize/launchd.stderr.log</string>
 </dict>
 </plist>

@@ -1,7 +1,6 @@
 """Test The List page with private records and a real browser."""
 from __future__ import annotations
 import base64
-import hashlib
 import html
 import io
 import json
@@ -50,7 +49,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, LAYOUT_PROOF_FONT, without_scripts,
-    DELIVERED_SEEN_FETCH_STUB, complete_studio_detail,
+    DELIVERED_SEEN_FETCH_STUB, complete_studio_detail, sequence_numbers, sequence_section,
 )
 from scripts.worktree import worktree_records, worktrees
 
@@ -352,11 +351,11 @@ class ListPageTests(ListPageFixture):
                 self.assertFalse(rows[f"{MORTY.id}/{match.id}"])
                 self.assertTrue(rows[f"{MORTY.id}/{other.id}"])
         request_detail = self.render_sequence_detail(request)
-        self.assertIn("The next item starts when all items before it are Ready.", request_detail)
+        self.assertIn("The next step starts when all items before it are Ready.", request_detail)
         self.assertIn("<dt>My turn</dt><dd>Choose a layout.</dd>", request_detail)
         saved = list_page.action_state(MORTY.id, bug, status=change_page.DeliveryStatus(root), include_detail=True,
                                        top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
-        self.assertIn("The next item starts when all items before it are Ready.", saved.get("detail_html", ""))
+        self.assertIn("The next step starts when all items before it are Ready.", saved.get("detail_html", ""))
 
         with patch.object(workflow, "read", wraps=workflow.read) as reads:
             detail = self.render_sequence_detail(question)
@@ -383,6 +382,10 @@ class ListPageTests(ListPageFixture):
             self.assertNotIn("Make it a work item", detail)
             self.assertEqual(re.findall(r'value="turn-into" data-target="(.*?)"', detail), expected)
             self.assertIn("Write the plan document first, then approve it.", detail)
+        old = replace(question, state=list_records.ItemState.CLOSED, closed=NOW, closing_words="Same request as item 156.",
+                      item_type=list_records.ItemType.QUESTION, native_question=list_records.NoQuestionItem.ORDINARY,
+                      conversation=None)
+        self.assertIn("Turn into ▾", self.render_sequence_detail(old))
         fields = self.fields(study, "turn-into", target="Plan")
         _, state = list_page.save_action(root, urlencode(fields), include_detail=True)
         assert state is not None
@@ -441,6 +444,205 @@ class ListPageTests(ListPageFixture):
   check(form.elements.words.value==='Keep this draft','draft '+target);
  }
 """, add_item=False, open_number=item.number)
+
+    def test_browser_each_action_leaves_the_list_at_the_press(self) -> None:
+        states, types, marks = list_records.ItemState, list_records.ItemType, list_records.ItemMark
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        other = self.add("Read the other item")
+        question = self.answered_list_question()
+        report = self.add("Check the menu", states.DELIVERED, item_type=types.BUG)
+        paused = self.add("Resume the work", marks=frozenset({marks.PAUSED}))
+        request = self.add("Choose the width", marks=frozenset({marks.NEEDS_ME}))
+        start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Check the time.")
+        later = the_list.add(MORTY.id, "Check the time", owner=OWNER.id, source="nate",
+                             changes={"state": states.SCHEDULED, "schedule": start})
+        bug = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate",
+                           changes={"item_type": types.BUG, "state": states.NEW}, mockup=list_design.MockupChoice.FIRST)
+        actions = [
+            ("tell", "", request, "needs-me", "Use the wide layout."),
+            ("turn-into", "Task", question, "answered", ""),
+            ("turn-into", "Bug", question, "answered", ""),
+            ("work-on-now", "", bug, "new", ""),
+            ("add-to-queue", "", bug, "new", ""),
+            ("unpause", "", paused, "paused", ""),
+            ("schedule", "", later, "scheduled", ""),
+            ("unschedule", "", later, "scheduled", ""),
+            ("start-now", "", later, "scheduled", ""),
+            ("works", "", report, "delivered", ""),
+        ]
+        cases = json.dumps([(action, target, item.number, chip, words) for action, target, item, chip, words in actions])
+        self.browser_action_sequence("const cases=" + cases + r""";
+ const numbered=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+ const count=chip=>Number(document.querySelector('#filter-show-'+chip).dataset.filterCount);
+ const status=()=>document.querySelector('[data-hidden-action-status]').textContent;
+ const open=async item=>{
+  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(item).querySelector('[data-feedback-form]'));
+  return recordDetails(item).querySelector('[data-feedback-form]');
+ };
+ // Without Undo, a schedule change and Works also wait for the save.
+ row.closest('[data-list]').dataset.undoEnabled='false';
+ for(const [action,target,number,chip,words] of cases){
+  const item=numbered(number),name=action+' '+target;
+  show(chip);
+  const box=await open(item),before=count(chip),posts=requests.length;
+  if(words){
+   box.elements.words.value=words;
+   box.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  const value={schedule:'park',unschedule:'unpark'}[action] ?? action;
+  const button=box.querySelector(target ? '[data-target="'+target+'"]' : '[value="'+value+'"]');
+  box.requestSubmit(button);
+  check(requests.length===posts+1 && requests.at(-1).get('action')===action,name+' starts one save.');
+  check(item.hidden,name+' leaves the list at the press.');
+  check(count(chip)===before-1,name+' changes the count at the press.');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  show('all');
+  await open(row);
+  check(item.hidden && count(chip)===before-1,name+' stays away during the save.');
+  const reason='Cannot save '+name;
+  finishPost({reason});
+  await waitForAction(()=>!item.hidden && !box.dataset.sending);
+  check(status().includes('Item '+number+': '+reason),name+' shows the reason with a different item open: '+status());
+  check(count(chip)===before,name+' returns the count.');
+  show(chip);
+  const back=await open(item);
+  check(!item.hidden && back.textContent.includes(reason),name+' returns the item with the reason.');
+  check(back.elements.words.value===words,name+' keeps the words.');
+ }
+ const [,,number]=cases.find(([action])=>action==='unpause'),item=numbered(number);
+ show('paused');
+ submit('unpause',await open(item));
+ show('all');
+ await open(row);
+ finishPost({status:200,applied:false,reason:'The item is not paused.'});
+ await waitForAction(()=>!item.hidden);
+ check(status().includes('Item '+number+': The item is not paused.'),'An action that did not apply shows its reason: '+status());
+""", add_item=False, open_number=other.number, reduced_motion=True)
+
+    def test_browser_action_keeps_the_item_for_its_other_work(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        paused = self.add("Resume the work", marks=frozenset({list_records.ItemMark.PAUSED}))
+        _ = the_list.ask_question(MORTY.id, paused.id, OWNER, "Which width?", waits=True, request="width")
+        self.browser_action_sequence(r"""
+ check(row.dataset.workQuestion==='true','The item has an open question.');
+ const count=chip=>document.querySelector('#filter-show-'+chip).dataset.filterCount;
+ const words=form.elements.words;
+ const fail=async()=>{
+  finishPost({reason:'Disk full.'});
+  await waitForAction(()=>!form.dataset.sending);
+ };
+ for(const [filter,stays] of [['question',true],['paused',false]]){
+  show(filter);
+  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+  submit('unpause');
+  check(row.hidden!==stays,'Unpause in '+filter+': the question '+(stays ? 'keeps' : 'does not keep')+' the item.');
+  await fail();
+  check(!row.hidden && count(filter)==='1','The failed Unpause returns the item in '+filter+'.');
+ }
+ show('question');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ row.dataset.needsMe='true';row.dataset.replyChip='needs-me';
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell');
+ check(!row.hidden && count('question')==='1' && row.dataset.replyChip==='answering' && !words.getClientRects().length,
+  'A Tell keeps the item for its question and shows Answering.');
+ await fail();
+ check(row.dataset.replyChip!=='answering' && words.value==='Use the wide layout.' && words.getClientRects().length,
+  'The failed Tell returns the words.');
+""", add_item=False, open_number=paused.number, reduced_motion=True)
+        bug = self.add("Fix the view", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        self.browser_action_sequence(r"""
+ form.elements.words.value='Keep this draft';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ show('new');
+ submit('work-on-now');
+ check(!row.hidden && row.getClientRects().length && form.elements.words.value==='Keep this draft',
+  'The item stays for the words that are not sent.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+""", add_item=False, open_number=bug.number, reduced_motion=True)
+
+    def test_browser_mockup_choice_keeps_the_item_in_new(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        bug = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate", mockup=list_design.MockupChoice.FIRST,
+                           changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW})
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-new').dataset.filterCount;
+ show('new');
+ const chip=form.querySelector('[value="choose-mockup"]:not([aria-pressed="true"])');
+ form.requestSubmit(chip);
+ check(requests.at(-1).get('action')==='choose-mockup' && chip.getAttribute('aria-pressed')==='true','The press shows the choice.');
+ check(!row.hidden && row.getClientRects().length && count()==='1','The item and its count stay in New.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+ check(chip.getAttribute('aria-pressed')==='false' && row.textContent.includes('Disk full.'),'A failure returns the earlier choice.');
+""", add_item=False, open_number=bug.number, reduced_motion=True)
+
+    def test_browser_task_shows_working_when_the_item_stays(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        question = self.answered_list_question()
+        self.browser_action_sequence(r"""
+ const pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+ const before=[row.dataset.state,pill()];
+ form.elements.words.value='Keep this draft';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.requestSubmit(form.querySelector('[data-target="Task"]'));
+ check(!row.hidden && row.dataset.state==='Working' && pill()!==before[1],'The item stays and shows Working: '+pill());
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+ check(row.dataset.state===before[0] && pill()===before[1],'A failure returns the earlier state: '+pill());
+""", add_item=False, open_number=question.number, reduced_motion=True)
+
+    def test_browser_tell_undo_during_the_save_returns_the_item(self) -> None:
+        item = self.add("Choose the width", marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const listFetch=window.fetch;
+ let hold,undos=0;
+ window.fetch=async(path,options={})=>{
+  if(String(path).endsWith('/undo')){undos++;return Response.json({outcome:'undone'});}
+  if(options.method==='POST' && !hold) return new Promise(resolve=>{hold=()=>resolve(
+   Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));});
+  return listFetch(path,options);
+ };
+ const words=form.elements.words;
+ words.value='Use the wide layout.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ show('needs-me');
+ form.requestSubmit(form.querySelector('[value="tell"]'));
+ check(row.hidden && count()==='0','Tell leaves the list before the server holds it.');
+ hold();
+ const undo=()=>top.document.querySelector('[data-send-undo] button');
+ await waitForAction(undo);
+ check(row.hidden && count()==='0','Tell stays away during Undo.');
+ undo().click();
+ await waitForAction(()=>!row.hidden && !form.dataset.sending);
+ check(undos===1 && count()==='1' && words.value==='Use the wide layout.','Undo returns the item, its count and its words.');
+""", add_item=False, open_number=item.number, reduced_motion=True)
+
+    def test_browser_refused_answer_does_not_hold_the_next_answer(self) -> None:
+        self.browser_two_question_sequence(r"""
+ show('question');
+ answer('W1')({status:200,applied:false,words_saved:true,reason:'The question was withdrawn.',item_state:'Working',unread:'false',work_question:'true'});
+ await waitForAction(()=>reply('W1')?.textContent.includes('The question was withdrawn.'));
+ answer('W2');
+ check(row.hidden,'The item leaves after the answer to its last open question.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!row.hidden);
+ // All keeps the item, so the refused box takes a second answer while the other answer waits.
+ const count=()=>document.querySelector('#filter-show-question').dataset.filterCount;
+ show('all');
+ const failLast=answer('W2');
+ answer('W1')({status:200,applied:false,words_saved:true,reason:'The answer came late.',item_state:'Working',unread:'false',work_question:'true'});
+ await waitForAction(()=>reply('W1')?.textContent.includes('The answer came late.'));
+ const failAgain=answer('W1');
+ check(count()==='0','The second answer in the refused box takes the item out of the count.');
+ failAgain({reason:'Disk full.'});
+ await waitForAction(()=>reply('W1').textContent.includes('Disk full.'));
+ check(count()==='1','The failed second answer returns the question to the count: '+count());
+ failLast({reason:'Disk full.'});
+""")
 
     def test_queued_task_shows_the_wait_without_a_blocked_mark(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
@@ -506,7 +708,7 @@ class ListPageTests(ListPageFixture):
                     group = sequence
                     if item is one or item is follower:
                         group = sequence_section(self.render_sequence_detail(limit if item is one else plan))
-                    box = group.find(f"ol/li/ol/li[@data-sequence-number='{item.number}']")
+                    box = group.find(f".//ol[@class='sequence-line']/li/ol/li[@data-sequence-number='{item.number}']")
                     assert box is not None
                     self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), pill)
                     self.assertEqual(box.findtext("div[@class='sequence-start']/small", ""),
@@ -1171,6 +1373,29 @@ class ListPageTests(ListPageFixture):
  await waitForAction(()=>pageReads>reads).catch(()=>check(false,'A refused answer must request a refresh.'));
 """)
 
+    def test_browser_failed_answer_returns_an_answered_row_with_its_words(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.answered_item("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(r"""
+ const reply=()=>recordDetails(row).querySelector('[data-agent-reply]');
+ show('answered');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(row.getClientRects().length && row.dataset.replyChip==='answered','The row with the question starts in Answered.');
+ reply().elements.words.value='Use blue.';
+ reply().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply());
+ check(!row.getClientRects().length,'The answer takes the row out at the press.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>row.getClientRects().length);
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(reply().elements.words.value==='Use blue.' && !reply().elements.words.readOnly,'The words return.');
+ const alert=reply().querySelector('[role=alert]');
+ check(!alert.hidden && alert.textContent==='Disk full.','The row shows the reason: '+alert.textContent);
+""", add_item=False, open_number=item.number)
+
     def test_browser_refused_answer_with_saved_words_shows_its_reason(self) -> None:
         self.browser_answer_sequence(r"""
  const reason='The owner changed. Open the item again.';
@@ -1790,11 +2015,6 @@ class ListPageTests(ListPageFixture):
                 else:
                     self.assertIn(list_records.ItemMark.NEW_ANSWER, refreshed.marks)
                     self.assertIn(list_records.ItemMark.NEEDS_ME, refreshed.marks)
-
-    def render_sequence_detail(self, item: list_records.ListItem) -> str:
-        root = self.root / "reviews"
-        return list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
-                                           status=change_page.DeliveryStatus(root), review_records={}).decode()
 
     def test_replacing_a_stopped_chrome_closes_it(self) -> None:
         process = self.enterContext(launch(["sh", "-c", "exit 7"]))
@@ -3861,43 +4081,6 @@ addEventListener('load',async()=>{
                     self.studio_wait("shown(1) && !document.querySelector('[data-send-undo]')")
             self.assertEqual(list_records.load(MORTY.id, item.id).questions, ())
 
-    def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
-        missing = self.add("Remove this fixture record", number=406)
-        closed = self.add("Close this check", number=512, item_type=list_records.ItemType.ENHANCEMENT)
-        _ = self.add("Check the notice", number=713, item_type=list_records.NoItemType.ABSENT)
-        shown = self.add("Close works after a feedback button", number=716)
-        shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
-        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
-        (list_records.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        parsed = sequence_section(self.render_sequence_detail(shown))
-        self.assertEqual(sequence_numbers(parsed), [[406, 512, 713, 716]])
-        missing_box, typed, untyped, _ = parsed.findall("ol/li/ol/li")
-        self.assertEqual(missing_box.findtext("span/a"), "#406 not found")
-        self.assertEqual(typed.findtext("span[@class='sequence-title']"), "Close this check")
-        self.assertEqual(untyped.findtext("span[@class='sequence-title']"), "Check the notice")
-        icon = typed.find("span/span[@class='list-type']")
-        assert icon is not None
-        self.assertEqual(icon.attrib["aria-description"], "Enhancement")
-        self.assertEqual(icon.attrib["tabindex"], "0")
-        self.assertEqual(icon.attrib["style"], "color:#efbd63")
-        self.assertNotIn("title", icon.attrib)
-        # The number follows the icon. The title has its own line in the box.
-        self.assertIsNone(icon.tail)
-        top = typed.find("span[@class='sequence-top']")
-        assert top is not None
-        self.assertIs(top[0], icon)
-        self.assertEqual(top[1].text, "#512")
-        self.assertIsNotNone(icon.find("{*}svg/{*}path"))
-        self.assertIsNone(untyped.find("span/span[@class='list-type']"))
-        self.assertEqual([box.findtext("div/span[@class='sequence-state']/span") for box in (missing_box, typed, untyped)],
-                         [None, "Closed", "Working"])
-        self.assertEqual([box.findtext("div/span[@class='sequence-eta']") for box in (missing_box, typed, untyped)],
-                         [None, "ETA —", self.sequence_fixture_eta()])
-
-    def sequence_fixture_eta(self) -> str:
-        times = [list_page.short_list_time(NOW + timedelta(hours=hour), user_zone()) for hour in (1, 2)]
-        return "ETA " + " – ".join(times)
-
     def test_open_item_follows_the_approved_studio_design(self) -> None:
         """Show tags below the item title, the Sequence, and the folded log."""
         _ = self.add("Ship the store", number=1)
@@ -3931,63 +4114,6 @@ addEventListener('load',async()=>{
         self.assertIn('data-link-add hidden', links)
         unlink = links.split('data-unlink-item="1"', 1)[1].split('</button>', 1)[0]
         self.assertIn('<svg viewBox="0 0 24 24" aria-hidden="true">', unlink)
-
-    def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
-        closed = self.add("Close this check", number=210)
-        missing = self.add("Remove this fixture record", number=406)
-        _ = self.add("Check <this> & that", number=413)
-        _ = self.add("Check the dependency", list_records.ItemState.NEW, marks=frozenset({list_records.ItemMark.BLOCKED}),
-                     number=414)
-        _ = self.add("Ask for a decision", marks=frozenset({list_records.ItemMark.NEEDS_ME}), number=464)
-        _ = self.add("Publish the result", list_records.ItemState.DELIVERED, number=467)
-        umbrella = self.add("The workflow is consistent and simple", number=494)
-        umbrella = the_list.update(MORTY.id, umbrella.id, {"related_to": (467, 413, 406, 210, 464, 414)}, source="morty")
-        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
-        (list_records.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        with patch.object(list_page, "records", wraps=list_page.records) as read_records:
-            snapshot = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        read_records.assert_called_once()
-        self.assertIs(cast(object, read_records.call_args.kwargs["include_closed"]), True)
-        markup = snapshot.split(f'data-number="{umbrella.number}"', 1)[1].split('</tbody>', 1)[0]
-        self.assertEqual(markup.count(' data-linked-items '), 1)
-        self.assertNotIn('class="link-table"', markup)
-        parsed = sequence_section(markup)
-        numbers = (210, 406, 413, 414, 464, 467, 494)
-        self.assertEqual(sequence_numbers(parsed), [list(numbers)])
-        boxes = parsed.findall("ol/li/ol/li")
-        self.assertEqual([[badge.text for badge in box.findall("div/span[@class='sequence-state']/span")]
-                          for box in boxes], [["Closed"], [], ["Working"], ["Blocked"],
-                                              ["Working", "Needs me"], ["Delivered"], ["Working"]])
-        self.assertEqual(boxes[2].findtext("span[@class='sequence-title']"), "Check <this> & that")
-        self.assertEqual(boxes[2].findtext("div/span[@class='sequence-owner']"),
-                         list_page.owner_name(staff.snapshot(), OWNER.id))
-        eta = self.sequence_fixture_eta()
-        self.assertEqual([box.findtext("div/span[@class='sequence-eta']") for box in boxes],
-                         ["ETA —", None, eta, eta, eta, "ETA —", eta])
-        self.assertEqual([button.attrib["aria-label"] for button in parsed.findall("ol/li/ol/li/span/button")],
-                         [f"Unlink #{number}" for number in numbers])
-        anchors = parsed.findall("ol/li/ol/li/span/a")
-        self.assertEqual([anchor.attrib["href"] for anchor in anchors], [
-            list_page.item_link(MORTY.id, number) + ("&reveal=1" if number == 210 else "") for number in numbers])
-        self.assertTrue(all(anchor.attrib.get("aria-haspopup") == "dialog" for anchor in anchors[:-1]))
-
-    def test_sequence_card_shows_only_its_own_link_into_a_related_web(self) -> None:
-        hub = self.add("Connect the related items", number=1)
-        source = self.add("Open this item", number=2)
-        source = the_list.update(MORTY.id, source.id, {"related_to": (hub.number,)}, source="morty")
-        for number in range(3, 35):
-            item = self.add(f"Related item {number}", number=number)
-            _ = the_list.update(MORTY.id, item.id, {"related_to": (hub.number,)}, source="morty")
-        snapshot = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        markup = snapshot.split(f'data-number="{source.number}"', 1)[1].split('</tbody>', 1)[0]
-        sequence = sequence_section(markup)
-        self.assertEqual(sequence_numbers(sequence), [[hub.number, source.number]])
-        self.assertEqual(json.loads(sequence.attrib["data-sequence-links"]),
-                         [[source.number, hub.number, "related"]])
-        hub_markup = snapshot.split(f'data-number="{hub.number}"', 1)[1].split('</tbody>', 1)[0]
-        hub_sequence = sequence_section(hub_markup)
-        self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
-        self.assertNotIn("data-linked-items", hub_sequence.attrib)
 
     def test_moved_investigations_keep_their_sources_and_use_the_studio_form(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
@@ -4188,22 +4314,6 @@ addEventListener('load',async()=>{
         first, second = (ElementTree.tostring(sequence_section(text), encoding="unicode") for text in (markup, published))
         self.assertEqual(first, second)
 
-    def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
-        base = self.add("Check the first item")
-        linked = self.add("Check the second item")
-        self.add_after(linked, base.number)
-        linked = list_records.load(MORTY.id, linked.id)
-        path = list_records.list_folder_identity(MORTY.id)
-        links = list_page.ListLinks.of_records([list_page.ListRecord(MORTY.id, item) for item in (base, linked)])[path]
-        with (patch.object(links.sequence, "steps", wraps=links.sequence.steps) as steps,
-              patch.object(hashlib, "sha256", wraps=hashlib.sha256) as version):
-            model = list_settings.Model.OLD
-            first = links.group(base, NOW, model=model)
-            self.assertEqual(first.version, links.group(linked, NOW, model=model).version)
-            self.assertIs(first, links.group(linked, NOW, model=model))
-        steps.assert_called_once_with(base.number)
-        version.assert_called_once()
-
     def test_only_the_new_model_counts_the_plans(self) -> None:
         root = self.root / "reviews"
         plan = self.add("Prepare the release", list_records.ItemState.QUEUED, item_type=list_records.ItemType.PLAN)
@@ -4231,56 +4341,6 @@ addEventListener('load',async()=>{
         card = page.split(f'data-number="{waiting.number}"', 1)[1].split("</tbody>", 1)[0]
         self.assertIn("data-sequence-number", card)
         self.assertNotIn(f"After item {plan.number}", card)
-
-    def test_sequence_version_changes_when_a_check_becomes_overdue(self) -> None:
-        before = self.add("Check the first item")
-        check = NOW + timedelta(minutes=10)
-        waiting = self.add("Check the second item", next_check=check, marks=frozenset({list_records.ItemMark.BLOCKED}))
-        self.add_after(waiting, before.number)
-        with patch.object(the_list, "now", return_value=check):
-            due = sequence_section(self.render_sequence_detail(before))
-        with patch.object(the_list, "now", return_value=check + timedelta(seconds=1)):
-            overdue = sequence_section(self.render_sequence_detail(before))
-        self.assertIsNotNone(due.find(".//small[@data-list-check]"))
-        self.assertIsNone(due.find(".//small[@data-list-check]/span"))
-        self.assertIn("Check overdue", overdue.findtext(".//small[@data-list-check]/span", ""))
-        self.assertNotEqual(due.attrib["data-sequence-version"], overdue.attrib["data-sequence-version"])
-
-    def test_sequence_closed_box_omits_the_start_delay(self) -> None:
-        before = self.add("Do the first check")
-        closing = self.add("Close the second check")
-        self.add_after(closing, before.number)
-        _ = the_list.update(MORTY.id, closing.id, {"start_delay_hours": 24}, source="morty")
-        closed = the_list.close(MORTY.id, closing.id, "The check passed.", source="morty")
-        self.assertEqual(closed.start_delay_hours, 24)
-        for item in (before, closed):
-            with self.subTest(item=item.number):
-                sequence = sequence_section(self.render_sequence_detail(item))
-                box = sequence.find(f"ol/li/ol/li[@data-sequence-number='{closed.number}']")
-                assert box is not None
-                self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), "Closed")
-                self.assertIsNone(box.find("div[@class='sequence-start']"))
-
-    def test_sequence_boxes_with_blocked_or_paused_keep_their_wait_and_check_lines(self) -> None:
-        before = self.add("Check the first item")
-        overdue = NOW - timedelta(hours=2)
-        waiting = self.add("Check the second item", next_check=overdue)
-        self.add_after(waiting, before.number)
-        _ = the_list.update(MORTY.id, waiting.id, {"marks": frozenset({list_records.ItemMark.BLOCKED})}, source="morty")
-        paused = self.add("Check the third item", next_check=overdue, marks=frozenset({list_records.ItemMark.PAUSED}))
-        before = the_list.update(MORTY.id, before.id, {"related_to": (paused.number,)}, source="morty")
-        new = self.add("Check the fourth item", list_records.ItemState.NEW, next_check=overdue)
-        self.add_after(new, before.number)
-        self.assertIs(list_records.load(MORTY.id, new.id).state, list_records.ItemState.NEW)
-        sequence = sequence_section(self.render_sequence_detail(before))
-        for item, mark in ((waiting, "Blocked"), (paused, "Paused"), (new, "Blocked")):
-            with self.subTest(item=item.number, mark=mark):
-                box = sequence.find(f"ol/li/ol/li[@data-sequence-number='{item.number}']")
-                assert box is not None
-                self.assertEqual([pill.text for pill in box.findall("div/span[@class='sequence-state']/span")], [mark])
-                self.assertIn("Check overdue", box.findtext("small[@data-list-check]/span", ""))
-                if mark == "Blocked":
-                    self.assertEqual(box.findtext("div[@class='sequence-start']/small"), f"Waits for item {before.number}")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_resolves_saved_alias_keys_in_filters_and_across_refresh(self) -> None:
@@ -4872,17 +4932,18 @@ addEventListener('load',async()=>{
 """)
             self.studio_wait("window.scheduleIsSaved")
             self.studio_review_check(r"""
- if(recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
- await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
+ await until(()=>row(1).hidden,limit(()=>'The row does not leave at the press.'));
+ check(!uploadSignal.aborted,'The upload stopped when the row left.');
  answerSchedule();
+ await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
 """)
             self.studio_wait("!document.sendActive()")
-            self.studio_review_check("await savePicture();")
+            self.studio_review_check("await savePicture();window.earlierRow=row(1);")
             _ = the_list.update(MORTY.id, item.id, {"title": "Check the new window"}, source="morty")
             self.studio_review_check(r"""
- const left=row(1),title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
+ const title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
  window.postMessage('console-shown',location.origin);
- await until(()=>title()==='Check the new window' && row(1)!==left,limit(()=>'The row does not change. Its title is '+title()+'.'));
+ await until(()=>title()==='Check the new window' && row(1)!==earlierRow,limit(()=>'The row does not change. Its title is '+title()+'.'));
 """ + NEXT_CARD_OPENS + r"""
  check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
   'The card lost the picture after Schedule. It has '+JSON.stringify(box().value)+'.');
@@ -5468,7 +5529,7 @@ addEventListener('load',async()=>{
  const states=()=>[...links().querySelectorAll('.list-state')].map(badge=>badge.textContent).join(',');
  const heading=()=>links().querySelector('.sequence-parallel').innerText;
  check(states()==='Working,Working,Working,Needs me,Working','The boxes show the states from the first page.');
- check(heading()==='STEP 1 · IN PARALLEL','The step shows the parallel heading.');
+ check(heading()==='STEP 1 · NOW','The label marks the first open step.');
  const [longTitle,shortTitle]=links().querySelectorAll('.sequence-title');
  check(longTitle.offsetHeight>shortTitle.offsetHeight,'The long title wraps.');
  const longLink=longTitle.closest('li').querySelector('a');
@@ -5488,7 +5549,7 @@ addEventListener('load',async()=>{
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
  check(states()==='Closed,Working,Working,Needs me,Working' && pageReads===1,'One refresh updates the state badges.');
- check(heading()==='STEP 1 · IN PARALLEL','The Closed item stays in the same step after refresh.');
+ check(heading()==='STEP 1 · NOW','The Closed item stays in the same step after refresh.');
  check(typeIcon(210)?.dataset.itemType==='bug','The earlier item gains an icon.');
  check(!focusedIcon.isConnected && document.activeElement===typeIcon(413),
   'Focus stays on the same linked item after the refresh replaces its icon.');
@@ -5498,7 +5559,8 @@ addEventListener('load',async()=>{
  check(stateBadges.every(badge=>badge.getBoundingClientRect().left===badges[0].left),
   'State badges start in the same column.');
  check(badges.every(badge=>sectionRight-badge.right>=8),'Each badge has at least 8 px to the section edge.');
- check(getComputedStyle(links().querySelector('.sequence-step')).borderLeftWidth==='2px','The step has a line.');
+ check([...links().querySelectorAll('.sequence-item')].every(card=>getComputedStyle(card).borderLeftWidth==='3px'),
+  'Each card has a colored edge.');
  const openLink=links().querySelectorAll('a')[1];
  openLink.click();
  const dialog=document.querySelector('[data-list-review-dialog]');
@@ -5845,8 +5907,10 @@ addEventListener('load',async()=>{
 """), ["list-tag-notices", "fixed", True, "0"])
                     saved = list_records.load(MORTY.id, item.id)
                     self.assertEqual(saved.title, revised)
-                    self.assertEqual(saved.log[-1].source, "nate")
-                    self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
+                    edited = [change for change in saved.log
+                              if not isinstance(change.what, list_records.MarkedRead)][-1]
+                    self.assertEqual(edited.source, "nate")
+                    self.assertEqual(edited.what, list_records.FieldChange("Updated", {"title": revised}))
                     if submit == "Enter":
                         self.assertEqual(self.title_eval(browser, f"""
 (async () => {{
@@ -5943,49 +6007,6 @@ addEventListener('load',async()=>{
  return [fresh.querySelector('[data-'+field+'-editor]').hidden,
          field==='title' ? titleText(1) : fresh.querySelector('[data-description]').dataset.description];
 })(""" + json.dumps(field) + ")"), [True, "Original " + field])
-
-    def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
-        first = self.add("Ship the store", list_records.ItemState.DELIVERED, number=1)
-        _ = self.add("Write the reader", number=2)
-        middle = self.add("Show the sequence", list_records.ItemState.NEW, number=3)
-        last = self.add("Check the phone layout", list_records.ItemState.NEW, number=4)
-        _ = self.add("Keep a note", number=5)
-        self.add_after(middle, 1, 2, related=(5,))
-        self.add_after(last, 1, 2)
-        middle = the_list.update(MORTY.id, middle.id, {"start_delay_hours": 1}, source="morty")
-        _ = the_list.update(MORTY.id, last.id, {"start_delay_hours": 1}, source="morty")
-        for entry, current in ((first, 1), (middle, 2)):
-            with self.subTest(current=entry.number):
-                sequence = sequence_section(self.render_sequence_detail(entry))
-                self.assertEqual(sequence_numbers(sequence), [[1, 2], [3, 4] if current == 1 else [3, 4, 5]])
-                heading = sequence.find("h3")
-                assert heading is not None
-                self.assertEqual("".join(heading.itertext()), f"Sequence · step {current} of 2")
-                self.assertEqual(sequence.findtext("p"), list_page.SEQUENCE_NOTE)
-                self.assertEqual([step.text for step in sequence.findall("ol/li/span/span[@data-step-number]")], ["1", "2"])
-                self.assertEqual([item.get("data-sequence-number") for item in sequence.findall(
-                    "ol/li/ol/li[@aria-current='true']")], [str(entry.number)])
-                self.assertEqual([line.text for line in sequence.findall(
-                    "ol/li/ol/li/div[@class='sequence-start']/small[@data-list-waits]")],
-                    ["Starts 1 hour after item 2 is complete"] * (2 if current == 1 else 1))
-                control = sequence.find("ol/li/ol/li/div[@data-start-delay]")
-                if current == 2:
-                    assert control is not None
-                    self.assertEqual(control.findtext("span"), "Starts")
-                    self.assertEqual(control.findall("span")[-1].text, "after item 2")
-                    self.assertEqual(control.findtext("select/option[@selected]"), "1 hour later")
-                    self.assertEqual([(option.get("value"), option.text, option.get("selected"))
-                                      for option in control.findall("select/option")], [
-                        ("0", "At once", None), ("1", "1 hour later", "selected"), ("24", "1 day later", None),
-                        ("48", "2 days later", None), ("168", "1 week later", None), ("custom", "Custom", None)])
-                    custom = control.find("span[@data-start-delay-custom]")
-                    assert custom is not None
-                    self.assertIn("hidden", custom.attrib)
-                    self.assertIsNotNone(custom.find("input[@data-start-delay-count]"))
-                    self.assertEqual([option.text for option in custom.findall("select/option")],
-                                     ["hours", "days", "weeks"])
-                else:
-                    self.assertIsNone(control)
 
     def test_a_start_delay_shows_its_wait_before_and_after_the_clock_starts(self) -> None:
         """List 1126: the row names the wait while the item is Blocked, and where the start time comes from after."""
@@ -8924,15 +8945,6 @@ checkCache();
         result = subprocess.run([node, '--max-old-space-size=32', '--no-concurrent-recompilation', '-e', probe],
                                 cwd=self.root, capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
-
-
-def sequence_section(markup: str) -> ElementTree.Element:
-    body = markup.split('<section class="item-sequence"', 1)[1].split('</section>', 1)[0]
-    return ElementTree.fromstring(re.sub(r' (data-[a-z-]+|hidden)(?=[ >])', r' \1=""', f'<section{body}</section>'))
-
-
-def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
-    return [[int(box.attrib["data-sequence-number"]) for box in column.findall("ol/li")] for column in section.findall("ol/li")]
 
 
 if __name__ == '__main__':

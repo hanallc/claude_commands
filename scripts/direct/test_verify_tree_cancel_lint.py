@@ -17,6 +17,8 @@ from unittest.mock import patch
 
 from scripts.agents import detached_runs
 from scripts.build_queue import admission_protocol as wire
+from scripts.direct.test_verify_admission_signals import PLACEMENT_WAIT
+from scripts.direct.verify_hold_wait_test_support import install_release_check, wait_for_hold
 from scripts.direct.verify_tree_cancel_test_support import VerifyTreeCancelFixture
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -113,6 +115,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         occupied = self.admission.occupy_host()
         memory = Path(self.environment["BUILDLOG_MEMINFO"])
         _ = memory.write_text("MemAvailable: 0 kB\n")
+        install_release_check(self.environment, self.root / "release-check.py", self.control, PLACEMENT_WAIT)
         process = self.start_supervised_verify("lint")
         wait_until(lambda: bool(self.admission.server.waiters) or process.poll() is not None,
                    self.admission.state_dir, processes=(process,))
@@ -122,6 +125,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertTrue(owners, "lint did not enter the admission queue")
         for pid in owners:
             self.remember_group(os.getpgid(pid))
+        # The queue place comes before the end of the request, so an exec without traps can follow it.
+        wait_for_hold(self.admission, self.environment, process, owners[0])
         command = self.terminate_command_group()
         try:
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)

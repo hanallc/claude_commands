@@ -41,6 +41,7 @@ from scripts.whoami import note_file
 from scripts.whoami import session_table
 from scripts.whoami.session_table import SessionsSection, KeepSections, KEEP_SECTIONS
 from scripts.whoami.note_file import FIELD, Note, reset_time
+from scripts.whoami.account import label_for
 from scripts.accounts import next_moves, refusals, role_map
 from scripts.accounts.role_map import role_map_command
 from scripts.whoami.agent_accounts import KnownCodexAccount, UnknownCodexAccount, codex_account
@@ -70,6 +71,9 @@ class StoredReading(TypedDict):
     fable_reset: NotRequired[str]
     credits: NotRequired[float]
     claude_spend: NotRequired[ClaudeCreditSpend]
+    # A refusal of the usage service holds only these two amounts. None: the answer gave no wait time.
+    http_status: NotRequired[int]
+    retry_after_seconds: NotRequired[int | None]
 
 
 @dataclass(frozen=True)
@@ -171,6 +175,14 @@ def append_readings(readings: list[StoredReading], checked_at: datetime) -> None
         _write_readings(readings, checked_at)
 
 
+def save_usage_refusal(login: str, http_status: int, retry_after_seconds: int | None, at: datetime) -> None:
+    """Save one refusal of the Claude usage service without the login."""
+    label = note_file.parse_account_label(label_for("claude", login))
+    append_readings([StoredReading(account=label.label if isinstance(label, note_file.NumberedAccountLabel) else "unknown",
+                                   at=at.isoformat(), http_status=http_status,
+                                   retry_after_seconds=retry_after_seconds)], at)
+
+
 def _write_readings(readings: list[StoredReading], checked_at: datetime) -> None:
     cutoff = checked_at.astimezone(timezone.utc) - timedelta(days=8)
     kept: list[StoredReading] = []
@@ -204,7 +216,13 @@ def _write_readings(readings: list[StoredReading], checked_at: datetime) -> None
                         spend = decode_claude_spend(values.get("claude_spend"))
                         if not isinstance(spend, NoClaudeCreditSpend):
                             record["claude_spend"] = spend
-                        if "remaining" in record or "fable_remaining" in record or "claude_spend" in record:
+                        http_status = values.get("http_status")
+                        if isinstance(http_status, int) and not isinstance(http_status, bool):
+                            retry_after = values.get("retry_after_seconds")
+                            record["http_status"] = http_status
+                            record["retry_after_seconds"] = (retry_after if isinstance(retry_after, int)
+                                                             and not isinstance(retry_after, bool) else None)
+                        if any(key in record for key in ("remaining", "fable_remaining", "claude_spend", "http_status")):
                             kept.append(record)
                 except (ValueError, TypeError, KeyError):
                     continue

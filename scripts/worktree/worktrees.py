@@ -14,7 +14,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 import errno
 import fcntl
 import hashlib
@@ -41,7 +41,7 @@ from uuid import uuid4
 from scripts.buildlog.repository import checkout_git_environment
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, file_lock,
-    finished_output, git_exclude, git_files, merged_branch, origin_branches, session_folder,
+    finished_output, git_exclude, git_files, merged_branch, origin_branches, process_group, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -110,6 +110,14 @@ class Ended:
 class Kept:
     path: Path
     reason: str
+
+
+class CleanupTipsUnread(Kept):
+    """Git could not read the tips of the branch, for example because origin gave no answer."""
+
+
+class OriginTimedOut(CleanupTipsUnread):
+    """A read of origin reached the time limit, so each other branch of the repository would wait too."""
 
 
 @dataclass(frozen=True)
@@ -595,8 +603,24 @@ def report_retained_folder(path: Path, reason: str) -> None:
 
 def _review_rename_copies(folder: Path) -> None:
     if folder.is_dir():
-        for number in sorted(build_folders.copy_numbers(folder)):
-            report_retained_folder(folder / str(number), "the unit name changed")
+        for name in (*map(str, sorted(build_folders.copy_numbers(folder))), *sorted(_unit_clones(folder))):
+            report_retained_folder(folder / name, "the unit name changed")
+
+
+def _unit_clones(folder: Path) -> frozenset[str]:
+    """Name the clones in a unit folder. Other records hold a clone's path, so a unit rename leaves it in place.
+
+    A folder with .git at its top is a clone too: its task record can be missing or unreadable.
+    """
+    return frozenset(path.name for path in folder.iterdir()
+                     if not (path.name.isascii() and path.name.isdecimal())
+                     and (copy_record.is_build_clone(path) or os.path.lexists(path / ".git")))
+
+
+def _belongs_to_clone(name: str, clones: Collection[str]) -> bool:
+    """Match a clone, its lock and lease files, and its hidden record files, which have the clone's name in their names."""
+    return (build_folders.metadata_folder_name(name) in clones
+            or name.startswith(".") and any(clone in name for clone in clones))
 
 
 def retire(unit: str) -> None:
@@ -852,11 +876,14 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
     return origin
 
 
-def ignored_files_check(path: Path) -> Kept | Clean:
-    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them."""
+def ignored_files_check(path: Path, *, generated: tuple[str, ...] = ()) -> Kept | Clean:
+    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them.
+
+    The caller names more files that do not keep the checkout in generated.
+    """
     entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
                   "--untracked-files=all").stdout.split("\0")
-    kept = checkout_safety.kept_ignored_files(entries)
+    kept = checkout_safety.kept_ignored_files(entries, generated=generated)
     return Kept(path, "ignored files that only the worktree holds: " + " ".join(kept)) if kept else Clean()
 
 
@@ -956,10 +983,16 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str, *, discard: bo
             return "the worktree belongs to a different repository"
         if not discard and isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
             return dirty.reason
-        head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
-        expected = f"refs/heads/{branch}"
-        if head.returncode or head.stdout.strip() != expected:
-            return head.stderr.strip() or f"HEAD is {head.stdout.strip() or 'detached'}; expected {expected}"
+        return head_branch_change(path, branch)
+    return ""
+
+
+def head_branch_change(path: Path, branch: str) -> str:
+    """Tell if HEAD of the checkout is detached or on another branch than the record names."""
+    head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    expected = f"refs/heads/{branch}"
+    if head.returncode or head.stdout.strip() != expected:
+        return head.stderr.strip() or f"HEAD is {head.stdout.strip() or 'detached'}; expected {expected}"
     return ""
 
 
@@ -1146,11 +1179,29 @@ def worktree_record_revision(path: Path) -> tuple[int, int, int]:
     return status.st_dev, status.st_ino, status.st_ctime_ns
 
 
+def tips_git(repo: Path, heads: merged_branch.AdvertisedHeads) -> git_merge_tree.GitRunner:
+    """Run the Git commands of the branch checks. At the time limit, Git and its helper programs stop."""
+    if (timeout := heads.timeout) is None:
+        return partial(git, repo, "--no-replace-objects", check=False)
+
+    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+        with build_folders.child_publication_descriptors((), repository=None, git_changes=()) as descriptors:
+            try:
+                return process_group.run_process_group(["git", "-C", str(repo), "--no-replace-objects", *arguments],
+                                                       timeout=timeout, pass_fds=descriptors)
+            except subprocess.TimeoutExpired:
+                # The tip readers turn the error into text, so the heads keep its cause.
+                heads.timed_out |= arguments[0] == "fetch" or arguments[:2] == ("ls-remote", "--heads")
+                raise
+
+    return run
+
+
 def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHeads,
                       ) -> tuple[git_merge_tree.GitRunner, merged_branch.CleanupTips] | NotOnMain | Kept:
     """Read the local and origin tips of the branch and require each one on main."""
     path, branch = Path(record.path), record.branch
-    run = partial(git, Path(record.repo), "--no-replace-objects", check=False)
+    run = tips_git(Path(record.repo), heads)
     try:
         evidence = merged_branch.read_cleanup_tips(run, branch, heads)
         try:
@@ -1158,7 +1209,8 @@ def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHea
         except merged_branch.NotReached as error:
             return NotOnMain(path, f"{branch}: {error}", isinstance(evidence.push_tip, merged_branch.PresentTip))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
+        unread = OriginTimedOut if heads.timed_out else CleanupTipsUnread
+        return unread(path, f"{branch}: {' '.join(str(error).splitlines())}")
     return run, evidence
 
 
@@ -1430,6 +1482,8 @@ def create_checkout(path: Path, source: Path,
         if checked_root is not None:
             descriptor = allocation.enter_context(checked_root.open())
             _ = allocation.enter_context(build_folders.hold_checked_build_root(checked_root.path, descriptor))
+        if isinstance(layout, RecordedWorktreeOutput) and copy_record.is_build_clone(layout.output):
+            raise FileExistsError(f"{layout.output}: a task clone has this name")
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:
@@ -1784,9 +1838,10 @@ class UnitFolderRename:
                 raise ValueError(f"{folder}: expected a real unit folder")
             if not folder.is_dir():
                 continue
+            clones = _unit_clones(folder)
             for entry in folder.iterdir():
                 name = build_folders.metadata_folder_name(entry.name)
-                if name.isascii() and name.isdecimal():
+                if name.isascii() and name.isdecimal() or _belongs_to_clone(name, clones):
                     continue
                 form = build_folders.parse_form(folder / name)
                 if isinstance(form, build_folders.UnverifiedFolderPath):
@@ -1992,9 +2047,10 @@ class UnitFolderRename:
         root = old.parent.parent
         with (build_folder_lock.folder_parent(old / "output", root, create=False) as old_fd,
               build_folder_lock.folder_parent(new / "output", root, create=False) as new_fd):
+            clones = _unit_clones(old)
             for path in sorted(old.iterdir()):
                 if (build_folders.metadata_folder_name(path.name) != path.name
-                        or path.name.isascii() and path.name.isdecimal()):
+                        or path.name.isascii() and path.name.isdecimal() or _belongs_to_clone(path.name, clones)):
                     continue
                 form = build_folders.parse_form(path)
                 if isinstance(form, build_folders.UnverifiedFolderPath):

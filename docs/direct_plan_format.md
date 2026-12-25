@@ -232,29 +232,43 @@ The owner's work source determines how to handle new work, even if the plan stil
   Skip all instructions to use `NEXT_ITEMS_PATH` or `NEXT_ITEMS_PENDING`.
   Do not write a `-next.md` file or an add-on list.
 
-### Ask nate about new work
+### Before and after development starts
 
-After the move, ask nate about each necessary result that the approved work does not cover.
+After the move, use this section for each necessary result that the approved work does not cover.
 Include candidates from <ConsiderNextItems/> and proposals from the architect.
 Combine proposals for the same result. Keep repairs to the current work in its existing review process.
 
+Plan writing ends when nate first presses “Work on now” or “Add to queue” on the Plan. Development starts at that press.
+A later edit of the approved plan does not start plan writing again.
+For an item with no Plan, use the same press on the item. A Task has no such press, so its development has always started.
+Read the state that the List page shows for the Plan, or for the item with no Plan.
+The saved state of a Plan can stay New after the press. A Plan with a “Plan approved” entry in its log is in development.
+
+| State | Time | Action |
+| --- | --- | --- |
+| New | Plan writing | Ask nate a question. He can put the work in the plan. See “Ask nate while you write the plan”. |
+| Each other state | Development | Ask no question. File a New item. See “File a New item after development starts”. |
+
+### Ask nate while you write the plan
+
 1. Choose a distinct `--request` ID for each question on the item.
    Combine the phase ID and a short word without spaces, for example `p6-export`.
-2. Ask the question on the item where you found the work.
+2. Ask the question on the Plan, or on the item with no Plan.
+   Only the owner, a worker of the owner or the producer can ask on it. If you cannot, send the found work to the producer, who asks.
 3. Keep the question ID that the command prints, for example `W2` on `L42`.
-4. Continue the current work. Do not create an item, add a result or start the proposed work before nate answers.
+4. Continue to write the plan. Do not create an item, add a result or start the proposed work before nate answers.
 
 After a stop, repeat the same command as the same asker with the same request ID and inputs.
 The List returns the original question. A different request ID creates a second question.
 
-For example, the director finds a missing export option while working on L42.
+For example, the owner finds a missing export option while it writes the plan of L42.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py found-work L42 \
   --title "Export the filtered rows" \
   --words "The table shows filtered rows. Export includes every row." \
   --done-when "The exported file contains only the visible rows." \
-  --item-type Enhancement --recommend "queue: The current task covers only the table." \
+  --item-type Enhancement --recommend "add: The plan covers the same table." \
   --request p6-export
 ```
 
@@ -264,10 +278,25 @@ The question leaves the item in its current state. Nate's answer determines the 
 
 | Answer | Code | Result |
 | --- | --- | --- |
-| Add it to this item | `add` | Do the work on this item. A Delivered item returns to Working. |
+| Add it to this item | `add` | Put the work in the plan, or do it on the item with no Plan. |
 | Deny it | `deny` | The question closes. The work stays unchanged. |
 | New item, work on now | `start` | The List creates and starts a related item. |
 | New item, add to queue | `queue` | The List creates a related item and puts it last in the owner's queue. |
+
+An answer to an older question on an item in development stays valid.
+“Add it to this item” then returns a Delivered item to Working.
+
+### File a New item after development starts
+
+1. Look on the List for an item with the same result. If one exists, make no second item.
+2. Choose the type. Work that is not minor is a Proposal.
+   Found work that only improves a thing that exists is an Enhancement. A broken thing is a Bug.
+3. File one item for each result. Name the item where you found the work in the words.
+4. Continue the current work. Do not add the result to the current item. Do not start the New item. Nate decides on it.
+
+```text
+/new_item <proposal, enhancement or bug> <your unit name> "<what you found, on which item, and why it is necessary>"
+```
 
 ### Propose removal of planned work
 

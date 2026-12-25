@@ -25,7 +25,7 @@ from scripts.lib.groups_file_test_support import checked_groups_file, fixture_gr
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, moves, next_moves, refusal_watch, role_map, worker_names
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusal_watch, role_map, worker_names
 from scripts.accounts.nix_env_fake import fake_nix_loader, imports_with_nix_loader
 from scripts.agents import member_account
 from scripts.agents.test_support import write_machine_config
@@ -671,7 +671,9 @@ class RoleMapTests(unittest.TestCase):
               patch.object(refusal_watch, "datetime", RoleMapReadTime),
               patch.object(accounts, "account_identity", side_effect=identity),
               patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage read")),
-              patch.object(refusal_watch, "_notify_blocked_head", return_value=False),
+              patch.object(refusal_watch, "notify_blocked_next_move", return_value=False),
+              patch.object(move_faults, "receiver", return_value=""),
+              patch.object(move_faults, "send", return_value=False),
               patch.object(accounts, "prepared_account", side_effect=AssertionError("blocked target was prepared"))):
             with patch.object(Path, "mkdir", new=stop_after_selection):
                 with self.assertRaises(Killed):
