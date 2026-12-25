@@ -295,6 +295,7 @@ This phase is step 32 of the work queue design.
 5. Item 1103 becomes the Plan item of this project. After the yes of nate in his check, mark each of the two plan entries again with `--approved "<exact words>" --approved-at <ISO time with zone>`. Give the other options of the entry again too. Without his words, omit both options. The move writes his words into the log of item 1103 as his answer to the check. It records no press of a button.
 6. Move the work folder rule and the ended work cleanup together, if a folder changes.
 7. The two owners are sleepy (item 1103) and hana/cables. cables has each kind of old entry: queue, plan, phase, "-next" and add-on. hana agreed on 2026-12-24, with one condition: Phase 17 of cables is on main before its move. If it is not on main on 2026-12-26 at 14:00 +07, sleepy moves first and cables follows. No other owner moves before one owner did one full item from the List, start to Delivered. Source: simone, 2026-12-24.
+8. Set the After link of item 3012 to line 3 ("A cable never shows a sharp or pinched corner"), immediately after the release of cables. The move does not make this link, because item 3012 is not in the old work of cables. If line 3 is on main before the move, make no link. Source: workqueue, 2026-12-25.
 
 **Files:**
 - `docs/as-built/showrunner-automation.md` — the owners that work from the List
