@@ -25,6 +25,7 @@ from types import FrameType
 from typing import TypedDict, cast
 from uuid import uuid4
 
+from scripts.direct import plan_sequence
 from scripts.lib import cancellation, conf
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.user_zone import user_zone
@@ -46,7 +47,7 @@ from scripts.list_copy.validation_result import (
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
-    list_records, list_settings, owner_work, plan_press, queue_order, readiness, record_store, staff,
+    list_records, list_settings, owner_work, plan_document, plan_press, queue_order, readiness, record_store, staff,
     the_list,
 )
 from scripts.production.work_read import WorkRow, prepare
@@ -746,6 +747,7 @@ class Pages:
 
     def press(self, item: Item, action: Press) -> dict[str, object]:
         with self.active():
+            action, revision = with_revision(item, action)
             selector = self.open_controls(item, action)
             before = item.record
             self.press_controls(selector, action)
@@ -753,7 +755,7 @@ class Pages:
             if result["later"] == "applied":
                 try:
                     wait_for("The page did not save the action.", lambda: item.record != before)
-                    wait_for("The plan approval did not end.", lambda: plan_press_ended(item))
+                    await_approval(item, revision)
                 except Failed as error:
                     result["failure"] = str(error)
             self.finish()
@@ -763,6 +765,7 @@ class Pages:
                        reached: Callable[[str], bool]) -> dict[str, object]:
         """Press while the fault holds. Remove the fault after it had its effect, and read the last page result."""
         with self.active():
+            action, revision = with_revision(item, action)
             selector = self.open_controls(item, action)
             failures: list[str] = []
             with fault:
@@ -775,7 +778,7 @@ class Pages:
             if "failure" in outcome:
                 failures.append(str(outcome["failure"]))
             try:
-                wait_for("The plan approval did not end.", lambda: plan_press_ended(item))
+                await_approval(item, revision)
             except Failed as error:
                 failures.append(str(error))
             self.finish()
@@ -797,8 +800,29 @@ def last_shown_entry(keeper: staff.StaffId, item: list_records.ListItem) -> int:
     return max(int(index) for index in cast(list[str], re.findall(r'data-log-index="(\d+)"', log.markup)))
 
 
-def plan_press_ended(item: Item) -> bool:
-    return not isinstance(plan_press.read(item.keeper, item.identity), plan_press.OpenPress)
+def with_revision(item: Item, action: Press) -> tuple[Press, str]:
+    """Let an approval press only the button of the present Plan document. Give its revision, or an empty text.
+
+    A new document does not change the item record, so the open page can still show the button of the old document.
+    """
+    if '[value="approve-plan"]' not in action.selector:
+        return action, ""
+    path = plan_document.document(item.record)
+    if not isinstance(path, Path):
+        raise Failed("The Plan has no document to approve.")
+    revision = plan_sequence.read(path.read_bytes().decode()).revision
+    return replace(action, selector=f'{action.selector}[data-revision="{revision}"]'), revision
+
+
+def await_approval(item: Item, revision: str) -> None:
+    """Wait for the end of the Plan press. After an approval, it must have the revision of the document."""
+    wait_for("The plan approval did not end.",
+             lambda: not isinstance(plan_press.read(item.keeper, item.identity), plan_press.OpenPress))
+    if revision:
+        press = plan_press.read(item.keeper, item.identity)
+        saved = press.value if isinstance(press, plan_press.NoPress) else press.revision
+        if saved != revision:
+            raise Failed(f"The page approved the wrong Plan document: {saved}. Expected {revision}.")
 
 
 def notice_waits(item: Item) -> bool:
