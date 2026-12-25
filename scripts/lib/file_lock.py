@@ -25,8 +25,9 @@ LOCK_RETRY_SECONDS = 0.05
 CLAUDE_LOCK_DEAD_SECONDS = 10
 # A holder renews the time of its lock folder at this interval, so a slow disk does not make a live lock look dead.
 CLAUDE_LOCK_RENEW_SECONDS = 2
-# Claude holds its lock for some milliseconds, so a longer wait shows a fault. The limit must be above the dead age.
-CLAUDE_LOCK_WAIT_SECONDS = 20
+# Claude holds its lock for some milliseconds, so a longer wait shows a fault. The limit must be above the dead age
+# and below start_seconds of config/shutdown.conf, so a start reports the lock before its own limit ends.
+CLAUDE_LOCK_WAIT_SECONDS = 15
 
 
 # A process that execs scripts/lib/wait.sh keeps its held lock descriptors open. This variable lists them as
@@ -287,10 +288,13 @@ def claude_config_lock(path: Path) -> Generator[None]:
         finally:
             ended.set()
             renewal.join()
-            # Another program can take the folder as dead. A folder that stays here is dead for the next writer.
-            with suppress(OSError):
-                if _names_open_file(lock, folder):
-                    lock.rmdir()
+
+
+def _remove_claude_lock(lock: Path, folder: int) -> None:
+    # Another program can take the folder as dead. A folder that stays here is dead for the next writer.
+    with suppress(OSError):
+        if _names_open_file(lock, folder):
+            lock.rmdir()
 
 
 def _renew_claude_lock(folder: int, ended: threading.Event) -> None:
@@ -302,7 +306,7 @@ def _renew_claude_lock(folder: int, ended: threading.Event) -> None:
 def _take_claude_lock(path: Path, lock: Path, held: ExitStack) -> int:
     """Make the lock folder and return its open descriptor. An open folder keeps its inode number for itself.
 
-    The held stack closes the descriptor. It also keeps the kernel lock of a removed old lock file.
+    The held stack removes the folder and closes the descriptor. It also keeps the kernel lock of a removed old lock file.
     """
     deadline = time.monotonic() + CLAUDE_LOCK_WAIT_SECONDS
     while True:
@@ -311,8 +315,13 @@ def _take_claude_lock(path: Path, lock: Path, held: ExitStack) -> int:
         except FileExistsError:
             pass
         else:
-            folder = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                folder = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                # Another program took the new folder as the dead one before it.
+                continue
             _ = held.callback(os.close, folder)
+            _ = held.callback(_remove_claude_lock, lock, folder)
             return folder
         if time.monotonic() >= deadline:
             raise ClaudeLockRefused(f"{lock}: another program kept the lock of {path} for {CLAUDE_LOCK_WAIT_SECONDS} seconds. "
@@ -352,6 +361,7 @@ def _remove_old_lock_file(path: Path, lock: Path, held: ExitStack) -> bool:
                                         + "Look at the content, remove the file, then start again.")
             lock.unlink()
             # A writer with the earlier code can wait for this file. Keep its lock until our write ends.
+            # After that, this one writer does not see the lock folder of a third writer.
             _ = held.enter_context(opened.pop_all())
     return True
 

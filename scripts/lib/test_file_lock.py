@@ -12,6 +12,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import patch
 
@@ -138,12 +139,15 @@ class FileLockTests(unittest.TestCase):
                 self.assertIs(result, file_lock.LockResult.ACQUIRED)
 
 
-# No sync to the disk: the lock is the subject, and a busy disk makes the test slow.
+# The lock is the subject: no sync to the disk, short pauses for many changes of the holder, and no wait limit,
+# because a busy machine can stop a holder for longer than the limit of a real start.
 OWN_WRITER = """
 import json, os, sys, time
 from pathlib import Path
 from scripts.lib import atomic_file, file_lock
 os.fsync = lambda _descriptor: None
+file_lock.LOCK_RETRY_SECONDS = 0.001
+file_lock.CLAUDE_LOCK_WAIT_SECONDS = float("inf")
 path, name, count = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 print("ready", flush=True)
 _ = sys.stdin.readline()
@@ -252,7 +256,8 @@ class ClaudeConfigLockTests(unittest.TestCase):
         def finish(_seconds: float) -> None:
             _ = writer.communicate("save\n", timeout=TEST_HANG_GUARD_SECS)
 
-        with patch.object(time, "sleep", side_effect=finish):
+        # Change the clock of file_lock only: subprocess also uses time.sleep.
+        with patch.object(file_lock, "time", SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=finish)):
             self.add("new")
         self.assertEqual(self.saved(), {"earlier": True, "new": True})
 
@@ -280,6 +285,26 @@ class ClaudeConfigLockTests(unittest.TestCase):
             with file_lock.claude_config_lock(self.settings):
                 self.assertTrue(self.lock.is_dir())
         waited.assert_called_once()
+
+    def test_a_new_folder_that_goes_away_before_its_open_is_made_again(self) -> None:
+        opened = os.open
+        removed: list[Path] = []
+
+        def remove_first(path: Path, flags: int) -> int:
+            if not removed:
+                removed.append(path)
+                path.rmdir()
+            return opened(path, flags)
+
+        with patch.object(os, "open", side_effect=remove_first), file_lock.claude_config_lock(self.settings):
+            self.assertTrue(self.lock.is_dir())
+        self.assertEqual(removed, [self.lock])
+
+    def test_a_failed_renewal_start_leaves_no_folder(self) -> None:
+        with (patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")),
+              self.assertRaisesRegex(RuntimeError, "no thread")):
+            self.add("new")
+        self.assertFalse(self.lock.exists())
 
     def test_a_dead_empty_folder_goes_away(self) -> None:
         self.lock.mkdir()
@@ -338,8 +363,10 @@ class ClaudeConfigLockTests(unittest.TestCase):
               file_lock.claude_config_lock(self.settings)):
             dead = time.time() - file_lock.CLAUDE_LOCK_DEAD_SECONDS - 1
             renew(self.lock, (dead, dead))
-            renewed.clear()
-            self.assertTrue(renewed.wait(TEST_HANG_GUARD_SECS))
+            # The first signal can be from a renewal before the dead time.
+            for _ in range(2):
+                renewed.clear()
+                self.assertTrue(renewed.wait(TEST_HANG_GUARD_SECS))
             self.assertLess(time.time() - self.lock.stat().st_mtime, file_lock.CLAUDE_LOCK_DEAD_SECONDS)
         self.assertFalse(self.lock.exists())
 

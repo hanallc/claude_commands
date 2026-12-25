@@ -5227,7 +5227,8 @@ lock.rmdir()
         def release_holder(_seconds: float) -> None:
             ended.append(writer.communicate("save\n", timeout=5))
 
-        with patch.object(time, "sleep", side_effect=release_holder):
+        # Change the clock of file_lock only: subprocess also uses time.sleep.
+        with patch.object(file_lock, "time", SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=release_holder)):
             code, _output, error = self.run_cli("trust")
         self.assertEqual(code, 0, error)
         self.assertEqual((writer.returncode, ended), (0, [("", "")]))
