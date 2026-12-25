@@ -94,6 +94,7 @@ The Mac Linux guest stores its affected-module fact cache under `<build root>/cl
 The guest copies the cache through the default gate state folder in the run. It skips the cache when `GATE_STATE_DIR` is set.
 Each numbered copy uses its own real `target` directory.
 Each `r*` test run folder lives in `test-runs` in the checkout's build output, for example `/build/claude/main/test-runs` for `~/.claude` on natedev; a checkout without a model output uses `$TMPDIR/test-runs` (see `merge-gate-and-test-speed.md`).
+A style test with a repository or ledger fixture also makes one `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm` (`scripts/style/fixture_storage_test_support.py`).
 
 The unit word names the unit. Use a unit word for only one active unit. A new unit can reuse a retired unit's word. The folder rules reserve `main` and `ci`.
 
@@ -381,9 +382,19 @@ The checks for leases, locks, mounts, keep files, staff homes, borrowers and pro
 A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
 Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
 The list and the dry run show the commit count and the proposed ref.
-Before removal, the sweep saves the tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
+Before the first removal, the sweep saves each tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
 It checks the ref and all reachable objects. It checks HEAD, the checkout and the retirement again under the removal locks.
 The copy stays if any check or the save fails.
+After the saves, the sweep sends one message to each producer with all its commits. Then it removes the folders.
+The message gives the folder, the unit, each full commit ID and first line, the repository, the ref and a Git command that makes a branch.
+The retirement record names the showrunner of the unit. `producer_map.producer_for` gives the producer of that showrunner.
+The holder of the `kept-branches` duty gets the message if the record has no showrunner or no live producer is on record.
+Exit 0 of the sender accepts the message, also when the sender keeps it for a batch.
+Exit 1 accepts the message only if the output confirms `QUEUED`. Another result or a timeout is a failure.
+If the message fails, its folders stay and the sweep prints the reason. The next sweep sends it again. The other folders continue.
+The sweep removes a copy only if HEAD is still the commit that the message named.
+If HEAD changed, the copy stays with that reason. If the commit has no valid record, the reason is "no message names its commit".
+A list-only run saves no commit and sends no message about commits.
 A separate Git store, a shallow repository or an alternate object store prevents this save.
 The sweep keeps unknown files. It releases unused lock and lease records and removes empty unit folders.
 Only a full sweep can delete a retirement record.
@@ -466,9 +477,10 @@ Each sweep, including a report run, sends at most one message to the `build-fold
 The message lists new kept folders and their reasons in path order.
 The sweep records each folder identity and reason type in `~/.local/state/removal-lists/sweep-keeps`.
 After the sender accepts the message, the sweep skips that combination until the folder clears or the reason changes.
-Before it creates a rescue ref, the sweep writes a pending notice in `~/.local/state/removal-lists/sweep-rescues`.
-Each message includes all pending copies with verified refs. Each entry gives the folder, unit, commit IDs, titles and a Git branch command.
-The holder asks the producer whether to use or drop each copy.
+Before it creates a rescue ref, the sweep writes a pending record in `~/.local/state/removal-lists/sweep-rescues`.
+The record keeps the address that accepted the message about the commit, so a later sweep does not send that commit again.
+If the sweep cannot save that address, it prints "cannot mark" with the record and the reason. The accepted message still permits the removal.
+The sweep removes the record when the folder is gone.
 The sweep retries a failed send. The message key covers all entries.
 If the list exceeds the message limit, the sweep saves the full list beside the failure markers.
 The message gives the remaining count and the file path.
@@ -479,6 +491,8 @@ An expired numbered copy needs a person when it has uncommitted work, commits ou
 The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
+These checks (`build_copies.assess_unused_build_folder`) leave out the borrower check. Each removal of a numbered copy does the borrower check.
+For a copy that holds Git objects, the borrower check reads each folder below `/session` (`scratch.temporary_repositories`). One process keeps the answer for `git_timeout_seconds` (`copies.conf`). While the kind `idle-copy` has no approval, the last step does not do this search. With the approval, the sweep removes the copies, and the removal does the search.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
@@ -879,6 +893,20 @@ Its name must match a full session id under a project folder or the session temp
 The folder must stay idle for `tmp_sweep.task_idle_seconds` (seven days by default).
 A running session or a staff row with that `current_session` keeps it, even if the staff member paused or exited.
 Unreadable records, worker use, process use, a top-level `KEEP`, unsaved Git work and separate bare repositories also keep it.
+A path into the folder in an issue, a note or a List record keeps it. The reason names the file: `a note names a path in this folder: <file>`.
+A path has the session id as one component, also when the path is cut to `<id>/scratchpad/...`. The id alone keeps nothing.
+Quotes, `*`, a backslash or a brace list can be between the id and the slash. The id can have upper case letters.
+`scripts/lint/scratch_references.py` reads each file under `vault_root` (`issue_score.conf`) except `.git`, and the records of the List.
+In the vault, it reads a linked file and skips a linked folder and a broken link. A link in a List folder keeps every session folder.
+A missing root, an unreadable file or folder, or a damaged List item keeps every session folder. The reason names the file.
+A sweep reads the files once, when the first folder qualifies. Before each removal, it reads the changed files again.
+A name that the sweep read one time stays for that run, also when the note moves or changes.
+The sweep does not see a path that a file gets after that check, an id that is cut short, a path to a parent folder, or text in a compressed file.
+It also does not find UTF-16 text, a double percent code (`%252F`), an HTML or JSON character code of the slash, or an id across two lines.
+A brace list hides an id more than 256 bytes from its slash. Backticks or brackets between the id and both slashes also hide it.
+It can miss a note that moves during the first read.
+The List folder of one owner that is missing from the start of the sweep is no fault, if another owner has a List folder.
+The Mac has no List records, so a sweep there keeps every session folder.
 Use three clean tmp sweep lists for `sweep.py prove scratch`.
 Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
 The sweep checks the folder and permission again under the locks. It records the size and cause `ended session scratch` in the build log.

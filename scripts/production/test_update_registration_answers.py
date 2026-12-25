@@ -252,34 +252,39 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual([item["text"] for item in cast(list[dict[str, str]], json.loads(above.read_text()))],
                          ["sync decision"])
 
+    def saved_files(self) -> dict[Path, bytes]:
+        """Read all files, but not the cache of the Git history: a read of the records can add files there."""
+        cache = record_store.state_root() / "counts" / "folder-history"
+        return {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file() and cache not in path.parents}
+
     def test_withdraw_requires_exact_open_text_and_changes_no_file_on_failure(self) -> None:
         self.write_open_for("example", {"since": "2026-10-06T08:00", "text": "sync decision",
                                         "question": "Sync the document?", "asked_by": "alpha"})
         answered = self.outstanding().with_suffix(".answered.jsonl")
         _ = answered.write_text(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
                                             "slug": "example", "text": "Earlier decision"}) + "\n")
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = self.saved_files()
         for wanted in ("sync", "Sync the document?", "Earlier decision", "missing"):
             with self.subTest(wanted=wanted):
                 result = self.run_command("withdraw", "--item", wanted)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stdout.strip(),
                                  f"withdraw: failed — 0 open items match {wanted!r}; name one by its exact text")
-                self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+                self.assertEqual(self.saved_files(), before)
 
     def test_withdraw_refuses_the_same_exact_text_in_two_open_lists_without_changes(self) -> None:
         for slug in ("example", "kid"):
             self.timer(slug)
             self.write_open_for(slug, {"since": "2026-10-06T08:00", "text": "sync decision"})
         self.attach("kid", "example")
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = self.saved_files()
         result = self.run_command("withdraw", "--item", "sync decision")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         own, child = (self.fixture_staff_id(name=name) for name in ("example", "kid"))
         self.assertRegex(result.stdout.strip(),
                          rf"^withdraw: failed — 2 open items match 'sync decision'\. Matching keys: " +
                          rf"reminder/{own}/[0-9a-f]{{64}}, reminder/{child}/[0-9a-f]{{64}}$")
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        self.assertEqual(self.saved_files(), before)
 
     def test_ask_files_a_units_question_with_its_review_and_shows_the_asker(self) -> None:
         full = "Keep the old key binding? Keep (recommended — users know it) or drop it."

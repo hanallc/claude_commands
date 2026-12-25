@@ -147,6 +147,10 @@ def absorbed_command(fields: dict[str, object]) -> str:
     return ""
 
 
+def row_time(fields: dict[str, object]) -> datetime | None:
+    return _timestamp(fields.get("timestamp"), all_ages=False)
+
+
 def transcript_prompts(rows: Iterable[object], *, all_ages: bool) -> Iterator[TranscriptPrompt]:
     """Read display prompts or prompts that qualify for a ledger check in either row order."""
     if all_ages:

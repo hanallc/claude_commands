@@ -34,6 +34,7 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production.question_test_support import legacy_question_store
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
@@ -41,7 +42,7 @@ from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
-from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
+from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
@@ -571,14 +572,15 @@ class ListPageFixture(unittest.TestCase):
         class Handler(serve.ReviewLinksHandler):
             @override
             def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
-                                request_started: float, *, conditional: bool, seen: str) -> None:
+                                request_started: float, *, conditional: bool, seen: str,
+                                waiting: tuple[waiting_presses.WaitingPress, ...]) -> None:
                 page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen)
+                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen, waiting=waiting)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -1540,9 +1542,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         members = staff.StaffSnapshot((MORTY, owner))
         with (patch.object(staff, "snapshot", return_value=members),
               patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})):
-            sent = review_submissions.submit(new_item_dialog.NewItemRequest(
-                f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
-                'Which layout should I use?', new_item_dialog.NoEvidence()))
+            with legacy_question_store():
+                sent = review_submissions.submit(new_item_dialog.NewItemRequest(
+                    f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
+                    'Which layout should I use?', new_item_dialog.NoEvidence()))
             with patch.object(answer_sources, 'file_saved_submission'):
                 self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
             item = self.add("Check the linked Response")
@@ -3015,6 +3018,8 @@ window.fixtureRefreshList=async()=>{
  const loseHoldResult=LOSE_HOLD_RESULT,tellAfterFailure=TELL_AFTER_FAILURE,holdReads=[];
  const expectedDraft=tellAfterFailure ? '' : 'A separate edit for later.';
  const check=(ok,message)=>{if(!ok) failures.push(message);};
+ // The click below reads each reply of the page. A request of this test is not a reply of the page.
+ const testFetch=window.fetch.bind(window);
  const until=async(test,message)=>{
   const end=performance.now()+10000;
   while(!test()){
@@ -3091,7 +3096,7 @@ window.fixtureRefreshList=async()=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resuming=click();
-  if(saveFails) await fetch('/let-saves-work',{method:'POST'});
+  if(saveFails) await testFetch('/let-saves-work',{method:'POST'});
   const resumed=await resuming;
   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
    'The original request confirms delivery after reload.');

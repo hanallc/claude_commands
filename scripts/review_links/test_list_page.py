@@ -2448,7 +2448,7 @@ window.fetch=async (path,options={})=>{
   const launcher=document.querySelector('[data-owner-new]');
   const dialog=document.querySelector('#review-new-item');
   const words=dialog.querySelector('textarea'),send=dialog.querySelector('[type="submit"]');
-  const cancel=dialog.querySelector('[data-cancel]');
+  const cancel=dialog.querySelector('[data-cancel]'),close=dialog.querySelector('[data-close]');
   const type=value=>{
    words.value=value;
    words.dispatchEvent(new Event('input',{bubbles:true}));
@@ -2463,11 +2463,11 @@ window.fetch=async (path,options={})=>{
   let address,top;
   send.click();
   for(let attempt=1;attempt<=2;attempt++){
-   await until(dialog,()=>sends.length===attempt && dialog.open && send.textContent==='Sending…' && !cancel.disabled,
+   await until(dialog,()=>sends.length===attempt && dialog.open && send.textContent==='Sending…' && !close.disabled,
                'the wait after send '+attempt);
-   check(send.disabled && !cancel.hidden && dialog.querySelector('.new-item-error').hidden &&
+   check(send.disabled && cancel.disabled && !cancel.hidden && dialog.querySelector('.new-item-error').hidden &&
          dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
-         'A failed send shows no error, offers Cancel and locks the words.');
+         'A failed send shows no error, turns Cancel off and locks the words.');
    if(attempt===1){address=location.href;top=scrollY;}
    else check(location.href===address && scrollY===top,'A repeated Send keeps the List address and scroll position.');
   }
