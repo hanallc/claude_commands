@@ -103,6 +103,7 @@ A step outside a run (for example `mac_queue_run.py --kind install`) binds the p
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 A step with the `macos` fact stays on the Mac when the permission is for a machine that is not a macOS target. The permission stays for the next run that fits.
 The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
+When the Mac has no lane or a lane of 0 for the repository of a permitted gate or hand command at the first request of the run, the wait text in the run log and on the Builds page says: "This repository has no place on the Mac, so the permission has no effect." The producer gets one message with this sentence for each permission (List 6427).
 When the machine closes while such a run waits with a pin, the queue removes the pin at the run's next request. The run keeps its place in the line, and it gets no pin again. When no other machine can take the run, it keeps the pin. A run that already has an assignment on the machine keeps it.
 A verify step keeps its pin, because `verify.sh` reads the same permission.
 An unused permission ends at its `--until` time.
