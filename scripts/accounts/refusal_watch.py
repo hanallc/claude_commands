@@ -53,7 +53,8 @@ from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next
                          TargetUnresolvedRefusal as TargetUnresolvedRefusal,
                          TargetPreparationRefused,
                          TargetAccountUnavailable as TargetAccountUnavailable)
-from scripts.production.development_roles import is_test_kind
+from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.herdr.herdr_types import HerdrFailure
 
 if TYPE_CHECKING:
     from scripts.herdr import herdr
@@ -64,6 +65,8 @@ else:
 
 
 QUOTA_REFUSAL = "hit your usage limit"
+# The check of the ended moves must not stop the watch pass.
+ENDED_MOVE_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, staff.StaffRefused, HerdrFailure)
 
 
 CLAUDE_WEEKLY_LIMIT_PHRASE = "hit your weekly limit"
@@ -1137,56 +1140,83 @@ def send_waiting_move_faults(notes: Iterable[quota_alert.AgentNote], now: dateti
 
 
 def _down_after_move(row: moves.MoveMemberProgress, batch_id: str, record: staff.StaffSnapshot) -> bool:
-    """Tell if this session does not run because the program of its move ended first.
+    """Tell if this session must run, but does not run since its move.
 
     The saved move request of the session proves that this move took it. A later move saves its own request.
     """
-    if not isinstance(row.state, moves.MemberMoveFailed) or row.state.failure_kind is not moves.MoveFailureKind.MOVE_ENDED:
-        return False
     identity, family = row.member.reference, "claude"
     if row.kind is moves.MoveMemberKind.STAFF:
         member = record.by_id(staff.StaffId(identity))
-        if member is None or is_test_kind(member.kind) or not isinstance(member.paused, staff.Active):
+        if member is None or is_test_kind(member.kind) or staff.is_paused_or_exited(member):
             return False
+        if base_kind(member.kind) == "worker" and not member.is_document_worker:
+            from scripts.direct import progress_history
+            from scripts.herdr import worker_panes
+
+            # A worker with no task does not run until its next task.
+            run = worker_panes.worker_run(member, record=record)
+            if isinstance(progress_history.active_dispatch(member.id, run, record=record), progress_history.NoActiveDispatch):
+                return False
         identity, family = str(member.current_session), models_registry.conversation_family(member)
     request = moves.read_latest_request(identity)
     if not isinstance(request, moves.LatestMoveRequest) or request.request_id != batch_id:
         return False
     if family == "codex":
-        from scripts.herdr import herdr
-
         return isinstance(herdr.read_conversation(identity, "codex"), herdr.StoppedConversation)
-    from scripts.message import sessions
-
     return isinstance(sessions.session_liveness(identity), sessions.SessionNotLive)
+
+
+def _user_stopped(progress: moves.MoveProgress) -> bool:
+    """Read the stop request too. A move program that died did not save the stop in its record."""
+    group = moves.claude_move_group(progress.group)
+    return (progress.stop_requested or progress.stopped is not None
+            or (group is not None and moves.group_stop_request(group, progress.batch_id, progress.selection_id) is not None))
+
+
+def _ended_move_fault(progress: moves.MoveProgress, history: tuple[moves.MoveProgress, ...],
+                      record: staff.StaffSnapshot) -> str:
+    """Send alert 82 for one move whose program ended. Return an empty line when no session of it stays down."""
+    if _user_stopped(progress):
+        return ""
+    # This check leaves out a row that another operation or a restart holds, and a row that a later move moved.
+    checks = moves.local_move_retry_checks(history, (), {progress.batch_id})
+    down = [row for row in progress.members
+            if isinstance(checks.get((progress.batch_id, row.member.reference)), moves.MoveRetryAllowed)
+            and _down_after_move(row, progress.batch_id, record)]
+    if not down:
+        return ""
+    names = tuple(sorted(row.member.name or "unnamed session" for row in down))
+    sent = move_faults.send(move_faults.MoveFault(
+        "the move program ended, and these sessions do not run.", moves.MOVE_ENDED_REASON,
+        f"Retry pending moves on {local_machine()} with `{moves.RETRY_COMMAND}`.", group=progress.group,
+        accounts_to_leave=tuple(sorted({row.source_account for row in down if row.source_account})),
+        next_account=progress.target if isinstance(progress.target, str) else "", sessions=names),
+        f"ended-move:{progress.batch_id}")
+    return (f"{progress.group}: the move program ended; {', '.join(names)}: "
+            + ("alert 82 sent" if sent else "alert 82 not delivered"))
 
 
 def send_ended_move_faults() -> list[str]:
     """Send alert 82 for the sessions that stay down because the program of their move ended.
 
     That program sends its own alert at its end, so only a later pass can report that it died.
+    An error in one move does not stop the alert of another move.
     """
     lines: list[str] = []
-    ended = [progress for progress in moves.read_move_progress()
-             if not progress.machine and not progress.stop_requested and progress.stopped is None
+    history = moves.read_move_progress()
+    ended = [progress for progress in history if not progress.machine
              and any(isinstance(row.state, moves.MemberMoveFailed)
                      and row.state.failure_kind is moves.MoveFailureKind.MOVE_ENDED for row in progress.members)]
     if not ended:
         return lines
     record = staff.initial_snapshot()
     for progress in ended:
-        down = [row for row in progress.members if _down_after_move(row, progress.batch_id, record)]
-        if not down:
-            continue
-        names = tuple(sorted(row.member.name or "unnamed session" for row in down))
-        sent = move_faults.send(move_faults.MoveFault(
-            "the move program ended, and these sessions do not run.", moves.MOVE_ENDED_REASON,
-            f"Retry pending moves on {local_machine()} with `{moves.RETRY_COMMAND}`.", group=progress.group,
-            accounts_to_leave=tuple(sorted({row.source_account for row in down if row.source_account})),
-            next_account=progress.target if isinstance(progress.target, str) else "", sessions=names),
-            f"ended-move:{progress.batch_id}")
-        lines.append(f"{progress.group}: the move program ended; {', '.join(names)}: "
-                     + ("alert 82 sent" if sent else "alert 82 not delivered"))
+        try:
+            line = _ended_move_fault(progress, history, record)
+        except ENDED_MOVE_ERRORS as error:
+            line = f"{progress.group}: ended move: {' '.join(str(error).splitlines())}"
+        if line:
+            lines.append(line)
     return lines
 
 
@@ -2501,7 +2531,7 @@ def run(now: datetime | None = None, *, dry_run: bool = False, proof_group: froz
             if not proof_group:
                 try:
                     lines.extend(send_ended_move_faults())
-                except (OSError, RuntimeError, ValueError) as error:
+                except ENDED_MOVE_ERRORS as error:
                     lines.append(f"ended moves: {' '.join(str(error).splitlines())}")
     if not proof_group and socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST:
         try:

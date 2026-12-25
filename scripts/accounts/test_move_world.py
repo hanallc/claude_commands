@@ -8,7 +8,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Lock
@@ -20,7 +20,7 @@ from datetime import datetime
 
 from scripts.accounts import accounts, move_faults, moves, refusal_watch
 from scripts.accounts.move_test_support import MoveWorld
-from scripts.agents import stop_resume
+from scripts.agents import shutdown_record, stop_resume
 from scripts.message import sessions
 from scripts.lib import unit_runs
 from scripts.production import staff, worker
@@ -297,20 +297,39 @@ print("released", flush=True)
                     _ = world.watch()
                     self.assertEqual(sender.call_count, calls)
 
-    def test_a_paused_session_and_a_stopped_move_send_no_alert_after_the_move_program_dies(self) -> None:
-        with MoveWorld() as world:
+    def test_a_session_that_may_stay_down_sends_no_alert_after_the_move_program_dies(self) -> None:
+        with MoveWorld() as world, patch.object(move_faults, "send", return_value=True) as sender:
             dec16_world(world, 2)
             self.killed_move(world, 0)
             progress, _ = world.move_record()
-            with patch.object(move_faults, "send", return_value=True) as sender:
-                record = staff.initial_snapshot()
-                paused = staff.StaffSnapshot(tuple(
-                    replace(row, paused=staff.Paused("now", "user", "Fixture pause.")) for row in record.rows))
-                with patch.object(staff, "initial_snapshot", return_value=paused):
+            rows = staff.initial_snapshot().rows
+
+            def staff_rows(change: Callable[[staff.StaffRow], staff.StaffRow]) -> AbstractContextManager[object]:
+                return patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(tuple(map(change, rows))))
+
+            quiet: dict[str, AbstractContextManager[object]] = {
+                "paused": staff_rows(lambda row: replace(row, paused=staff.Paused("now", "user", "Fixture pause."))),
+                "exited": staff_rows(lambda row: replace(row, exited=staff.Exited("now", "user", "Fixture exit."))),
+                "worker with no task": staff_rows(lambda row: replace(row, kind="worker")),
+                "test session": staff_rows(lambda row: replace(row, kind="test_unit")),
+                "stopped by the user": patch.object(moves, "group_stop_request", return_value=moves.GroupStopRequest(
+                    "claude5", "", progress.started, None)),
+                "newer move request": patch.object(moves, "read_latest_request", return_value=moves.LatestMoveRequest(
+                    str(uuid4()), "claude2")),
+                "row held": patch.object(staff, "row_activity", return_value=staff.RowBusy()),
+                "restart": patch.multiple(shutdown_record, active=Mock(return_value=True),
+                                          read=Mock(return_value=[str(row.id) for row in rows])),
+            }
+            for name, condition in quiet.items():
+                with self.subTest(name), condition:
                     self.assertEqual(refusal_watch.send_ended_move_faults(), [])
-                with patch.object(moves, "read_move_progress", return_value=(replace(progress, stop_requested=True),)):
-                    self.assertEqual(refusal_watch.send_ended_move_faults(), [])
-                sender.assert_not_called()
+            sender.assert_not_called()
+            # An error in the check of a move is a line of the pass.
+            with patch.object(sessions, "session_liveness", side_effect=staff.StaffRefused("fixture error")):
+                self.assertEqual(refusal_watch.send_ended_move_faults(), ["units: ended move: fixture error"])
+            sender.assert_not_called()
+            self.assertEqual(len(refusal_watch.send_ended_move_faults()), 1)
+            sender.assert_called_once()
 
     def test_a_group_move_of_47_sessions_ends_with_all_moved(self) -> None:
         # Dec 16 13:10 +07: the automatic move of the 47 units off claude5.
