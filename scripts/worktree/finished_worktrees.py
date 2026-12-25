@@ -1,7 +1,7 @@
 """Make a worktree after checking for finished worktrees."""
 
-from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import fcntl
@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import cast
+from typing import Protocol, cast
 
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
@@ -382,7 +382,7 @@ def checkout_process_reason(path: Path) -> str:
 
 
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
-                 ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
+                 timeout: float | None = None) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal removes nothing.
 
     Discard skips the checks of the work: uncommitted files and commits that are not on main.
@@ -401,7 +401,7 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
         return kept
     if (in_use := gate_or_lock_keep(path)) is not None:
         return worktrees.Kept(path, in_use.value)
-    heads = merged_branch.AdvertisedHeads()
+    heads = merged_branch.AdvertisedHeads(timeout)
     found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(record, heads)
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
         return found
@@ -417,37 +417,78 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     return CheckedFinish(snapshot)
 
 
-def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
-                    discard: bool = False) -> worktrees.Kept | None:
-    """Remove the checkout of a worktree record."""
-    return remove_linked_checkout(path, Path(record.repo), record.layout, discard=discard)
+class RemovalRecheck(Protocol):
+    """The steps of a caller inside the locks of the checkout removal. A text keeps the checkout."""
+
+    def before_lock(self) -> str:
+        """Check the worktree again under its publication names."""
+        ...
+
+    def under_lock(self) -> staff.StaffSnapshot | str:
+        """Check again under the checkout lock, and give the staff snapshot for the reservation release."""
+        ...
+
+    def removed(self) -> None:
+        """Record the removal directly after Git removed the checkout."""
+        ...
 
 
-def remove_linked_checkout(path: Path, repo: Path,
-                           layout: worktree_records.RecordedWorktreeOutput | worktree_records.UnassignedOutput, *,
-                           discard: bool = False,
-                           ready: Callable[[], AbstractContextManager[str]] = lambda: nullcontext(""),
-                           ) -> worktrees.Kept | None:
-    """Remove the checkout under its publication names; Git refuses a checkout with changes unless discard.
+class CheckoutRemovalFailed(worktrees.Kept):
+    """Every check passed, but Git did not remove the checkout."""
 
-    The ready context runs under all locks, around the removal. It gives the reason to keep the checkout, or "".
+
+def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked: CheckedFinish, *,
+                    discard: bool = False, recheck: RemovalRecheck | None = None) -> worktrees.Kept | None:
+    """Release the reservations and remove the checkout under its publication names and its lock.
+
+    Git refuses a checkout with changes unless discard. The release can wait for Berth, so it holds no move lock.
     """
-    names = worktrees.checkout_publication_names(path, layout)
-    with build_folders.hold_publication_names(names), worktrees.move_lock():
-        if reason := build_folders.publication_removal_use(names):
+    from scripts.direct import phase_reservation
+
+    names = worktrees.checkout_publication_names(path, record.layout)
+    with build_folders.hold_publication_names(names), ExitStack() as held:
+        if recheck is not None and (reason := recheck.before_lock()):
             return worktrees.Kept(path, reason)
         try:
-            with hold_checkout_lock(path), ready() as reason:
-                if reason:
-                    return worktrees.Kept(path, reason)
-                result = worktrees.git(repo, "worktree", "remove", *(("--force",) if discard else ()),
-                                       str(path), check=False)
+            _ = held.enter_context(hold_checkout_lock(path))
         except BlockingIOError:
             return worktrees.Kept(path, WorktreeKeepReason.LOCK_HELD.value)
-        if result.returncode:
-            return worktrees.Kept(path, "git worktree remove: " + removal_guard.single_line(
-                result.stderr or result.stdout or f"exit {result.returncode}"))
-    return None
+        snapshot = checked.snapshot if recheck is None else recheck.under_lock()
+        if isinstance(snapshot, str):
+            return worktrees.Kept(path, snapshot)
+        repository, branch = Path(record.repo), record.branch
+
+        def save_commit(commit: str) -> str:
+            worktrees.save_discard_tips(repository, branch, (commit,), "")
+            return worktrees.restore_line(branch, commit)
+
+        dropped = phase_reservation.Discard(checked.discard_line, save_commit) if checked.discard_line else None
+        try:
+            _ = phase_reservation.release_before_removal(path, repository, snapshot, discard=dropped)
+        except phase_reservation.StateRefused as error:
+            return worktrees.Kept(path, removal_guard.single_line(error))
+        with worktrees.move_lock():
+            if reason := build_folders.publication_removal_use(names):
+                return worktrees.Kept(path, reason)
+            # The release can take long. A commit on a detached HEAD would have no ref after the removal.
+            if recheck is not None and (reason := worktrees.head_branch_change(path, branch)):
+                return worktrees.Kept(path, reason)
+            failed = git_remove_checkout(path, repository, discard=discard)
+            if recheck is not None and not os.path.lexists(path):
+                recheck.removed()
+            return failed
+
+
+def git_remove_checkout(path: Path, repo: Path, *, discard: bool) -> CheckoutRemovalFailed | None:
+    try:
+        result = worktrees.git(repo, "worktree", "remove", *(("--force",) if discard else ()), str(path), check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = removal_guard.single_line(error)
+    else:
+        if not result.returncode:
+            return None
+        detail = removal_guard.single_line(result.stderr or result.stdout or f"exit {result.returncode}")
+    return CheckoutRemovalFailed(path, f"git worktree remove: {detail}")
 
 
 class CheckoutOutputWaitingForMove(worktrees.Kept):
@@ -468,15 +509,16 @@ class RemovedOutput:
     path: Path
 
 
-def finish(path: Path, *, discard: bool = False,
+def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None = None,
            ) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
+    A caller that no person started gives a recheck, which finish runs inside its locks. Then finish ends only
+    the branch that the record names, and each read of origin has a time limit.
     """
-    from scripts.direct import phase_reservation
-
+    timeout = build_folders.repository_git_timeout() if recheck is not None else None
     discard_line = ""
     requested = path
     path = path.resolve()
@@ -498,30 +540,30 @@ def finish(path: Path, *, discard: bool = False,
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
-        adopted = worktrees.adopt_head_branch(path, record, discard=discard)
-        if isinstance(adopted, worktrees.Kept):
-            return adopted
-        checked = check_finish(path, adopted, discard=discard)
+        if recheck is None:
+            adopted = worktrees.adopt_head_branch(path, record, discard=discard)
+            if isinstance(adopted, worktrees.Kept):
+                return adopted
+        elif reason := worktrees.head_branch_change(path, record.branch):
+            return worktrees.Kept(path, reason)
+        else:
+            adopted = record
+        checked = check_finish(path, adopted, discard=discard, timeout=timeout)
         if not isinstance(checked, CheckedFinish):
             return checked
         discard_line = checked.discard_line
-        repository, branch = Path(adopted.repo), adopted.branch
-
-        def save_commit(commit: str) -> str:
-            worktrees.save_discard_tips(repository, branch, (commit,), "")
-            return worktrees.restore_line(branch, commit)
-
-        dropped = phase_reservation.Discard(discard_line, save_commit) if discard_line else None
-        try:
-            _ = phase_reservation.release_before_removal(path, repository, checked.snapshot, discard=dropped)
-        except phase_reservation.StateRefused as error:
-            return worktrees.Kept(path, removal_guard.single_line(error))
         if adopted != record:
             worktrees.write_record(adopted)
             revision = worktrees.worktree_record_revision(record_path)
-        if (kept := remove_checkout(path, adopted, discard=discard)) is not None:
-            if adopted != record and worktrees.worktree_record_revision(record_path) == revision:
+        kept = None
+        try:
+            kept = remove_checkout(path, adopted, checked, discard=discard, recheck=recheck)
+        finally:
+            # An exception keeps the checkout too, so its record names its first branch again.
+            if ((kept is not None or os.path.lexists(path)) and adopted != record
+                    and worktrees.worktree_record_revision(record_path) == revision):
                 worktrees.write_record(record)
+        if kept is not None:
             return kept
         if adopted != record:
             print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
@@ -537,7 +579,7 @@ def finish(path: Path, *, discard: bool = False,
             return reason
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
-                                          merged_branch.AdvertisedHeads(), keep_without_own_work=False,
+                                          merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)
 
 

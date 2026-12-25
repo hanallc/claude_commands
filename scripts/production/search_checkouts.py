@@ -4,8 +4,7 @@ A file in the Git record of a checkout names the checkpoint group that made it. 
 """
 from __future__ import annotations
 
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 import sys
 import time
@@ -95,43 +94,43 @@ def _end_checkout(path: Path, source: Path, group_id: str, rows: frozenset[str])
     record = _record(path, source)
     if _text(record / _MAKER_FILE) != group_id:
         return ""
-
-    @contextmanager
-    def ready() -> Generator[str]:
-        with ExitStack() as held:
-            if not git_files.at(path).git_dir == record == _record(path, source):
-                yield f"its .git link does not name {record}"
-                return
-            if reason := finished_worktrees.checkout_process_reason(path):
-                yield reason
-                return
-            if not held.enter_context(scratch.busy_locks(path, create=False)):
-                yield "a build uses the checkout"
-                return
-            if isinstance(locks := finished_output.hold_idle_target(path, held), str):
-                yield locks.removeprefix("kept: ")
-                return
-            # A removal that a kill stopped leaves no Git lock.
-            lock = _text(record / "locked")
-            if lock not in ("", _lock_reason(group_id)):
-                yield f"its Git lock has another purpose: {lock}"
-                return
-            if commit := _unheld_commit(path, rows if lock else frozenset()):
-                yield f"no ref that stays holds its commit {commit}"
-                return
-            _ = worktrees.git(path, "merge", "--abort", check=False)
-            _ = worktrees.git(path, "reset", "-q", "--hard")
+    names = worktrees.checkout_publication_names(path, worktrees.UnassignedOutput())
+    with build_folders.hold_publication_names(names), ExitStack() as held:
+        try:
+            _ = held.enter_context(finished_worktrees.hold_checkout_lock(path))
+        except BlockingIOError as error:
+            return str(error)
+        if not git_files.at(path).git_dir == record == _record(path, source):
+            return f"its .git link does not name {record}"
+        if reason := finished_worktrees.checkout_process_reason(path):
+            return reason
+        if not held.enter_context(scratch.busy_locks(path, create=False)):
+            return "a build uses the checkout"
+        if isinstance(locks := finished_output.hold_idle_target(path, held), str):
+            return locks.removeprefix("kept: ")
+        # A removal that a kill stopped leaves no Git lock.
+        lock = _text(record / "locked")
+        if lock not in ("", _lock_reason(group_id)):
+            return f"its Git lock has another purpose: {lock}"
+        merged = rows if lock else frozenset[str]()
+        if commit := _unheld_commit(path, merged):
+            return f"no ref that stays holds its commit {commit}"
+        _ = worktrees.git(path, "merge", "--abort", check=False)
+        _ = worktrees.git(path, "reset", "-q", "--hard")
+        with worktrees.move_lock():
+            if reason := build_folders.publication_removal_use(names):
+                return reason
+            if commit := _unheld_commit(path, merged):
+                return f"no ref that stays holds its commit {commit}"
             if lock:
                 _ = worktrees.git(source, "worktree", "unlock", str(path))
             try:
-                yield ""
+                failed = finished_worktrees.git_remove_checkout(path, source, discard=False)
             finally:
                 if lock and record.exists():
                     _ = worktrees.git(source, "worktree", "lock", "--reason", lock, str(path), check=False)
-
-    kept = finished_worktrees.remove_linked_checkout(path, source, worktrees.UnassignedOutput(), ready=ready)
-    if kept is not None:
-        return kept.reason
+            if failed is not None:
+                return failed.reason
     with build_folders.authorized_removal_parent(path) as parent:
         released = build_folders.release_removed_folder(path, parent=parent)
     if released not in (build_folders.FolderPairRelease.RELEASED, build_folders.FolderPairRelease.PAIR_ABSENT):

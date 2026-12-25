@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from typing import override
 from unittest.mock import patch
@@ -204,6 +205,32 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual((saved.state, saved.marks), (ItemState.QUEUED, r.NO_ITEM_MARKS))
                     self.assertIn(task.id, queue_order.read(RUNNER.id))
 
+    def test_a_new_owner_gets_a_queued_item_of_each_type_last(self) -> None:
+        def add(title: str, kind: ItemType, owner: staff.StaffId) -> r.ListItem:
+            item = the_list.add(KEEPER, title, owner=owner, source="nate", changes={"item_type": kind})
+            return the_list.queue_item(KEEPER, item.id, top=False, source="morty")
+
+        for kind in (ItemType.BUG, ItemType.ENHANCEMENT, ItemType.INVESTIGATION):
+            with self.subTest(kind=kind):
+                kept, item = add("Kept", kind, RUNNER.id), add("Moved", kind, RUNNER.id)
+                _ = add("Earlier", kind, OTHER.id)
+                old, new = queue_order.read(RUNNER.id), queue_order.read(OTHER.id)
+                _ = the_list.update(KEEPER, item.id, {"owner": OTHER.id}, source="morty")
+                later = add("Later", kind, OTHER.id)
+                self.assertEqual(queue_order.read(OTHER.id), (*new, item.id, later.id))
+                self.assertEqual(queue_order.read(RUNNER.id), old[:-1])
+                self.assertTrue(the_list.move_owner(KEEPER, item.id, OTHER.id, RUNNER.id, source="morty"))
+                later = add("Later", kind, RUNNER.id)
+                self.assertEqual(queue_order.read(RUNNER.id), (*old, later.id))
+                self.assertEqual(queue_order.read(OTHER.id)[:-1], new)
+                _ = the_list.update(KEEPER, kept.id, {"owner": r.UnassignedOwner.NATE}, source="morty")
+                self.assertNotIn(kept.id, queue_order.read(RUNNER.id))
+                item, order = add("Old entry", kind, RUNNER.id), queue_order.read(OTHER.id)
+                with queue_order.locked(OTHER.id):
+                    queue_order.write(OTHER.id, (order[0], item.id, *order[1:]))
+                _ = the_list.update(KEEPER, item.id, {"owner": OTHER.id}, source="morty")
+                self.assertEqual(queue_order.read(OTHER.id), (*order, item.id))
+
     def test_queue_error_and_retry(self) -> None:
         first = self.fixture.add(changes={"item_type": ItemType.TASK})
         link = r.ItemDependency(first.number, r.AFTER_CONDITION)
@@ -342,13 +369,14 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(the_list.turn_into(*key, target, "convert"), converted)
 
     def test_requester(self) -> None:
-        with self.assertRaisesRegex(r.ListError, "Only nate"):
-            _ = the_list.add(KEEPER, "Review the chart", source="morty", owner=RUNNER.id, requested_by=KEEPER,
-                             changes={"item_type": ItemType.PROPOSAL})
+        proposal = the_list.add(KEEPER, "Review the chart", source="morty", owner=RUNNER.id, requested_by=KEEPER,
+                                changes={"item_type": ItemType.PROPOSAL})
+        self.assertEqual((proposal.item_type, proposal.state, proposal.requested_by),
+                         (ItemType.PROPOSAL, ItemState.NEW, KEEPER))
         item = the_list.add(KEEPER, "Study the chart", source="morty", owner=RUNNER.id, requested_by=KEEPER,
                             changes={"item_type": ItemType.INVESTIGATION})
-        with self.assertRaisesRegex(r.ListError, "Only nate"):
-            _ = the_list.update(KEEPER, item.id, {"item_type": ItemType.PROPOSAL}, source="morty")
+        changed = the_list.update(KEEPER, item.id, {"item_type": ItemType.PROPOSAL}, source="morty")
+        self.assertEqual((changed.item_type, changed.requested_by), (ItemType.PROPOSAL, KEEPER))
         proposal = self.fixture.add(changes={"item_type": ItemType.PROPOSAL})
         self.assertEqual((proposal.state, proposal.requested_by), (ItemState.NEW, r.RequestedBy.NATE))
 
@@ -360,8 +388,10 @@ class WorkflowTests(unittest.TestCase):
             (review_items.ReviewLog(START, "nate", "moved to List item 3"),), (),
             review_items.ProposalLedgerSource(r.folder(KEEPER) / "proposals"))
         decision = decision_items.DECISIONS["proposal"]
-        with self.assertRaisesRegex(r.ListError, "Only nate"):
-            _ = decision_items.file_item(decision, submission, members, filing=filing)
+        destination = decision_items.file_item(decision, submission, members, filing=filing)
+        filed = r.load(KEEPER, f"L{destination.number}")
+        self.assertEqual((r.item_type(filed), filed.requested_by), (ItemType.PROPOSAL, RUNNER.id))
         del filing["author"]
+        submission = replace(submission, key="runner/P2", id="P2")
         destination = decision_items.file_item(decision, submission, members, filing=filing)
         self.assertEqual(r.load(KEEPER, f"L{destination.number}").requested_by, r.RequestedBy.NATE)

@@ -1036,6 +1036,17 @@ def write_worktree_proof(record: Path) -> None:
     _ = record.write_text(json.dumps({"removal_lists": names}))
 
 
+def write_worktree_record(state: Path, path: Path, repo: Path, output: Path) -> Path:
+    """Write the record that worktrees.py make saves for a worktree. Its branch has the name of its folder."""
+    record = state / "made" / (hashlib.sha256(str(path).encode()).hexdigest() + ".json")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    _ = record.write_text(json.dumps({
+        "version": 1, "path": str(path), "branch": path.name, "repo": str(repo), "base": "", "merge_branch": "main",
+        "owner": "unit", "made_at": "2026-12-01T00:00:00+00:00", "unit": "unit", "short_name": path.name,
+        "output": str(output), "stage": "done"}))
+    return record
+
+
 class FinishedWorktreeTests(unittest.TestCase):
     source: Path = Path()
     workspace: Path = Path()
@@ -1077,7 +1088,11 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.git(self.source, "commit", "-q", "--allow-empty", "-m", "Create the fixture")
         self.git(self.source, "push", "-q", "origin", "main")
         for name in (*FINISHED, *KEPT):
-            self.git(self.source, "worktree", "add", "-q", "--detach", str(units / name), "origin/main")
+            branch = ("-b", name) if name in ("landed", "synced") else ("--detach",)
+            self.git(self.source, "worktree", "add", "-q", *branch, str(units / name), "origin/main")
+            if "-b" in branch:
+                _ = write_worktree_record(self.base / ".local/state/worktrees", units / name, self.source,
+                                          build_folders.build_root() / "proof/unit" / name)
         self.git(units / "landed", "commit", "-q", "--allow-empty", "-m", "Land the work")
         self.git(units / "landed", "push", "-q", "origin", "HEAD:main")
         self.git(units / "synced", "fetch", "-q", "origin")
@@ -1090,7 +1105,7 @@ class FinishedWorktreeTests(unittest.TestCase):
                                 check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def sweep(self, mode: str) -> str:
+    def sweep(self, mode: str, *, status: int = 0, dry_run: bool = False) -> str:
         settings = (f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n",
                     f"removal.mode={mode}\n")
         _ = write_config_fixture(self.config, "".join(settings))
@@ -1101,22 +1116,432 @@ class FinishedWorktreeTests(unittest.TestCase):
               mock.patch.object(checkout_safety, "mac_process_directories", return_value=scan),
               private_mac_process_reads(),
               redirect_stdout(text)):
-            status = sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint"))
-        self.assertEqual(status, 0, text.getvalue())
+            result = sweep.sweep_unused_folders(dry_run, now=time.time(), lint_settings=conf.read("lint"))
+        self.assertEqual(result, status, text.getvalue())
         return text.getvalue()
+
+    def assert_notice(self, send: mock.Mock, path: Path, count: int, printed: str) -> str:
+        """Check the number of the sent notices and give the reason of the path in the last one."""
+        self.assertEqual(send.call_count, count, printed)
+        rows = cast(tuple[tuple[Path, str], ...], send.call_args.args[0]) if send.call_args is not None else ()
+        reasons = [reason for told, reason in rows if told == path]
+        self.assertEqual(len(reasons), min(count, 1), rows)
+        return "".join(reasons)
+
+    def parts(self) -> tuple[bool, bool, bool, bool]:
+        """Tell which parts of the landed worktree exist: checkout, build folder, local branch, branch on origin."""
+        def branch(repo: Path) -> bool:
+            return not subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "-q", "refs/heads/landed"],
+                                      check=False, timeout=30).returncode
+
+        return ((self.workspace / "proof/unit/landed").exists(), self.output.exists(), branch(self.source),
+                branch(self.base / "proof.git"))
+
+    @property
+    def output(self) -> Path:
+        return build_folders.build_root() / "proof/unit/landed"
+
+    def push_landed(self, *, built: bool = False) -> Path:
+        """Give the landed worktree a branch on origin. Only the sandbox proof can remove a build folder."""
+        landed = self.workspace / "proof/unit/landed"
+        if built:
+            _ = output(build_folders.build_root(), "landed")
+        self.git(landed, "push", "-q", "origin", "landed")
+        self.assertEqual(self.parts(), (True, built, True, True))
+        return landed
+
+    def test_a_refused_deletion_on_origin_gives_a_notice_and_the_next_sweep_ends_the_branches(self) -> None:
+        landed = self.push_landed()
+        hook = self.base / "proof.git/hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        _ = hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send:
+            for notices in (0, 1, 1):
+                printed = self.sweep("remove", status=1)
+                self.assertEqual(self.parts(), (False, False, True, True), printed)
+                self.assertEqual(send.call_count, notices, printed)
+            assert send.call_args is not None
+            rows = cast(tuple[tuple[Path, str], ...], send.call_args.args[0])
+            self.assertEqual([path for path, _ in rows if path == landed], [landed])
+            hook.unlink()
+            printed = self.sweep("remove")
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+        self.assertFalse(worktree_records.record_file(landed).exists())
+        self.assertFalse(sweep.worktree_end_marker(landed).exists())
+        records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
+        self.assertEqual(records.count(json.dumps(str(landed))), 1, records)
+
+    def test_an_origin_without_an_answer_keeps_every_part_and_gives_a_notice(self) -> None:
+        landed = self.push_landed(built=True)
+        origin = self.base / "proof.git"
+        with mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send:
+            _ = origin.rename(self.base / "offline.git")
+            for _index in range(2):
+                printed = self.sweep("remove")
+                self.assertIn(f"kept {str(landed)!r}: landed: ", printed)
+            _ = (self.base / "offline.git").rename(origin)
+            self.assertEqual(self.parts(), (True, True, True, True))
+            assert send.call_args is not None
+            rows = cast(tuple[tuple[Path, str], ...], send.call_args.args[0])
+            self.assertIn(landed, [path for path, _ in rows])
+
+    def test_an_origin_that_hangs_keeps_every_part_after_the_time_limit(self) -> None:
+        landed = self.push_landed(built=True)
+        self.git(self.source, "remote", "set-url", "origin", "ssh://fixture.invalid/proof.git")
+        with (mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "sh -c 'sleep 60' fixture"}),
+              mock.patch.object(build_folders, "repository_git_timeout", return_value=2),
+              mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send):
+            began = time.monotonic()
+            for notices in (0, 1):
+                printed = self.sweep("remove")
+                self.assertRegex(printed, rf"kept '{re.escape(str(landed))}': landed: .*timed out after 2 seconds")
+                _ = self.assert_notice(send, landed, notices, printed)
+            self.assertLess(time.monotonic() - began, 50)
+        self.assertEqual(self.parts(), (True, True, True, True))
+
+    def test_an_origin_that_hangs_is_read_once_for_all_finished_worktrees_of_its_repository(self) -> None:
+        landed = self.push_landed(built=True)
+        later = landed.with_name("later")
+        built = output(build_folders.build_root(), "later")
+        self.git(self.source, "worktree", "add", "-q", "-b", "later", str(later), "origin/main")
+        record = write_worktree_record(self.base / ".local/state/worktrees", later, self.source,
+                                       build_folders.build_root() / "proof/unit/later")
+        self.git(later, "commit", "-q", "--allow-empty", "-m", "Land more work")
+        self.git(later, "push", "-q", "origin", "HEAD:main", "later")
+        reads, ssh = self.base / "reads", self.base / "hanging-ssh"
+        _ = ssh.write_text(f"#!/bin/sh\necho read >> '{reads}'\nsleep 60\n")
+        ssh.chmod(0o755)
+        self.git(self.source, "remote", "set-url", "origin", "ssh://fixture.invalid/proof.git")
+        with (mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": str(ssh), "GIT_SSH_VARIANT": "simple"}),
+              mock.patch.object(build_folders, "repository_git_timeout", return_value=2)):
+            printed = self.sweep("remove")
+        self.assertEqual(reads.read_text(), "read\n", printed)
+        self.assertRegex(printed, rf"kept '{re.escape(str(landed))}': landed: .*timed out after 2 seconds")
+        self.assertIn(f"kept {str(later)!r}: a read of the origin of {self.source} reached the time limit in this sweep\n",
+                      printed)
+        self.assertEqual(self.parts(), (True, True, True, True))
+        self.assertTrue(later.is_dir() and built.exists() and record.is_file())
+        for repo in (self.source, self.base / "proof.git"):
+            self.git(repo, "show-ref", "--verify", "-q", "refs/heads/later")
+
+    def test_other_commits_on_the_origin_branch_keep_every_part_and_give_a_notice(self) -> None:
+        landed = self.push_landed(built=True)
+        self.git(landed, "commit", "-q", "--allow-empty", "-m", "Work of another machine")
+        self.git(landed, "push", "-q", "origin", "landed")
+        self.git(landed, "reset", "-q", "--hard", "HEAD~1")
+        with mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send:
+            for notices in (0, 1):
+                printed = self.sweep("remove")
+                self.assertEqual(self.parts(), (True, True, True, True), printed)
+                reason = self.assert_notice(send, landed, notices, printed)
+        self.assertIn("work has not reached main (origin)", reason)
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_head_that_is_not_on_the_recorded_branch_keeps_every_part_with_the_same_reason_in_both_outputs(self) -> None:
+        landed = self.push_landed(built=True)
+        record = worktree_records.record_file(landed).read_text()
+        for command, head in ((("switch", "-q", "-c", "other"), "refs/heads/other"),
+                              (("switch", "-q", "--detach"), "detached")):
+            with self.subTest(head=head):
+                self.git(landed, *command)
+                reason = f"HEAD is {head}; expected refs/heads/landed"
+                printed = self.sweep("remove")
+                self.assertIn(f"kept {str(landed)!r}: {reason}\n", printed)
+                self.assertEqual(self.parts(), (True, True, True, True), printed)
+                self.git(self.source, "show-ref", "--verify", "-q", "refs/heads/other")
+                self.assertEqual(worktree_records.record_file(landed).read_text(), record)
+                with redirect_stdout(listed := io.StringIO()):
+                    self.assertEqual(sweep.first_run_main(["finished-worktree"]), 0)
+                self.assertIn(f"{landed}\tnot measured\tfinished worktree\n\tstays: {reason}\n", listed.getvalue())
+
+    def test_a_worktree_outside_the_publication_roots_stays(self) -> None:
+        landed = self.push_landed(built=True)
+        names = build_folders.publication_names
+
+        def outside(paths: Sequence[Path]) -> tuple[build_folders.PublicationName, ...]:
+            return () if paths == (landed,) else names(paths)
+
+        row = sweep.FinishedWorktree(self.source, landed.parent, landed)
+        _ = self.sweep("report")
+        with mock.patch.object(build_folders, "publication_names", outside), redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(sweep.remove_finished_worktree(row), 1)
+            with self.assertRaisesRegex(ValueError, "the worktree is outside the publication roots"):
+                _ = sweep.WorktreeEndCheck(row).before_lock()
+        self.assertEqual(printed.getvalue(), f"kept {str(landed)!r}: the worktree is outside the publication roots\n")
+        self.assertEqual(self.parts(), (True, True, True, True))
+
+    def push_locked_folder(self) -> Path:
+        """Put a folder with one file on main and on the landed branch."""
+        landed = self.workspace / "proof/unit/landed"
+        locked = landed / "locked"
+        locked.mkdir()
+        _ = (locked / "file").write_text(CANARY)
+        self.git(landed, "add", "locked/file")
+        self.git(landed, "commit", "-q", "-m", "Add a folder")
+        self.git(landed, "push", "-q", "origin", "HEAD:main")
+        _ = self.push_landed()
+        return locked
+
+    @unittest.skipIf(os.geteuid() == 0, "root can change a read-only folder")
+    def test_a_checkout_that_git_removed_only_in_part_gives_a_notice_and_keeps_its_rest(self) -> None:
+        self.check_partial_removal(git_entry=False)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can change a read-only folder")
+    def test_a_partial_removal_that_leaves_the_git_entry_gives_the_same_notice(self) -> None:
+        self.check_partial_removal(git_entry=True)
+
+    def check_partial_removal(self, *, git_entry: bool) -> None:
+        locked = self.push_locked_folder()
+        landed = locked.parent
+        locked.chmod(0o555)
+        _ = self.addCleanup(lambda: locked.chmod(0o755) if locked.exists() else None)
+        remove = finished_worktrees.git_remove_checkout
+
+        def remove_in_part(path: Path, repo: Path, *, discard: bool) -> finished_worktrees.CheckoutRemovalFailed | None:
+            link = (path / ".git").read_text()
+            failed = remove(path, repo, discard=discard)
+            # Git deletes in the order of the folder entries, which each file system chooses.
+            if git_entry:
+                _ = (path / ".git").write_text(link)
+            else:
+                (path / ".git").unlink(missing_ok=True)
+            return failed
+
+        with (mock.patch.object(finished_worktrees, "git_remove_checkout", remove_in_part),
+              mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send):
+            for status, notices in ((1, 0), (0, 1), (0, 1)):
+                printed = self.sweep("remove", status=status)
+                self.assertEqual((landed / ".git").exists(), git_entry, printed)
+                self.assertEqual((locked / "file").read_text(), CANARY)
+                self.assertEqual(self.parts(), (True, False, True, True), printed)
+                self.assertTrue(sweep.worktree_end_marker(landed).exists())
+                reason = self.assert_notice(send, landed, notices, printed)
+            self.assertIn("removed only a part of the checkout", reason)
+            # A person removes the rest. The next sweep ends the branches.
+            locked.chmod(0o755)
+            shutil.rmtree(landed)
+            printed = self.sweep("remove")
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+
+    def test_a_removal_that_stops_before_git_ends_the_registration_gives_a_notice_and_keeps_the_branches(self) -> None:
+        locked = self.push_locked_folder()
+        landed = locked.parent
+
+        def stop(path: Path, _repo: Path, *, discard: bool) -> finished_worktrees.CheckoutRemovalFailed:
+            # A signal ends Git after its first deletions.
+            self.assertFalse(discard)
+            (locked / "file").unlink()
+            return finished_worktrees.CheckoutRemovalFailed(path, "git worktree remove: exit -9")
+
+        with (mock.patch.object(finished_worktrees, "git_remove_checkout", stop),
+              mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send):
+            for status, notices in ((1, 0), (0, 1), (0, 1)):
+                printed = self.sweep("remove", status=status)
+                self.git(landed, "rev-parse", "--verify", "-q", "HEAD")
+                self.assertEqual(self.parts(), (True, False, True, True), printed)
+                self.assertFalse(sweep.worktree_end_marker(landed).exists())
+                reason = self.assert_notice(send, landed, notices, printed)
+        self.assertEqual(reason, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+
+    def test_a_marker_of_a_healthy_checkout_goes_at_the_listing_but_not_in_a_dry_run(self) -> None:
+        kept = self.workspace / "proof/unit/synced"
+        marker = sweep.worktree_end_marker(kept)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        _ = marker.write_text(str(kept))
+        _ = self.sweep("report", dry_run=True)
+        self.assertTrue(marker.exists())
+        _ = self.sweep("report")
+        self.assertFalse(marker.exists())
+        self.assertTrue((kept / ".git").exists())
+
+    def test_a_marker_stays_when_git_cannot_tell_if_the_checkout_is_registered(self) -> None:
+        landed = self.push_landed()
+        marker = sweep.worktree_end_marker(landed)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        _ = marker.write_text(str(landed))
+        reason = "cannot tell if Git registers the checkout: the fixture gives no list"
+        row = sweep.FinishedWorktree(self.source, landed.parent, landed)
+        with (mock.patch.object(worktrees, "linked_trees", side_effect=OSError("the fixture gives no list")),
+              mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send):
+            for notices in (0, 1):
+                printed = self.sweep("report")
+                self.assertIn(f"kept {landed}: {reason}\n", printed)
+                self.assertEqual(self.assert_notice(send, landed, notices, printed), "" if not notices else reason)
+                self.assertTrue(marker.exists())
+            with (mock.patch.object(finished_worktrees, "finish", return_value=worktrees.Kept(landed, "a fixture reason")),
+                  redirect_stdout(io.StringIO()) as output_text):
+                self.assertEqual(sweep.remove_finished_worktree(row), 0)
+        self.assertIn(f"kept {str(landed)!r}: {reason}\n", output_text.getvalue())
+        self.assertTrue(marker.exists())
+        self.assertTrue((landed / ".git").exists())
+
+    def test_a_head_that_changes_inside_finish_keeps_every_part(self) -> None:
+        landed = self.push_landed(built=True)
+        remove = finished_worktrees.remove_checkout
+
+        def switch_first(path: Path, saved: worktree_records.WorktreeRecord, checked: finished_worktrees.CheckedFinish,
+                         *, discard: bool, recheck: finished_worktrees.RemovalRecheck | None) -> worktrees.Kept | None:
+            # The first HEAD check and the read of origin are complete.
+            self.git(path, "switch", "-q", "-c", "other")
+            return remove(path, saved, checked, discard=discard, recheck=recheck)
+
+        with mock.patch.object(finished_worktrees, "remove_checkout", switch_first):
+            printed = self.sweep("remove")
+        self.assertIn(f"kept {str(landed)!r}: HEAD is refs/heads/other; expected refs/heads/landed\n", printed)
+        self.assertEqual(self.parts(), (True, True, True, True), printed)
+        self.assertFalse(sweep.worktree_end_marker(landed).exists())
+
+    def test_a_head_that_changes_in_the_reservation_release_keeps_every_part(self) -> None:
+        from scripts.direct import phase_reservation
+
+        landed = self.push_landed(built=True)
+
+        def release(checkout: Path, *_arguments: object, **_options: object) -> list[str]:
+            self.git(checkout, "switch", "-q", "--detach")
+            self.git(checkout, "commit", "-q", "--allow-empty", "-m", "Work without a branch")
+            return []
+
+        with mock.patch.object(phase_reservation, "release_before_removal", release):
+            printed = self.sweep("remove")
+        self.assertIn(f"kept {str(landed)!r}: HEAD is detached; expected refs/heads/landed\n", printed)
+        self.assertEqual(self.parts(), (True, True, True, True), printed)
+        self.assertFalse(sweep.worktree_end_marker(landed).exists())
+
+    def test_a_marker_stays_when_the_repository_of_a_checkout_is_absent(self) -> None:
+        landed = self.push_landed()
+        marker = sweep.worktree_end_marker(landed)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        _ = marker.write_text(str(landed))
+        _ = self.source.rename(self.base / "moved")
+        notices = sweep.SweepNotices()
+        token = sweep.SWEEP_NOTICES.set(notices)
+        try:
+            with redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(sweep.unfinished_worktree_ends(removal_guard.RemovalList(removal_guard.Tool.BUILD)), [])
+        finally:
+            sweep.SWEEP_NOTICES.reset(token)
+        self.assertIn(f"kept {landed}: cannot tell if Git registers the checkout: ", printed.getvalue())
+        self.assertNotIn("remove the rest by hand", printed.getvalue())
+        self.assertIn(landed, notices.failures)
+        self.assertTrue(marker.exists())
+
+    def test_the_reservation_release_runs_without_the_move_lock(self) -> None:
+        from scripts.direct import phase_reservation
+
+        landed = self.push_landed()
+        released: list[Path] = []
+
+        def release(checkout: Path, *_arguments: object, **_options: object) -> list[str]:
+            # A second take of a held move lock fails, also in one process.
+            with worktrees.move_lock():
+                released.append(checkout)
+            return []
+
+        with mock.patch.object(phase_reservation, "release_before_removal", release):
+            printed = self.sweep("remove")
+        self.assertEqual(released, [landed], printed)
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+
+    def test_an_unreadable_record_of_a_started_end_gives_a_notice(self) -> None:
+        gone = self.workspace / "proof/unit/gone"
+        _ = write_worktree_record(self.base / ".local/state/worktrees", gone, self.source, self.output).write_text("{")
+        marker = sweep.worktree_end_marker(gone)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        _ = marker.write_text(str(gone))
+        with mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send:
+            for notices in (0, 1):
+                printed = self.sweep("report")
+                reason = self.assert_notice(send, gone, notices, printed)
+        self.assertIn("cannot read the worktree end of ", reason)
+
+    def test_an_exception_in_a_finish_by_hand_restores_the_recorded_branch(self) -> None:
+        landed = self.push_landed()
+        self.git(landed, "switch", "-q", "-c", "other")
+        record = worktree_records.checkout_record(landed)
+
+        def stop(path: Path, *_arguments: object, **_options: object) -> None:
+            adopted = worktree_records.checkout_record(path)
+            self.assertEqual(adopted and adopted.branch, "other")
+            raise OSError("the fixture stops the removal")
+
+        with (mock.patch.object(finished_worktrees, "check_finish",
+                                return_value=finished_worktrees.CheckedFinish(staff.snapshot())),
+              mock.patch.object(finished_worktrees, "remove_checkout", stop),
+              self.assertRaisesRegex(OSError, "the fixture stops the removal")):
+            _ = finished_worktrees.finish(landed)
+        self.assertEqual(worktree_records.checkout_record(landed), record)
+
+    def test_a_worktree_that_becomes_a_unit_home_inside_finish_stays(self) -> None:
+        landed = self.push_landed(built=True)
+        record = Path(os.environ["STAFF_FILE"])
+        remove = finished_worktrees.remove_checkout
+
+        def move_home_first(path: Path, saved: worktree_records.WorktreeRecord, checked: finished_worktrees.CheckedFinish,
+                            *, discard: bool, recheck: finished_worktrees.RemovalRecheck | None) -> worktrees.Kept | None:
+            # The checks of finish are complete. Only the check inside the locks sees the new home.
+            _ = record.write_text(record.read_text().replace(str(landed.with_name("home")), str(landed)))
+            return remove(path, saved, checked, discard=discard, recheck=recheck)
+
+        with mock.patch.object(finished_worktrees, "remove_checkout", move_home_first):
+            printed = self.sweep("remove")
+        self.assertIn(f"kept {str(landed)!r}: it is no longer a finished worktree\n", printed)
+        self.assertEqual(self.parts(), (True, True, True, True), printed)
+
+    def test_a_finished_worktree_without_a_record_stays_with_the_reason(self) -> None:
+        landed = self.push_landed(built=True)
+        worktree_records.record_file(landed).unlink()
+        printed = self.sweep("remove")
+        self.assertIn(f"kept {str(landed)!r}: the worktree has no record from worktrees.py make\n", printed)
+        self.assertEqual(self.parts(), (True, True, True, True))
+
+    def test_a_sweep_ends_the_finished_worktrees_before_it_judges_the_build_folders(self) -> None:
+        _ = self.push_landed()
+        build_folders.build_root().mkdir(parents=True, exist_ok=True)
+        judge = finished_output.finished_build_folders
+        seen: list[tuple[bool, bool, bool, bool]] = []
+
+        def observe(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float, *,
+                    scope: finished_output.SweepScope) -> finished_output.FinishedBuildFolders:
+            seen.append(self.parts())
+            return judge(root, plan, cutoff, scope=scope)
+
+        def judged(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float,
+                   **options: object) -> finished_output.FinishedBuildFolders:
+            return observe(root, plan, cutoff, scope=cast(finished_output.SweepScope, options["scope"]))
+
+        with mock.patch.object(finished_output, "finished_build_folders", judged):
+            printed = self.sweep("remove")
+        self.assertEqual(seen, [(False, False, False, False)], printed)
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_the_first_run_list_names_the_four_parts_of_each_finished_worktree(self) -> None:
+        landed = self.push_landed(built=True)
+        _ = self.sweep("report")
+        with redirect_stdout(printed := io.StringIO()):
+            self.assertEqual(sweep.first_run_main(["finished-worktree"]), 0)
+        self.assertIn("(finished worktrees: the checkout, the build folder, the local branch and the branch on origin)",
+                      printed.getvalue())
+        self.assertRegex(printed.getvalue(), rf"(?m)^{re.escape(str(landed))}\tnot measured\tfinished worktree\n"
+                         + rf"\tbuild folder: {re.escape(str(self.output))}\t\d+\.\d\d GiB\n"
+                         + r"\tbranch here and on origin: landed$")
 
     def test_remove_mode_keeps_a_worktree_whose_lock_is_taken_after_the_check(self) -> None:
         landed = self.workspace / "proof/unit/landed"
         check = finished_worktrees.finished_unit_worktrees
         with ExitStack() as held:
             lock = held.enter_context(landed.with_name("landed.lock").open("a"))
+            checks: list[tuple[Path, ...] | None] = []
 
             def check_then_take_lock(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                                     paths: tuple[Path, ...] | None = None,
                                      keep_unfinished_work: finished_worktrees.UnfinishedWorkCheck,
                                      ) -> tuple[Path, ...]:
-                # A process takes the checkout lock after the last check and before the removal.
-                found = check(source, unit_folder, unit, snapshot, keep_unfinished_work=keep_unfinished_work)
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A process takes the checkout lock after the last check, inside finish, and before the removal.
+                found = check(source, unit_folder, unit, snapshot, paths=paths, keep_unfinished_work=keep_unfinished_work)
+                checks.append(paths)
+                if checks.count((landed,)) == 2:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return found
 
             _ = held.enter_context(mock.patch.object(finished_worktrees, "finished_unit_worktrees",
@@ -3212,7 +3637,7 @@ class OldUnitProofTests(unittest.TestCase):
                 r".*; stopped at row 1 of 3: a stop signal$")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         self.assertIn("stopped by a signal after 1 outputs", printed)
-        self.assertRegex(printed, r"(?m)^sweep steps: first marks \d+\.\d s, judge \d+\.\d s, .*parts \d+\.\d s$")
+        self.assertRegex(printed, r"(?m)^sweep steps: judge \d+\.\d s, worktrees \d+\.\d s, first marks \d+\.\d s, .*parts \d+\.\d s$")
         removed = self.removed_parts(sandbox)
         self.assertEqual(len(removed), 1, printed)
         self.assertIn(removed[0], rows)
@@ -3415,7 +3840,8 @@ git(source, "commit", "-q", "-m", "Link outside the worktree")
 git(source, "push", "-q", "origin", "main")
 units = home / "worktrees/proof/unit"
 for name in ("landed", "changed", "fresh"):
-    git(source, "worktree", "add", "-q", "--detach", str(units / name), "origin/main")
+    git(source, "worktree", "add", "-q", *(("-b", name) if name == "landed" else ("--detach",)), str(units / name),
+        "origin/main")
 git(units / "landed", "commit", "-q", "--allow-empty", "-m", "Land the work")
 git(units / "landed", "push", "-q", "origin", "HEAD:main")
 (units / "changed/new.txt").write_text("keep")
@@ -3457,6 +3883,13 @@ raise SystemExit(result.returncode)
 """
 
 
+def record_sandbox_worktree(sandbox: RemovalSandbox, name: str) -> None:
+    """Write the record of one worktree of the proof unit in the sandbox."""
+    path = sandbox.home / "worktrees/proof/unit" / name
+    _ = write_worktree_record(sandbox.host_path(sandbox.home / ".local/state/worktrees"), path,
+                              sandbox.home / "rust/proof", PRIVATE / name)
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedWorktreeProofTests(unittest.TestCase):
     def test_remove_mode_keeps_the_finished_worktree_without_proof(self) -> None:
@@ -3479,6 +3912,7 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         git = shutil.which("git")
         assert git is not None
         write_unconfigured_berth(sandbox.host_path(sandbox.home))
+        record_sandbox_worktree(sandbox, "landed")
         result = sandbox.python("-c", WORKTREE_PROOF, str(LINUX_CHECKOUT), f"{sandbox.home}:{Path(git).parent}",
                                 "proved" if proved else "unproved")
         printed = result.stdout + result.stderr
@@ -3500,6 +3934,185 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         self.assertEqual((local / "changed" / "new.txt").read_text(), "keep")
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
+
+
+# Each worktree has a build folder and a branch on origin, and its commit is on main.
+WORKTREE_PARTS_PROOF = """
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, tools, mode, *names = sys.argv[1:]
+os.environ["PATH"] = tools + ":" + os.environ["PATH"]
+os.environ.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Proof",
+                   "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_NAME": "Proof",
+                   "GIT_COMMITTER_EMAIL": "proof@example.invalid"})
+home = Path.home()
+units = home / "worktrees/proof/unit"
+source = home / "rust/proof"
+
+
+def git(path, *arguments):
+    return subprocess.run(["git", "-C", str(path), *arguments], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+if mode != "again":
+    git(home, "init", "-q", "--bare", "--initial-branch=main", str(home / "proof.git"))
+    git(source, "remote", "set-url", "origin", str(home / "proof.git"))
+    git(source, "commit", "-q", "--allow-empty", "-m", "Start")
+    git(source, "push", "-q", "origin", "main")
+    (Path(git(source, "rev-parse", "--absolute-git-dir")) / "info/exclude").write_text(
+        "handoff.md\\n.claude/settings.local.json\\n")
+    for name in names:
+        git(source, "worktree", "add", "-q", "-b", name, str(units / name), git(home / "proof.git", "rev-parse", "main"))
+        git(units / name, "commit", "-q", "--allow-empty", "-m", f"Land the {name} work")
+        git(units / name, "push", "-q", "origin", "HEAD:main", name)
+    git(source, "fetch", "-q", "origin")
+if mode == "keeps":
+    (units / "dirty/new.txt").write_text("keep")
+    (units / "ignored/handoff.md").write_text("keep")
+    (units / "settings/.claude").mkdir()
+    (units / "settings/.claude/settings.local.json").write_text("{}")
+    git(units / "ahead", "commit", "-q", "--allow-empty", "-m", "Work not on main")
+    git(units / "moved", "commit", "-q", "--allow-empty", "-m", "Work of another machine")
+    git(units / "moved", "push", "-q", "origin", "moved")
+    git(units / "moved", "reset", "-q", "--hard", "HEAD~1")
+    (units / "link").rename(home / "linked")
+    (units / "link").symlink_to(home / "linked", target_is_directory=True)
+    run = home / "run"
+    (run / "phases/edit").mkdir(parents=True)
+    (run / "phases/edit/worktree").write_text(str(units / "phase"))
+    (run / "progress_history_state.json").write_text('{"open_phases":[{"id":"edit"}]}')
+    record = json.loads((home / "staff.json").read_text())
+    for row in record["rows"]:
+        if row["kind"] == "showrunner":
+            row["run"] = str(run)
+    (home / "staff.json").write_text(json.dumps(record))
+sweep = [str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders"]
+if mode == "stop":
+    # The process stops directly after Git removed the checkout.
+    sweep = [sweep[0], "-c", (
+        "import os, sys\\n"
+        "sys.path.insert(0, sys.argv[1])\\n"
+        "from scripts.lint import sweep\\n"
+        "from scripts.worktree import finished_worktrees\\n"
+        "finished_worktrees.remove_output = lambda output: os._exit(9)\\n"
+        "sweep.main(['--unused-folders'])\\n"), checkout]
+if mode == "keeps":
+    worker = subprocess.Popen(["sleep", "80"], cwd=units / "process")
+    with open(units / "locked.lock", "w") as locked, open("/build/proof/unit/lease.lock", "w") as lease:
+        fcntl.flock(locked, fcntl.LOCK_EX)
+        fcntl.flock(lease, fcntl.LOCK_SH)
+        result = subprocess.run(sweep, capture_output=True, text=True)
+    worker.kill()
+    worker.wait()
+else:
+    result = subprocess.run(sweep, capture_output=True, text=True)
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+
+# Each worktree that stays, and the text that the sweep gives.
+KEPT_PARTS = {
+    "phase": checkout_safety.WorktreeKeepReason.OPEN_WORK.value,
+    "dirty": checkout_safety.WorktreeKeepReason.DIRTY.value,
+    "ignored": checkout_safety.WorktreeKeepReason.IGNORED_FILES.value,
+    "settings": checkout_safety.WorktreeKeepReason.IGNORED_FILES.value,
+    "ahead": checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value,
+    "moved": "moved: ",
+    "locked": checkout_safety.WorktreeKeepReason.LOCK_HELD.value,
+    "process": checkout_safety.WorktreeKeepReason.IN_USE.value,
+    "lease": "the build output /build/proof/unit/lease is in use: ",
+    "link": "",
+}
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class FinishedWorktreePartsProofTests(unittest.TestCase):
+    def sandbox(self, *names: str) -> RemovalSandbox:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-parts-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
+        write_unconfigured_berth(sandbox.host_path(sandbox.home))
+        for name in names:
+            record_sandbox_worktree(sandbox, name)
+            _ = output(sandbox.host_path(Path("/build")), name)
+        return sandbox
+
+    def run_sweep(self, sandbox: RemovalSandbox, mode: str, *names: str, status: int = 0) -> str:
+        git = shutil.which("git")
+        assert git is not None
+        outside = sandbox.outside.read_bytes()
+        result = sandbox.python("-c", WORKTREE_PARTS_PROOF, str(LINUX_CHECKOUT), f"{sandbox.home}:{Path(git).parent}",
+                                mode, *names)
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, status, printed)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        return printed
+
+    def parts(self, sandbox: RemovalSandbox, name: str) -> tuple[bool, bool, bool, bool]:
+        """Tell which parts exist and are complete: checkout, build folder, local branch, branch on origin."""
+        def branch(repo: Path) -> bool:
+            return not subprocess.run(["git", "-C", str(sandbox.host_path(repo)), "show-ref", "--verify", "-q",
+                                       f"refs/heads/{name}"], check=False, timeout=30).returncode
+
+        built = sandbox.host_path(PRIVATE / name) / "debug/output"
+        checkout = "linked" if name == "link" else f"worktrees/proof/unit/{name}"
+        return (os.path.lexists(sandbox.host_path(sandbox.home / checkout) / ".git"),
+                built.is_file() and built.read_text() == CANARY, branch(sandbox.home / "rust/proof"),
+                branch(sandbox.home / "proof.git"))
+
+    def test_all_four_parts_of_a_finished_worktree_go(self) -> None:
+        sandbox = self.sandbox("landed")
+        printed = self.run_sweep(sandbox, "remove", "landed")
+        self.assertEqual(self.parts(sandbox, "landed"), (False, False, False, False), printed)
+        self.assertFalse(sandbox.host_path(PRIVATE / "landed").exists())
+        records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
+        for part in (sandbox.home / "worktrees/proof/unit/landed", PRIVATE / "landed"):
+            self.assertEqual(records.count(json.dumps(str(part))), 1, records)
+
+    def test_a_worktree_in_use_or_with_work_keeps_all_four_parts(self) -> None:
+        sandbox = self.sandbox("landed", *KEPT_PARTS)
+        printed = self.run_sweep(sandbox, "keeps", "landed", *KEPT_PARTS)
+        units = sandbox.home / "worktrees/proof/unit"
+        self.assertEqual(self.parts(sandbox, "landed"), (False, False, False, False), printed)
+        for name, reason in KEPT_PARTS.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.parts(sandbox, name), (True, True, True, True), printed)
+                self.assertNotIn(f"removed worktree {str(units / name)!r}", printed)
+                if reason:
+                    self.assertRegex(printed, rf"(?m)^kept '?{re.escape(str(units / name))}'?: {re.escape(reason)}")
+        self.assertEqual(sandbox.host_path(units / "dirty/new.txt").read_text(), "keep")
+        self.assertEqual(sandbox.host_path(units / "ignored/handoff.md").read_text(), "keep")
+        self.assertTrue((sandbox.host_path(units) / "link").is_symlink())
+
+    def test_a_finished_worktree_without_approval_or_proof_keeps_all_four_parts(self) -> None:
+        kind = removal_approval.RemovalKind.FINISHED_WORKTREE
+        for missing in ("approval", "proof"):
+            with self.subTest(missing=missing):
+                sandbox = self.sandbox("landed")
+                if missing == "approval":
+                    sandbox.withdraw(kind)
+                else:
+                    sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record).unlink()
+                printed = self.run_sweep(sandbox, "remove", "landed")
+                self.assertEqual(self.parts(sandbox, "landed"), (True, True, True, True), printed)
+
+    def test_the_next_sweep_ends_the_parts_that_a_stop_left(self) -> None:
+        sandbox = self.sandbox("landed")
+        printed = self.run_sweep(sandbox, "stop", "landed", status=9)
+        self.assertEqual(self.parts(sandbox, "landed"), (False, True, True, True), printed)
+        printed = self.run_sweep(sandbox, "again")
+        self.assertEqual(self.parts(sandbox, "landed"), (False, False, False, False), printed)
+        records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
+        self.assertEqual(records.count(json.dumps(str(sandbox.home / "worktrees/proof/unit/landed"))), 1, records)
 
 
 MERGE_CHECKOUT_PROOF = """
@@ -3537,7 +4150,7 @@ def landed(name, *add):
 
 
 # The control: a landed, clean unit worktree that the sweep lists.
-landed("landed", "--detach")
+landed("landed", "-b", "landed")
 # (a) A merge integration checkout on main that a production registers.
 landed("registered", "-b", "proof-integration")
 # (b) A merge integration checkout with a merge that is not on main yet.
@@ -3578,6 +4191,7 @@ class MergeCheckoutProofTests(unittest.TestCase):
         git = shutil.which("git")
         assert git is not None
         write_unconfigured_berth(sandbox.host_path(sandbox.home))
+        record_sandbox_worktree(sandbox, "landed")
         result = sandbox.python("-c", MERGE_CHECKOUT_PROOF, str(LINUX_CHECKOUT), f"{sandbox.home}:{Path(git).parent}")
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
