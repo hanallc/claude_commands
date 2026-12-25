@@ -1707,10 +1707,9 @@ def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Pa
 
 
 def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callable[[Path, SweepFailure], None]) -> None:
-    """Run the removal claim checks without removing the copy."""
+    """Report a guard refusal of the copy. Do not search for Git borrowers and remove nothing."""
     try:
-        with build_copies.claim_unused_build_folder(row.path):
-            pass
+        build_copies.assess_unused_build_folder(row.path)
     except build_copies.BuildFolderGuardRefusal as error:
         on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, removal_guard.single_line(error)))
     except build_copies.BuildFolderInUse:
