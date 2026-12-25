@@ -498,7 +498,7 @@ class SendTests(SendFixture):
             with mock.patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as handoff:
                 self.exhaust_review(args, clock)
                 handoff.assert_called_once()
-                self.assertEqual(handoff.call_args.args[0], send.staff_queue_key(parent.id))
+                self.assertEqual(handoff.call_args.args[0], parent)
                 self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(parent.id))))
                 self.assertIn("copy limit", send.send(send.parse(args)).not_arrived)
                 self.assertEqual(len(self.relayed), 3)
@@ -6410,7 +6410,7 @@ class SendTests(SendFixture):
               mock.patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent):
             send.report_overdue_messages(key)
             send.report_overdue_messages(key)
-        self.assertEqual({cast(tuple[object, ...], call.args)[0] for call in parent.call_args_list}, {"staff:parent"})
+        self.assertEqual({cast(staff.StaffRow, call.args[0]).id for call in parent.call_args_list}, {"parent"})
         self.assertEqual(len({cast(tuple[object, ...], call.args)[-1] for call in parent.call_args_list}), 1)
 
     def test_only_new_producer_messages_send_late_notices(self) -> None:

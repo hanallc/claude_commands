@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum, StrEnum, auto
+from enum import Enum, auto
 import os
 from pathlib import Path
 import shlex
@@ -25,11 +25,11 @@ COURIER_VALUE_OPTIONS = frozenset({"--file", "--from", "--machine", "--summary",
 COURIER_FLAGS = frozenset({"--here", "--human", "--urgent"})
 
 
-class Refusal(StrEnum):
-    """The cause of a refused send. The value is the option of refused_send.py that names the cause."""
+class SendFault(Enum):
+    """A fault that stops the sends to a member and that no sender can correct."""
 
-    UNKNOWN_MAILBOX = "--refuse-unknown-mailbox"
-    MISSING_PROGRAM = "--refuse-missing-program"
+    UNKNOWN_MAILBOX = auto()
+    MISSING_PROGRAM = auto()
 
 
 def _test_environment(environment: Mapping[str, str]) -> bool:
@@ -118,10 +118,10 @@ def courier_command(program: str, action: str, member: str, *options: str) -> li
     return [program, action, "--to", f"staff:{member}", *options]
 
 
-def _refusal_command(python: list[str], refusal: Refusal, member: staff.StaffRow, fault: str) -> list[str]:
+def _refusal_command(python: list[str], member: staff.StaffRow, fault: str) -> list[str]:
     """Build the command that refuses the send, so each caller sees the refusal as the result of its sender."""
     program = Path(__file__).resolve().with_name("refused_send.py")
-    return [python[0], str(program), refusal, member.id, f"{member.name} ({member.id}): {fault}"]
+    return [python[0], str(program), member.id, f"{member.name} ({member.id}): {fault}"]
 
 
 def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
@@ -149,13 +149,14 @@ def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
 
             try:
                 program = courier_index.find_courier()
-            except courier_index.CourierAbsent as error:
-                return _refusal_command(python, Refusal.MISSING_PROGRAM, member, str(error))
+            except courier_index.CourierAbsent:
+                # send.py keeps the message until the program is back.
+                return [*python, *arguments]
             return courier_command(program, "send", member.id, *form.others)
         case staff.UnknownMailboxOwner() as owner:
             from scripts.message import mailbox_guard
 
-            return _refusal_command(python, Refusal.UNKNOWN_MAILBOX, member, mailbox_guard.owner_fault(owner))
+            return _refusal_command(python, member, mailbox_guard.owner_fault(owner))
 
 
 def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,

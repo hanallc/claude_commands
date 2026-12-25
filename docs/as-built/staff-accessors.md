@@ -85,8 +85,8 @@ Both commands refuse the write if the session or the mailbox owner of the member
 Before the first `start`, these programs must end if they loaded `send.py` without `mailbox_guard.py`: the release workers of `send.py`, the programs of `detached_runs.py`, and the detached account moves of `stop_resume.py`.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then selects `refused_send.py` for each send that cargo-courier could take. That program refuses the send and names the row.
-If the program of cargo-courier is absent, `refused_send.py` refuses the send in the same way. `send_argv` searches the same folders as the staff writer.
-The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the send stays refused and stderr gives the cause.
+If the program of cargo-courier is absent, `send_argv` selects `send.py`, which keeps the message in the outbox of the member. `send_argv` searches the same folders as the staff writer.
+The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the result of the send stays the same and stderr gives the cause.
 `send.py` checks the field under the lock of the mailbox. This check covers the sends with an option that only `send.py` accepts.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.

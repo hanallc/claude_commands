@@ -49,7 +49,7 @@ from scripts.copies import copy_guard
 from scripts.production.cli_fixture import invoke_cli
 
 def main():
-    copy_guard.main()
+    copy_guard.main(claude=False)
     return 0
 
 script = sys.argv[1]

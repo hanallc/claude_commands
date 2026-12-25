@@ -358,13 +358,16 @@ def _send(run: Path, route: Route, key: str, notice: Notice) -> send.Result:
         separator = "" if body.endswith("\n") else "\n"
         body += f"{separator}{route.worker_name}: the worker conversation ended; this result is final."
     delivery_key = _delivery_key(route, key, notice)
+    stamp = send.read_sender_stamp(notice.sender_native_id)
+    if director.mailbox_owner == staff.MailboxOwner.CARGO_COURIER:
+        # The outbox of the director owns the tries, so this program can end.
+        return send.keep_failed_worker_notice(route.director_id, route.worker_name, body, stamp, delivery_key)
     options = send.parse(session_send.send_arguments(
         "--to", prefix + str(director.current_session), "--from", route.worker_name,
         "--text", body, "--key", delivery_key,
         "--recipient-key", send.staff_queue_key(route.director_id),
         "--repeat-minutes", str(REPEAT_MINUTES), urgent=False,
     ))
-    stamp = send.read_sender_stamp(notice.sender_native_id)
     result = send.send(options._replace(sender_origin=send.ForwardedSender(stamp),
                                         shown_sender=send.ShownSender(route.worker_name)))
     if result.outcome == "failed" and result.detail == send.RELAY_FAILED:

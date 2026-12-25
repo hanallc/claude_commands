@@ -2102,11 +2102,13 @@ A page refresh replaces the Moves history and the faults body apart from the vie
 The card and dialog use the member states from `MoveProgress` in `scripts/accounts/moves.py`.
 The progress files are in `~/.local/state/accounts/move-progress/`.
 The page uses the Accounts session read and later move results to resolve any known running session before it renders counts and rows.
-The running count includes members that started on the target and members that were already there.
+The running count includes members that started on the target and members whose session already ran there.
+It does not include a worker that the move kept stopped on the target of the row. The worker is paused or exited, or it has no work. The card and the dialog show `<worker> moved.` for each one, and the line stays until its record goes away.
 The count line and bar show only states with members.
 Each member counts as **starting** after its stop is confirmed, even while other members stop.
 Each confirmed start on the target counts as **running**.
 **Elsewhere** counts a session that kept its account or started on a different destination.
+It also counts a worker that a later move kept stopped on a different account.
 The time estimate uses the same size and color as the count text.
 The card names the check of the session tabs while it holds a row and if the wait ends without a start.
 The page reads every `accounts_move_refresh_seconds` while a move runs.
@@ -2140,7 +2142,8 @@ The attention row gives one of these details when it applies.
 - `The move ended before it reached this row.`
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
-A held member counts as running when its staff row later starts on the target.
+A held member counts as running when its staff row names the target. A Codex worker also needs a start after the refusal.
+A paused or exited worker does not count as running then. The card and the dialog show `<worker> moved.` for it, unless the page finds its session on the target.
 The page can recover a failed Claude result after the writer marks the batch ended.
 It can also recover the result when it proves the writer process is gone.
 The page checks that the same process generation runs the session in the full destination folder.
