@@ -701,10 +701,11 @@ class RemovalPass(Enum):
     DELETE = "check and remove"
 
 
-def remove(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None) -> None:
-    """Remove a checked build folder."""
+def remove(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None,
+           test_repositories: bool = False) -> None:
+    """Remove a checked build folder. With test_repositories, Git data in TEST_REPOSITORIES also goes."""
     with _hold_cleanup_changes((checked.path,)):
-        _remove(checked, BuildRemoval.BY_FORM, account)
+        _remove(checked, BuildRemoval.BY_FORM, account, test_repositories=test_repositories)
 
 
 def remove_session_folder(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None) -> None:
@@ -766,7 +767,8 @@ def _matches_cleanup_stamp(expected: tuple[int, ...], info: os.stat_result, unli
 
 
 def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanup | BuildRemoval,
-            account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE) -> None:
+            account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE,
+            test_repositories: bool = False) -> None:
     """Remove the checked entry below the held parent descriptor."""
     checked.recheck()
     cleanup = isinstance(approval, ApprovedCleanup)
@@ -800,7 +802,8 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                 try:
                     names = os.listdir(folder)
                     in_saved_git = saved_git and path.is_relative_to(checked.path / ".git")
-                    if not (in_saved_git or session):
+                    in_tests = test_repositories and path.is_relative_to(checked.path / TEST_REPOSITORIES)
+                    if not (in_saved_git or session or in_tests):
                         git_names = {child.casefold() for child in names}
                         if saved_git and path == checked.path and ".git" in names:
                             git_names.discard(".git")
@@ -975,6 +978,8 @@ class WalkStopped(OSError):
 
 # The reason that keeps a build folder with Git work.
 GIT_METADATA = "the folder contains Git metadata"
+# The tests of cargo-berth make Git repositories here, below a build output. Only the kind cargo-berth-output removes them.
+TEST_REPOSITORIES = Path("tmp/cargo-berth-templates")
 
 
 def _never_stop() -> bool:
@@ -997,7 +1002,7 @@ class Survey:
     size is the allocated bytes of the entries below the root, with each hard-linked file one time. newest is the
     newest change time of the root and its entries, in nanoseconds. A walk with no checked entry also records the
     device and mount of each folder and any Git metadata, so accept_survey can check the entry later with no second
-    walk.
+    walk. test_repositories tells that only TEST_REPOSITORIES holds Git data that would keep the entry.
     """
 
     fingerprint: str
@@ -1006,16 +1011,18 @@ class Survey:
     root: tuple[int, ...]
     mounts: frozenset[tuple[int, str]]
     has_git: bool
+    test_repositories: bool
 
 
-def refuse_near_git(checked: CheckedEntry) -> None:
+def refuse_near_git(checked: CheckedEntry, *, test_repositories: bool = False) -> None:
     """Refuse a folder with .git at its top or below its tmp folder, before a slow walk (List 2901).
 
     This reads only names and follows no link. The walk of survey still checks each other place, so a folder that
-    this look cannot read goes on to that walk.
+    this look cannot read goes on to that walk. With test_repositories, it does not enter TEST_REPOSITORIES.
     """
     stop_requested = WALK_STOP.get()
     root = str(checked.path)
+    skipped = str(checked.path / TEST_REPOSITORIES) if test_repositories else ""
     waiting = [root]
     while waiting:
         if stop_requested():
@@ -1028,28 +1035,32 @@ def refuse_near_git(checked: CheckedEntry) -> None:
             continue
         if any(name.casefold() == ".git" for name, _, _ in children):
             raise ChangedEntry(GIT_METADATA)
-        waiting += [path for name, path, is_folder in children if is_folder and (folder != root or name == "tmp")]
+        waiting += [path for name, path, is_folder in children
+                    if is_folder and path != skipped and (folder != root or name == "tmp")]
 
 
 BARE_REPOSITORY_NAMES = frozenset({"HEAD", "objects", "refs"})
 
 
-def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False) -> Survey:
+def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False,
+           test_repositories: bool = False) -> Survey:
     """Record the identity, size and newest change of each entry without following links.
 
     With refuse_bare, a folder that has the names of a bare Git repository also counts as Git data.
+    With test_repositories, Git data in TEST_REPOSITORIES does not keep the entry. A bare repository at another place
+    then keeps it, also without refuse_bare.
     """
     digest = hashlib.sha256()
     size = 0
     newest = 0
     root: tuple[int, ...] = ()
     mounts: set[tuple[int, str]] = set()
-    has_git = False
+    has_git = in_tests = other_bare = False
     linked: set[tuple[int, int]] = set()
     stop_requested = WALK_STOP.get()
 
     def visit(parent: int, name: str, relative: str) -> None:
-        nonlocal size, newest, root, has_git
+        nonlocal size, newest, root, has_git, in_tests, other_bare
         if stop_requested():
             raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -1073,13 +1084,17 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
                     raise ChangedEntry("folder changed during assessment")
                 with os.scandir(descriptor) as entries:
                     names = sorted(entry.name for entry in entries)
-                if refuse_bare and BARE_REPOSITORY_NAMES.issubset(names):
-                    raise ChangedEntry(GIT_METADATA)
+                git = any(child.casefold() == ".git" for child in names)
+                bare = BARE_REPOSITORY_NAMES.issubset(names)
+                if git or bare:
+                    if test_repositories and (path / relative).is_relative_to(path / TEST_REPOSITORIES):
+                        in_tests = in_tests or git or refuse_bare
+                    elif bare and refuse_bare or git and checked is not None:
+                        raise ChangedEntry(GIT_METADATA)
+                    else:
+                        has_git = has_git or git
+                        other_bare = other_bare or bare
                 for child in names:
-                    if child.casefold() == ".git":
-                        if checked is not None:
-                            raise ChangedEntry(GIT_METADATA)
-                        has_git = True
                     visit(descriptor, child, f"{relative}/{child}")
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
                     raise ChangedEntry("folder changed during assessment")
@@ -1099,7 +1114,9 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
             visit(parent, path.name, ".")
         finally:
             os.close(parent)
-    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git)
+    if in_tests and other_bare:
+        raise ChangedEntry(GIT_METADATA)
+    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git, in_tests)
 
 
 def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:
@@ -1134,15 +1151,15 @@ class ListedEntry:
     fingerprint: str
     assessed_ns: int
 
-    def surveyed(self, checked: CheckedEntry) -> Survey:
+    def surveyed(self, checked: CheckedEntry, *, test_repositories: bool = False) -> Survey:
         """Walk the row once under the caller's locks, and refuse it when it changed since the list was written."""
-        found = survey(self.path, checked)
+        found = survey(self.path, checked, test_repositories=test_repositories)
         if found.fingerprint != self.fingerprint:
             raise ChangedEntry("identity or contents changed since the list was written")
         return found
 
-    def verify(self, checked: CheckedEntry) -> None:
-        _ = self.surveyed(checked)
+    def verify(self, checked: CheckedEntry, *, test_repositories: bool = False) -> None:
+        _ = self.surveyed(checked, test_repositories=test_repositories)
 
     def line(self) -> str:
         fields: dict[str, object] = {

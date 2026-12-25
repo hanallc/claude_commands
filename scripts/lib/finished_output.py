@@ -55,6 +55,10 @@ FINISHED_REASON = "finished build folder"
 RETIRED_BUILD_REASON = "the build folder belongs to a retired unit"
 # The worktree still exists, and no build used its output for folders.unused_days (List 6356).
 IDLE_WORKTREE_OUTPUT_REASON = "unused output of an open worktree"
+# The same two rules for an output that holds test repositories of cargo-berth (removal_guard.TEST_REPOSITORIES).
+FINISHED_BERTH_REASON = "finished build folder with test repositories of cargo-berth"
+IDLE_BERTH_REASON = "unused output of an open worktree, with test repositories of cargo-berth"
+BERTH_REASONS = {FINISHED_REASON: FINISHED_BERTH_REASON, IDLE_WORKTREE_OUTPUT_REASON: IDLE_BERTH_REASON}
 NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
@@ -659,7 +663,7 @@ class LeasedCargoGroup(Enum):
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
                          lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
                          before_stage: build_folders.RemovalTreeAction | None = None,
-                         reserved_stage: Path | None = None) -> ConfirmedDeletion:
+                         reserved_stage: Path | None = None, test_repositories: bool = False) -> ConfirmedDeletion:
     freed = removed = 0
     device_bytes: dict[int, int] = {}
 
@@ -674,7 +678,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 
     def delete(staged: build_folders.CheckedRemovalTree) -> None:
         removal_guard.remove(replace(checked, path=staged.path, parent=staged.parent, name=staged.path.name),
-                             account=account)
+                             account=account, test_repositories=test_repositories)
 
     failures = 0
     fault: OSError | removal_guard.Refused | None = None
@@ -927,23 +931,43 @@ def form_last_used(path: Path, mtime: float) -> float:
         return mtime
 
 
+@dataclass(frozen=True)
+class AssessedFolder:
+    """A whole folder that passed each check, and the reason of its list row."""
+
+    size: int
+    reason: str
+
+
 def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                        *,
                        check_use: Callable[[Path, removal_guard.RemovalGuard], str]) -> int | removal_guard.Kept:
-    """Return the assessed size or the reason the folder stays."""
+    """Return the assessed size or the reason the folder stays. Any Git data keeps the folder."""
+    result = _check_whole_folder(guard, path, plan, reason, check_use=check_use, test_repositories=False)
+    return result.size if isinstance(result, AssessedFolder) else result
+
+
+def _check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
+                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str, *,
+                        check_use: Callable[[Path, removal_guard.RemovalGuard], str],
+                        test_repositories: bool) -> AssessedFolder | removal_guard.Kept:
+    """List one folder. With test_repositories, a folder that holds test repositories gets its reason of BERTH_REASONS."""
     with guard.check(path) as checked:
         # The folder locks and the survey each walk the whole folder, so look for Git work first (List 2901).
-        removal_guard.refuse_near_git(checked)
+        removal_guard.refuse_near_git(checked, test_repositories=test_repositories)
         with form_folder_locks(path) as lease:
             checked.recheck()
             kept = lease if isinstance(lease, str) else check_use(path, guard)
             if kept:
                 return removal_guard.Kept(kept)
-            found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON)
+            found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON,
+                                         test_repositories=test_repositories)
+            if found.test_repositories:
+                reason = BERTH_REASONS[reason]
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_checked(checked, found.size, reason, found.fingerprint)
-            return found.size
+            return AssessedFolder(found.size, reason)
 
 
 def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
@@ -955,8 +979,10 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                         on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> None:
     """List one whole folder that passes the guard, the folder locks and the use check."""
     try:
-        result = check_whole_folder(
+        # Each Mac row is of the kind mac, so the Mac keeps an output with test repositories.
+        result = _check_whole_folder(
             guard, path, plan, reason, check_use=lambda target, guard: check_use(target, guard, uses),
+            test_repositories=sys.platform == "linux" and reason in BERTH_REASONS,
         )
     except (OSError, removal_guard.Refused) as error:
         detail = removal_guard.single_line(error)
@@ -967,7 +993,8 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
     if isinstance(result, removal_guard.Kept):
         print(f"kept {str(path)!r}: {result.reason}")
         return
-    print(f"would remove {path}: {gib(result)}" + ("" if reason == "idle build folder" else f" ({reason})"))
+    print(f"would remove {path}: {gib(result.size)}"
+          + ("" if result.reason == "idle build folder" else f" ({result.reason})"))
 
 
 class OutputWaitingForMove(removal_guard.Kept):
@@ -1004,8 +1031,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
     if row.path != row.anchor:
         return removal_guard.Kept("a whole build folder must match the selected path")
     path = str(row.path)
-    finished = row.reason in (FINISHED_REASON, RETIRED_BUILD_REASON)
-    idle = row.reason == IDLE_WORKTREE_OUTPUT_REASON
+    finished = row.reason in (FINISHED_REASON, FINISHED_BERTH_REASON, RETIRED_BUILD_REASON)
+    idle = row.reason in (IDLE_WORKTREE_OUTPUT_REASON, IDLE_BERTH_REASON)
+    test_repositories = row.reason in BERTH_REASONS.values()
     with ExitStack() as locks:
         if parent is None:
             parent = locks.enter_context(build_folders.authorized_removal_parent(row.path, root=guard.root))
@@ -1039,13 +1067,14 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept(reason)
         if form_last_used(row.path, checked.info.st_mtime) > row.assessed_ns / 1_000_000_000:
             return removal_guard.Kept("the build folder was used after assessment")
-        row.verify(checked)
+        row.verify(checked, test_repositories=test_repositories)
         if finished:
             form = build_folders.parse_resolved_form(row.path, guard.root)
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
-        account = remove_checked_entry(checked, lease, before_stage=before_stage, reserved_stage=stage)
+        account = remove_checked_entry(checked, lease, before_stage=before_stage, reserved_stage=stage,
+                                       test_repositories=test_repositories)
         cause: Literal["budget take", "floor take", "finished worktree", "idle worktree output"] = (
             "floor take" if row.reason == "below the free-space floor"
             else "finished worktree" if finished else "idle worktree output" if idle else "budget take")
