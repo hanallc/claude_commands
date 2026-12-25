@@ -607,7 +607,7 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
             + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
-            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>'
+            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>' + page_frame.SAVE_WAIT
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
@@ -1872,7 +1872,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
 # column keeps its full 680px while the index is 300px or narrower. 1108 = 32 + 300 + 64 + 680 + 32.
 # There a single card keeps 680px, and a pair card takes up to two of them: 1376 = 680 + 16 + 680.
 # A pair stacks, before on top, when its card is narrower than 600px.
-STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + """[hidden]{display:none!important}
+STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + page_frame.ANSWER_HELP_STYLE + """[hidden]{display:none!important}
 [data-images] article{padding:24px 0;border-top:1px solid #8886}[data-images] article:first-child{border-top:0;padding-top:8px}
 [data-images] img{display:block;max-width:100%;height:auto;border:1px solid #8886;border-radius:6px}
 [data-images] article{container-type:inline-size}
@@ -1895,6 +1895,7 @@ border-radius:6px;background:var(--card);font-size:14px;line-height:1.4;overflow
 [data-images] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
 [data-saved-image-answer]+[data-saved-image-answer]{margin-top:12px}
 [data-image-form] .review-actions button{margin:0}
+[data-image-form] button:disabled{opacity:.45;cursor:default}
 .page-question p,.image-answer-words,[data-image-answer-pending],#image-action-failure{white-space:pre-wrap;overflow-wrap:anywhere}
 [data-images] .list-log-toggle{margin-top:4px}
 [data-images] .list-log-fold>.page-question+.page-question{margin-top:36px;padding-top:28px;border-top:1px solid var(--line)}
@@ -2556,12 +2557,12 @@ async function submit(event) {
   }
   showSavedWaits(list);
   saveDrafts();
-  const card = form.closest('article');
+  const card = form.closest('article'), saveWait = form.querySelector('[data-save-wait]');
   const hold = holdCard(card, hidden => {
     const video = card.querySelector('video');
     if (hidden && video) stopVideo(video);
     apply();
-  });
+  }, {undoPressed: () => showActionFailure(saveWait)});
   const submitted = form.closest('[data-image-draft]');
   // A saved answer or a linked picture stays; only the sent draft leaves it.
   const staying = !question && submitted && (card.hasAttribute('data-linked-picture') ||
@@ -2580,7 +2581,7 @@ async function submit(event) {
   let answerId;
   try {
     const response = await hold.post(location.pathname, {
-      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored, closedStatus: saveWait,
       itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
       buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
       onRequestId: id => {
