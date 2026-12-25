@@ -330,36 +330,11 @@ Other commands keep their role-map fetch and cache behavior.
 
 Without `--stored`, a role map that cannot be fetched or read from cache refuses status with an error on stderr and exit 1, for both the table and JSON.
 
-On the Mac, the `account-usage` launchd user agent polls at login and every 30
-seconds in the GUI login session, where the keychain is available. It runs
-`agent_notes.py usage-only --poll-seconds 30`.
-Each pass reads and saves due account usage.
-Each account has its own eligibility time.
-The usage claim records its granted time after credential lookup.
-A held claim keeps that account's time.
-The Mac schedule retains each configured interval and the poll allowance.
-Claude accounts use `mac_usage.interval_seconds`.
-Codex homes use `mac_usage.codex_interval_seconds`, which is longer: each Codex read starts an app-server that moves about 1 MB.
-`config/agent_notes.conf` must contain both keys.
-A saved Codex reading on the Mac can be older than the 10-minute limit that status uses. Status then reads it live.
-Rate-limit backoff still applies.
-The usage schedule lock prevents concurrent passes.
-A second caller prints `already claimed by <id>` and exits with code 0.
-After the read, it checks whether an account needs renewal.
-When renewal is due, it starts a detached `agent_notes.py renew-logins` process.
-The usage job does not wait for the renewal probe.
-The renewal process waits for the shared probe lock.
-The usage job can still read usage.
-Renewal tries each expired local Claude account at most once per hour.
-A renewal error prints one diagnostic and preserves the usage messages and saved readings.
-Then it completes the Mac's own group members that are off the current group selection.
-This step runs at most once in each `parts.refusals.interval_seconds`, the cadence of the natedev refusal pass.
-It reads a completion plan that the natedev refusal pass writes, and it completes only the groups in that plan.
-It does nothing when the plan is unreadable or older than three refusal intervals.
-It never changes a group selection.
-The refresher writes no notes, sends no quota alerts, and runs no refusal moves.
-Natedev owns those actions.
-Install the scripts before activating `modules/darwin/account-usage.nix`.
+No Mac job reads account use, renews a Claude login or completes an account move.
+On the Mac, the `account-usage` launchd user agent runs `agent_notes.py usage-only` at login and every 30 seconds.
+Each run saves the GitHub unlock state of the Mac when `github_unlock_remote_read_minutes` has passed since the last save.
+Natedev owns the account notes, quota alerts, login renewal and account moves.
+A command that you type on the Mac still works. It gives the same text as on natedev.
 
 A process that cannot reach login credentials reports `credentials unavailable
 in this session`. This is not a failed usage read: it keeps the last good
@@ -603,7 +578,7 @@ The command reports members that have yet to resume as still resuming.
 If the Mac batch is still running, its result appears on the Moves page when it ends.
 The Mac renews its host registration until it reports the result.
 The host expires an inactive registration after `remote_group_registration_expiry_seconds`.
-If the Mac process ends before it reports the result, the next Mac pass or Stop can report it.
+If the Mac process ends before it reports the result, Stop can report it.
 The command restores the prior group selection if the move still owns the current selection.
 Stop pauses automatic completion until a new selection.
 Stop removes a canceled scheduled move from the queue.
@@ -946,7 +921,6 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
 The quota pass and the refusal watcher on natedev check local Claude accounts.
-The Mac usage refresher starts the same renewal process.
 One lock permits one probe at a time on each machine.
 Each caller reads saved usage and attempts after it takes the lock.
 They normally wait an hour between quiet probes for a missing or expired login token on each account.
@@ -957,7 +931,7 @@ After a successful probe, the same pass reads and saves usage.
 On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
 The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
 Test roles and dry runs skip probes.
-All three callers store attempts in `~/.local/state/accounts/login_renewals.json`.
+Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
 Status asks you to start a session when the login token is missing or expired and no probe result is available.
@@ -1049,7 +1023,7 @@ Historical jobs remain keyed by session id in `~/.local/state/accounts/unit_watc
 
 Watcher inventories read live sessions and `staff.json` membership. They neither collect nor read a desktop snapshot. Maintenance now runs through the separate agent-notes job; a `--dry-run` still writes nothing.
 
-The agent-notes job’s refusal part checks local top-level sessions' last transcript entries for provider quota refusals. A refused Claude session can move its group only when that group has no next entry; otherwise its head controls the account move. Owners outside either group move alone through the same stop-and-resume path, in their own local herdr tabs. The Mac usage refresher does not run this refusal check. It completes only the Mac's own off-target group members.
+The agent-notes job’s refusal part checks local top-level sessions' last transcript entries for provider quota refusals. A refused Claude session can move its group only when that group has no next entry; otherwise its head controls the account move. Owners outside either group move alone through the same stop-and-resume path, in their own local herdr tabs.
 
 The board and group moves share one staff member list. Each live member uses its process account. Timer registrations do not decide membership. Absent registration targets are checked separately.
 
