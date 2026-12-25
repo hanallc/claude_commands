@@ -5522,14 +5522,14 @@ The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
 The studio icon stays blue until a verdict ends the check.
 The Review card shows the question and answer between the Review log and **Your words**.
-A new question keeps the previous answer unread.
+A new question on a Change keeps the previous answer unread. The item moves to **Answering**.
 The open or closed List detail shows each unread reply before the folded Log.
 The unread reply block includes linked Change replies before you expand a Change.
 The **Answered** filter and **New answer** mark use the same unread replies as the block.
 **Mark read** clears replies through the newest reply time in the block.
 Replies with a later time stay unread.
 If the detail did not show an unread reply at or before that time, **Mark read** reloads the detail and clears no replies.
-Giving a Go keeps unread replies unread.
+Giving a Go reads the answers of the item that the page showed.
 If the Change receipt saves before a List write fails, the detail shows the copy saved in the List.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.

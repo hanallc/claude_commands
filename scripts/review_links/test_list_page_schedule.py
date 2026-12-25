@@ -5031,7 +5031,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
         tomorrow = (NOW + timedelta(days=1)).isoformat()
         for action, changes in (("tell", {"words": "Keep this result."}), ("question", {"words": "Which check passed?"}),
                                 ("park", {"until": tomorrow}), ("top", {}), ("remove", {}),
-                                (list_page.ListTagAction.ADD, {"words": "build"})):
+                                (list_page.ListTagAction.ADD, {"words": "build", "change_read": ""})):
             with self.subTest(action=action):
                 item = self.add(f"Read the answer with {action}")
                 item = the_list.update(MORTY.id, item.id, {"latest_status": "The answer arrived."}, source="morty")

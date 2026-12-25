@@ -2248,8 +2248,6 @@ class ListPageTests(ListPageFixture):
  turn();
  await ready(()=>heading()==='Changes · 2 of 5 closed','the showrunner result');
  check(!change(3).querySelector('.change-check-pending'),'Works ends the check.');
- thumb(3,'not works').click();
- await ready(()=>thumb(3,'not works').getAttribute('aria-pressed')==='true','a verdict after the check');
  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
  await openChange(5);
  press(5,'question','Does the button remain at the top?');
@@ -2273,6 +2271,9 @@ class ListPageTests(ListPageFixture):
  if(!(await readRequest)?.ok) throw new Error('Mark read did not save.');
  await ready(()=>!row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
  await ready(()=>change(1).getClientRects().length,'the open item');
+ // A verdict reads the answers of the item, so it comes after the Mark read check.
+ thumb(3,'not works').click();
+ await ready(()=>thumb(3,'not works').getAttribute('aria-pressed')==='true','a verdict after the check');
  thumb(1,'not works').click();
  await ready(()=>heading()==='Changes · 0 of 5 closed','changing a Works verdict');
  check(thumb(1,'not works').getAttribute('aria-pressed')==='true','A second verdict changes the selected thumb.');

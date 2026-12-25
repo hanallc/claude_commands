@@ -9168,11 +9168,17 @@ function freshListRequest(prefix){
  const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
  return prefix.replace(/\.[a-f0-9]{32}$/,'')+'.'+nonce;
 }
+/** Give the request that reads the answers that the item shows. Without an unread answer, a card action reads nothing. */
+function answerRequest(key,item){
+ const fields=tagRequest(key,...key.split('/'),item),{replyChip,unreadAnswer}=(rowIn(content,key) ?? item).dataset;
+ if(fields instanceof Promise) void fields.catch(()=>{});
+ return replyChip==='answered' || unreadAnswer==='true' || fields.change_read ? fields : null;
+}
 /** Read the replies on the server that the page showed at the press of a change outside the item form. */
 async function saveAnswerRead(key,fields,answer){
  // Without an unread update in the request, the item had no reply to read.
  const unread=signed=>/^[a-f0-9]{96}/.test(signed.request) || signed.change_read;
- if(!(fields instanceof Promise) && !unread(fields)){answer.end(true);return;}
+ if(!fields || !(fields instanceof Promise) && !unread(fields)){answer.end(true);return;}
  startListSave();
  let saved=false;
  try{
@@ -10884,8 +10890,8 @@ function bindLinkedChange(card,view){
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const action=data.get('outcome');
   const itemKey=item.dataset.key;
-  const shownReplies=tagRequest(itemKey,...itemKey.split('/'),item);
-  if(shownReplies instanceof Promise) void shownReplies.catch(()=>{});
+  // A question on a Change keeps the previous answer unread. The item moves to Answering.
+  const shownReplies=action==='question' ? null : answerRequest(itemKey,item);
   const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
   const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
@@ -11362,11 +11368,10 @@ function bindStudioQuestion(item,card,form,view){
    return ()=>{answer.repeat();stops.ask(key);preview?.hide();};
   }});
   startListSave();
+  const shownReplies=answerRequest(key,item);
   // The item closes at the press. Its row shows the result of the save.
   if(asks) view.closeCard(key);
   const submission=tableView.startAction(resultItem,{questionKey});
-  const shownReplies=tagRequest(key,...key.split('/'),item);
-  if(shownReplies instanceof Promise) void shownReplies.catch(()=>{});
   const answer=readAnswer(key);
   let saved=false;
   showNotice('');
@@ -15659,7 +15664,7 @@ async function saveListTitle(key,signed,before,title,{undo=false}={}){
  const [keeper,id]=key.split('/');
  const body=new URLSearchParams({keeper,id,request:freshListRequest(signed.request),token:signed.token,
   action:'edit-title',words:JSON.stringify([before,title]),until:''});
- if(!undo && signed.change_read!==undefined) body.set('change_read',signed.change_read);
+ if(!undo) body.set('change_read',signed.change_read ?? '');
  titleSaves.add(key);
  startListSave();
  const answer=undo ? null : readEditedAnswer(key);
@@ -15700,7 +15705,7 @@ async function submitTitleEditor(form){
  showListTitle(key,title,normalizeWords(title));
  try{
   const beforeSort=JSON.parse(item.dataset.sortValues)[4];
-  const saved=await saveListTitle(key,shownRequest(key) ?? form.dataset,before,title);
+  const saved=await saveListTitle(key,editRequest(key,form.dataset),before,title);
   resetTitleEditor(form,document.activeElement===document.body || form.contains(document.activeElement));
   tableView.apply();
   if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
