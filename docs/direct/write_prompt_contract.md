@@ -81,6 +81,7 @@ For a console page change, name `docs/console_pages.md` in the prompt.
    Send questions by message. Record decisions on the board. State each source when passing information.
    Label the user's words only when the unit director relays them.
    Include each worker address and its concrete contact command under <CoordinationBoard/>.
+   With a contact command, include verbatim: "Apply <TurnTraffic/> in `~/.claude/commands/message.md` before each message you send."
    If a member has no message route, require it to read the board.
    For repairs, list the file set, other workers' files as read-only, and the token prohibition under <FixDispatch/>.
 5. `## Project Context`: include the current context. Omit plan **Style** metadata.

@@ -1373,6 +1373,29 @@ class ListPageTests(ListPageFixture):
  await waitForAction(()=>pageReads>reads).catch(()=>check(false,'A refused answer must request a refresh.'));
 """)
 
+    def test_browser_failed_answer_returns_an_answered_row_with_its_words(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.answered_item("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(r"""
+ const reply=()=>recordDetails(row).querySelector('[data-agent-reply]');
+ show('answered');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(row.getClientRects().length && row.dataset.replyChip==='answered','The row with the question starts in Answered.');
+ reply().elements.words.value='Use blue.';
+ reply().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply());
+ check(!row.getClientRects().length,'The answer takes the row out at the press.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>row.getClientRects().length);
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(reply().elements.words.value==='Use blue.' && !reply().elements.words.readOnly,'The words return.');
+ const alert=reply().querySelector('[role=alert]');
+ check(!alert.hidden && alert.textContent==='Disk full.','The row shows the reason: '+alert.textContent);
+""", add_item=False, open_number=item.number)
+
     def test_browser_refused_answer_with_saved_words_shows_its_reason(self) -> None:
         self.browser_answer_sequence(r"""
  const reason='The owner changed. Open the item again.';
@@ -5884,8 +5907,10 @@ addEventListener('load',async()=>{
 """), ["list-tag-notices", "fixed", True, "0"])
                     saved = list_records.load(MORTY.id, item.id)
                     self.assertEqual(saved.title, revised)
-                    self.assertEqual(saved.log[-1].source, "nate")
-                    self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
+                    edited = [change for change in saved.log
+                              if not isinstance(change.what, list_records.MarkedRead)][-1]
+                    self.assertEqual(edited.source, "nate")
+                    self.assertEqual(edited.what, list_records.FieldChange("Updated", {"title": revised}))
                     if submit == "Enter":
                         self.assertEqual(self.title_eval(browser, f"""
 (async () => {{
