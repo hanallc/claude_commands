@@ -2667,7 +2667,8 @@ The ETA, next check, and parking time use the local date and time in the form No
 The Park picker uses this date form for the selected time.
 Active parking hides the next check.
 A Closed item shows no next check.
-An open Closed item has no action buttons. In their place, it says who closed it and when, for example "This item is closed. nate closed it on Dec 1 at 07:13 EST." (List 1149).
+An open Closed item says who closed it and when, for example "This item is closed. nate closed it on Dec 1 at 07:13 EST." (List 1149).
+It has no action buttons, unless it keeps unsent words.
 When parking ends, the row shows the current check.
 The server puts parked items after other items in the default order.
 Within each group, the List uses `the_list.order`.
@@ -3729,6 +3730,7 @@ The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.
 The name stays until the recipient receives each missing notice that contains the user's words.
 A newer receipt for the same item clears the name only for notices without the user's words.
+A Tell record without `typed_words` counts as a notice without the user's words.
 The server skips old parking notices that a newer action replaces, unless the old notice carries nate's words.
 It skips start notices for closed items.
 After an owner leaves the staff, the timer checks receipts for that staff ID in the current group and earlier groups.
@@ -3830,7 +3832,8 @@ If the producer left the staff too, the failure stays visible. An alert goes pas
 The sender records missing recipients in each saved request.
 The row and the open card show “Not sent to <names>.” for missing recipients.
 During a Retry, the open card shows “Saved. Delivery is pending.” in place of this line and the button, and the row hides this line.
-After a page load during the send, the row keeps the line until the item opens.
+After a page load during the send, the page reads the saved delivery for each row that shows a failed send. The row then hides this line, also when the item stays closed.
+If another message did not reach the same person, the line stays for that person until that message arrives or its own Retry runs.
 When the send ends with a confirmation, “Sent the saved words.” comes. When the send fails, “Not sent to <names>.” and the button come back.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
@@ -3941,6 +3944,7 @@ Studio shows a separate notice when the sender keeps a message for later deliver
 Without an open choice, Studio sends typed words only to the usual recipients.
 When a choice stays open, Tell, Mark read, Make top priority, Park, Unpause and Not fixed send a reminder with nate's words.
 The usual recipient, the item owner and each open choice target receive the words once per staff member.
+A Tell on a closed item goes only to the usual recipients. It keeps the name and **Retry words** until the words arrive.
 Studio saves the recipients with the words.
 If someone leaves staff, Studio skips that send and shows the last known name when available.
 Send shows a pending message while delivery runs. A second press with the same words does not send them again.
@@ -3991,10 +3995,15 @@ The same write saves a pending notice with the request ID `<ask id>-no`.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
 The row names the missing recipient until delivery. The timer retries the notice with the original key.
 After a failed Go or No delivery, Stops now explains that the server retries until delivery.
+Each refresh of the rows reads the result again and removes this text after the delivery. Another message in that place stays.
+If the server refuses this read with a 400, the text stays and the reads stop.
+If the timer sends the No at the same time, the page waits for that send.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
 The server answers a Go, a No and an answer to a choice after the save and before the send, so a slow send gives no failure.
 The answer has a delivery key. The page then asks for the result with `delivery-mode=status` and this key.
 While the send runs, the server replies `pending` before the time limit of the page ends, and the page asks again.
+If the server refuses this request for a press without words, the page shows “The sender has not confirmed delivery.”
+For a press with words, it shows the reason of the server.
 A page that loads during the send shows the saved action and does not offer it again.
 `go_ledger.GoSend` marks a Go or an answer to a choice from its save to the end of its send, also for a Retry.
 While the mark exists, the row does not show “The sender has not confirmed delivery.”, and the card does not offer **Retry Go delivery** or **Retry answer delivery**.
@@ -4094,11 +4103,12 @@ The line uses the colors of the Done state.
 The server answers **Retry Go delivery** and **Retry words** before the send. The page asks for the result with the new delivery key.
 During the send, the open card shows “Saved. Delivery is pending.” in place of “Not sent to <names>.” and the button.
 The server keeps the delivery key of each running send in its memory, by its item and request or ask (`ReviewLinksServer.item_sends`).
-When the item opens during the send, the page gets this key with the saved delivery. It shows the pending text and waits for the result.
+After a page load during the send, the page gets this key with the saved delivery. It waits for the result, and the open card shows the pending text.
 A send that the List timer starts, and the first send of **Make top priority**, have no such key.
+A held List action other than Tell also has no such key when the server sends it again. A Tell with words, a Go and an answer have one.
 The retry shows the ask's **What** text beside the saved words and recipients.
 An open or closed card lists both answer words and List feedback that still need delivery.
-The page reads the Go ledger for a closed item when you open its card.
+The page reads the Go ledger for a closed item when you open its card, or when its row shows a failed send after a page load.
 When the item opens after a reload, the page reads the saved delivery and shows the retry button.
 It also sends to any recipient whose original send failed.
 The retry preserves the closed ask and the next-step notice state for each accepted send.
@@ -6000,6 +6010,14 @@ The page then shows "Undone. Edit and send again." and keeps the draft.
 A failed send restores the item and its draft with the failure message.
 Review and Studio keep a card with unsent words visible through refreshes, searches, and filter changes.
 If another session closes the item, its row stays until the user sends or deletes the words.
+An open row then says who closed the item and when. **Tell** can send the words. **Ask question** is disabled.
+If the page cannot show the closed card yet, the old card stays and says only "This item is closed."
+The old card also stays while it has a picture that is not saved.
+An open card does not stay if its closed item has an unread reply and the row order is the same. The page then stops the upload.
+An open card of an open item shows a new detail at once and keeps the words, the caret and each picture in its message box that is not saved.
+A new row for a collapsed open item keeps the old detail while a picture is not saved.
+When the user opens the card, the page reads the current detail. It replaces the old detail after the picture is saved, sent or removed.
+A card and its dialog show the same draft. The dialog shows only the saved pictures of the card.
 The user can collapse the row and open it again to edit the words.
 After a reload, the form follows the original request ID until the outbox receives the result.
 A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.
@@ -6155,6 +6173,7 @@ A List stop does not delay these settings or commands.
 The server checks the address, page token and size before it stores a held request.
 The server checks the signature of a List action, a Go or a No before it stores the request.
 A repeat of this stored request applies after the secret file changes. It proves the store with the replay proof.
+The first run of a stored request that does not wait for an earlier save also uses the result of this check.
 If the server cannot read the signature key, it stores the request without this mark and checks the signature in each repeat.
 The server applies the action only if the signature is correct.
 If the check of a repeat fails, the request stays open in `.review-link-holds/<hold ID>.json` with its words, and the producer gets the alert.
@@ -6258,12 +6277,13 @@ At a refresh, one `POST /console/list-go-words` sends each kept Go with its word
 
 The page shows `other` and `unsaved` after two reads, because another tab can still send the Go. The notice goes away when a later read finds the Go.
 During a List stop, the tab that sent the Go waits for the reply. It shows no state of these words until the stop ends.
-The same answer says for each kept Go if its item is closed. A closed item has no words field. The loaded card of an item that waits for an answer can also have none.
+The same answer says for each kept Go if its item is closed and if it has a words field. A closed item has no words field. An item that waits for an answer can also have none. The page uses the loaded card only when the server says that the item has no field. When the server cannot read the item, the staff or a linked change, it says that the item has a words field. The words then stay with nate. The server writes the error to its log, but not for a removed item.
 For these items, the page sends the words of `other` and `unsaved` with `delivery-mode=unsent`. The server reads the state again and refuses words that it has.
 The server keeps the words in a note and sends one `not-applied` message to the producer. The words never count as a Go or an answer.
 The note says that the words are not in the saved Go, or that the server did not save the Go. Each unsent text has its own note. The note has no time, because the server does not know the time of the press.
 The browser then forgets the words. If the send fails, the notice shows all unsent words of the ask, and the page sends them again after the next read. After a refusal, it sends them again only after a page load.
 An open item keeps its words with nate, also when the page has no row or an old row of it. Without a row, the notice above the list shows the words. A card body from before the item opened again does not count. An item that the server cannot read counts as `unknown`.
+When the server says that the item has a words field and the page has an old card, the words stay with nate. The notice shows them until the new card loads and its field takes them. The notice then keeps only the reason. A newer notice of the same ask stays.
 Each read decides again where the words go. When an item opens again after a failed send, its words return to the field.
 A removed item cannot take a note, so its words stay in the browser and in the notice.
 When the page has no words of a lost Go, the card shows the same note without words at its next load. A missing folder is no loss.

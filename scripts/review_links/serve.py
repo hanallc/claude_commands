@@ -3769,6 +3769,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def stored_token_checked(self) -> bool:
         """Report if the server checked the token of this request before it stored the request."""
+        if self.direct_save is not None:
+            return self.direct_save.token_checked
         server = cast(ReviewLinksServer, self.server)
         return (self.headers.get(send_hold.REPLAY_HEADER) == "1"
                 and server.send_holds.has_checked_token(self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")))
@@ -6896,8 +6898,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     notice = the_list.feedback_requests(item).get(delivery.request)
                     if notice is not None:
                         members = list_page.words_preview_members()
-                        missing = list_page.notice_failures(the_list.feedback_requests(item).values())
-                        result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members, missing)
+                        result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members, item)
                 self.json_response(200, result)
                 return
 
@@ -7019,12 +7020,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.list_store_access():
                 states = list_page.go_words_states(server.root, server.store_folder, goes, held)
                 closed = list_page.closed_go_items(server.root, goes)
+                words_field = list_page.go_words_fields(server.root, goes)
         except ValueError as error:
             self.browser_failure(400, str(error), error)
         except OSError as error:
             self.browser_failure(503, "The saved Go words cannot be read. Try again.", error)
         else:
-            self.json_response(200, {"go_words": states, "closed": closed})
+            self.json_response(200, {"go_words": states, "closed": closed, "words_field": words_field})
 
     def go_no_post(self) -> None:
         """Close an open Go request when nate presses No, then tell its team to drop the step."""
@@ -7455,6 +7457,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return False
         return isinstance(fields, dict) and ("page_capture" in fields or "discard_capture" in fields)
 
+    @staticmethod
+    def is_go_status(path: str, body: bytes) -> bool:
+        """Find a request that only reads the delivery of a Go, a No or an answer. It saves nothing, so it needs no hold."""
+        return (path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH)
+                and parse_qs(body.decode(errors="replace")).get("delivery-mode") == ["status"])
+
     def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
         """Keep the original HTTP response and delivery timing for saves without Undo."""
         server = cast(ReviewLinksServer, self.server)
@@ -7475,7 +7483,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         original = self.rfile
         try:
             self.rfile = BytesIO(body)
-            if len(body) != size or self.is_preview_request(route.path, body):
+            if len(body) != size or self.is_preview_request(route.path, body) or self.is_go_status(route.path, body):
                 apply()
                 return
             token = self.console_token(route.path, body)
@@ -8872,7 +8880,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     @contextmanager
     def item_delivery(self, pending: bool, subject: SendSubject | None = None) -> Generator[str]:
-        """Return a temporary key for this delivery's status. A page that loads during the send finds the key by `subject`."""
+        """Return a temporary key for this delivery's status.
+
+        A page that loads during the send finds the key by `subject`. None means that such a page cannot find this send.
+        """
         if not pending:
             yield ''
             return
