@@ -363,6 +363,10 @@ If the folder is gone, the same lock and lease checks protect removal of its met
 The sweep never creates a missing lease for these stages.
 An empty stage lease protects that stage only.
 The sweep records the folder size when it removes the folder.
+A remover deletes the lease and then the lock of its own stage after the stage folder is gone. It holds the lock for both deletes.
+A stage that stays keeps both files, so a later removal can use them.
+If the disk has no space for the lock mark, the remover deletes the empty lock and keeps the folder at its own name.
+If the remover stops before it marks the lock, or gets a refusal for the lock, the empty lock stays. Recovery refuses an empty lock.
 If metadata cleanup fails, the sweep reports the reason and returns an error.
 A later sweep can remove the metadata without a second removal record.
 
@@ -689,6 +693,8 @@ If Git stops after its first deletions and still registers the checkout, the swe
 A marked worktree with an unreadable record also records a failure at each sweep.
 If the sweep cannot tell if Git registers the checkout, it keeps the marker, prints the read error and records a failure.
 Directly after the checkout removal, the build log records the checkout with its size and the cause `finished worktree`. The build folder gets its own row with its size.
+Then `finish` deletes `<worktree>.lease.json` and `<worktree>.lock`, also when Git gave an error or a later part stays.
+If a stop or a held lock leaves these two files, the next end of the worktree deletes them just before its record.
 `FinishedWorktreePartsProofTests` proves in bubblewrap that all four parts go, that each kept case keeps all four, and that a sweep continues after a stop.
 
 Task and expired folder checks ignore tracking branches from file remotes that depend on storage inside the folder.

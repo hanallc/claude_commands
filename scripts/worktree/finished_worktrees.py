@@ -474,8 +474,12 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked
             if recheck is not None and (reason := worktrees.head_branch_change(path, branch)):
                 return worktrees.Kept(path, reason)
             failed = git_remove_checkout(path, repository, discard=discard)
-            if recheck is not None and not os.path.lexists(path):
-                recheck.removed()
+            if not os.path.lexists(path):
+                if recheck is not None:
+                    recheck.removed()
+                # The release takes the checkout lock itself, so this lock ends first. The move lock stays held.
+                held.close()
+                worktrees.release_worktree_pair(path)
             return failed
 
 
