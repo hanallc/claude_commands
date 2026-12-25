@@ -7871,6 +7871,7 @@ def _sweep_stage(stage: Path, root: Path, action: _StageAction | ReadyStage,
 
     A stage in a unit folder is worktree output. Its removal refused Git data before the rename, so Git data in the
     stage is new work. Only the test repositories of cargo-berth can be there before the rename.
+    A task clone has its Git data before the rename. Its own removal completes such a stage.
     A stage in the main output of these tools is a source folder. Its Git data was there before the rename.
     """
     parent = stage.parent.relative_to(root).parts

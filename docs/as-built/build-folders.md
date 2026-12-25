@@ -365,10 +365,10 @@ On other platforms and in test runs, the caller removes the folder in its own pr
 `RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
 
 On Linux, the full unused-folder sweep checks unfinished removals in the build root, in each repository folder, in each unit folder and in `/build/claude/main`.
-It looks in no other `main` folder and in no `ci` folder. It also looks in no unit folder with a name that starts with a dot.
+It looks in no other `main` folder and in no `ci` folder. It also looks in no unit folder with a name that starts with a dot or has the form `p-<suffix>` (a temporary build).
 In `/build/claude/main`, it completes the stopped removal of a source folder. The Git data of the source does not keep the stage.
 In a unit folder, it completes a stopped removal of worktree output. The removal of a numbered copy completes the stage of that copy.
-The stage of a task clone gets the same Git check: it stays while it holds Git data, and its own removal (`scratch.finish_removal`) completes it.
+In such a unit folder, the stage of a task clone gets the same Git check. With Git data it stays, and its own removal (`scratch.finish_removal`) completes it. Without Git data, the sweep completes it.
 A stage in a unit folder that holds `tmp/cargo-berth-templates` and no other Git data is of the kind `cargo-berth-output` (the rule is below). It waits for the approval and the proof record of that kind.
 A stage in a unit folder with other Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 It lists each ready stage before it removes anything.
