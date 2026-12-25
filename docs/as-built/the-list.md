@@ -1305,6 +1305,7 @@ Each holder corrects its Owner and State cells. The producer of each item settle
 ### Owner mapping
 
 Use `scripts/production/owner_mapping.py` before the owner moves work to the List.
+Run this command and `owner_transfer.py` on natedev. They read the List, the queue and the plan files of the machine that runs them.
 Use the staff name or ID for `<owner>`.
 
 1. Run `owner_mapping.py read <owner>`.
