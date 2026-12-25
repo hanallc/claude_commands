@@ -183,6 +183,8 @@ FIRE_LOG_MARK = "fire-log: "
 ESCAPE_ALREADY_SENT = "Escape already sent"
 REFUSAL_ALREADY_RECORDED = "refusal already recorded"
 FRAME = " \t│┃|╭╮╰╯─"
+# The last line of a Claude pane can be a border that holds the name of the session: "──────── dwight ─".
+NAMED_BORDER = re.compile(r"\s*─{3,} [^─]*[^─\s] ─\s*")
 # Claude Code's warning under a command that reaches a path outside the session's folders:
 # "<path>, which is outside the allowed working directories".
 OUTSIDE_WARNING = ", which is outside the allowed working directories"
@@ -1394,6 +1396,9 @@ def read_permission(pane: str, *, claude: bool) -> PermissionRead:
                    and yes.search(lines[i])), -1)
     if choice < 0:
         return PermissionRead(())
+    last = max(index for index, raw in enumerate(physical) if raw.strip())
+    if claude and NAMED_BORDER.fullmatch(physical[last]):
+        lines[last] = ""
     options: list[str] = []
     indent: int | None = None
     footer = False

@@ -789,6 +789,31 @@ class StallWatchTests(StallWatchFixture):
             with self.subTest(footer=footer):
                 self.assertFalse(stall_watch.permission_screen(CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, footer), claude=True))
 
+    def test_a_border_with_a_session_name_is_no_text_below_the_prompt(self) -> None:
+        # A border closes the pane. It can hold the name of the session.
+        two_options = CLAUDE_CREATE_PROMPT.replace("Yes, and switch to accept edits (auto-approve file edits and common"
+                                                   + " file commands) for this session (shift+tab)\n   3. ", "")
+        wrapped = two_options.replace(CLAUDE_FOOTER, "tab to amend · ctrl+x r to report\n unwanted prompt · esc to cancel")
+        for border in ("─" * 80, "─" * 65 + " producer-one ─", "─── unit one ─"):
+            for screen in (two_options, wrapped, CLAUDE_PROMPT_160):
+                with self.subTest(border=border, screen=screen):
+                    self.assertTrue(stall_watch.permission_screen(screen + border, claude=True))
+                    self.assertEqual(stall_watch.read_permission(f"{screen}{border}\n Real text.\n", claude=True),
+                                     stall_watch.PermissionRead((), "unknown text stands below the prompt"))
+        name = "─" * 20 + " Password ─"
+        for text in ("producer-one", "─ producer-one", "─── producer-one", "producer-one ───", "─── Press y to delete ───",
+                     f"{name}\n │          │\n{'─' * 30}", f"{name}\n{name}"):
+            with self.subTest(text=text):
+                self.assertFalse(stall_watch.permission_screen(two_options + text, claude=True))
+        self.assertFalse(stall_watch.permission_screen(two_options.replace(CLAUDE_FOOTER, f"{name}\n {CLAUDE_FOOTER}"), claude=True))
+        codex = "Would you like to run the following command?\n  ls\n› 1. Yes, just this once\n  2. No, continue without running it"
+        self.assertTrue(stall_watch.permission_screen(codex, claude=False))
+        self.assertFalse(stall_watch.permission_screen(f"{codex}\n\n{name}", claude=False))
+        _ = self.stage_priority_prompt(command="git push")
+        self.panes["unit-one"].update(pane=two_options + "─" * 68 + " unit-one ─")
+        logged = self.decisions(self.tick(START + self.priority_delay()).stderr)
+        self.assertEqual(logged, ["unit-one: permission prompt: Escape sent"])
+
     def test_a_current_claude_prompt_is_refused_and_each_decision_is_logged_once(self) -> None:
         path = self.stage_priority_prompt(command="git push")
         self.panes["unit-one"].update(pane=CLAUDE_PROMPT_50)

@@ -1914,7 +1914,8 @@ It saves a screen excerpt only if the screen shows a verified permission dialog.
 The watcher accepts wrapped choice text below its numbered choice.
 It reads the last line of a prompt as key hints between `·` marks, such as `tab to amend · esc to cancel`.
 One hint must cancel or confirm. The order, the capitals, the other hints, a cut hint and a wrapped line do not matter.
-Text below that line means that the pane shows no prompt.
+A border below that line is no text. In a Claude pane, the last line can be a border with the name of the session.
+Other text below that line means that the pane shows no prompt.
 The watcher records Escape against the dialog and tool call.
 It sends the notice only after the dialog clears and the transcript proves refusal before execution.
 Codex can expose an approval request ID in its event stream.
