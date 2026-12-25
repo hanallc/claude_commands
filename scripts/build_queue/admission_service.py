@@ -1604,7 +1604,7 @@ class OperatingSystemReader:
         if worker is None:
             return
         shape: memory_trace.HanaTraceShape | memory_trace.GeneralTraceShape
-        if record.repo == "hana" and record.step == "nextest" and record.repo_identity and argv:
+        if records.is_hana(record.repo) and record.step == "nextest" and record.repo_identity and argv:
             if record.need == 0:
                 return
             width = records.UnspecifiedTestWidth() if isinstance(record.test_width, records.NoTestWidth) else record.test_width
@@ -1626,7 +1626,7 @@ class OperatingSystemReader:
             running = (entry for entry in explanation.running if gate.running_has_reservation(entry.step))
             reserves = {row["reservation_id"]: entry.promise for row, entry in
                         zip(explanation.decided_from.reservations, running, strict=True)
-                        if row["repo"] == "hana" and row["step"] == "nextest" and row.get("scoped", False)
+                        if records.is_hana(row["repo"]) and row["step"] == "nextest" and row.get("scoped", False)
                         and "reservation_id" in row and isinstance(entry.step.measured, records.MeasuredMemory)
                         and isinstance(entry.step.measured.peak_history, records.TestPhaseStarted)}
             if reserves:

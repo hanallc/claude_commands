@@ -137,14 +137,22 @@ def _temporary_files(stores: tuple[Store, ...]) -> set[Path]:
     return found
 
 
+def _checksums(folder: Path) -> _Checksums:
+    return cast(_Checksums, json.loads((folder / CHECKSUMS).read_text(encoding="utf-8")))
+
+
+def named_files(folder: Path) -> tuple[Path, ...]:
+    """Give each file that the change named at the backup."""
+    return tuple(Path(path) for path in _checksums(folder)["files"])
+
+
 def restore(stores: tuple[Store, ...], folder: Path) -> None:
     """Give each store and each named file the content of the backup. A named file that was absent goes away.
 
     An interrupted restore can run again from its start.
     """
-    checksums = cast(_Checksums, json.loads((folder / CHECKSUMS).read_text(encoding="utf-8")))
-    saved = checksums["stores"]
-    stores = (*stores, *_named([Path(path) for path in checksums["files"]]))
+    saved = _checksums(folder)["stores"]
+    stores = (*stores, *_named(named_files(folder)))
     if set(saved) != {store.name for store in stores}:
         raise BackupFault("the backup holds other stores than the config")
     for store in stores:

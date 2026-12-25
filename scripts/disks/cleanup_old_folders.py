@@ -36,6 +36,9 @@ from urllib.parse import unquote, urlsplit
 
 from scripts.lib import build_folder_lock, build_folders, conf, git_files, git_rescue, process_start
 from scripts.lib import removal_guard
+from scripts.lib.cargo_output import (
+    CARGO_PROFILES, CARGO_TARGET_DIRS, CARGO_TARGET_FILES, CARGO_TARGET_TRIPLE, NEXTEST_HANG_WRAPPER,
+)
 from scripts.lib.process_failure import failure_detail
 from scripts.lint import tmp_sweep
 from scripts.production import staff
@@ -269,12 +272,6 @@ SAVED_TARGET_PREFIX = ".saved-target-"
 SAVED_TARGET_GLOB = SAVED_TARGET_PREFIX + "*"
 SAVED_TARGET_PARENT_DEPTH = 3
 MAC_OLD_WORKTREE = "worktrees/claude-prioritize-index-refresh"
-CARGO_TARGET_FILES = frozenset((
-    removal_guard.CARGO_TAG, ".rustc_info.json", ".rustdoc_fingerprint.json", ".claude-busy", ".lint-sweep-used",
-))
-CARGO_TARGET_DIRS = frozenset((
-    "doc", "package", "tmp", "mend-analyzing", "mend-wrapper", "external-client", "rust-analyzer",
-))
 CARGO_PROFILE_DIRS = frozenset((".fingerprint", "build", "deps", "examples", "incremental"))
 CARGO_PROFILE_FILES = frozenset((".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"))
 CARGO_INSTALLED_TOOLS = frozenset(("cargo-berth", "cargo-mend", "cargo-style", "cargo-tile"))
@@ -284,7 +281,6 @@ CARGO_HASHED_DIR = re.compile(r"[A-Za-z0-9_.-]+-[a-f0-9]{8,}")
 CARGO_FINGERPRINT = re.compile(r"(?:dep-)?(?:bin|lib|test|example|bench|build-script-build|run-build-script-build)(?:-[\w-]+)?(?:\.json)?")
 RUSTDOC_PAGE = re.compile(r"(?:struct|enum|trait|type|fn|constant|static|macro|derive|attr|union|primitive|keyword)\.[\w-]+\.html")
 RUSTDOC_ASSET = re.compile(r"[\w.-]+-[a-fA-F0-9]{8,}\.(?:js|css|svg|woff2|woff|ttf)")
-CARGO_TARGET_TRIPLE = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+){2,}")
 MEND_FINGERPRINT = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\+(?:nogit|[0-9a-f]+)\+\d+")
 MEND_REVISION = re.compile(r"\d+-(?:before|after)-\d+")
 MEND_DRIVER_CACHE = re.compile(r"driver-[0-9a-f]+")
@@ -862,16 +858,16 @@ def cargo_target(entries: dict[Path, CleanupEntry], folder: Path, target: Path, 
         path = folder / name
         entry = entries[path]
         if stat.S_ISREG(entry.stamp.mode) and (name in CARGO_TARGET_FILES
-                or (name == "nextest-hang-wrapper" and entry.stamp.mode & stat.S_IXUSR)):
+                or (name == NEXTEST_HANG_WRAPPER and entry.stamp.mode & stat.S_IXUSR)):
             continue
         if not stat.S_ISDIR(entry.stamp.mode):
             return False
-        if name in CARGO_TARGET_FILES or name == "nextest-hang-wrapper":
+        if name in CARGO_TARGET_FILES or name == NEXTEST_HANG_WRAPPER:
             return False
         if name in CARGO_TARGET_DIRS:
             if cargo_generated_tree(entries, path, target, home):
                 continue
-        elif name in ("debug", "release") or ".cargo-lock" in entry.children:
+        elif name in CARGO_PROFILES or ".cargo-lock" in entry.children:
             if cargo_profile(entries, path, target, home):
                 continue
         elif folder == target and CARGO_TARGET_TRIPLE.fullmatch(name) and cargo_target(entries, path, target, home):

@@ -41,7 +41,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
 from scripts.agents.staff_record import StaffId
 from scripts.production import hold_words
-from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
+from scripts.lib.test_phase import (TEST_STEPS, CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
 
 if TYPE_CHECKING:
@@ -308,6 +308,17 @@ class UnknownRepository(_FieldlessTag):
     """The repository identity is unknown."""
 
 Repository = RepositoryIdentity | UnknownRepository
+
+
+def is_hana(repository: str) -> bool:
+    """The repository name of a step names the Hana repository."""
+    return repository == "hana"
+
+
+def can_compile_hana_tests(repository: str, step: str, *, fresh: bool) -> bool:
+    """A Hana test step can compile the full test build, unless it is proved fresh."""
+    return not fresh and is_hana(repository) and step in TEST_STEPS
+
 
 LegacyNeedSource = Literal["measured", "buildlog", "pooled", "fallback"]
 

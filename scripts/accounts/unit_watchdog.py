@@ -160,6 +160,10 @@ def _read_restart_notice(raw: object) -> RestartFailureNotice:
         session=session, reference=reference, delivered=details.get("delivered") is True)
     if isinstance(failure_id := details.get("failure_id"), str) and failure_id:
         notice["failure_id"] = failure_id
+    if isinstance(cause := details.get("cause"), str) and cause:
+        notice["cause"] = cause
+    if isinstance(move_batch := details.get("move_batch"), str) and move_batch:
+        notice["move_batch"] = move_batch
     return notice
 
 

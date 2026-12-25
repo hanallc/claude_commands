@@ -6,7 +6,7 @@ import io
 import os
 import subprocess
 import unittest
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -16,11 +16,13 @@ from typing import override
 from unittest import mock
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import send
+from scripts.message import send, session_send
 from scripts.message.send_test_support import SendFixture
 from scripts.message.send_test_support import setUpModule as setUpModule
 from scripts.message.test_review_hold import FakeProducerTimers
-from scripts.production import producer_wakeup, staff
+from scripts.message.test_send_budget import write_configs
+from scripts.production import producer_wakeup, staff, unrouted_alert
+from scripts.production.staff_test_support import duty_holder_fixture
 
 START = datetime(2026, 12, 25, 7, tzinfo=UTC)
 ARRIVAL_DELAY = timedelta(minutes=15)
@@ -45,6 +47,10 @@ class ProducerWakeupTests(unittest.TestCase):
         self.accepted: list[str] = []
         self.attempts: list[tuple[str, str]] = []
         self.times: Path = Path()
+        self.holder: staff.StaffRow = replace(
+            duty_holder_fixture(staff.Duty.MESSAGE_OWNER_NOTICES), kind="showrunner")
+        self.notices: list[tuple[str, str]] = []
+        self.notice_errors: list[Exception] = []
 
     @override
     def setUp(self) -> None:
@@ -52,10 +58,12 @@ class ProducerWakeupTests(unittest.TestCase):
         _ = write_config_fixture(root / "config/producer_wakeup.conf",
                                  "repeat_hours=4\ntolerance_minutes=30\nrun_share=0.25\n")
         _ = write_config_fixture(root / "config/lint.conf")
+        write_configs(root / "config")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(root / "config"), "XDG_STATE_HOME": str(root)}))
         _ = self.enterContext(mock.patch.object(
-            staff, "snapshot", side_effect=lambda: staff.StaffSnapshot(tuple(self.rows))))
+            staff, "snapshot", side_effect=lambda: staff.StaffSnapshot((*self.rows, self.holder))))
         _ = self.enterContext(mock.patch.object(producer_wakeup, "run_sender", side_effect=self.deliver))
+        _ = self.enterContext(mock.patch.object(unrouted_alert, "send_message", side_effect=self.deliver_notice))
         self.times = root / "producer-wakeup/accepted-sends.json"
 
     def deliver(self, command: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -71,13 +79,23 @@ class ProducerWakeupTests(unittest.TestCase):
         self.attempts.append((identity, output.partition(":")[0]))
         return subprocess.CompletedProcess(command, code, output + "\n", "")
 
-    def wake(self, at: datetime, *, code: int = 0) -> list[str]:
-        """Do one run and return the producers whose message send.py accepted."""
+    def deliver_notice(self, recipient: str, _sender: str, message: str, *, timeout: float, key: str) -> None:
+        del timeout, key
+        self.notices.append((recipient, message))
+        if self.notice_errors:
+            raise self.notice_errors.pop()
+
+    def wake(self, at: datetime, *, code: int = 0, reasons: Sequence[str] = ()) -> list[str]:
+        """Do one run and return the producers whose message send.py accepted. Only a failed run gives a notice."""
         self.clock = at
         self.accepted = []
+        self.notices = []
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
             self.assertEqual(producer_wakeup.run(at), code, output.getvalue())
+        self.assertEqual([recipient for recipient, _ in self.notices], [f"staff:{self.holder.id}"] * code)
+        for reason in reasons:
+            self.assertIn(reason, self.notices[0][1])
         return self.accepted
 
     def test_each_producer_gets_one_message_in_four_hours(self) -> None:
@@ -99,14 +117,27 @@ class ProducerWakeupTests(unittest.TestCase):
             self.rows.append(producer(identity))
             self.assertEqual(self.wake(START + timedelta(hours=hour)), [identity])
         self.results["e"] = (3, "FAILED: no transport")
-        self.assertEqual(self.wake(START + timedelta(hours=6), code=1), ["d"])
+        self.assertEqual(self.wake(START + timedelta(hours=6), code=1, reasons=["name-e: failed: no transport"]), ["d"])
+        self.assertNotIn("name-d", self.notices[0][1])
         self.results.clear()
         self.assertEqual(self.wake(START + timedelta(hours=7)), ["e"])
+
+    def test_a_failed_notice_changes_no_result_of_the_run(self) -> None:
+        self.rows = [producer("a"), producer("b"), producer("c"), producer("d"), producer("e")]
+        self.results["a"] = (3, "FAILED: no transport")
+        for hour, (error, accepted) in enumerate((
+                (RuntimeError("no transport"), ["b", "c"]),
+                (subprocess.TimeoutExpired("send.py", 1), ["d", "e"]))):
+            with self.subTest(error=error):
+                self.notice_errors = [error]
+                self.assertEqual(self.wake(START + timedelta(hours=hour), code=1), accepted)
+                self.assertEqual(self.notice_errors, [])
+        self.assertEqual(sorted(producer_wakeup.read_times(self.times, self.clock)), ["b", "c", "d", "e"])
 
     def test_an_unconfirmed_send_gets_no_second_message(self) -> None:
         self.rows = [producer("a")]
         self.results["a"] = (5, "PENDING: an earlier send is not confirmed")
-        self.assertEqual(self.wake(START, code=1), [])
+        self.assertEqual(self.wake(START, code=1, reasons=["name-a: pending"]), [])
         self.results.clear()
         self.assertEqual(self.wake(START + timedelta(hours=1)), [])
         self.assertEqual(self.wake(START + timedelta(hours=4)), ["a"])
@@ -126,7 +157,7 @@ class ProducerWakeupTests(unittest.TestCase):
             with self.subTest(saved=saved):
                 self.arrivals.clear()
                 _ = self.times.write_text(f'{{"a": "{saved}"}}')
-                self.assertEqual(self.wake(START, code=1), ["a"])
+                self.assertEqual(self.wake(START, code=1, reasons=[str(self.times)]), ["a"])
                 self.assertEqual(self.wake(START + timedelta(hours=1)), [])
 
     def test_a_producer_on_hold_gets_its_message_after_the_hold(self) -> None:
@@ -146,14 +177,14 @@ class ProducerWakeupTests(unittest.TestCase):
         self.rows = [producer("a")]
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "producer_wakeup.conf",
                                  "repeat_hours=4\ntolerance_minutes=240\nrun_share=0.25\n")
-        self.assertEqual(self.wake(START, code=1), [])
+        self.assertEqual(self.wake(START, code=1, reasons=["tolerance_minutes must be shorter"]), [])
 
 
 class WakeupDeliveryTests(SendFixture):
-    def deliver(self, command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def deliver(self, command: Sequence[str], words: str = producer_wakeup.MESSAGE) -> subprocess.CompletedProcess[str]:
         """Run the real send.py code in this process. The command starts with the interpreter and the script."""
         output, errors = io.StringIO(), io.StringIO()
-        with (mock.patch("sys.stdin", io.StringIO(producer_wakeup.MESSAGE)), redirect_stdout(output),
+        with (mock.patch("sys.stdin", io.StringIO(words)), redirect_stdout(output),
               redirect_stderr(errors)):
             code = send.main(list(command[2:]))
         return subprocess.CompletedProcess(command, code, output.getvalue(), errors.getvalue())
@@ -161,9 +192,34 @@ class WakeupDeliveryTests(SendFixture):
     def wake(self, at: datetime) -> str:
         output = io.StringIO()
         with (mock.patch.object(producer_wakeup, "run_sender", side_effect=self.deliver),
+              mock.patch.object(session_send, "send_words", side_effect=AssertionError("a good run gives no notice")),
               mock.patch.object(send, "now", return_value=at), redirect_stdout(output)):
             self.assertEqual(producer_wakeup.run(at), 0, output.getvalue())
         return output.getvalue()
+
+    def test_a_failed_run_gives_one_notice_each_day(self) -> None:
+        at = self.producer_batch()
+        self.session("holder", "Holder")
+        self.staff_rows["holder"] = replace(self.staff_rows["holder"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        _ = write_config_fixture(self.root / "config/producer_wakeup.conf",
+                                 "repeat_hours=4\ntolerance_minutes=240\nrun_share=1\n")
+        _ = write_config_fixture(self.root / "config/lint.conf")
+
+        def send_words(words: str, *arguments: str, urgent: bool, timeout: float,
+                       environment: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
+            del timeout, environment
+            return self.deliver(session_send.send_argv(*arguments, urgent=urgent), words)
+
+        for hours, notices in ((0, 1), (1, 1), (24, 2)):
+            now = at + timedelta(hours=hours)
+            errors = io.StringIO()
+            with (mock.patch.object(session_send, "send_words", side_effect=send_words),
+                  mock.patch.object(send, "now", return_value=now), redirect_stderr(errors)):
+                self.assertEqual(producer_wakeup.run(now), 1)
+            self.assertNotIn("notice is not confirmed", errors.getvalue())
+            texts = [message.text for message in self.relayed]
+            self.assertEqual(len(texts), notices, texts)
+            self.assertIn("tolerance_minutes must be shorter", texts[-1])
 
     def test_the_key_holds_for_each_producer_and_across_a_new_session(self) -> None:
         at = self.producer_batch()
