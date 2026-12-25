@@ -178,7 +178,7 @@ A page sends the words of the user with `--review-delivery`. It sends the same k
 - If `status` gives a proof, the key is accepted and the page closes the reply.
 - If `status` gives `FAILED`, the page gets `FAILED`. It shows the failure and warns the showrunner.
 - If there is no record, no usable result or no program, the page gets `PENDING` and asks again.
-- After `session_batch_minutes` without a proof, `send.py` prints `NOT_ARRIVED` before `SEND_ID`. The reader for failed messages gets one copy of the words, and the page keeps the reply open.
+- After `session_batch_minutes` without a proof, `send.py` prints `SEND_NOT_ARRIVED` before `SEND_ID`. The reader for failed messages gets one copy of the words, and the page keeps the reply open.
 - If the first send gives `REFUSED` or `FAILED`, or the program is absent, the page gets a failure at once. The outbox has no copy, and the key is free.
 
 #### The outbox of a transferred member
