@@ -117,6 +117,9 @@
 # Format the named package and members that differ from HEAD.
 # No package formats all members.
 # --check reports findings without applying fixes.
+# With no change in a tracked file at the start, lint fails if it changes one.
+# The last lines name each changed file. Commit the repaired files.
+# With a change in a tracked file, lint judges the repaired files.
 # Tree writes stay on natedev under every routing flag.
 # Judgment uses the configured target order, or the pinned target.
 #
@@ -235,6 +238,7 @@
 # Do not cache usage errors, sandbox failures or killed runs.
 # Do not cache lint failures if the last repair and format pass changed files.
 # Lint records use the tree left by repairs and formatting for judgment.
+# With no change in a tracked file at the start, a run that changes one saves nothing.
 # Session cleanup removes cached results. The build log keeps call records.
 # Saved time excludes Cargo build time because unchanged inputs need no build.
 # Call records include time, repository, worktree, branch, commit and call id.
@@ -3273,6 +3277,9 @@ VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
 LINT_FIX_INCOMPLETE=0
+# The commit that lint judges, and the tracked files that lint changed in it.
+LINT_START_COMMIT=""
+LINT_CHANGED_FILES=""
 # The machine where a held clippy failed; only a pass there clears the failure.
 LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
@@ -5947,10 +5954,12 @@ record_remote_pass() {
 # admission or placement failure. A fix pass that still changes
 # the tree at the limit can leave more fixes for the next call.
 # An incomplete fix pass can also leave fixes for the next call.
+# A changed commit fails, but its repaired files can pass in the next call.
 lint_failure_is_the_tree() {
     [[ "$CMD" == lint ]] || return 1
     (( CLIPPY_FIX_LIMIT_REACHED == 0 && PLACEMENT_FAILED == 0 )) || return 1
     (( LINT_FIX_INCOMPLETE == 0 )) || return 1
+    [[ -z "${LINT_CHANGED_FILES:-}" ]] || return 1
     (( EXIT_STATUS != 2 && EXIT_STATUS != 3 && EXIT_STATUS < 128 )) || return 1
     (( ${RUN_LAST_ATTEMPT_KILLED:-0} == 0 ))
 }
@@ -7047,6 +7056,8 @@ verify_exit() {
         finish_verify_run "$EXIT_STATUS" >&2
         printf 'verify.sh: interrupted before %s completed (status %s).\n' "$CMD" "$EXIT_STATUS" >&2
     else
+        # A changed tree already ended this call without a result.
+        if [[ -n "${LINT_START_COMMIT:-}" && "$EXIT_STATUS" != "$TREE_CHANGED_STATUS" ]]; then judge_lint_commit; fi
         if (( EXIT_STATUS == 0 )); then outcome=completed; else report_stop "$2" "${FUNCNAME[1]:-main}"; fi
         local exit_output=""
         # Keep result messages on stdout and release resources before writing to the pipe.
@@ -7054,10 +7065,12 @@ verify_exit() {
         [[ -n "$exit_output" ]] && {
             verify_cleanup "$outcome"
             finish_verify_run "$EXIT_STATUS"
+            if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
             :
         } >>"$exit_output" || {
             verify_cleanup "$outcome"
             finish_verify_run "$EXIT_STATUS"
+            if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
         }
         # Cleanup is complete. Keep its status if a signal arrives during replay.
         trap ':' INT TERM HUP
@@ -7079,6 +7092,47 @@ verify_exit() {
 # The hold folder is removed during cleanup. Keep diagnostics in the run's temp folder.
 exit_diagnostics="$(mktemp "${TMPDIR:-/tmp}/verify-exit.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
 trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
+# Record the commit that lint judges when no tracked file has a change. Then a repair
+# of a tracked file proves a fault of the commit, also when an untracked file exists.
+# With a change in a tracked file, the writer commits the repaired files.
+start_lint_commit() {
+    local state
+    LINT_START_COMMIT=""
+    state="$(git --no-optional-locks -C "$VERIFY_REPO_ROOT" status --porcelain=v2 --branch --untracked-files=no)" || {
+        echo 'verify.sh: Git cannot read the state of the worktree; lint did not start.' >&2
+        exit 2
+    }
+    # Each line that is not a header names a change. A branch with no commit has "(initial)" as its id.
+    if [[ "$state" == '# branch.oid '[0-9a-f]* && "$state" != *$'\n'[!#]* ]]; then
+        state=${state%%$'\n'*}
+        LINT_START_COMMIT=${state#'# branch.oid '}
+    fi
+}
+
+# A commit whose files lint changed has a lint fault, so its lint cannot pass.
+# Each way through the lint sequence ends here, before the result is recorded.
+judge_lint_commit() {
+    if ! LINT_CHANGED_FILES="$(git --no-optional-locks -C "$VERIFY_REPO_ROOT" -c core.quotePath=false \
+            diff --name-only --no-renames --no-relative "$LINT_START_COMMIT" --)"; then
+        LINT_CHANGED_FILES=""
+        echo 'verify.sh: Git cannot compare the files with the commit; lint gives no result.' >&2
+        if (( EXIT_STATUS == 0 )); then EXIT_STATUS=2; fi
+    elif [[ -n "$LINT_CHANGED_FILES" ]] && (( EXIT_STATUS == 0 )); then
+        EXIT_STATUS=1
+    fi
+}
+
+report_lint_commit() {
+    echo 'verify.sh: FAIL: the commit has a lint fault. Lint changed these files:'
+    printf '  %s\n' "${LINT_CHANGED_FILES//$'\n'/$'\n  '}"
+    if [[ "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" || "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]]; then
+        printf 'verify.sh: the repaired files are only in the numbered copy %s, and the next run in that copy removes them.\n' "$VERIFY_REPO_ROOT"
+        echo 'verify.sh: run lint in a worktree of this commit, then commit the repaired files.'
+    else
+        echo 'verify.sh: the repaired files are in the worktree. Put them in a new commit.'
+    fi
+}
+
 stop_verify_step() {
     local latest_job=${!:-} step_pid=$RUN_STEP_PID
     if [[ -z "$step_pid" && -n "${step_ready_fd:-}" ]]; then
@@ -7821,6 +7875,7 @@ case "$CMD" in
         parse_lint_arguments "$@"
         if [[ -n "$PKG" ]]; then require_member "$PKG"; fi
         require_taplo
+        start_lint_commit
         run_lint_sequence
         ;;
     doc)
