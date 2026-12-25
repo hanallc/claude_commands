@@ -1,12 +1,14 @@
 """Hold an exclusive file lock for one operation."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import stat
+import threading
 import time
 from collections.abc import Collection, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -19,6 +21,12 @@ PROC_LOCKS = "/proc/locks"
 PROC_LOCKS_READS = 3
 # The pause between tries of a lock with a time limit; flock has no timed wait.
 LOCK_RETRY_SECONDS = 0.05
+# Claude takes its lock folder as dead at this age. Keep this number equal to the number of Claude.
+CLAUDE_LOCK_DEAD_SECONDS = 10
+# A holder renews the time of its lock folder at this interval, so a slow disk does not make a live lock look dead.
+CLAUDE_LOCK_RENEW_SECONDS = 2
+# Claude holds its lock for some milliseconds, so a longer wait shows a fault. The limit must be above the dead age.
+CLAUDE_LOCK_WAIT_SECONDS = 20
 
 
 # A process that execs scripts/lib/wait.sh keeps its held lock descriptors open. This variable lists them as
@@ -257,12 +265,95 @@ def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+class ClaudeLockRefused(OSError):
+    """The lock of a Claude settings file is not available. The text names the lock and the next step."""
+
+
 @contextmanager
 def claude_config_lock(path: Path) -> Generator[None]:
-    """Wait for the kernel lock until the current holder releases it."""
-    with path.with_name(path.name + ".lock").open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield
+    """Hold the lock that Claude uses for its settings file: a folder with the name of the file plus ".lock".
+
+    Claude does not resolve a link of the settings file before it adds the suffix.
+    Claude can write without the lock after a short wait, so hold it only for one read and one write.
+    """
+    lock = path.with_name(path.name + ".lock")
+    with ExitStack() as held:
+        folder = _take_claude_lock(path, lock, held)
+        ended = threading.Event()
+        renewal = threading.Thread(target=_renew_claude_lock, args=(folder, ended), daemon=True)
+        renewal.start()
+        try:
+            yield
+        finally:
+            ended.set()
+            renewal.join()
+            # Another program can take the folder as dead. A folder that stays here is dead for the next writer.
+            with suppress(OSError):
+                if _names_open_file(lock, folder):
+                    lock.rmdir()
+
+
+def _renew_claude_lock(folder: int, ended: threading.Event) -> None:
+    while not ended.wait(CLAUDE_LOCK_RENEW_SECONDS):
+        with suppress(OSError):
+            os.utime(folder)
+
+
+def _take_claude_lock(path: Path, lock: Path, held: ExitStack) -> int:
+    """Make the lock folder and return its open descriptor. An open folder keeps its inode number for itself.
+
+    The held stack closes the descriptor. It also keeps the kernel lock of a removed old lock file.
+    """
+    deadline = time.monotonic() + CLAUDE_LOCK_WAIT_SECONDS
+    while True:
+        try:
+            lock.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            folder = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            _ = held.callback(os.close, folder)
+            return folder
+        if time.monotonic() >= deadline:
+            raise ClaudeLockRefused(f"{lock}: another program kept the lock of {path} for {CLAUDE_LOCK_WAIT_SECONDS} seconds. "
+                                    + "Start again. If the lock stays, stop the other Claude sessions of this account.")
+        try:
+            # Read the clock first. A pause after the read of the folder must not make a new folder look old.
+            now = time.time()
+            status = lock.lstat()
+            if not stat.S_ISDIR(status.st_mode):
+                removed = _remove_old_lock_file(path, lock, held)
+            elif removed := now - status.st_mtime > CLAUDE_LOCK_DEAD_SECONDS:
+                lock.rmdir()
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            # Another program changed the path between two steps.
+            continue
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                raise ClaudeLockRefused(f"{lock}: the lock folder of {path} is dead, but it has content. "
+                                        + "Look at the content, remove the folder, then start again.") from error
+            raise
+        if not removed:
+            time.sleep(LOCK_RETRY_SECONDS)
+
+
+def _remove_old_lock_file(path: Path, lock: Path, held: ExitStack) -> bool:
+    """Remove the empty lock file of our earlier code, which stops the lock of Claude. Return False while it is in use."""
+    descriptor = os.open(lock, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with ExitStack() as opened:
+        _ = opened.callback(os.close, descriptor)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        if _names_open_file(lock, descriptor):
+            if os.fstat(descriptor).st_size:
+                raise ClaudeLockRefused(f"{lock}: the lock path of {path} is a file with content. "
+                                        + "Look at the content, remove the file, then start again.")
+            lock.unlink()
+            # A writer with the earlier code can wait for this file. Keep its lock until our write ends.
+            _ = held.enter_context(opened.pop_all())
+    return True
 
 
 def device_key(path: str | Path) -> str:

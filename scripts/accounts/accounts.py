@@ -7098,7 +7098,9 @@ def _is_known_private(name: str) -> bool:
         or name.startswith(".oauth_refresh.lock")
         or name.startswith(".claude.json.tmp.")
         or name.startswith(".claude.json.mcp-backup-")
+        # Earlier code left this file in the account folder.
         or name == ".mcp-repair.lock"
+        or name == ".claude.json.lock"
     )
 
 
@@ -7303,8 +7305,7 @@ def mcp_repair(label: str, server: str) -> None:
     """Match one server's effective project settings to the shared baseline."""
     directory = account_dir(label)
     config_file = directory / ".claude.json"
-    with (directory / ".mcp-repair.lock").open("a") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with file_lock.claude_config_lock(config_file):
         inspection = _inspect_mcp_configuration(directory)
         for fault in (*inspection.baseline_problems, *inspection.account_problems):
             raise AccountsError(f"accounts: cannot read MCP configuration {fault.path}: {fault.reason}")

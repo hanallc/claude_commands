@@ -4635,6 +4635,8 @@ def _write_claude_trust(folder: Path, target: Path, project_key: Path) -> Truste
             if target.exists():
                 target.chmod(0o600)
             write_text_atomic(target, json.dumps(settings, indent=2), new_file_mode=0o600)
+    except file_lock.ClaudeLockRefused:
+        raise
     except (OSError, UnicodeError, ValueError) as error:
         return UnreadableTrustFile(folder, target, type(error).__name__)
     return Trusted(folder, target, project_key)
