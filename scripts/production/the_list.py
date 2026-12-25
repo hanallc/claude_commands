@@ -14045,7 +14045,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
 
 
 def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) -> PageFeedback:
-    """Save pending feedback and any Tell state change in one locked write."""
+    """Save pending feedback and any state change of a Tell or start message in one locked write."""
     if not feedback.words.strip() or feedback.state != "pending":
         raise ListError("Enter a new request with feedback words.")
     store = item_store(keeper)
@@ -14059,7 +14059,8 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
             raise ListError("this request has no feedback to deliver")
         moment = now()
         before = item
-        if feedback.action == "tell" and item.question_kind is NoQuestionItem.ORDINARY and not isinstance(item.report, ListReport):
+        if ((feedback.action == "tell" or feedback.start_message)
+                and item.question_kind is NoQuestionItem.ORDINARY and not isinstance(item.report, ListReport)):
             if item.state is ItemState.DELIVERED:
                 item = _start_working(item, moment, PAGE_SOURCE)
             elif ItemMark.NEEDS_ME in item.marks:
@@ -14145,7 +14146,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             moment = now()
             if result.typed_words and result.state == "sent" and not result.action_words_unconfirmed:
                 result = replace(result, delivered_at=moment)
-            if result.typed_words or result.state == "pending" or latest.action in (ReportVerdict.NOT_FIXED, "unpause", "not-applied") or latest.studio_save_notice:
+            if result.typed_words or result.state == "pending" or latest.action in (ReportVerdict.NOT_FIXED, "unpause", "not-applied") or latest.studio_save_notice or latest.start_message:
                 log = tuple(replace(entry, what=result) if entry.what == latest else entry for entry in current.log)
             else:
                 log = (*current.log, ItemChange(moment, result, PAGE_SOURCE))
