@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NoReturn, TypedDict, cast
 
 from scripts.agents import worker_lifecycle
+from scripts.berth import alerts
 from scripts.direct import claude_worker, phase_reservation, recorder_state, worker_state
 from scripts.lib import agent_program, models_registry
 from scripts.lib.atomic_file import write_text_atomic
@@ -176,12 +177,18 @@ class UnclaimedPhaseStatus(Enum):
 
 def claim_phase(run: Path, phase: str, cwd: Path, log: Path, status: Path | UnclaimedPhaseStatus,
                 slot: str, env: dict[str, str]) -> bool:
-    """Claim the phase files before the worker opens."""
+    """Claim the phase files before the worker opens. The caller of the launcher sees each alert of cargo-berth."""
     if phase:
         with log.open("a") as output:
+            start = output.tell()
             reserved = subprocess.run([PYTHON, str(SCRIPTS / "phase_reservation.py"), "claim",
                 "--session-dir", str(run), "--phase", phase, "--launch-cwd", str(cwd)],
                 env=env, stdout=output, stderr=subprocess.STDOUT)
+        with log.open("rb") as source:
+            _ = source.seek(start)
+            for line in source.read().decode(errors="replace").splitlines():
+                if line.startswith(alerts.LINE_START):
+                    print(line, file=sys.stderr)
         if reserved.returncode:
             print(f"ERROR: phase {phase} could not claim its files before its worker opens; see {log}.", file=sys.stderr)
             if isinstance(status, Path):

@@ -54,6 +54,9 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    The answer of cargo-berth is read before the check, so the worker gets that answer in each case, and a stop stays a stop.
    cargo-berth can then hold a claim that the run state does not record. docs/direct/phase_reservation.md states what follows.
 
+A check can also give an alert of cargo-berth, for example a worktree that it cannot read. The hook adds its text to each
+of these answers, and the alert changes no result (scripts/berth/alerts.py).
+
 The hook adds no new refusal of its own: a fail-open status allows the command.
 It sets CARGO_BERTH_NO_REMOTE_READ=1 for each cargo-berth command that it starts, so none makes a network read.
 """
@@ -261,6 +264,7 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
     """Name the paths and the holders. The worker continues, and the director decides."""
     from pathlib import Path
 
+    from scripts.berth.alerts import HOLDER_UNREAD
     from scripts.berth.holders import FileSentence, Refusal, ShortPart, held_files, notice_in_limit, show_holders
 
     def named(overlap: Overlap) -> str:
@@ -276,8 +280,12 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
         FileSentence(f"{intro}:", held_files((overlap.paths, overlap.holders) for overlap in overlaps))]
     if unclaimed := [overlap.unclaimed for overlap in overlaps if overlap.unclaimed.paths]:
         free = dict.fromkeys(path for each in unclaimed for path in each.paths)
-        short += [FileSentence("The check of", tuple(free), " was not clear:"),
-                  Refusal(" ".join(dict.fromkeys(each.refusal for each in unclaimed)))]
+        refusals = list(dict.fromkeys(each.refusal for each in unclaimed))
+        # The refusal of an unread worktree tells what to do, so the short form keeps all of it.
+        unread = [refusal for refusal in refusals if refusal.startswith(f"{HOLDER_UNREAD}: ")]
+        short += [FileSentence("The check of", tuple(free), " was not clear:"), *unread]
+        if others := [refusal for refusal in refusals if refusal not in unread]:
+            short.append(Refusal(" ".join(others)))
     text = notice_in_limit(f"{intro}. {' '.join(map(named, overlaps))} {next_step}",
                            [*short, next_step, show_holders([Path(root)])])
     return _notice(text, text)
@@ -626,6 +634,21 @@ def _check_command(fields: dict[str, object], cwd: str, *, whole_process: bool) 
     return _with_check(summary, text, found) if stop is False and text else found
 
 
+def _with_alerts(answer: Answer | None) -> Answer | None:
+    """Add the alerts of cargo-berth that the check kept. An alert changes no result."""
+    from scripts.berth import alerts
+
+    told = " ".join(alerts.take())
+    if not told:
+        return answer
+    if answer is None:
+        return _notice(told, told)
+    if "stopReason" in answer:
+        return _stop_answer(f"{answer['stopReason']} {told}")
+    summary, text = _said(answer)
+    return _notice(f"{summary} {told}", f"{text} {told}")
+
+
 def decide(raw: str, *, whole_process: bool = False) -> int:
     """Print the answer for this command. With `whole_process`, the time limit also counts the start of the process."""
     if not berth_bound.edits_for_a_unit() or os.environ.get("DOCUMENT_JOB"):
@@ -644,7 +667,7 @@ def decide(raw: str, *, whole_process: bool = False) -> int:
     if fields.get("tool_target_is_remote") is True:
         # Codex says the command ran on another filesystem, so a local fingerprint would read the wrong files.
         return 0
-    answer = _check_command(fields, cwd, whole_process=whole_process)
+    answer = _with_alerts(_check_command(fields, cwd, whole_process=whole_process))
     if answer is not None:
         print(json.dumps(answer))
     return 0

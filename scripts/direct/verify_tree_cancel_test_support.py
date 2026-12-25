@@ -185,7 +185,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
             "TEST_CONTROL": str(self.control), "VERIFY_TREE_WATCH_S": "0.2",
             "UNIT_RUN_DIR": str(self.board), "UNIT_SESSION_DIR": str(self.board),
             "UNIT_TEAM_ROLE": "test",
-            "PYTHONPATH": str(VERIFY.resolve().parents[1] / "lib/python_startup"), "BUILDLOG_SYNC": "1",
+            "PYTHONPATH": str(VERIFY.resolve().parents[1] / "lib/python_startup"),
             "PYTHONDONTWRITEBYTECODE": "1", "NEXTEST_TEST_THREADS": "4",
         })
 
