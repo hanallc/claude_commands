@@ -1,7 +1,8 @@
 """Test admission at the after-merge gate caller."""
 
 from collections.abc import Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +16,7 @@ from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message.courier_result_test_support import CourierResult, FAILED, HELD, UNCERTAIN, UNKNOWN
 from scripts.production import after_merge_gate, checkpoint_gate, land_queue, staff
 
 
@@ -49,6 +51,29 @@ class AfterMergeGateTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             for call in send.call_args_list:
                 self.assertNotIn("HERDR_BIN", cast(dict[str, str], call.kwargs["env"]))
+
+    def test_only_an_uncertain_result_stops_the_second_try_and_a_later_delivery_sends_again(self) -> None:
+        members = {name: SimpleNamespace(name=name, id=name) for name in ("unit", "owner")}
+        sent = subprocess.CompletedProcess([], 0, "SENT: delivered\n", "")
+        for reply, tries in ((UNCERTAIN, 1), (UNKNOWN, 2), (FAILED, 2), (HELD, 2), (CourierResult(5, "PENDING: active\n"), 2),
+                             (CourierResult(1, "QUEUED: offline\n"), 2), (CourierResult(1, ""), 2)):
+            failed = subprocess.CompletedProcess([], reply.exit_code, reply.text, "")
+            with (self.subTest(text=reply.text), TemporaryDirectory() as temporary,
+                  redirect_stdout(io.StringIO()) as output,
+                  mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
+                  mock.patch.object(subprocess, "run", side_effect=[*[failed] * tries, sent]) as send):
+                path = Path(temporary) / "gate.json"
+                record = urgent_record(Path(temporary))
+                record["result"] = "green"
+                checkpoint_gate.save_record(path, record)
+                checkpoint_gate.send_result(path, record)
+                self.assertEqual(send.call_count, tries)
+                self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], [])
+                stopped = "no second try: " + " ".join(reply.text.splitlines())
+                self.assertEqual(output.getvalue().count(stopped), 1 if reply is UNCERTAIN else 0)
+                checkpoint_gate.send_result(path, record)
+                self.assertEqual(send.call_count, tries + 1)
+                self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], ["showrunner"])
 
     def test_a_bypass_failure_reaches_all_three_sessions_once(self) -> None:
         for result in ("red", "blocked"):
