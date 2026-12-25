@@ -722,9 +722,9 @@ The option works in each line, the AWS line included.
 
 Each number must name exactly one waiting run of the same unit and repository.
 If any number fails this check, the service refuses the new run before it enters the line.
-The runs of one detached command share its number. While one of them has a grant, `--replace` and `withdraw` refuse the number.
+The runs of one detached command share its number. After one of them gets its first grant, `--replace` refuses the number.
+`withdraw` refuses the number only while one of them works now.
 After the started run of the command ends, the number names the run that still waits, and both commands take it.
-If the started run failed and keeps its place while another run of the command waits, `withdraw` refuses the number until that place ends.
 A refused Cargo step or direct Mac run prints the reason of the service one time and ends with status 2.
 A direct Mac run with `--replace` sends its local part, because the service gives a place only to a request with one.
 The `macos` fact keeps the run off this machine.
@@ -747,11 +747,14 @@ The withdraw command follows when at least one entry has a run number.
 
 Use `queue_place.py withdraw <run number>` to remove a waiting run or a kept place of your unit.
 The command sends a `RunWithdrawRequest` with the service account.
+A run between two steps is a waiting run. A run works while it holds a grant, a machine, its Mac Linux guest or its AWS place.
+The service frees the memory and the verify place of the run at once.
+The next step request of the run gets the refusal. Its process then ends and releases its numbered copy.
 A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
 For a kept place, use the number of the failed run.
 The service records the unit and command when it removes the place.
-The service refuses a run of another unit, a run with a grant or an ended run without a kept place.
-It also refuses a number that names more than one waiting run or kept place of the unit.
+The service refuses a run of another unit, a run that works now or an ended run without a kept place.
+If the number names more than one waiting run or kept place of the unit, all of them leave together.
 
 A failed run keeps its place for the next run with the same unit, repository and job kind.
 If several runs match, only the oldest takes the place.

@@ -16235,6 +16235,26 @@ class VerifyRunSlotTests(unittest.TestCase):
         assert isinstance(reply, wire.LocalPlacementGranted)
         return reply
 
+    def test_a_verify_run_that_leaves_between_two_steps_gives_its_place_to_the_next_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture, unit="queue")
+            run = wire.RunIdentity(first.owner.pid, first.owner.start_time)
+            granted = self.grant(fixture, first)
+            fixture.release(granted.grant)
+            _ = fixture.server.handle_request(wire.ExecutionReport("ended", granted.assignment, placement.NoProviderClaim(),
+                execution_identity.ExecutionEvidenceUnavailable("the command ended", fixture.clock.now()),
+                placement.AttemptCompleted(0), placement.DispatchPathSettled()))
+            fixture.allow_next_start()
+            peer = self.verify_step(fixture)
+            self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
+
+            self.assertEqual(fixture.server.handle_request(wire.RunWithdrawRequest("leave", run, "queue")), [wire.Ok()])
+            self.assertFalse(fixture.server.slots)
+            self.assertIsInstance(fixture.connect(peer).replies()[0], wire.LocalPlacementGranted)
+
     def test_either_named_machine_can_take_the_verify_run(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
 

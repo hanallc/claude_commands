@@ -2650,6 +2650,21 @@ class FinishedWorktreeTests(unittest.TestCase):
         (run / "phases/l6307").mkdir(parents=True)
         with self.subTest(case="phase folder without the file"):
             check("unit", "l6307")
+        baseline = run / "phases/l6307/phase_baseline"
+        _ = baseline.write_text("")
+        with self.subTest(case="empty baseline"):
+            check("unit", "l6307")
+        _ = baseline.write_text(f"{'0' * 40}\n")
+        with self.subTest(case="claim in the home worktree"):
+            check("", "l6307")
+        with self.subTest(case="a second phase without a record"):
+            _ = state.write_text('{"open_phases":[{"id":"l6307"},{"id":"l969"}]}')
+            self.assertIn(f"kept {landed}: open phase l969 of unit names no worktree\n", self.sweep("report"))
+        _ = (run / "phases/l6307/worktree").write_text(str(landed))
+        with self.subTest(case="claim in this worktree"):
+            _ = state.write_text('{"open_phases":[{"id":"l6307"}]}')
+            self.assertIn(f"kept {landed}: an open phase or worker task uses the worktree\n", self.sweep("report"))
+        baseline.unlink()
         _ = (run / "phases/l6307/worktree").write_text(str(landed.with_name("home")))
         with self.subTest(case="checkout file of another worktree"):
             check("", "l6307")
