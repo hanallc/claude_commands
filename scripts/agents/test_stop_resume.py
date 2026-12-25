@@ -6233,7 +6233,7 @@ class StopResumeTests(unittest.TestCase):
                     refused = world.switch("codex", "refused")
                     assert isinstance(refused, stop_resume.ProfileSwitchPending), refused
                     self.assertIn("the move to codex1 is still open", refused.reason)
-                    self.assertEqual(refused.short_reason, "An earlier move to codex1 is not complete.")
+                    self.assertEqual(refused.short_reason, "an earlier move to codex1 is not complete")
                     self.assertEqual(world.row, before)
                 self.assertEqual((world.stopped, world.launches), ([], []))
 

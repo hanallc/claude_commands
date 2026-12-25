@@ -18,16 +18,6 @@ class MoveRunState(StrEnum):
     FAILED = "failed"
 
 
-# A longer reason makes the row too tall. Its full text is in the title of the reason.
-ROW_REASON_LENGTH = 56
-
-
-def row_reason(reason: str) -> str:
-    """Give a reason that fits in a row."""
-    text = " ".join(reason.split())
-    return text if len(text) <= ROW_REASON_LENGTH else text[:ROW_REASON_LENGTH].rsplit(" ", 1)[0].rstrip(".,:;") + "…"
-
-
 class MoveReply(NamedTuple):
     status: int
     payload: dict[str, object]
@@ -61,11 +51,11 @@ class MoveReply(NamedTuple):
         """Give the text that the row shows for this reason. Several reasons give the number of sessions."""
         reasons = self._member_reasons(state, "short_reason")
         if len(reasons) > 1:
-            return f"{len(reasons)} sessions wait." if state == MoveRunState.PENDING else f"{len(reasons)} sessions."
-        return row_reason("".join(reasons) or reason)
+            return f"{len(reasons)} sessions"
+        return "".join(reasons) or reason
 
     def _reason(self) -> str:
-        return str(self.payload.get("reason") or "The move result is unavailable.")
+        return str(self.payload.get("reason") or "the move result is unavailable")
 
 
 @dataclass(frozen=True)

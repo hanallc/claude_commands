@@ -5078,16 +5078,16 @@ def move_result_short_reason(result: SessionMoveOutcome) -> str:
     if isinstance(result, SessionMoveRefused):
         return result.reason
     if isinstance(result, stop_results.ResumePending):
-        return f"The session stopped and waits to start on {result.account}."
+        return f"the session stopped and waits to start on {result.account}"
     if isinstance(result, moves.MoveInProgress):
-        return f"A move to {result.account} already runs."
+        return f"a move to {result.account} already runs"
     if isinstance(result, moves.MoveWaitingForRow):
-        return "Another operation uses this session now."
+        return "another operation uses this session now"
     if isinstance(result, stop_results.MoveHandedOff):
-        return "The move runs now."
+        return "the move runs now"
     if isinstance(result, SessionIdlePaneClosed):
-        return "The next task starts the session."
-    return f"The session runs on {result.account}."
+        return "the next task starts the session"
+    return f"the session runs on {result.account}"
 
 
 @dataclass(frozen=True)

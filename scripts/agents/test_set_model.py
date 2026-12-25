@@ -1349,7 +1349,7 @@ unit.director=flex
             first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
             self.assertEqual((first.exit_code, first.report.get("status")), (1, "pending"), first)
             self.assertEqual({item["member"]: item.get("short_reason") for item in first.report.get("members", [])},
-                             {"brain": None, "desk": "The session stopped and waits to start on claude1."})
+                             {"brain": None, "desk": "the session stopped and waits to start on claude1"})
             _ = self.registry.write_text(self.registry.read_text() + "# A later edit.\n")
             second = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
         self.assertEqual(calls, [("staff-brain", "staff-desk"), ("staff-desk",)])
@@ -1720,6 +1720,8 @@ unit.director=flex
         calls: list[str] = []
 
         lose_reply = False
+        older = False
+        replies: list[dict[str, object]] = []
 
         def move(*_args: object, operation: str, **_options: object) -> list[stop_results.ClaudeUp]:
             calls.append("peer")
@@ -1739,6 +1741,10 @@ unit.director=flex
                 code = set_model.on_remote(arguments[1:])
             if lose_reply and arguments[1] == "move-account":
                 return 1, ""
+            replies[:] = [cast(dict[str, object], json.loads(line)) for line in output.getvalue().splitlines()]
+            if older:
+                # An older version sends only the entry of the session.
+                return code, "".join(json.dumps({row.id: reply[row.id]}) + "\n" for reply in replies)
             return code, output.getvalue()
 
         with (staff.supplied_snapshot(staff.StaffSnapshot((parent, row))),
@@ -1773,15 +1779,21 @@ unit.director=flex
             self.assertNotEqual(retry.report.get("observed_account"), "claude2")
 
             fixture.account_home = self.root / ".claude1"
-            for outcome, words in ((accounts.SessionMoveRefused(row.id, "Offline"), "not moved"),
-                                   (moves.MoveWaitingForRow(row.id, "Offline"), "move pending")):
+            busy = "another operation uses this session now"
+            for outcome, words, short, older in (
+                    (accounts.SessionMoveRefused(row.id, "Offline"), "not moved", "Offline", False),
+                    (moves.MoveWaitingForRow(row.id, "Offline"), "move pending", busy, False),
+                    (accounts.SessionMoveRefused(row.id, "Offline"), "not moved", None, True)):
                 request = uuid4().hex
                 preview = accounts.preview_move(scope, target, request)
-                with self.subTest(words), patch.object(accounts, "move_profile_account", return_value=outcome):
+                with self.subTest(words, older=older), patch.object(accounts, "move_profile_account", return_value=outcome):
                     refused = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
                     self.assertEqual([(item["status"], item["reason"], item.get("short_reason"))
                                       for item in refused.report.get("members", [])],
-                                     [("pending", f"{row.id}: {words}: Offline", "Offline")])
+                                     [("pending", f"{row.id}: {words}: Offline", short)])
+                    # An older caller reads exactly these three fields and ignores the other keys.
+                    [reply] = replies
+                    self.assertEqual(reply[row.id], ["failed", f"{row.id}: {words}: Offline", ""])
 
     def test_live_worker_refuses_a_timed_move_and_another_codex_account(self) -> None:
         worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
@@ -2371,7 +2383,7 @@ unit.director=flex
             self.assertEqual((code, text), (1, "the member paused during the switch. To finish the move, "
                                                + f"run `agents resume {world.member.name}`."))
             [member] = report.get("members", [])
-            self.assertEqual(member.get("short_reason"), "The session paused during the move.")
+            self.assertEqual(member.get("short_reason"), "the session paused during the move")
             options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(options.command, "resume")
 
@@ -3118,7 +3130,7 @@ unit.director=flex
                 outcomes = {item["owner"]: item for item in pending.report.get("members", [])}
                 self.assertEqual([outcomes[row.id]["status"] for row in workers], ["confirmed", "confirmed", "pending"])
                 self.assertIn("is still open. To finish it, run `agents ", outcomes[workers[2].id]["reason"])
-                self.assertRegex(outcomes[workers[2].id].get("short_reason", ""), r"^An earlier move to \w+ is not complete\.$")
+                self.assertRegex(outcomes[workers[2].id].get("short_reason", ""), r"^an earlier move to \w+ is not complete$")
                 self.assertEqual(imports, [row.id for row in workers[:2]])
                 self.assertEqual(resumed, imports)
                 finish.assert_not_called()

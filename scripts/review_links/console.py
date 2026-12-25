@@ -30,7 +30,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_theme, for_you, new_item_dialog, page_frame, profile_move_runs, quota_badge, record_table, review_link,
+    change_page, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
     review_legacy, review_submissions, save_outbox,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
@@ -257,10 +257,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
             row.update(state=state, operation_id=item["operation_id"] or report.get("operation_id", ""),
                        request_id=request_id or report["request_id"], preview_id=preview_id)
             if state == "pending" and status == "confirmed" and not item["reason"]:
-                row["reason"] = "The page cannot confirm the selected model and account."
-            reason = str(row["reason"])
-            short = profile_move_runs.row_reason(item.get("short_reason", "") or reason)
-            if reason and short != reason:
+                row["reason"] = "the page cannot confirm the selected model and account"
+            if short := item.get("short_reason"):
                 row["short_reason"] = short
             if proved:
                 row["proof"] = dict(profile=desired, account=observed_account, revision=revision)

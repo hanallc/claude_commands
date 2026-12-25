@@ -7195,7 +7195,7 @@ window.fetch=async(path,options)=>{
   rejectSubmit=true;field('[data-move-submit]').click();await flush();
   await flush();
   const failed=()=>row().querySelector('button[data-move-member-mark]');
-  check(!dialog.open && failed()?.textContent==='Not moved: The server did not answer. Try again.' &&
+  check(!dialog.open && failed()?.textContent==='Not moved: the server did not answer; try again' &&
    JSON.stringify(submits.at(-1).target)==='{"account":"claude1"}','Show a lost account move.');
   failed().click();await flush();
   check(dialog.open && field('[name=target][value=claude1]').checked,'The failure opens the saved account.');
@@ -7558,21 +7558,27 @@ window.fetch=async(path,options)=>{
   const openMove={scope:{group:'producers',member:'producer-1'},target:{account:'claude2',profile:'claude:sonnet:xhigh'},
    request_id:'open-member',state:'pending'};
   const fullReason='producer-1: move pending: another operation holds this row. Run again: agents move producer-1 claude2';
-  runs=[{...openMove,reason:fullReason,short_reason:'Another operation uses this session now.'}];
+  runs=[{...openMove,reason:fullReason,short_reason:'another operation uses this session now'}];
   receipts=[{...getRows(openMove)[0],...openMove,preview_id:'open-member-preview',operation_id:'open-member-op'}];
   await refreshMoves();
   document.querySelector('[data-role-toggle=producer]').click();
   const memberMark=()=>document.querySelector('[data-profile-member=producer-1] [data-move-member-mark]');
-  check(memberMark()?.textContent==='Pending: Another operation uses this session now.' && memberMark().title===fullReason,
+  check(memberMark()?.textContent==='Pending: another operation uses this session now' && memberMark().title===fullReason,
    'The session row shows a short reason. Its title has the full reason.');
   check(!sameColor(memberMark(),'error') && sameColor(memberMark(),'warning'),'A pending session row has the warning color.');
   const weight=getComputedStyle(memberMark()).fontWeight;
   const openRuns=runs, openReceipts=receipts;
   runs=[{...openMove,state:'failed',reason:'The account is full.'}];
   await refreshMoves();
-  check(memberMark()?.textContent==='Not moved: The account is full.' && !memberMark().title &&
+  check(memberMark()?.textContent==='Not moved: The account is full.' && memberMark().title==='The account is full.' &&
    sameColor(memberMark(),'error') && getComputedStyle(memberMark()).fontWeight===weight,
    'A failed session row has the error color and the same weight.');
+  const longReason='The path /'+'fixture'.repeat(40)+' is not available. '.repeat(8);
+  runs=[{...openMove,state:'failed',reason:longReason}];
+  await refreshMoves();
+  const lines=memberMark().getBoundingClientRect().height/parseFloat(getComputedStyle(memberMark()).lineHeight);
+  check(lines>1.5 && lines<2.2 && memberMark().scrollHeight>memberMark().clientHeight && memberMark().title===longReason,
+   'A long reason has two lines in the row. Its title has the full reason.');
   runs=openRuns;receipts=openReceipts;
   await refreshMoves();
   const asked=requests.length;

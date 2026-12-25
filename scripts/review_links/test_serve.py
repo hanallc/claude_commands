@@ -1087,7 +1087,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         session = str(uuid4())
         command = f"agents move {session} claude2 --request-id {uuid4()}"
         waits = moves.MoveWaitingForRow(session, "another operation holds this row (pid 4711: agents move)", command)
-        full, short = accounts.move_result_line(waits), "Another operation uses this session now."
+        full, short = accounts.move_result_line(waits), "another operation uses this session now"
         self.assertIn(session, full)
         self.assertTrue(full.endswith(f"Run again: {command}"), full)
         profile = moves.PreviewProfile(family="claude", model="opus", effort="high")
@@ -1098,17 +1098,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             "preview_id": "preview", "source": "fixture", "revision": "one", "request_id": "request", "reason": full,
             "status": "pending", "operation_id": "two"}))
         long = f"The pane {'/a/long/path/of/a/fixture ' * 8}did not start."
-        cut = "The pane /a/long/path/of/a/fixture…"
         cases: tuple[tuple[str, list[moves.ProfileMemberResult], str, str | None], ...] = (
                 ("one", [member], full, short),
-                ("role", [member, {**member, "member": "bob", "owner": "live-2"}], f"morty: {full}; bob: {full}", "2 sessions wait."),
+                ("role", [member, {**member, "member": "bob", "owner": "live-2"}], f"morty: {full}; bob: {full}", "2 sessions"),
                 ("periods", [{**member, "reason": "One waits."}, {**member, "member": "bob", "reason": "Two waits."}],
-                 "morty: One waits; bob: Two waits", "2 sessions wait."),
+                 "morty: One waits; bob: Two waits", "2 sessions"),
                 ("one of two", [{**member, "status": "scheduled", "reason": ""}, {**member, "member": "bob"}],
-                 f"bob: {full}", "bob: Another operation uses this session now."),
-                ("no short text", [{**member, "reason": long, "short_reason": ""}], long, cut),
-                ("fits", [{**member, "reason": "The pane is busy.", "short_reason": ""}],
-                 "The pane is busy.", None))
+                 f"bob: {full}", "bob: another operation uses this session now"),
+                ("no short text", [{**member, "reason": long, "short_reason": ""}], long, None))
         for case, items, reason, shown in cases:
             with self.subTest(case=case):
                 payload = console.accounts_move_reply({**report, "members": items}, admitted=True)
@@ -1116,7 +1113,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 run.reply.set_result(profile_move_runs.MoveReply(200, payload))
                 entry = run.entry()
                 self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")), ("pending", reason, shown))
-                self.assertLessEqual(len(str(shown or reason)), profile_move_runs.ROW_REASON_LENGTH + 1)
         failed: list[moves.ProfileMemberResult] = [
             {**member, "status": "rolled back", "reason": "The start failed."},
             {**member, "member": "bob", "status": "rolled back", "reason": "The stop failed."}]
@@ -1124,7 +1120,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         run.reply.set_result(profile_move_runs.MoveReply(200, console.accounts_move_reply({**report, "members": failed}, admitted=True)))
         entry = run.entry()
         self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")),
-                         ("failed", "morty: The start failed; bob: The stop failed", "2 sessions."))
+                         ("failed", "morty: The start failed; bob: The stop failed", "2 sessions"))
 
     def test_an_account_move_of_a_role_requires_the_configured_pilot_registry(self) -> None:
         from scripts.accounts import accounts
@@ -1787,7 +1783,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     else:
                         self.assertNotIn("proof", restored)
                     if expected == "pending":
-                        self.assertEqual(restored["reason"], "The page cannot confirm the selected model and account.")
+                        self.assertEqual(restored["reason"], "the page cannot confirm the selected model and account")
                     if expected == "failed":
                         self.assertIn("The fixture restart failed.", str(restored["reason"]))
 
