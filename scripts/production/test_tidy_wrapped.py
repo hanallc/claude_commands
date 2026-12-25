@@ -36,7 +36,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, isolated_source_readers, isolated_staff_file, source_environment,
 )
-from scripts.production import investigation, showrunners, staff, tidy_wrapped, update_registration
+from scripts.production import investigation, list_records, showrunners, staff, the_list, tidy_wrapped, update_registration
 from scripts.production.production_doc import production_backup_root
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli, process_boundary, process_boundary_for_case
 from scripts.copies import copies
@@ -221,10 +221,10 @@ class TidyWrappedTests(unittest.TestCase):
         deadline = datetime.now(timezone.utc) + timedelta(days=1)
         for item in saved:
             review_later.save(f"investigation/{child.id}/{item.id}", deadline)
-        self.assertTrue(review_submissions.answer(saved[1].key, "Ready for the user", saved[1].reply_token))
+        self.assertTrue(review_submissions.answer(saved[1].key, "Ready for the user", saved[1].owner))
         previous = [investigation.read_review_record(item.path) for item in saved]
         closed = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.BUG, child.id, 2))
-        self.assertTrue(review_submissions.answer(closed.key, "Fixed", closed.reply_token))
+        self.assertTrue(review_submissions.answer(closed.key, "Fixed", closed.owner))
         _ = investigation.mark_read(child.id, closed.id)
         native = investigation.write_record(child.id, "Native report", "Keep the unit filing in its native store.",
                                     waiting_why="Check the report")
@@ -337,7 +337,7 @@ class TidyWrappedTests(unittest.TestCase):
             change_page.deliver(review_actions.prepare_submission_delivery(original, request.words, status), status)
             if change == "destination read":
                 # The answer follows the delivery that carried its reply token.
-                self.assertTrue(review_submissions.answer(original.key, "Reply before wrap", original.reply_token))
+                self.assertTrue(review_submissions.answer(original.key, "Reply before wrap", original.owner))
             with (mock.patch.object(tidy_wrapped, "STATE_DIR", self.state),
                   mock.patch.object(Path, "unlink", autospec=True, side_effect=stop_at_source),
                   mock.patch.object(atomic_file, "write_text_atomic", side_effect=stop_at_receipt),
@@ -352,13 +352,13 @@ class TidyWrappedTests(unittest.TestCase):
             self.assertEqual(move_fields["destination_digest"], sha256(target.read_bytes()).hexdigest())
 
             if change in ("source reply", "both replies"):
-                self.assertTrue(review_submissions.answer(original.key, "Source reply", original.reply_token))
+                self.assertTrue(review_submissions.answer(original.key, "Source reply", original.owner))
             if change == "destination reply":
-                self.assertTrue(review_submissions.answer(original.key, "Destination reply", original.reply_token))
+                self.assertTrue(review_submissions.answer(original.key, "Destination reply", original.owner))
             if change == "both replies":
                 key = new_item_dialog.read_submission_key(original.key)
                 self.assertTrue(investigation.answer_submission(
-                    target, key, "Destination reply", original.reply_token, owner=parent.id))
+                    target, key, "Destination reply", original.owner, owner=parent.id))
             if change == "destination read":
                 self.assertEqual(investigation.mark_read(parent.id, original.id).state, investigation.InvestigationState.READ)
             if change == "missing digest":
@@ -437,14 +437,13 @@ class TidyWrappedTests(unittest.TestCase):
         the_list.allocate_saved_question(record, members)
         self.assertEqual(list(update_registration.list_question_paths(parent.id)), [public])
 
-    def test_a_question_with_no_list_producer_keeps_its_reply_code(self) -> None:
+    def test_a_question_with_no_list_producer_has_its_full_key_command(self) -> None:
         _, child, _ = self.review_wrap_fixture()
         saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id))
         self.assertEqual(saved.path.parent.name, "unallocated-list")
-        self.assertIsNone(review_submissions.list_question_reply(saved.key))
-        message = change_page.scoped_reply_message(saved.key, review_submissions.current_reply_proof(saved.key))
-        self.assertEqual(message.text, change_page.reply_command(saved.key, saved.reply_token))
-        self.assertTrue(review_submissions.answer(saved.key, "The step failed.", saved.reply_token))
+        self.assertIsNone(review_submissions.list_reply(saved.key))
+        self.assertEqual(change_page.scoped_reply_message(saved.key).text, change_page.reply_command(saved.key))
+        self.assertTrue(review_submissions.answer(saved.key, "The step failed.", saved.owner))
 
     def test_reply_before_wrap_retry_removes_the_staged_link(self) -> None:
         from scripts.production import list_records
@@ -455,7 +454,7 @@ class TidyWrappedTests(unittest.TestCase):
               self.assertRaises(InterruptedError)):
             tidy_wrapped.transfer_list_questions(child.id, parent.id)
         self.assertIn(saved.path, update_registration.list_question_paths(parent.id))
-        self.assertTrue(review_submissions.answer(saved.key, "Reply before retry", saved.reply_token))
+        self.assertTrue(review_submissions.answer(saved.key, "Reply before retry", saved.owner))
         tidy_wrapped.transfer_list_questions(child.id, parent.id)
         self.assertNotIn(saved.path, update_registration.list_question_paths(parent.id))
         self.assertIn(saved.path, update_registration.list_question_paths(child.id))
@@ -477,7 +476,6 @@ class TidyWrappedTests(unittest.TestCase):
         expected = original.replace(f"production_id: {child.id}\n".encode(), f"production_id: {parent.id}\n".encode(), 1)
         _ = fixture_list_producer()
         numbered, native = [review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id, n)) for n in (2, 3)]
-        numbered_token = numbered.reply_token
         _ = self.store_hash_only_proof(numbered)
         # Reproduce a List registration with no separate Q number.
         record = update_registration.read_review_question(native.path)
@@ -518,7 +516,7 @@ class TidyWrappedTests(unittest.TestCase):
                 after = list_records.load_question_item(row.path)
                 self.assertEqual(after, replace(item, question_registration=after.question_registration))
                 self.assertEqual(cards(item.number), expected_tabs)
-        self.assertTrue(review_submissions.answer(numbered.key, "The List reply", numbered_token))
+        self.assertTrue(review_submissions.answer(numbered.key, "The List reply", numbered.owner))
         moved = review_submissions.submit(request)
         self.assertEqual((moved.key, moved.owner, moved.original_path), (sent.key, parent.id, sent.path))
         self.assertFalse(sent.path.exists())
@@ -526,8 +524,8 @@ class TidyWrappedTests(unittest.TestCase):
         self.assertTrue(reply_proofs.read(identity) == expected_proof)
         self.assertFalse(reply_tokens.path().exists())
         self.assertTrue(new_item_dialog.matches_reply_token(moved.details, token))
-        self.assertTrue(review_submissions.answer(sent.key, "Reply after wrap", token))
-        self.assertFalse(review_submissions.answer(sent.key, "Reply after wrap", token))
+        self.assertTrue(review_submissions.answer(sent.key, "Reply after wrap", sent.owner))
+        self.assertFalse(review_submissions.answer(sent.key, "Reply after wrap", sent.owner))
         replied = update_registration.read_review_question(moved.path)
         self.assertEqual(replied.item.get("followups"), [{"followup": request.words, "reply": "Reply after wrap"}])
         self.assertNotIn("followup", replied.item)
@@ -563,7 +561,7 @@ class TidyWrappedTests(unittest.TestCase):
         moved = review_submissions.submit(request)
         expected = clean.replace(f"production_id: {child.id}\n".encode(), f"production_id: {parent.id}\n".encode(), 1)
         self.assertTrue(moved.path.read_bytes() == expected)
-        self.assertTrue(review_submissions.answer(sent.key, "Reply after wrap", token))
+        self.assertTrue(review_submissions.answer(sent.key, "Reply after wrap", sent.owner))
 
     def test_wrap_refuses_an_id_collision_without_moving_either_record(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
@@ -614,8 +612,8 @@ class TidyWrappedTests(unittest.TestCase):
         kind = new_item_dialog.SubmissionKind.QUESTION
         first = review_submissions.submit(self.user_request(kind, child.id))
         second = review_submissions.submit(self.user_request(kind, child.id, 2))
-        self.assertTrue(review_submissions.answer(first.key, "First reply", first.reply_token))
-        self.assertTrue(review_submissions.answer(second.key, "Second reply", second.reply_token))
+        self.assertTrue(review_submissions.answer(first.key, "First reply", first.owner))
+        self.assertTrue(review_submissions.answer(second.key, "Second reply", second.owner))
         record = update_registration.read_review_question(second.path)
         key = change_browser.question_key(record)
         self.assertEqual(key, second.key)
@@ -632,11 +630,14 @@ class TidyWrappedTests(unittest.TestCase):
 
         self.assertNotIn("followup", update_registration.read_review_question(first.path).item)
         current = update_registration.read_review_question(second.path)
-        details = update_registration.review_submission(current)
+        self.assertEqual(current.item.get("followup", {}).get("text"), "More detail?")
+        # The saved message has the full key. The sent message also names the new wait.
         self.assertIn(change_page.reply_command(second.key), delivery.message)
-        self.assertTrue(change_page.reply_command(second.key, details.reply_token)
-                        in change_page.outbound_review_message(delivery).text)
-        self.assertTrue(review_submissions.answer(second.key, "More detail", details.reply_token))
+        self.assertIn(change_page.reply_command(second.key, "Q2-2"), change_page.outbound_review_message(delivery).text)
+        for earlier in (second.reply_token, ""):
+            with self.assertRaisesRegex(list_records.ListError, "Q2 no longer waits for an answer. nate asked a follow-up."):
+                _ = the_list.answer_sent_item(second.key, "Old words", child, staff.snapshot(), earlier)
+        self.assertTrue(review_submissions.answer(second.key, "More detail", second.owner))
 
 
 

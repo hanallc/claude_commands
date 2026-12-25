@@ -1038,7 +1038,7 @@ def prepare_answer(owner: staff.StaffId, identity: str, text: str, *,
 @dataclass(frozen=True)
 class SubmissionReply:
     key: new_item_dialog.ScopedSubmissionKey
-    token: str
+    answerer: staff.StaffId
 
 
 @dataclass(frozen=True)
@@ -1048,15 +1048,15 @@ class NativeReply:
 
 _NATIVE_REPLY = NativeReply()
 
-def answer_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, token: str, *,
+def answer_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, answerer: staff.StaffId, *,
                       owner: staff.StaffId) -> bool:
-    return prepare_submission_reply(path, key, text, token, owner=owner)()
+    return prepare_submission_reply(path, key, text, answerer, owner=owner)()
 
 
-def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, token: str, *,
+def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, answerer: staff.StaffId, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the scoped reply and return a function that checks and saves it."""
-    save = _prepare_answer(_store(owner), key.item_id, text, "", SubmissionReply(key, token), source=path)
+    save = _prepare_answer(_store(owner), key.item_id, text, "", SubmissionReply(key, answerer), source=path)
     return lambda: save()[1]
 
 
@@ -1085,19 +1085,17 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
         records = record_store.NumberedRecords(destination.keeper, "list", "L", "list item", InvestigationError)
         fields = records.read(f"L{destination.number}").fields
         conversation = list_exchange.decode_conversation(fields.get("conversation", ""))
-        prefix = list_exchange.work_prefix(investigation_record_key(item))
-        if conversation and any(message.request.startswith(prefix) for message in conversation.messages):
-            raise InvestigationError("This request has a replacement. Use the List reply command.")
+        if refusal := list_exchange.replacement_refusal(conversation, investigation_record_key(item)):
+            raise InvestigationError(refusal)
     if isinstance(reply, SubmissionReply):
         key = reply.key
         if (item.kind.value != key.kind.value
                 or not isinstance(item.submission, new_item_dialog.ReviewSubmission)
                 or item.submission.request_id != key.request_id):
             raise InvestigationError("The selected investigation changed.")
-        new_item_dialog.require_reply_token(item.submission, reply.token)
     else:
         if isinstance(item.submission, new_item_dialog.ReviewSubmission):
-            raise InvestigationError("Use the scoped reply from the Review item.")
+            raise InvestigationError("Use the answer command of the List item.")
         original = path if new_records.list_path(path) else store.path(identity)
         delivery = change_routing.delivery_path(change_routing.review_root(), original, identity)
         question = change_routing.delivery_slots(delivery).question
@@ -1120,6 +1118,7 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
                     source: Path | None = None) -> Callable[[], tuple[Investigation, bool]]:
     if not text.strip():
         raise InvestigationError("answer must not be empty")
+    author = reply.answerer if isinstance(reply, SubmissionReply) else store.owner
     selected_path, selected, repeated = _answer_target(store, identity, text, question_id, reply, source)
     key = _answer_key(selected_path, reply.key.request_id if isinstance(reply, SubmissionReply) else question_id)
     # List 2495: an answer saves at the first call, in its simple form when it fails the check.
@@ -1133,7 +1132,7 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
             if (path, item) != (selected_path, selected):
                 raise InvestigationError("The selected investigation changed.")
             item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=answer,
-                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+answer)))
+                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(author), "Answer: "+answer)))
             _ = _save(store, item, path)
             console_text.clear_refusal(key)
             return item, True

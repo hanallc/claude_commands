@@ -410,7 +410,7 @@ class FamilyMoveTests(ListPageFixture):
                     for first in (True, False):
                         if isinstance(record.submission, new_item_dialog.ReviewSubmission):
                             self.assertEqual(review_submissions.answer(record.submission_scope, answer,
-                                             record.submission.reply_token), first)
+                                             keeper), first)
                         else:
                             _ = investigation.answer(keeper, record.id, answer)
                         current = list_records.load(keeper, identity)
@@ -455,7 +455,7 @@ class FamilyMoveTests(ListPageFixture):
                                                      kind=investigation.InvestigationKind.BUG, submission=submission)
                 path = investigation.review_record_path(owner, record.id)
                 scoped = new_item_dialog.read_submission_key(record.submission_scope)
-                _ = investigation.answer_submission(path, scoped, f"Use menu {index}.", submission.reply_token, owner=owner)
+                _ = investigation.answer_submission(path, scoped, f"Use menu {index}.", owner, owner=owner)
                 record = investigation.load(owner, record.id)
                 key = investigation.investigation_record_key(record)
                 item = replace(item, reviews=(*item.reviews, key))
@@ -534,7 +534,7 @@ class FamilyMoveTests(ListPageFixture):
                                                  kind=investigation.InvestigationKind.BUG, submission=submission)
             path = investigation.review_record_path(owner, record.id)
             scoped = new_item_dialog.read_submission_key(record.submission_scope)
-            _ = investigation.answer_submission(path, scoped, f"Menu {index}.", submission.reply_token, owner=owner)
+            _ = investigation.answer_submission(path, scoped, f"Menu {index}.", owner, owner=owner)
             keys.append(investigation.investigation_record_key(record))
         with store.locked():
             the_list.save_item(store, replace(item, reviews=tuple(keys)))

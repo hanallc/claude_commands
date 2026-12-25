@@ -1790,8 +1790,7 @@ class NewItemServerTests(unittest.TestCase):
                     if item_type == new_item.ItemType.QUESTION:
                         finish_posts()
                         self.assertEqual(len(published), 1)
-                    token = self.run_reply_command(command, "The command reply works.", owner)
-                    self.assertNotIn(token, output.getvalue())
+                    self.run_reply_command(command, "The command reply works.", owner)
 
                     kind = new_item.FILED_KINDS[item_type]
                     filed_kind = kind if isinstance(kind, new_item_dialog.SubmissionKind) else new_item_dialog.SubmissionKind.INVESTIGATION
@@ -1807,8 +1806,7 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual((row.owner, row.producer), (assignee.id, owner.id))
                     window_owner, command = next_delivery(request.words)
                     self.assertEqual(window_owner, f"staff:{owner.id}")
-                    token = self.run_reply_command(command, "The window reply works.", owner)
-                    self.assertNotIn(token.encode(), reply.body)
+                    self.run_reply_command(command, "The window reply works.", owner)
 
             output, errors = io.StringIO(), io.StringIO()
             with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": morty.current_session}),
@@ -1820,8 +1818,7 @@ class NewItemServerTests(unittest.TestCase):
             self.assertNotIn("this session", output.getvalue())
             command_owner, command = next_delivery("Check the caller identity.")
             self.assertEqual(command_owner, f"staff:{owner.id}")
-            token = self.run_reply_command(command, "Only the owner received the command.", owner)
-            self.assertNotIn(token, output.getvalue())
+            self.run_reply_command(command, "Only the owner received the command.", owner)
             self.assertEqual(received, [])
 
     def test_command_filing_shows_who_supplied_the_words(self) -> None:
@@ -2001,7 +1998,7 @@ class NewItemServerTests(unittest.TestCase):
                     assert isinstance(source, review_items.InvestigationSource)
                     scoped = new_item_dialog.read_submission_key(source.record.submission_scope)
                     self.assertTrue(investigation.answer_submission(
-                        source.path, scoped, "Check the menu again.", origin.reply_token, owner=keeper.id))
+                        source.path, scoped, "Check the menu again.", keeper.id, owner=keeper.id))
                     if kind == new_item_dialog.SubmissionKind.BUG:
                         answered = review_page.build_snapshot(case.root).body(key)
                         self.assertNotIn(b">Mark read</button>", answered)
@@ -2163,7 +2160,7 @@ class NewItemServerTests(unittest.TestCase):
             change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
             self.assertEqual(notices(send), 2)
             self.assertTrue(investigation.answer_submission(
-                saved.path, new_item_dialog.read_submission_key(saved.key), "The answer.", saved.details.reply_token,
+                saved.path, new_item_dialog.read_submission_key(saved.key), "The answer.", saved.owner,
                 owner=saved.owner))
             for _ in range(2):
                 change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
@@ -2234,7 +2231,9 @@ function storedRecipient(id) {
         self.addCleanup(server.doCleanups)
         server.setUp()
         case = server.review_fixture()
-        owner = case.ready_submission_recipient()
+        owner = server.map_list_recipient()
+        purposes = {new_item.ItemType.BUG: investigation.InvestigationPurpose.BUG_REPORT,
+                    new_item.ItemType.ENHANCEMENT: investigation.InvestigationPurpose.ENHANCEMENT}
         with (mock.patch("platform.system", return_value="Linux"),
               mock.patch.object(change_page, "send_to_staff") as send,
               mock.patch.object(change_page.DeliveryStatus, "metadata_page",
@@ -2244,11 +2243,14 @@ function storedRecipient(id) {
                     kind = new_item.FILED_KINDS[item_type]
                     filed_kind = kind if isinstance(kind, new_item_dialog.SubmissionKind) else new_item_dialog.SubmissionKind.INVESTIGATION
                     request = replace(case.submission_request(filed_kind, owner.id), kind=kind)
-                    saved = review_submissions.submit(request)
+                    with investigation.file_for_list(purposes.get(item_type, investigation.InvestigationPurpose.LIST_INVESTIGATION)):
+                        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+                    review_actions.ensure_submission_list_item(saved.address)
                     token = saved.details.reply_token
-                    question = review_submissions.list_question_reply(saved.key)
-                    self.assertEqual(question is not None, item_type == new_item.ItemType.QUESTION)
-                    expected = question.command if question is not None else change_page.reply_command(saved.key, token)
+                    reply = review_submissions.list_reply(saved.key)
+                    assert reply is not None
+                    expected = reply.command
+                    self.assertNotIn(token, expected)
                     output, errors = io.StringIO(), io.StringIO()
                     with redirect_stdout(output), redirect_stderr(errors):
                         result = new_item.main(["resend-reply", saved.id])
@@ -2259,16 +2261,12 @@ function storedRecipient(id) {
                                                  f"Reply command for {saved.id}.\n\n{expected}", action_key=mock.ANY)
                     send.reset_mock()
                     if item_type == new_item.ItemType.INVESTIGATION:
-                        with (mock.patch.object(change_page, "send_to_staff", side_effect=RuntimeError(token)),
+                        with (mock.patch.object(change_page, "send_to_staff", side_effect=RuntimeError("The agent is gone.")),
                               redirect_stderr(errors)):
                             self.assertEqual(new_item.main(["resend-reply", saved.key]), new_item.Outcome.REFUSED)
-                        self.assertEqual(errors.getvalue(), "new_item: [reply token]\n")
+                        self.assertEqual(errors.getvalue(), "new_item: The agent is gone.\n")
                         errors = io.StringIO()
-                    self.assertEqual(self.run_reply_command(expected, "The resent reply works.", owner),
-                                     expected if question is not None else token)
-                    if item_type == new_item.ItemType.BUG:
-                        closed = investigation.mark_read(owner.id, saved.id)
-                        self.assertEqual(closed.state, investigation.InvestigationState.READ)
+                    self.run_reply_command(expected, "The resent reply works.", owner)
                     with redirect_stderr(errors):
                         self.assertEqual(new_item.main(["resend-reply", saved.id]), new_item.Outcome.REFUSED)
                     self.assertEqual(errors.getvalue(), "new_item: The item is not waiting for a reply.\n")
@@ -2295,7 +2293,7 @@ function storedRecipient(id) {
 
         def send(address: str, sender: str, message: str) -> None:
             self.assertEqual((address, sender), (f"staff:{successor}", change_page.SENDER))
-            self.assertEqual(message.splitlines()[-1], change_page.reply_command(saved.key, saved.reply_token))
+            self.assertEqual(message.splitlines()[-1], change_page.reply_command(saved.key))
             self.assertFalse(saved.path.exists())
             lock = case.root / "state" / "investigation-locks" / (successor + ".lock")
             self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.HELD)
@@ -2305,29 +2303,17 @@ function storedRecipient(id) {
             self.assertEqual(change_page.resend_submission_reply(saved.id), saved.id)
         delivered.assert_called_once()
 
-    def run_reply_command(self, command: str, words: str, owner: staff.StaffRow) -> str:
-        """Run the answer command as its owner. Return the reply token, or the command of a question, which has none."""
+    def run_reply_command(self, command: str, words: str, owner: staff.StaffRow) -> None:
+        """Run the answer command of the List item in the session of its owner."""
         arguments = shlex.split(command)
-        if arguments[1] == "~/.claude/scripts/production/the_list.py":
-            self.assertEqual((arguments[2], arguments[-2:]), ("answer", ["--text", "<your answer>"]))
-            output, errors = io.StringIO(), io.StringIO()
-            with (mock.patch.object(staff, "is_owner", return_value=True),
-                  mock.patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
-                  redirect_stdout(output), redirect_stderr(errors)):
-                result = the_list.main([*arguments[2:-1], words])
-            self.assertEqual((result, output.getvalue(), errors.getvalue()), (0, f"answered {arguments[3]}\n", ""))
-            return command
-        self.assertEqual(arguments[:3], ["~/.claude/scripts/lib/py",
-                                         "~/.claude/scripts/review_links/change_page.py", "answer-question"])
-        self.assertEqual(arguments[-2:], ["--text", "<your answer>"])
-        key = arguments[arguments.index("--item") + 1]
-        token = arguments[arguments.index("--question") + 1]
+        self.assertEqual(arguments[1], "~/.claude/scripts/production/the_list.py")
+        self.assertEqual((arguments[2], arguments[-2:]), ("answer", ["--text", "<your answer>"]))
         output, errors = io.StringIO(), io.StringIO()
         with (mock.patch.object(staff, "is_owner", return_value=True),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
               redirect_stdout(output), redirect_stderr(errors)):
-            result = change_page.main([*arguments[2:-1], words])
-        self.assertEqual((result, output.getvalue(), errors.getvalue()), (0, f"Answered {key}\n", ""))
-        return token
+            result = the_list.main([*arguments[2:-1], words])
+        self.assertEqual((result, output.getvalue(), errors.getvalue()), (0, f"answered {arguments[3]}\n", ""))
 
     def test_identical_bugs_create_distinct_list_evidence_and_skip_review_queue(self) -> None:
         server = test_serve.ReviewLinksServerTests()

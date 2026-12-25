@@ -22,7 +22,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -3906,14 +3906,19 @@ def restore_review_ask_save(delivery: MessageDelivery, status: DeliveryStatus, i
         return replace(delivery, page=page), question
 
 
-def scoped_reply_message(key: str, proof: reply_tokens.ReplyTokenProof, prefix: str = "") -> OutboundReviewMessage:
-    """Build the answer command. A question on the List needs no reply code (List 5816)."""
+def scoped_reply_message(key: str, prefix: str = "") -> OutboundReviewMessage:
+    """Build the answer command of a New item. With no List item, the command names the full key (List 6378).
+
+    That command names the wait after a follow-up, so an earlier command cannot answer the follow-up.
+    A New item on the List with no open wait gets no command.
+    """
     from scripts.review_links import review_submissions
 
-    if (question := review_submissions.list_question_reply(key)) is not None:
-        return OutboundReviewMessage(prefix + question.command)
-    token = reply_tokens.derive(proof)
-    return OutboundReviewMessage(prefix + reply_command(key, token), token)
+    if (reply := review_submissions.list_reply(key)) is not None:
+        return OutboundReviewMessage(prefix + reply.command if reply.command else prefix.rstrip())
+    wait = review_submissions.sent_item(key).wait
+    first = new_item_dialog.read_submission_key(key).item_id
+    return OutboundReviewMessage(prefix + reply_command(key, question_record.wait_id(first, wait) if wait > 1 else ""))
 
 
 class ReportAwaitingList(OSError):
@@ -3993,7 +3998,7 @@ def answered_submission_notice(page: ReviewPage) -> bool:
 
 
 def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:
-    """Derive the scoped reply token from its current native note."""
+    """Check the delivery against the current native note, then build its answer command."""
     from scripts.review_links import review_submissions
 
     page = delivery.page
@@ -4019,7 +4024,7 @@ def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:
         raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
     if not reply_tokens.matches_reference(proof.sha256, reply_tokens.read_reference(scoped_reply_exchange(scoped))):
         raise reply_tokens.UnavailableReplyToken("The reply proof changed.")
-    return scoped_reply_message(key, proof, prefix + separator)
+    return scoped_reply_message(key, prefix + separator)
 
 
 def _fail_review_question(status: DeliveryStatus, delivery: MessageDelivery, intent: DeliveryIntent,
@@ -4990,10 +4995,11 @@ def rebuilds_url() -> str:
     return page_url().rsplit("/", 1)[0] + "/" + REBUILDS_NAME
 
 
-def reply_command(key: str, question: str = '') -> str:
-    machine = ' --machine '+shlex.quote(remote.local_machine()) if key.startswith(new_item_dialog.KEY_PREFIX) else ''
+def reply_command(key: str, question: str = '', machine: str = '') -> str:
+    """Build the answer command of a Review item. A New item names the machine that has it, which is this one by default."""
+    place = ' --machine '+shlex.quote(machine or remote.local_machine()) if key.startswith(new_item_dialog.KEY_PREFIX) else ''
     return ('~/.claude/scripts/lib/py ~/.claude/scripts/review_links/change_page.py answer-question '
-            + '--item '+shlex.quote(key)+(' --question '+shlex.quote(question) if question else '')+machine
+            + '--item '+shlex.quote(key)+(' --question '+shlex.quote(question) if question else '')+place
             + " --text '<your answer>'")
 
 
@@ -5025,9 +5031,10 @@ def waiting_submission_reply(key: str) -> Generator[WaitingReply]:
         if isinstance(saved.record, investigation.Investigation):
             _ = require_report_list_item(saved.record)
         shown = saved.record.value(proposal_issue.NUMBER_FIELD) if isinstance(saved.record, Issue) else saved.id
-        question = review_submissions.list_question_reply(saved.key)
-        yield WaitingReply(question.receiver if question is not None else saved.owner, shown,
-                           scoped_reply_message(saved.key, review_submissions.current_reply_proof(saved.key)))
+        reply = review_submissions.list_reply(saved.key)
+        if reply is not None and not reply.command:
+            raise question_record.AnswerRefused("The item is not waiting for a reply.")
+        yield WaitingReply(reply.receiver if reply is not None else saved.owner, shown, scoped_reply_message(saved.key))
 
 
 def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
@@ -5404,14 +5411,57 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     return changed
 
 
+def _answer_with_staff_copy(save: Callable[[], bool]) -> bool:
+    """Use the staff copy of the Mac first. An agent that cannot answer with that copy needs the record of natedev."""
+    members = staff.local_snapshot()
+    try:
+        with staff.supplied_snapshot(members):
+            return save()
+    except list_records.NotAnAnswerer:
+        with suppress(staff.StaffUnreadable, staff.StaffRefused):
+            members = staff.authority_snapshot()
+    with staff.supplied_snapshot(members):
+        return save()
+
+
+def answer_new_item(key: str, words: str, named: str = "") -> bool:
+    """Save the answer of the calling agent, with the same check as the List answer command."""
+    members = staff.snapshot()
+    caller = members.by_current_session(staff.caller_identity())
+    if caller is None:
+        raise list_records.NotAnAnswerer("The current session has no staff row.")
+    save = cast(Callable[[str, str, staff.StaffRow, staff.StaffSnapshot, str], bool],
+                import_module("scripts.production.the_list").answer_sent_item)
+    try:
+        return save(key, words, caller, members, named)
+    except record_store.SubmissionError as error:
+        raise question_record.AnswerRefused(str(error)) from error
+
+
+def _new_item_answer_commands(key: str, question: str, machine: str) -> tuple[str, ...]:
+    """Return the commands that can save the words of a refused answer. Only the machine of the item can read it."""
+    same = (reply_command(key, question, machine),)
+    if machine and machine != remote.local_machine():
+        host = remote.machine_alias(machine)
+        if isinstance(host, remote.MachineNameRefused) or host.alias != remote.this_machine():
+            return same
+    from scripts.review_links import review_submissions
+
+    # The refusal must show its words, also when the item cannot be read.
+    with suppress(OSError, ValueError, update_registration.RegistrationFailure):
+        listed = cast(Callable[[str], tuple[str, ...] | None],
+                      import_module("scripts.production.the_list").sent_answer_commands)(key)
+        if listed is not None:
+            return listed
+        return (scoped_reply_message(key).text,) if review_submissions.sent_item(key).awaiting_reply else ()
+    return same
+
+
 # TEMPORARY: removed in List 2973 phase 4
 def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) -> bool:
     from scripts.review_links import decision_store, efficiency_reviews, review_items, review_submissions
     if key.startswith(review_submissions.KEY_PREFIX):
-        try:
-            return review_submissions.answer(key, words, question_id)
-        except review_submissions.SubmissionError as error:
-            raise question_record.AnswerRefused(str(error)) from error
+        return answer_new_item(key, words, question_id)
     from scripts.production import investigation
     members = staff.snapshot()
     targets = review_items.read(status.root, members=members, reply_target=key) if key else []
@@ -5504,12 +5554,14 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
     raise question_record.AnswerRefused('this item cannot receive an answer')
 
 
-def _forward_reply(machine: str, key: str, words: str, token: str) -> int:
-    """Send the reply to its machine. SSH to the Mac ends with 0 also after a refusal, so the machine prints the exit code."""
+def _forward_reply(machine: str, key: str, question: str, words: str) -> int:
+    """Send the reply and its caller to the machine of the item. SSH to the Mac ends with 0 also after a refusal, so the machine prints the exit code."""
+    from scripts.lib import ssh_command
     from scripts.mac_test import mac_transport
     from scripts.notify.review import review_timeout_seconds
-    arguments = shlex.join(["answer-question", "--item=" + key, "--question=" + token, "--text=" + words])
-    command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" ' + arguments
+    arguments = shlex.join(["answer-question", "--item=" + key, *(["--question=" + question] if question else []),
+                            "--text=" + words])
+    command = ssh_command.caller_prefix() + '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" ' + arguments
     result = mac_transport.run_mac_command(
         ["ssh", "-o", "BatchMode=yes", machine], command,
         lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -5517,7 +5569,8 @@ def _forward_reply(machine: str, key: str, words: str, token: str) -> int:
     print(result.stderr, end="", file=sys.stderr)
     if isinstance(result, mac_transport.MacCommandUnconfirmed):
         print(f"change page: {machine} gave no exit code. The result is not known. "
-              + "Read the item before you send the answer again.", file=sys.stderr)
+              + "Read the item before you send the answer again. "
+              + new_item_answer.returned_words(words, (reply_command(key, question, machine),)), file=sys.stderr)
         return result.ssh_status or 1
     print(result.output.removesuffix("\n"), end="")
     return result.status
@@ -5547,11 +5600,12 @@ def _local_main(arguments: list[str]) -> int:
         _ = parser.add_argument("--text", required=True)
         _ = parser.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
         args = parser.parse_args(arguments[1:])
+        # An old command for a New item has a reply code in --question. It only tells which wait the command is for.
+        key, token = cast(str, args.item), cast(str, args.question)
+        scoped = key.startswith(new_item_dialog.KEY_PREFIX)
         try:
-            key, token = cast(str, args.item), cast(str, args.question)
             words = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item))
             machine = cast(str, args.machine)
-            scoped = key.startswith(new_item_dialog.KEY_PREFIX)
             if machine:
                 if not scoped:
                     raise ValueError("Use --machine with a sent item's full key.")
@@ -5560,11 +5614,12 @@ def _local_main(arguments: list[str]) -> int:
                     if isinstance(host, remote.MachineNameRefused):
                         raise ValueError(host.reason)
                     if host.alias != remote.this_machine():
-                        return _forward_reply(host.alias, key, words, token)
+                        return _forward_reply(host.alias, key, token, words)
             if key:
-                retained = scoped and not staff.is_owner()
-                with staff.supplied_snapshot(staff.local_snapshot()) if retained else nullcontext():
-                    changed = answer_item(key, words, token, DeliveryStatus(review_link.review_root()))
+                def save() -> bool:
+                    return answer_item(key, words, token, DeliveryStatus(review_link.review_root()))
+
+                changed = _answer_with_staff_copy(save) if scoped and not staff.is_owner() else save()
                 print(f'Answered {key}' if changed else f'{key} already has this answer')
                 return 0
             if not all((cast(str | None,args.production),cast(Path | None,args.list),cast(str | None,args.row),cast(str,args.question))):
@@ -5585,6 +5640,11 @@ def _local_main(arguments: list[str]) -> int:
         except (OSError, ValueError, change_review.ChangeReviewError, Refusal, subprocess.SubprocessError,
                 update_registration.RegistrationFailure) as error:
             print(f"change page: {error}", file=sys.stderr)
+            if scoped:
+                print(new_item_answer.refused_answer(
+                    cast(str, args.text), _new_item_answer_commands(key, token, cast(str, args.machine))), file=sys.stderr)
+            elif isinstance(error, update_registration.RegistrationFailure):
+                print(new_item_answer.refused_answer(cast(str, args.text)), file=sys.stderr)
             return 1
         print(f"Answered {shown}" if changed else f"{shown} already has this answer")
         return 0

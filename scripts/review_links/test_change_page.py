@@ -49,7 +49,7 @@ from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urge
 from scripts.message import review_hold, roster, send, send_result, session_send, sessions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
-from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, new_item_answer, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
@@ -641,7 +641,10 @@ class ChangePageTests(unittest.TestCase):
         arguments = ["answer-question", "--item", new_item_dialog.KEY_PREFIX + "fixture", "--question", "fixture",
                      "--machine", "mac", "--text", "The window stays open."]
         unknown = ("change page: mac gave no exit code. The result is not known. "
-                   + "Read the item before you send the answer again.\n")
+                   + "Read the item before you send the answer again. Your words were:\nThe window stays open.\n"
+                   + "The agent that has the item answers with:\n"
+                   + change_page.reply_command(new_item_dialog.KEY_PREFIX + "fixture", "fixture", "mac") + "\n")
+        self.assertIn(" --machine mac ", unknown)
         for ssh_status, output, errors, expected in (
                 (0, "\nrc=1\n", "change page: The question changed.\n", (1, "", "change page: The question changed.\n")),
                 (0, "Answered\n\nrc=0\n", "", (0, "Answered\n", "")),
@@ -657,6 +660,26 @@ class ChangePageTests(unittest.TestCase):
                 code = change_page.main(arguments)
             self.assertEqual((code, shown.getvalue(), failed.getvalue()), expected)
             run.assert_called_once()
+            # The Mac needs the code to know which wait the command is for.
+            self.assertIn("--question=fixture", cast(list[str], run.call_args.args[0])[-1])
+
+    def test_a_refusal_before_the_forward_keeps_the_machine_of_the_command(self) -> None:
+        key = new_item_dialog.KEY_PREFIX + "bug/owner/I1/request"
+        words = "I made a new item."
+        for name, alias, reason, sent in (
+                ("no item number", remote.MachineAlias("mac"), new_item_answer.REFUSAL, words),
+                ("no route", remote.MachineNameRefused("The Mac has no route."), "The Mac has no route.", "The window stays open.")):
+            with (self.subTest(name=name), patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(remote, "machine_alias", return_value=alias),
+                  patch.object(remote, "this_machine", return_value="natedev"),
+                  patch.object(subprocess, "run") as run, redirect_stderr(StringIO()) as errors):
+                self.assertEqual(change_page.main(["answer-question", "--item", key, "--question", "I1", "--machine", "mac",
+                                                   "--text", sent]), 1)
+            run.assert_not_called()
+            self.assertEqual(errors.getvalue(), f"change page: {reason}\nThe answer is not saved. Your words were:\n{sent}\n"
+                             + "The agent that has the item answers with:\n~/.claude/scripts/lib/py "
+                             + "~/.claude/scripts/review_links/change_page.py answer-question --item " + key
+                             + " --question I1 --machine mac --text '<your answer>'\n")
 
     def test_reply_reader_runs_before_the_delivery_lock_and_fits_the_ssh_timeout(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -2712,7 +2735,7 @@ class ChangePageTests(unittest.TestCase):
             _ = review_actions.prepare_submission_delivery(native, request.words, status)
         command = change_page.reply_command(native.key)
         self.assertIn(command, first.message)
-        sent_message = first.message.removesuffix(command) + change_page.reply_command(native.key, native.reply_token)
+        sent_message = first.message.removesuffix(command) + change_page.scoped_reply_message(native.key).text
         self.assertNotIn(native.reply_token, native.path.read_text(encoding="utf-8"))
         self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
         with patch.object(change_page, 'send_once', return_value=[
@@ -2736,7 +2759,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn(native.reply_token, status.closeout_path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertIsInstance(review_actions.prepare_submission_delivery(native, request.words, restarted),
                               change_page.NoMessageDelivery)
-        self.assertTrue(review_submissions.answer(native.key, 'The check passed.', native.reply_token))
+        self.assertTrue(review_submissions.answer(native.key, 'The check passed.', native.owner))
         self.assertIsInstance(review_actions.prepare_submission_delivery(
             review_submissions.submit(request), request.words, restarted), change_page.NoMessageDelivery)
 

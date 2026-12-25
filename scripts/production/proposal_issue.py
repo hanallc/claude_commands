@@ -195,26 +195,43 @@ def pending_review_reply(issue: Issue) -> bool:
 
 
 def _submission_reply_is_repeat(issue: Issue, key: new_item_dialog.ScopedSubmissionKey, words: str,
-                                token: str, owner: staff.StaffId, events: tuple[ReviewLog, ...]) -> bool:
+                                owner: staff.StaffId, events: tuple[ReviewLog, ...]) -> bool:
     origin = review_submission(issue)
     if (proposal_owner(issue) != owner or submission_identity(issue) != key.item_id
             or not isinstance(origin, new_item_dialog.ReviewSubmission) or origin.request_id != key.request_id):
         raise record_store.SubmissionError("The selected Proposal changed.")
-    new_item_dialog.require_reply_token(origin, token)
     latest = next((entry.words for entry in reversed(events)
                    if entry.words.startswith(("Answer: ", "question: "))), "")
     repeated = ((_moved_form(issue) or not review_is_done(issue))
                 and isinstance(review_mark(issue), NoMark) and latest == words)
     if not repeated and not pending_review_reply(issue):
         raise record_store.SubmissionError("This item no longer accepts this reply.")
+    if not repeated:
+        _require_no_later_question(issue, origin)
     return repeated
+
+
+def _require_no_later_question(issue: Issue, origin: new_item_dialog.ReviewSubmission) -> None:
+    """Refuse a reply to a Proposal when a List question on its card replaces it."""
+    if on_list(issue.path):
+        item = list_row(issue.path).item
+    else:
+        find_place = cast(Callable[[str], tuple[staff.StaffId, str] | None],
+                          import_module("scripts.review_links.review_submissions").list_place)
+        place = find_place(new_item_dialog.submission_key(
+            new_item_dialog.SubmissionKind.PROPOSAL, proposal_owner(issue), submission_identity(issue), origin.request_id))
+        if place is None:
+            return
+        item = list_records.load(*place)
+    record_key = cast(Callable[[Issue], str], import_module("scripts.review_links.review_items").proposal_key)(issue)
+    if refusal := list_exchange.replacement_refusal(item.conversation, record_key):
+        raise record_store.SubmissionError(refusal)
 
 
 @dataclass(frozen=True)
 class ProposalSubmissionReply:
     owner: staff.StaffId
     key: new_item_dialog.ScopedSubmissionKey
-    token: str
     selected: Issue
 
 
@@ -243,14 +260,14 @@ def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, 
         if isinstance(submission_reply, ProposalSubmissionReply):
             assert isinstance(words, str)
             if _submission_reply_is_repeat(issue, submission_reply.key, words,
-                                           submission_reply.token, submission_reply.owner, before):
+                                           submission_reply.owner, before):
                 return False
             if issue != submission_reply.selected:
                 raise record_store.SubmissionError("The selected Proposal changed.")
         lines_to_append = (words,) if isinstance(words, str) else words
         if not isinstance(submission_reply, ProposalSubmissionReply) and issue.value("review_submission") and any(
                 line.startswith("Answer: ") for line in lines_to_append):
-            raise record_store.SubmissionError("Use the scoped reply from the Review item.")
+            raise record_store.SubmissionError("Use the answer command of the List item.")
         events = before
         for line in lines_to_append:
             events = review_events.append(events, ReviewLog(datetime.now(timezone.utc), who, line))
@@ -279,7 +296,7 @@ def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, 
 def issue_lock(path: Path, *, existing_only: bool = False) -> Generator[None]:
     """Hold an exclusive lock on the issue. The lock file is named from the issue's resolved path."""
     if on_list(path):
-        target = _target(path)
+        target = list_row(path)
         store = list_records.item_store(target.keeper)
         canonical = store.path(target.item.id)
         with _path_lock(canonical, existing_only):
@@ -636,7 +653,8 @@ class NoProposalEdit(Enum):
 _editing: ContextVar[ProposalEdit | NoProposalEdit] = ContextVar("proposal_edit", default=NoProposalEdit.IDLE)
 
 
-def _target(path: Path) -> list_records.ScannedListRow:
+def list_row(path: Path) -> list_records.ScannedListRow:
+    """Return the List item that holds this proposal."""
     current = _editing.get()
     if isinstance(current, ProposalEdit) and current.path == path:
         return current.original
@@ -661,7 +679,7 @@ def proposal_destination(key: str) -> list_records.ScannedListRow:
 
 
 def proposal_item(path: Path) -> list_records.ListItem:
-    return _target(path).item
+    return list_row(path).item
 
 
 def _proposal_report(path: Path, item: list_records.ListItem) -> list_records.ListReport:
@@ -718,7 +736,7 @@ def list_issue(path: Path, item: list_records.ListItem) -> Issue:
 
 def read_proposal(path: Path, *, sources: list[Path] | None = None) -> Issue:
     if on_list(path):
-        row = _target(path)
+        row = list_row(path)
         if sources is not None:
             sources.append(list_records.item_store(row.keeper).path(row.item.id))
         return list_issue(path, row.item)
@@ -951,25 +969,25 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
             return Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
 
 
-def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
+def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, answerer: staff.StaffId, *,
                         owner: staff.StaffId) -> bool:
-    return prepare_submission_reply(path, key, words, token, owner=owner)()
+    return prepare_submission_reply(path, key, words, answerer, owner=owner)()
 
 
-def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
+def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, answerer: staff.StaffId, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
     selected = Issue(path, _view_fields(read_issue(path)))
     review_key = console_text.key_for_identity("reply", f"{path}/{key.request_id}")
     # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
     reply = "Answer: " + console_text.saved_form(words, review_key)
-    if not _submission_reply_is_repeat(selected, key, reply, token, owner, review_log(selected)):
+    if not _submission_reply_is_repeat(selected, key, reply, owner, review_log(selected)):
         # List 2495: a failed answer saves in its simple form at the first call.
         reply = "Answer: " + console_text.settle(words, "reply", key=review_key).words
 
     def save() -> bool:
-        changed = record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), owner,
-                                submission_reply=ProposalSubmissionReply(owner, key, token, selected))
+        changed = record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), answerer,
+                                submission_reply=ProposalSubmissionReply(owner, key, selected))
         console_text.clear_refusal(review_key)
         return changed
 
@@ -1052,7 +1070,7 @@ def _detail_changes(before: new_records.ProposalDetails, after: new_records.Prop
 
 
 def _save_text(path: Path, text: str, *, closing: str = "") -> None:
-    row = _target(path)
+    row = list_row(path)
     report = _proposal_report(path, row.item)
     key = report.evidence_key
     original = list_issue(path, row.item)
@@ -1127,7 +1145,7 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun) -> int:
         details = new_item_dialog.read_submission(removal.submission)
         identity = details.proof_identity(submission_identity(issue))
         if on_list(path):
-            row = _target(path)
+            row = list_row(path)
             target = list_records.item_store(row.keeper).path(row.item.id)
             original = target.read_text()
             records = row.item.record_details.copy()
@@ -1201,7 +1219,7 @@ def edit(path: Path, fields: dict[str, str], today: date, *, check: Callable[[],
         if check is not None:
             _ = check()
         if on_list(path):
-            row = _target(path)
+            row = list_row(path)
             text = read_issue(path)
             updates, _ = set_fields(text, fields, path)
             changes = _detail_changes(proposal_details(text), proposal_details(updates))
@@ -1230,7 +1248,7 @@ def reopen(path: Path, today: date) -> list[str]:
     """Remove the close fields and set status open. The answer stays, and an approved one is in progress."""
     with issue_lock(path):
         if on_list(path):
-            row = _target(path)
+            row = list_row(path)
             opened = list_writer().reopen(row.keeper, row.item.id, source="proposal")
             return ["status"] if opened.state != row.item.state else []
         reopened = {"status": "open"}

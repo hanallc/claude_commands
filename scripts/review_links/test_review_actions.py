@@ -582,8 +582,7 @@ class WaitingActionTests(unittest.TestCase):
         request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-question-{recipient.id}',
             new_item_dialog.SubmissionKind.QUESTION, recipient.id, 'What caused this?', new_item_dialog.NoEvidence())
         sent = review_submissions.submit(request)
-        original = sent.reply_token
-        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', original))
+        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', sent.owner))
 
         owner = self.fixture.fixture.unit.id
         for report_kind in investigation.InvestigationKind:
@@ -629,7 +628,7 @@ class WaitingActionTests(unittest.TestCase):
             new_item_dialog.SubmissionKind.QUESTION, recipient.id, 'What caused this?', new_item_dialog.NoEvidence())
         sent = review_submissions.submit(request)
         original = sent.reply_token
-        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', original))
+        self.assertTrue(review_submissions.answer(sent.key, 'The cause is known.', sent.owner))
         root = self.fixture.root
         item = next(item for item in review_items.read(root) if item.type == review_items.ReviewType.RESPONSE)
         browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
@@ -645,10 +644,10 @@ class WaitingActionTests(unittest.TestCase):
         self.assertEqual(send.call_count, 1)
         message = cast(str, send.call_args.args[2])
         command = split(message.splitlines()[-1])
-        token = command[command.index('--question') + 1]
-        self.assertTrue(token != original)
+        self.assertEqual(command[command.index('--question') + 1], new_item_dialog.read_submission_key(sent.key).item_id + '-2')
         proof = review_submissions.current_reply_proof(sent.key)
-        self.assertTrue(reply_tokens.derive(proof) == token)
+        token = reply_tokens.derive(proof)
+        self.assertTrue(token != original)
         assert isinstance(delivery.page, change_page.UserQuestionPage)
         legacy: change_page.StoredUserAnswer = {
             **delivery.page.saved, "scoped_reply": {"key": sent.key, "token_sha256": proof.sha256},

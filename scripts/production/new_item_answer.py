@@ -24,6 +24,19 @@ SAYS_NEW_ITEM = re.compile(
     re.IGNORECASE)
 
 
+def returned_words(words: str, commands: tuple[str, ...] | None = None) -> str:
+    """Give the words of an answer back to the agent, with each command that can save them. None means not known."""
+    if commands is None:
+        return f"Your words were:\n{words}"
+    use = "\n".join(("The agent that has the item answers with:", *commands)) if commands else "No question waits for this answer."
+    return f"Your words were:\n{words}\n{use}"
+
+
+def refused_answer(words: str, commands: tuple[str, ...] | None = None) -> str:
+    """Tell that nothing was saved. Each answer command prints this after its reason."""
+    return "The answer is not saved. " + returned_words(words, commands)
+
+
 class NewItemRefused(ValueError):
     """The answer says that it made a new item and does not name the item."""
 

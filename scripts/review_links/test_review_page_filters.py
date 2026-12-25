@@ -1808,7 +1808,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             return save(store, item, path)
 
         scoped = new_item_dialog.read_submission_key(old.key)
-        self.assertTrue(investigation.answer_submission(old.path, scoped, "Check the final choice.", old.reply_token,
+        self.assertTrue(investigation.answer_submission(old.path, scoped, "Check the final choice.", old.owner,
                                                         owner=owner.id))
         with patch.object(investigation, "_save", side_effect=fail_archive):
             with self.assertRaisesRegex(OSError, "interrupted the archive write"):
@@ -4244,7 +4244,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         with legacy_question_store():
             created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id))
         with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
-            self.assertTrue(review_submissions.answer(created.saved.key, 'The test passed.', created.saved.reply_token))
+            self.assertTrue(review_submissions.answer(created.saved.key, 'The test passed.', created.saved.owner))
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(created.key, {row['key'] for row in snapshot.entries})
         card = snapshot.body(created.key).decode()

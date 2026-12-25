@@ -78,14 +78,17 @@ def no_answer(done: subprocess.CompletedProcess[str] | str, unknown: str) -> str
     return f"{reason}. {result}" if result else reason
 
 
+def caller_prefix() -> str:
+    """Name the caller session for the remote command. Each value stays in its own variable, which tells the family."""
+    return "".join(f"{name}={shlex.quote(os.environ.get(name, ''))} "
+                   for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"))
+
+
 def _owner_command(script: str, arguments: list[str], *, record: bool) -> str:
     command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" '
     if record:
-        # Each value stays in its own variable, because the name tells the session family.
-        command = "".join(f"{name}={shlex.quote(os.environ.get(name, ''))} "
-                          for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")) + command
         # A relative path must not find a file of the natedev home folder.
-        command = "cd / && " + command
+        command = "cd / && " + caller_prefix() + command
     return command + shlex.join(arguments)
 
 

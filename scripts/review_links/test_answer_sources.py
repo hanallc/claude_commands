@@ -4519,7 +4519,7 @@ class AnswerSourceTests(unittest.TestCase):
         key = new_item_dialog.read_submission_key(new_item_dialog.submission_key(
             kind, OWNER.id, report.id, submission.request_id))
         with patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given):
-            self.assertTrue(investigation.answer_submission(path, key, "Ten minutes.", reply_tokens.derive(proof), owner=OWNER.id))
+            self.assertTrue(investigation.answer_submission(path, key, "Ten minutes.", OWNER.id, owner=OWNER.id))
         self.assertEqual(self.migrate(apply=True)[0], 0)
         row, = the_list.records(KEEPER.id)
         self.assertEqual(self.saved_pairs(row), {"How long?": "Ten minutes."})

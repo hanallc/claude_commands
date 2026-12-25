@@ -479,15 +479,20 @@ class ExchangeVerifier:
         reference = author.name if isinstance(author, RecordedAnswerer) else author
         return _answerer(reference, self.members)
 
-    def _source_author(self, identity: str) -> staff.StaffId | _AnswererEvidence:
-        if self.report is not None:
-            return self.report.owner
+    def _source_author(self, identity: str, position: int) -> staff.StaffId | _AnswererEvidence:
+        if (report := self.report) is not None:
+            sent = isinstance(report.submission, new_item_dialog.ReviewSubmission)
+            return self._sent_author(report.owner, position) if sent else report.owner
         if isinstance(record := self.source, update_registration.QuestionRecord):
             if "review_submission" in record.item:
-                return record.owner
+                return self._sent_author(record.owner, position)
             if identity == "legacy-followup":
                 return record.asker
         return _AnswererEvidence.RESOLVED_STAFF
+
+    def _sent_author(self, owner: staff.StaffId, position: int) -> staff.StaffId | _AnswererEvidence:
+        """Each agent on the route can answer a New item, so the log names the real answerer."""
+        return owner if self.log[position].who == owner else _AnswererEvidence.RESOLVED_STAFF
 
     def _available(self, reply: VerifiedReply) -> bool:
         position, identity = reply.position, reply.identity
@@ -590,7 +595,7 @@ class ExchangeVerifier:
         binding = gathered.binding
         if not self._tags_agree(request, position, tag) or not self._reply_agrees(position, evidence):
             return UnverifiedReply.CONFLICT
-        owner = self._source_author(identity)
+        owner = self._source_author(identity, position)
         if not self._author_agrees(position, owner):
             return UnverifiedReply.CONFLICT
         start, event = request.start, self.log[position]
@@ -2576,10 +2581,11 @@ def moved_question(record: update_registration.QuestionRecord, item: list_record
 
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                       words: str, question_id: str, prompt: str, allow_import: bool = True,
-                      allow_create: bool = True) -> bool | None:
-    """Accept a reply after its original command verifies the source and target."""
+                      allow_create: bool = True, answerer: staff.StaffId | None = None) -> bool | None:
+    """Accept a reply after its original command verifies the source and target. The owner answers by default."""
+    answerer = answerer or record.owner
     if update_registration.list_question_path(record.path):
-        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt, question_id)
+        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt, question_id, answerer)
     # List 2973 phase 5 removes the old command lookup.
     create = allow_create and allow_import and "review_submission" not in record.item and bool(record.item.get("review_id"))
     source = conversation_source(record, members, create=create, allow_import=allow_import)
@@ -2588,7 +2594,7 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     request = f"source-reply/{question_id}"
     prior = next((message for message in source.conversation.messages if message.request == request), None)
     if prior is not None:
-        if prior.words != words or prior.sender != record.owner:
+        if prior.words != words or prior.sender != answerer:
             raise list_records.ListError("This question already has a different reply.")
         return False
     conversation = source.conversation
@@ -2606,7 +2612,7 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     if len(exact or candidates) != 1:
         return None
     target, = exact or candidates
-    saved = the_list.save_message(source.destination.keeper, f"L{source.destination.number}", sender=record.owner,
+    saved = the_list.save_message(source.destination.keeper, f"L{source.destination.number}", sender=answerer,
                                   action=list_exchange.ConversationAction.REPLY, words=words,
                                   reply_to=target.id, request=request, source=source.exchanges)
     return None if saved is None else not saved.repeated

@@ -15,7 +15,7 @@ from unittest.mock import patch
 from scripts.agents.remote import local_machine
 from scripts.message import session_send
 from scripts.production import change_move as move, change_review, change_routing, item_changes, list_exchange as exchange
-from scripts.production import list_records as r, list_settings, new_records, record_store, staff, the_list
+from scripts.production import list_records as r, list_settings, new_item_answer, new_records, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
 from scripts.review_links import change_page, console, list_page, review_events, staff_names
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
@@ -416,6 +416,11 @@ class ChangeMoveTests(ListPageFixture):
             self.assertEqual(the_list.main([*arguments, "Q9"]), 1)
             answer.assert_called_once()
         self.assertIn(f"Unknown question. Use --question {SLOT}.", errors.getvalue())
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": MORTY.current_session}),
+              patch.object(change_page, "main", return_value=1), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(the_list.main([*arguments, SLOT]), 1)
+        self.assertEqual(errors.getvalue(), new_item_answer.refused_answer(
+            ANSWER, (the_list.question_answer_command(MORTY.id, saved.id, SLOT),)) + "\n")
 
     def test_reopened_question_keeps_the_turn(self) -> None:
         """A question to nate that is open again still waits for him after the move of a change with an old question."""

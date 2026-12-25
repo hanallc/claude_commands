@@ -925,7 +925,7 @@ class ReviewPageTests(ReviewPageFixture):
                 self.assertEqual(snapshot.records[created.key], cache.get().records[created.key])
                 self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
                 with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-                    self.assertTrue(change_page.answer_item(created.saved.key, 'The check passed.', created.saved.reply_token, self.status))
+                    self.assertTrue(review_submissions.answer(created.saved.key, 'The check passed.', created.saved.owner))
         open_keys = {item.key for item in review_items.read_open(self.root)}
         new_keys = {item.key for item in published}
         self.assertEqual(open_keys & new_keys, {item.key for item in published[:2]})
@@ -945,7 +945,7 @@ class ReviewPageTests(ReviewPageFixture):
         created = cache.create_submission(request)
         before = cache.get().render(show='all').decode()
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-            self.assertTrue(review_submissions.answer(created.saved.key, 'Use the wide layout.', created.saved.reply_token))
+            self.assertTrue(review_submissions.answer(created.saved.key, 'Use the wide layout.', created.saved.owner))
         fresh = review_page.build_snapshot(self.root)
         self.assertEqual(fresh.records[created.key].type, review_items.ReviewType.RESPONSE)
 
@@ -1003,7 +1003,7 @@ window.fetch=(url,options)=>{
         with legacy_question_store():
             saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-            self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
+            self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.owner))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         initial = cache.get()
         source = browser_pages(initial, ('open',))['open']
@@ -2402,7 +2402,7 @@ function installCardTransport(view){
         card = retained_body(cache.get(), created.key)
         self.assertNotIn(b'<h3>Page data</h3>', card)
         self.assertNotIn(b'Open &lt;1&gt;', card)
-        answered = change_page.answer_item(created.saved.key, 'The display is correct.', created.saved.reply_token, self.status)
+        answered = review_submissions.answer(created.saved.key, 'The display is correct.', created.saved.owner)
         self.assertTrue(answered)
         self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
         record = investigation.load(created.saved.owner, created.saved.id)
@@ -2643,8 +2643,8 @@ function installCardTransport(view){
         owner = self.ready_submission_recipient()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id))
-        self.assertTrue(change_page.answer_item(created.saved.key, 'The proposal is ready.',
-                                                created.saved.reply_token, self.status))
+        self.assertTrue(review_submissions.answer(created.saved.key, 'The proposal is ready.',
+                                                created.saved.owner))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         words = 'Which checks should the proposal run?'
         before = cache.get()

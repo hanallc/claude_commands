@@ -136,7 +136,7 @@ class OldNumbersEndTests(unittest.TestCase):
             self.assertEqual(len(failed), 1)
         else:
             saved = send()
-        self.assertTrue(review_submissions.answer(saved.key, "Use A.", saved.reply_token))
+        self.assertTrue(review_submissions.answer(saved.key, "Use A.", saved.owner))
         retry = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
         self.assertEqual((saved.id, retry.key), (saved.path.stem, saved.key))
         target = review_items.read_reply_target(saved.path.parent, f"producer/{saved.id}", staff.snapshot())

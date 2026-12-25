@@ -3557,7 +3557,7 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
     with select_question(production, selector, action, identities, only_open=only_open) as selected:
         if isinstance(selected, QuestionRecord) and "review_submission" in selected.item:
             if action == "reply":
-                raise RegistrationFailure(action, "Use the scoped reply for the sent Question from Review.")
+                raise RegistrationFailure(action, "Use the answer command of the List item for a sent Question.")
             if action not in ("answer", "mark-important"):
                 raise RegistrationFailure(action, "This command cannot change a sent Question. Use Review.")
             scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
@@ -3893,14 +3893,13 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
         write_question_record(current)
 
 
-def _submission_reply_target(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str,
+def _submission_reply_target(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str,
                              owner: staff.StaffId) -> tuple[QuestionRecord, bool]:
     # TEMPORARY: removed in List 2973 phase 4
     current = read_review_question(path, owner)
     details = review_submission(current)
     if current.owner != owner or current.item.get("review_id") != key.item_id or details.request_id != key.request_id:
         raise record_store.SubmissionError("The selected Question changed.")
-    new_item_dialog.require_reply_token(details, token)
     exchanges = current.item.get("followups", [])
     # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
     saved = console_text.saved_form(words, reply_review_key(current, key.request_id))
@@ -3911,31 +3910,31 @@ def _submission_reply_target(path: Path, key: new_item_dialog.ScopedSubmissionKe
     return current, repeated
 
 
-def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
+def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, answerer: staff.StaffId, *,
                         owner: staff.StaffId) -> bool:
     """Review and save a reply to a question sent by the user."""
-    return prepare_submission_reply(path, key, words, token, owner=owner)()
+    return prepare_submission_reply(path, key, words, answerer, owner=owner)()
 
 
 class _SaveSourceReply(Protocol):
     def __call__(self, record: QuestionRecord, members: staff.StaffSnapshot, *,
-                 words: str, question_id: str, prompt: str) -> bool | None: ...
+                 words: str, question_id: str, prompt: str, answerer: staff.StaffId | None = None) -> bool | None: ...
 
 
 def _save_list_reply(record: QuestionRecord, members: staff.StaffSnapshot, *,
-                     words: str, question_id: str, prompt: str) -> bool | None:
+                     words: str, question_id: str, prompt: str, answerer: staff.StaffId | None = None) -> bool | None:
     save = cast(_SaveSourceReply, import_module("scripts.review_links.answer_sources").save_source_reply)
-    result = save(record, members, words=words, question_id=question_id, prompt=prompt)
+    result = save(record, members, words=words, question_id=question_id, prompt=prompt, answerer=answerer)
     if result is None and list_question_path(record.path):
         raise RegistrationFailure("reply", "Cannot select one open List question.")
     return result
 
 
-def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
+def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, answerer: staff.StaffId, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
     words = _reply_text(words)
-    selected, repeated = _submission_reply_target(path, key, words, token, owner)
+    selected, repeated = _submission_reply_target(path, key, words, owner)
     review_key = reply_review_key(selected, key.request_id)
     settled = (console_text.Settled(words) if repeated
                else review_console_reply(selected, words, key.request_id, key=review_key))
@@ -3943,7 +3942,7 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     def save() -> bool:
         with (outstanding_lock(state_root() / "outstanding" / (owner + ".json")),
               _question_number_lock(owner)):
-            current, same_answer = _submission_reply_target(path, key, words, token, owner)
+            current, same_answer = _submission_reply_target(path, key, words, owner)
             if same_answer:
                 return False
             if current != selected:
@@ -3951,11 +3950,12 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
             if (followup := current.item.get("followup")) is not None:
                 saved_reply = _save_list_reply(replace(current, reply_unavailable=settled.unavailable or ""),
                                                staff.snapshot(), words=settled.words,
-                                               question_id=current.pending_id or key.request_id, prompt=followup["text"])
+                                               question_id=current.pending_id or key.request_id, prompt=followup["text"],
+                                               answerer=answerer)
                 if saved_reply is not None:
                     console_text.clear_refusal(review_key)
                     return saved_reply
-            record_followup_reply(current.item, settled.words, current.owner, review_unavailable=settled.unavailable)
+            record_followup_reply(current.item, settled.words, answerer, review_unavailable=settled.unavailable)
             # TEMPORARY: removed in List 2973 phase 2
             write_question_record(current)
             console_text.clear_refusal(review_key)
@@ -3979,7 +3979,7 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
         raise RegistrationFailure("reply", f"{record.owner}/{identity or record.path.name}: no longer open")
     delivery = change_routing.delivery_path(change_routing.review_root(), current.path, current.path.stem)
     if "review_submission" in current.item:
-        raise RegistrationFailure("reply", "Use the scoped reply from the Review item.")
+        raise RegistrationFailure("reply", "Use the answer command of the List item.")
     exchange = change_routing.delivery_slots(delivery).question
     if question_id and list_question_path(current.path):
         conversation = list_records.load_question_item(current.path).conversation

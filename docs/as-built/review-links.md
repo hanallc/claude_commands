@@ -1627,7 +1627,7 @@ Legacy Questions in Review offer Answer and Send feedback in the closing group.
 A Response shows the original Question, the owner's latest answer, its time and the log.
 **Got it** sends Your words to the owner as feedback and closes the native Question.
 With an empty field, **Got it** marks the Question read and closes it.
-**Ask a follow-up** sends Your words to the same owner with a new reply token for the same key.
+**Ask a follow-up** sends Your words to the same owner with a new wait for the same key.
 The Your words placeholder explains what each button does.
 When Undo is enabled, the Response stays visible until the follow-up Undo toast appears.
 The Question waits for that reply, then returns as a Response with the same key.
@@ -1640,8 +1640,8 @@ The native Question, Proposal, Investigation or Bug stores `review_submission.re
 Each new item or wait gets a random nonce.
 Review derives a 43-character token from the nonce and the shared key with HMAC-SHA256.
 The note stores only the nonce and the SHA-256 hash for this token.
-The reply command hashes its token and compares the hashes in constant time.
-Either machine can verify a reply from the note alone.
+The hash names one wait, so a late delivery record cannot change a newer wait.
+An answer command with an earlier token uses the hash only to find the wait that it names.
 
 Each server stores the 32-byte secret key in `$XDG_STATE_HOME/review-links/reply-token.key` with mode `0600`.
 The default path is `~/.local/state/review-links/reply-token.key`.
@@ -1653,17 +1653,24 @@ On first use, the Mac copies the key from natedev over SSH and checks its size b
 If another process saves the key first, the Mac reads that file.
 Both servers keep the existing key if they cannot read it or if it has an invalid size.
 New delivery records store the submission key and hash.
-The sender reads the nonce from the note and checks the derived token against the hash before sending it.
-If token derivation fails during delivery, the server records a delivery failure and returns HTTP 503.
+No message has the token, so a delivery does not need the key.
 Send uses the transport result even if the server cannot save the delivery failure.
 The dialog shows the error and keeps the draft for another Send.
 A retry after the wait ends returns the existing item without sending another message.
 
 Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
 The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
-Use the delivered `change_page.py answer-question` command for a Proposal, Investigation or Bug.
-A Question on the List has the `the_list.py answer` command, which needs no reply token.
-A `change_page.py answer-question` command with a token from an earlier message still saves the answer.
+A Question, Proposal, Investigation or Bug on the List has the `the_list.py answer` command.
+A New item with no List item has the `change_page.py answer-question` command with its full key.
+The two commands use one check: an agent on the route of the New item can answer, and the first answer stays.
+The saved author is the agent that ran the command. No command needs a token.
+After a follow-up, that command also has `--question <id>-2`, with the number of the wait.
+A reply code or no `--question` value in an earlier command only tells which wait the command names. The code gives no permission.
+A command that names an answered wait saves nothing.
+The command reaches the machine of the item over SSH with the session of its caller.
+The Mac uses its staff copy first. When the caller cannot answer with that copy, the Mac reads the staff record of natedev one time.
+A refusal prints the reason, the words of the answer and the command that works, with the machine of the request.
+When the result of a forward is not known, the output also has the words and the command.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.

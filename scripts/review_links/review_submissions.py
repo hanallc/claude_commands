@@ -3161,24 +3161,81 @@ def _located_reply(key: str) -> LocatedSubmission:
 
 
 @dataclass(frozen=True)
-class QuestionReply:
-    """The first agent that can answer a New item question, and its answer command. It has no reply code."""
+class SavedAnswer:
+    """The newest answer of an agent to a New item, with its real author."""
+    sender: staff.StaffId
+    words: str
+
+
+@dataclass(frozen=True)
+class SentItem:
+    """What the native record says about the answer of a New item.
+
+    Nate opens the first wait with the New item. Each follow-up of nate on its card opens the next wait.
+    A Proposal has only the day when nate sent it.
+    """
+    owner: staff.StaffId
+    filed: str
+    filed_day: str
+    awaiting_reply: bool
+    answer: SavedAnswer | None
+    record_key: str
+    wait: int
+    reply_hash: str
+
+
+def sent_item(key: str) -> SentItem:
+    """Read the owner, the wait and the newest answer of a New item, on the List or in its source store."""
+    located = _located_reply(key)
+    record, owner = located.record, located.destination.owner
+    filed = filed_day = record_key = ""
+    match record:
+        case update_registration.QuestionRecord():
+            log = review_events.decode(record.item.get("review_log", ""))
+        case Issue():
+            log, filed_day = proposal_issue.review_log(record), record.value("date_created")
+            record_key = cast(Callable[[Issue], str], import_module("scripts.review_links.review_items").proposal_key)(record)
+        case investigation.Investigation():
+            log, filed, record_key = record.log, record.filed, investigation.investigation_record_key(record)
+    answer = next((SavedAnswer(staff.StaffId(event.who), event.words.removeprefix("Answer: "))
+                   for event in reversed(log) if event.words.startswith("Answer: ")), None)
+    if answer is None and isinstance(record, investigation.Investigation) and record.answered:
+        answer = SavedAnswer(owner, record.answer)
+    follow_ups = sum(event.who == "nate" and event.words.startswith("question: ") for event in log)
+    return SentItem(owner, filed, filed_day, _awaiting_reply(record), answer, record_key, 1 + follow_ups, located.details.reply_token_sha256)
+
+
+def list_place(key: str) -> tuple[staff.StaffId, str] | None:
+    """Return the List producer and the item ID of a New item. With no active List producer it has no List item."""
+    located = _located_reply(key)
+    path, record = located.destination.path, located.record
+    if isinstance(record, update_registration.QuestionRecord):
+        if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
+            return None
+        return list_records.question_store(path).owner, list_records.load_question_item(path).id
+    if isinstance(record, investigation.Investigation):
+        place = record.list_destination
+    elif proposal_issue.on_list(path):
+        row = proposal_issue.list_row(path)
+        return row.keeper, row.item.id
+    else:
+        reservation = cast(Callable[[Path], object], import_module("scripts.production.the_list").review_reservation)
+        place = reservation(list_filing_reservation(located.details))
+    return (place.keeper, f"L{place.number}") if isinstance(place, list_destination.ListDestination) else None
+
+
+@dataclass(frozen=True)
+class ListReply:
+    """The first agent that can answer a New item on the List, and its answer command. No open wait gives no command."""
     receiver: staff.StaffId
     command: str
 
 
-def list_question_reply(key: str) -> QuestionReply | None:
-    """Return the reply of a question that waits on the List. Each other item type keeps its reply code."""
-    if read_submission_key(key).kind is not SubmissionKind.QUESTION:
-        return None
-    path = _located_reply(key).destination.path
-    # With no active List producer the question has no List item, so the answer command cannot find it.
-    if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
-        return None
-    newest_reply = cast(Callable[[Path], tuple[staff.StaffId, str] | None],
-                        import_module("scripts.production.the_list").newest_question_reply)
-    found = newest_reply(path)
-    return QuestionReply(*found) if found is not None else None
+def list_reply(key: str) -> ListReply | None:
+    """Return the reply of a New item on the List. Return None when it has no List item."""
+    reply = cast(Callable[[str], tuple[staff.StaffId, str] | None],
+                 import_module("scripts.production.the_list").sent_item_reply)(key)
+    return ListReply(*reply) if reply is not None else None
 
 
 def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
@@ -3532,8 +3589,12 @@ def sent_question_path(scoped: ScopedSubmissionKey, members: staff.StaffSnapshot
         yield located.destination.path
 
 
-def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapshot | None = None) -> bool:
-    """Apply the scoped reply to the native record."""
+def answer(key: str, words: str, answerer: staff.StaffId, *, members: staff.StaffSnapshot | None = None,
+           wait: int | None = None) -> bool:
+    """Save the answer in the native record with its real author. the_list checks that this agent can answer.
+
+    With a wait number, a follow-up that opens a new wait before the save refuses the answer.
+    """
     scoped = read_submission_key(key)
     words = read_words(words.strip(), "Answer")
     try:
@@ -3542,13 +3603,15 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
             owner = located.destination.owner
         match scoped.kind:
             case SubmissionKind.QUESTION:
-                save = update_registration.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
+                save = update_registration.prepare_submission_reply(path, scoped, words, answerer, owner=owner)
             case SubmissionKind.PROPOSAL:
-                save = proposal_issue.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
+                save = proposal_issue.prepare_submission_reply(path, scoped, words, answerer, owner=owner)
             case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
-                save = investigation.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
-        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(reply_token)))
-        with exclusive(question_record.lock_path(path, reference)), scoped_submission(scoped, members=members) as current:
+                save = investigation.prepare_submission_reply(path, scoped, words, answerer, owner=owner)
+        # The save refuses a record that changed after its preparation, so this read covers the time before it.
+        if wait is not None and sent_item(key).wait != wait:
+            raise SubmissionError("The selected item changed.")
+        with exclusive(question_record.lock_path(path, scoped.request_id)), scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()

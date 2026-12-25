@@ -1491,10 +1491,10 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             title_line = _summary_title_line(saved, saved.owner)
             message = (f'New {label} {_submission_reference(saved)}{source}.{assignment_line}\n\n{words or saved.words}{title_line}{evidence}\n\n'
                        + change_page.reply_command(saved.key))
-            question = review_submissions.list_question_reply(saved.key)
+            reply = review_submissions.list_reply(saved.key)
             record: change_page.StoredReviewMessage = {
                 'source': str(path), 'row': row, 'saved': True,
-                'owner': question.receiver if question is not None else saved.owner,
+                'owner': reply.receiver if reply is not None else saved.owner,
                 'message': message, 'submission_request': row, 'scoped_reply': command,
             }
             page = change_page.ReviewMessagePage(path, path.parent, (row,), '', record)

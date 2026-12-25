@@ -5,7 +5,6 @@ import base64
 import io
 import json
 import os
-import re
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -674,9 +673,8 @@ class ProposalMoveTests(ListPageFixture):
                 with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
                     self.assertEqual(change_page.resend_submission_reply(key), item.id)
                 send.assert_called_once()
-                token = re.search(r"--question (\S+)", cast(str, send.call_args.args[2]))
-                assert token is not None
-                self.assertTrue(review_submissions.answer(key, "Both names", token[1]))
+                self.assertIn(change_page.scoped_reply_message(key).text, cast(str, send.call_args.args[2]))
+                self.assertTrue(review_submissions.answer(key, "Both names", OWNER.id))
                 self.assertTrue(change_page.answered_submission_notice(saved))
                 with self.assertRaises(change_page.ClosedQuestionSource):
                     change_page.check_review_question_source(saved, scoped.request_id, question)
@@ -697,23 +695,23 @@ class ProposalMoveTests(ListPageFixture):
                 page = change_page.ReviewMessagePage(path, self.folder, (row,), "", record)
                 delivery = change_page.MessageDelivery(page, row, (OWNER.id,), message, "saved-attempt")
                 outbound = change_page.outbound_review_message(delivery)
-                self.assertEqual(outbound.text, "Choose the names\n" + change_page.reply_command(key, reply_tokens.derive(proof)))
+                self.assertEqual(outbound.text, "Choose the names\n" + change_page.scoped_reply_message(key).text)
                 with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
                     self.assertEqual(change_page.resend_submission_reply(item.id), item.id)
                 self.assertEqual(send.call_args.args[2], f"Reply command for {item.id}.\n\n"
-                                 + change_page.reply_command(key, outbound.token))
+                                 + change_page.scoped_reply_message(key).text)
                 self.assertTrue(review_submissions.attach_page_screenshot(key, base64.b64decode(PNG)))
                 self.assertIs(review_submissions.attach_submission_screenshot(scoped, base64.b64decode(PNG)),
                               review_submissions.ScreenshotAttachment.ALREADY_ATTACHED)
                 with review_submissions.scoped_submission(scoped) as located:
                     self.assertIn(review_submissions.PAGE_SCREENSHOT, located.details.images)
                     self.assertEqual(located.saved().key, key)
-                self.assertTrue(review_submissions.answer(key, "Both names", outbound.token))
+                self.assertTrue(review_submissions.answer(key, "Both names", OWNER.id))
                 saved = list_records.load(MORTY.id, item.id)
                 reply, = saved.filed_exchanges
                 self.assertEqual((reply.asker, reply.question), (OWNER.id, "Answer: Both names"))
                 self.assertEqual((saved.state, saved.closed, saved.closing_words), (item.state, item.closed, item.closing_words))
-                self.assertFalse(review_submissions.answer(key, "Both names", outbound.token))
+                self.assertFalse(review_submissions.answer(key, "Both names", OWNER.id))
                 self.assertEqual(list_records.load(MORTY.id, item.id), saved)
                 self.assertEqual(path.read_bytes(), original)
 
@@ -856,7 +854,7 @@ class ProposalMoveTests(ListPageFixture):
             case "prepare_submission_reply":
                 scope = new_item_dialog.ScopedSubmissionKey(new_item_dialog.SubmissionKind.PROPOSAL, OWNER.id,
                                                             f"P{before.number}", "request-1")
-                save = proposal_issue.prepare_submission_reply(path, scope, "Both names", token, owner=OWNER.id)
+                save = proposal_issue.prepare_submission_reply(path, scope, "Both names", OWNER.id, owner=OWNER.id)
                 self.assertTrue(save())
                 reply = saved().filed_exchanges[-1]
                 self.assertEqual((reply.asker, reply.question), (OWNER.id, "Answer: Both names"))

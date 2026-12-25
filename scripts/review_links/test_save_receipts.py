@@ -903,7 +903,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         owner = case.ready_submission_recipient()
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
         sent = review_submissions.submit(request)
-        self.assertTrue(review_submissions.answer(sent.key, "Use the wide layout.", sent.reply_token))
+        self.assertTrue(review_submissions.answer(sent.key, "Use the wide layout.", sent.owner))
         record = review_submissions.submit(request).record
         assert isinstance(record, update_registration.QuestionRecord)
         attempt = uuid4().hex

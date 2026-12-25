@@ -562,7 +562,8 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (12, "copy", 0), (12, "same", 0), (12, "title", 1),
+            (13, "copy", 0), (13, "same", 0), (13, "title", 1),
+            (12, "copy", 0), (12, "same", 0), (12, "step", 0), (12, "feedback", 0), (12, "title", 1),
             (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 0), (11, "parked", 0),
             (11, "title", 1),
             (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
@@ -628,7 +629,7 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 12:
+                if version < 13:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if version < 11 and change in ("feedback", "legacy"):
@@ -679,7 +680,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 12)
+                self.assertEqual(repaired["version"], 13)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -5526,7 +5527,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(self.command("type-move", "--write"), (1, "", "the_list: only the List producer can run type-move\n"))
             self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", f"the_list: no List folder for keeper {BOB.id}\n"))
+                             (1, "", f"the_list: no List folder for keeper {BOB.id}\n{new_item_answer.refused_answer('Answer')}\n"))
         legacy = self.add(changes={"producer": OTHER.id})
         self.write_legacy_question(legacy, question_record.Question("Q1", START.isoformat(), "Which check passed?"))
         folder = list_records.folder(BOB.id)
@@ -5537,7 +5538,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OWNER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
+                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"
+                              + new_item_answer.refused_answer("Answer", (
+                                  the_list.question_answer_command(BOB.id, legacy.id, "Q1"),)) + "\n"))
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(the_list.records(MORTY.id), [item])
         legacy = self.legacy_item(BOB, list_records.ItemState.WORKING)
@@ -5547,7 +5550,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
+                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"
+                              + new_item_answer.refused_answer("Answer", (
+                                  the_list.question_answer_command(BOB.id, legacy.id, "Q1"),)) + "\n"))
         self.assertEqual(list_records.load(BOB.id, legacy.id), opened)
         self.assertEqual(self.notices, [])
 
@@ -7062,11 +7067,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         made = self.add("Chart: show the memory of the row")
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = list_question_delivery.ask_question(MORTY.id, source.id, list_records.PageRequest("ask", "question", "Why?"), status)
-        refused = f"the_list: {new_item_answer.REFUSAL}\n"
+        commands = (the_list.question_answer_command(MORTY.id, source.id, "Q1"),)
         self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "It is a new List item."),
-                         (1, "", refused))
+                         (1, "", f"the_list: {new_item_answer.REFUSAL}\n"
+                          + new_item_answer.refused_answer("It is a new List item.", commands) + "\n"))
         self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "Done.", "--new-item", "L999"),
-                         (1, "", "the_list: No List item L999.\n"))
+                         (1, "", f"the_list: No List item L999.\n{new_item_answer.refused_answer('Done.', commands)}\n"))
         self.assertEqual(new_item_answer.answer_text("Open the New item window.", ""), "Open the New item window.")
         self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "It is a new item.",
                                       "--new-item", made.id), (0, f"answered {source.id}\n", ""))
@@ -7489,7 +7495,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       ("Q1", " \t ", "Enter an answer first.")):
             with self.subTest(identity=identity, text=text):
                 self.assertEqual(self.command("answer", item.id, "--question", identity, "--text", text),
-                                 (1, "", f"the_list: {error}\n"))
+                                 (1, "", f"the_list: {error}\n{new_item_answer.refused_answer(text, ())}\n"))
                 self.assertEqual(path.read_bytes(), before)
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = list_question_delivery.ask_question(MORTY.id, item.id, list_records.PageRequest("request-1", "question", "Which check passed?"), status)
@@ -7509,7 +7515,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         ])
         before = path.read_bytes()
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "A second answer."),
-                         (1, "", "the_list: This question already has an answer.\n"))
+                         (1, "", "the_list: This question already has an answer.\nThe answer is not saved. Your words were:\n"
+                          + "A second answer.\nNo question waits for this answer.\n"))
         self.assertEqual(path.read_bytes(), before)
 
         # BOB is the new producer. The question goes to OTHER, and an old question goes to MORTY.
@@ -7540,7 +7547,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 refused = OTHER if legacy_question else RUNNER
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": refused.current_session}):
                     self.assertEqual(self.command(*args),
-                        (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
+                        (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"
+                         + new_item_answer.refused_answer("The check passed.", (
+                             the_list.question_answer_command(keeper, assigned.id, "Q1"),)) + "\n"))
                 self.assertEqual(list_records.load(keeper, assigned.id), reassigned)
                 morty_item = list_records.load(MORTY.id, assigned.id)
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
@@ -7674,7 +7683,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(closed.log[-2].what, archived)
                     self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                                 (1, "", "the_list: This item has no open question.\n"))
+                                 (1, "", "the_list: This item has no open question.\n"
+                                  + new_item_answer.refused_answer("The report.", ()) + "\n"))
                 self.assertIsInstance(list_question_delivery.ask_question(MORTY.id, item.id, pending, status),
                                       change_page.NoMessageDelivery)
                 with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed") as refusal:
@@ -9343,10 +9353,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
         missing = staff.StaffId("no-such-keeper")
         cases = ((OTHER, ("update", "--id", item.id, "--keeper", missing, "--next-step", "Check it."), "update"),
                  (MORTY, ("answer", item.id, "--keeper", missing, "--question", "Q1", "--text", "Done."), "answer"))
+        returned = {"update": "", "answer": new_item_answer.refused_answer("Done.") + "\n"}
         for caller, args, name in cases:
             with (self.subTest(command=name),
                   patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session})):
-                self.assertEqual(self.command(*args), (1, "", f"the_list: no List folder for keeper {missing}\n"))
+                self.assertEqual(self.command(*args), (1, "", f"the_list: no List folder for keeper {missing}\n" + returned[name]))
                 self.assertFalse(list_records.folder(missing).parent.exists())
 
     def test_a_question_of_nate_takes_only_older_requests_out_of_needs_me(self) -> None:

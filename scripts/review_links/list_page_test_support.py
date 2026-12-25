@@ -1547,7 +1547,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                     f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
                     'Which layout should I use?', new_item_dialog.NoEvidence()))
             with patch.object(answer_sources, 'file_saved_submission'):
-                self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+                self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.owner))
             item = self.add("Check the linked Response")
             key = review_items.submission_review_key(sent)
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")

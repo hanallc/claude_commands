@@ -428,7 +428,7 @@ class InvestigationTests(unittest.TestCase):
 
         with patch.object(review, "review_question", side_effect=read_draft) as reader:
             self.assertTrue(investigation.answer_submission(path, new_item_dialog.read_submission_key(key),
-                                                            answer, token, owner=OWNER.id))
+                                                            answer, OWNER.id, owner=OWNER.id))
         reader.assert_called_once()
         self.assertFalse(reply_tokens.path().exists())
 

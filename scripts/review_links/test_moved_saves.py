@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -25,7 +25,8 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
-from scripts.production import change_move, change_review, item_changes, record_store
+from scripts.production import change_move, change_review, item_changes, proposal_issue, record_store
+from scripts.agents import remote
 from scripts.production.change_review_test_support import pictured_changes
 from scripts.production import producer_map
 from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
@@ -36,13 +37,33 @@ from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, list_question_delivery, moved_saves
-from scripts.review_links import new_item_dialog, old_addresses, page_frame
-from scripts.review_links import reply_proofs, review_actions, review_events, review_items, review_later, review_link, review_page, review_save_bug
+from scripts.review_links import new_item_dialog, old_addresses, page_frame, question_record
+from scripts.review_links import reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_log, save_receipts, send_hold, serve
 from scripts.lib.user_zone import user_zone
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, ReviewPageFixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.test_review_submissions import PNG
+
+
+@dataclass(frozen=True)
+class SentForm:
+    """One kind of New item and the store that holds it."""
+    kind: new_item_dialog.SubmissionKind
+    family: Family
+    route: Route
+
+    @property
+    def to_producer(self) -> bool:
+        return self.route is Route.MOVED and self.kind is not new_item_dialog.SubmissionKind.QUESTION
+
+
+QUESTION_FORM = SentForm(new_item_dialog.SubmissionKind.QUESTION, Family.QUESTIONS, Route.MOVED)
+# A route stays moved, so each family uses its source store first.
+SENT_FORMS = (QUESTION_FORM, *(SentForm(kind, family, route) for route in (Route.SOURCE, Route.MOVED) for kind, family in (
+    (new_item_dialog.SubmissionKind.BUG, Family.INVESTIGATIONS),
+    (new_item_dialog.SubmissionKind.INVESTIGATION, Family.INVESTIGATIONS),
+    (new_item_dialog.SubmissionKind.PROPOSAL, Family.PROPOSALS))))
 
 
 class MovedSaveTests(ReviewLinksServerFixture):
@@ -895,7 +916,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         request = case.submission_request(new_item_dialog.SubmissionKind.BUG, row.keeper)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
         key = review_items.submission_review_key(saved)
-        proof, token, _ = self.put_legacy_reply_proof_in_note(saved)
+        proof, _, _ = self.put_legacy_reply_proof_in_note(saved)
         original = saved.path.read_bytes()
         family = Family.INVESTIGATIONS
         held = send_hold.new_hold_id()
@@ -945,7 +966,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
             investigation.write_review_submission(saved.path, record, details)
         self.assertEqual(investigation.load(row.keeper, saved.id).submission, details)
         for changed in (True, False):
-            self.assertIs(review_submissions.answer(saved.key, "Use the menu.", token), changed)
+            self.assertIs(review_submissions.answer(saved.key, "Use the menu.", row.keeper), changed)
         self.assertEqual(investigation.load(row.keeper, saved.id).answer, "Use the menu.")
         self.assertEqual(saved.path.read_bytes(), original)
 
@@ -1552,12 +1573,12 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertIn(saved.words, cast(str, sent.call_args.args[2]))
             self.assertEqual(change_page.resend_submission_reply(saved.key), saved.id)
             self.assertEqual(sent.call_count, 2)
-        self.assertTrue(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
-        self.assertFalse(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
+        self.assertTrue(review_submissions.answer(saved.key, "The label was wrong.", saved.owner))
+        self.assertFalse(review_submissions.answer(saved.key, "The label was wrong.", saved.owner))
         with self.assertRaisesRegex(Exception, "not waiting for a reply"):
             _ = change_page.resend_submission_reply(saved.key)
         with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
-            _ = review_submissions.answer(saved.key, "Another answer.", saved.reply_token)
+            _ = review_submissions.answer(saved.key, "Another answer.", saved.owner)
         current = list_records.load(row.keeper, item.id)
         self.assertIs(current.state, list_records.ItemState.CLOSED)
         self.assertEqual((current.owner, current.marks), (closed.owner, closed.marks))
@@ -1591,12 +1612,12 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
         before = unread()
         for changed in (True, False):
-            self.assertIs(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token), changed)
+            self.assertIs(review_submissions.answer(saved.key, "The label was wrong.", saved.owner), changed)
             late = [reply for reply in unread() if reply not in before]
             self.assertEqual([words for _, words in late], ["The label was wrong."])
         _ = the_list.mark_read(row.keeper, listed.id, source="nate")
         self.assertEqual(unread(), [])
-        self.assertFalse(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
+        self.assertFalse(review_submissions.answer(saved.key, "The label was wrong.", saved.owner))
         self.assertEqual(unread(), [])
 
     def test_new_investigation_waits_on_its_item_for_a_producer(self) -> None:
@@ -1656,7 +1677,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         record = investigation.load(saved.owner, item.id)
         self.assertEqual((record.state, record.answered, record.read), (investigation.InvestigationState.READ, "", ""))
         for changed in (True, False):
-            self.assertIs(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token), changed)
+            self.assertIs(review_submissions.answer(saved.key, "The label was wrong.", saved.owner), changed)
         current = list_records.load(keeper, item.id)
         self.assertIs(current.state, list_records.ItemState.CLOSED)
         self.assertEqual(investigation.load(saved.owner, item.id).answer, "The label was wrong.")
@@ -1678,7 +1699,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual((current.state, current.closed, current.producer), (closed.state, closed.closed, producer))
         self.assertEqual(current.unread_since, closed.unread_since)
         self.assertIsInstance(review_submissions.list_filing_route(saved), dict)
-        self.assertTrue(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
+        self.assertTrue(review_submissions.answer(saved.key, "The label was wrong.", saved.owner))
 
     def test_later_producer_change_stays_after_the_producer_recovery(self) -> None:
         for returned in (False, True):
@@ -1738,13 +1759,33 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
     def runner_question(self, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
         """Ask a showrunner a question from New item after the move of the questions."""
+        return self.runner_item(QUESTION_FORM, words)
+
+    def runner_item(self, form: SentForm, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
+        """Send one New item, and give its List item."""
+        question = form.kind is new_item_dialog.SubmissionKind.QUESTION
         case, _, row = self.filed_studio_team_question()
-        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
-        saved = review_submissions.submit(replace(
-            case.submission_request(new_item_dialog.SubmissionKind.QUESTION, case.ready_submission_recipient().id), words=words,
-            page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
-        item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
-        return saved, item.id, row.keeper
+        recipient = fixture_member("producer", name="asked-producer") if form.to_producer else case.ready_submission_recipient()
+        if form.route is Route.MOVED:
+            if not question:
+                family_move.write_plan(family_move.Plan(form.family, row.keeper, ()))
+            list_settings.write_routes(list_records.folder(row.keeper), {form.family: Route.MOVED})
+        producer = fixture_member("producer", name="page-producer")
+        # The dialog sends a report to a producer only. An older report can have a showrunner.
+        purpose = (investigation.InvestigationPurpose.BUG_REPORT if form.kind is new_item_dialog.SubmissionKind.BUG
+                   else investigation.InvestigationPurpose.LIST_INVESTIGATION)
+        with (investigation.file_for_list(purpose),
+              patch.object(review_submissions, "_list_filing_producer", return_value=producer),
+              nullcontext() if question else patch.object(review_submissions, "base_kind", return_value="producer")):
+            saved = review_submissions.submit(replace(
+                case.submission_request(form.kind, recipient.id), words=words, page="studio",
+                page_recipient=new_item_dialog.PageRecipient.SELECTED), initial_delivery=(
+                    review_submissions.NO_INITIAL_DELIVERY if question else review_submissions.InitialDelivery()))
+            review_actions.ensure_submission_list_item(saved.address)
+        place = review_submissions.list_place(saved.key)
+        assert place is not None
+        keeper, identity = place
+        return saved, identity, keeper
 
     def question_agents(self, saved: review_submissions.SavedSubmission) -> tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow]:
         """Return the showrunner that nate asked, its producer and the holder of the last resort duty."""
@@ -1758,14 +1799,25 @@ class MovedSaveTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(producer_map, "read_rows", return_value=rows))
         return runner, producer, last
 
+    def route_agents(self, saved: review_submissions.SavedSubmission) -> tuple[staff.StaffRow, ...]:
+        """Return each agent of the route in order. A producer that nate asked has no other producer."""
+        asked, producer, last = self.question_agents(saved)
+        return (asked, last) if asked.kind == producer.kind else (asked, producer, last)
+
     def record_order(self, saved: review_submissions.SavedSubmission, identity: str, sent: list[tuple[staff.StaffId, str]]
                      ) -> Callable[..., None]:
-        """Check that each order has the full question and the full answer command, and keep it."""
+        """Check that each order has the full words and the full answer command, and keep it."""
+        scoped = new_item_dialog.read_submission_key(saved.key)
+        noun = scoped.kind.value
+        question = saved.id if scoped.kind is new_item_dialog.SubmissionKind.QUESTION else scoped.item_id
+        sent_words = {"question": "asked a question", "investigation": "sent an investigation"}.get(noun, f"sent a {noun}")
+
         def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
             self.assertTrue(urgent and once_key)
-            self.assertTrue(text.startswith("URGENT: nate asked a question on List item "))
-            self.assertTrue(text.endswith(f"nate's question: {saved.words}"))
-            self.assertRegex(text, f"the_list.py answer {identity} --keeper .* --question {saved.id} --text '<your answer>'")
+            self.assertTrue(text.startswith(f"URGENT: nate {sent_words} on List item "), text)
+            self.assertIn(f"\nnate's {noun}: {saved.words}", text)
+            self.assertRegex(text, f"the_list.py answer {identity} --keeper .* --question {question} --text '<your answer>'")
+            self.assertEqual("set the item to Working or Queued" in text, noun != "question")
             self.assertNotIn(saved.reply_token, text)
             sent.append((recipient.id, text))
         return record
@@ -1822,7 +1874,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         with self.assertRaisesRegex(Exception, "not waiting for a reply"):
             _ = change_page.resend_submission_reply(saved.key)
         with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
-            _ = review_submissions.answer(saved.key, "Use the wide one.", saved.reply_token)
+            _ = review_submissions.answer(saved.key, "Use the wide one.", saved.owner)
 
     def test_a_waiting_new_item_question_goes_along_its_route_and_shows_late(self) -> None:
         """List 5816: the first message to the producer was lost, and no reminder found the question for three days."""
@@ -1897,8 +1949,12 @@ class MovedSaveTests(ReviewLinksServerFixture):
                      stopped: set[staff.StaffId], sent: list[tuple[staff.StaffId, str]]
                      ) -> Callable[[int], list[staff.StaffId]]:
         """Return the reminder job at a number of minutes after the question. It gives the receivers of its orders."""
-        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
-        asked = datetime.fromisoformat(waiting.question.asked_at)
+        item = list_records.load(keeper, identity)
+        if new_item_dialog.read_submission_key(saved.key).kind is new_item_dialog.SubmissionKind.QUESTION:
+            waiting, = the_list.waiting_native_questions(item)
+            asked = datetime.fromisoformat(waiting.question.asked_at)
+        else:
+            asked = datetime.fromisoformat(review_submissions.sent_item(saved.key).filed or list_records.time_text(item.opened))
 
         def is_stopped(member: staff.StaffRow) -> bool:
             return member.id in stopped
@@ -2363,11 +2419,457 @@ class MovedSaveTests(ReviewLinksServerFixture):
     def test_an_old_command_with_a_code_and_the_new_command_save_one_answer(self) -> None:
         saved, identity, keeper = self.runner_question("Why does the page show unknown?")
         _, producer, _ = self.question_agents(saved)
-        self.assertTrue(review_submissions.answer(saved.key, "It was hidden.", saved.reply_token))
+        self.assertTrue(review_submissions.answer(saved.key, "It was hidden.", saved.owner))
         self.assertIn("already answered this question.", self.answer_as(producer, identity, saved.id, "It was lost."))
         native, = the_list.native_questions(list_records.load(keeper, identity))
         assert native.reply is not None
         self.assertEqual(native.reply.words, "It was hidden.")
+
+    def test_each_new_item_goes_along_one_route_until_an_agent_answers(self) -> None:
+        """List 6378: each kind has the same agents, the same times, the same Late mark and the same command."""
+        for number, form in enumerate(SENT_FORMS):
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agents = self.route_agents(saved)
+                names = " or ".join(agent.name for agent in agents)
+                outsider = fixture_member("producer", name="page-outsider")
+                noun, question = form.kind.value, new_item_dialog.read_submission_key(saved.key).item_id
+                if form.kind is new_item_dialog.SubmissionKind.QUESTION:
+                    question = saved.id
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual(receivers(9), [])
+                for order, agent in enumerate(agents, 1):
+                    self.assertEqual((receivers(10 * order), receivers(10 * order + 1)), ([agent.id], []))
+                    self.assertEqual(self.question_is_late(identity, keeper), order > 1)
+                self.assertEqual(receivers(300), [])
+                self.assertIn(f"Only {names} can answer this {noun}.",
+                              self.answer_as(outsider, identity, question, "It was lost."))
+                self.assertIsNone(review_submissions.sent_item(saved.key).answer)
+                answerer = agents[number % len(agents)]
+                for _ in range(2):
+                    self.assertEqual(self.answer_as(answerer, identity, question, "The label was wrong."), "")
+                other = agents[(number + 1) % len(agents)]
+                self.assertIn(f"{answerer.name} already answered this {noun}. The first answer stays.",
+                              self.answer_as(other, identity, question, "It was lost."))
+                self.assertIn(f"can answer this {noun}.",
+                              self.answer_as(outsider, identity, question, "It was lost."))
+                self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                 review_submissions.SavedAnswer(answerer.id, "The label was wrong."))
+                self.assertFalse(self.question_is_late(identity, keeper))
+                shutil.rmtree(list_records.folder(keeper) / ".question-reminders")
+                self.assertEqual(receivers(600), [])
+
+    def test_each_agent_of_the_route_can_answer_each_kind(self) -> None:
+        for form in (form for form in SENT_FORMS if not form.to_producer):
+            for place in range(3):
+                with self.subTest(form=form, place=place):
+                    saved, identity, _ = self.runner_item(form, "Find why the label moved.")
+                    agent = self.question_agents(saved)[place]
+                    question = (saved.id if form.kind is new_item_dialog.SubmissionKind.QUESTION
+                                else new_item_dialog.read_submission_key(saved.key).item_id)
+                    self.assertEqual(self.answer_as(agent, identity, question, "The label was wrong."), "")
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                     review_submissions.SavedAnswer(agent.id, "The label was wrong."))
+
+    def test_each_new_item_goes_to_the_next_agent_when_its_agent_is_gone(self) -> None:
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                asked, following, *others = self.route_agents(saved)
+                receivers = self.question_job(saved, identity, keeper, {asked.id}, [])
+                self.assertEqual((receivers(1), receivers(2)), ([], [following.id]))
+                if not others:
+                    continue
+                members = staff.snapshot()
+                exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+                without_producer = replace(members, rows=tuple(
+                    replace(row, exited=exited) if row.id == following.id else row for row in members.rows))
+                with patch.object(staff, "snapshot", return_value=without_producer):
+                    self.assertEqual((receivers(3), receivers(4)), ([others[0].id], []))
+
+    def test_an_item_that_an_agent_took_gives_no_order(self) -> None:
+        state = list_records.ItemState
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                first, second, *_ = self.route_agents(saved)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                store, item = list_records.item_store(keeper), list_records.load(keeper, identity)
+
+                def save(changed: list_records.ListItem, store: record_store.NumberedRecords = store) -> None:
+                    with store.locked():
+                        the_list.save_item(store, changed)
+
+                cases = [("parked", replace(item, parked_until=datetime.now(UTC) + timedelta(days=9)))]
+                # The state of a question says nothing before its answer.
+                if form.kind is not new_item_dialog.SubmissionKind.QUESTION:
+                    self.assertIs(item.state, state.NEW)
+                    cases.extend((taken.value, replace(item, state=taken, next_step="Open the page."))
+                                 for taken in (state.WORKING, state.QUEUED, state.DELIVERED))
+                    cases.append((state.CLOSED.value, replace(item, state=state.CLOSED, closed=datetime.now(UTC),
+                                                              closing_words="The label is correct.")))
+                for name, changed in cases:
+                    with self.subTest(name=name):
+                        save(changed)
+                        self.assertEqual((receivers(10), receivers(20)), ([], []))
+                        self.assertFalse(self.question_is_late(identity, keeper))
+                save(item)
+                self.assertEqual((receivers(10), receivers(20)), ([first.id], [second.id]))
+                self.assertTrue(self.question_is_late(identity, keeper))
+                if form.kind is new_item_dialog.SubmissionKind.QUESTION:
+                    continue
+                if form.kind is new_item_dialog.SubmissionKind.PROPOSAL:
+                    self.assertTrue(proposal_issue.record_review(
+                        saved.path, "Use the new names.", review_events.ReviewMark.DONE, date.today()))
+                else:
+                    save(replace(item, state=state.WORKING))
+                self.assertEqual((receivers(30), receivers(300)), ([], []))
+                self.assertFalse(self.question_is_late(identity, keeper))
+
+    def old_answer_command(self, member: staff.StaffRow, key: str, words: str, code: str = "old-password") -> str:
+        """Run a command from an old message, which still has a password. Return its refusal, or no text after a save."""
+        with (redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": member.current_session})):
+            status = change_page.main(["answer-question", "--item", key, "--question", code,
+                                       "--machine", remote.local_machine(), "--text", words])
+        # A save with no List producer reports that the List has no copy.
+        return errors.getvalue() if status else ""
+
+    def test_an_old_command_with_a_password_uses_the_check_of_the_list_command(self) -> None:
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                other, answerer, *_ = self.route_agents(saved)
+                outsider = fixture_member("producer", name="page-outsider")
+                refusal = self.old_answer_command(outsider, saved.key, "It was lost.\nThe label moved.")
+                self.assertIn(f"can answer this {form.kind.value}.", refusal)
+                self.assertIn("Your words were:\nIt was lost.\nThe label moved.\n", refusal)
+                self.assertIn(f"the_list.py answer {identity} --keeper {keeper} --question ", refusal)
+                self.assertNotIn("old-password", refusal)
+                self.assertIsNone(review_submissions.sent_item(saved.key).answer)
+                for _ in range(2):
+                    self.assertEqual(self.old_answer_command(answerer, saved.key, "The label was wrong."), "")
+                refusal = self.old_answer_command(other, saved.key, "It was lost.")
+                self.assertIn(f"{answerer.name} already answered this {form.kind.value}. The first answer stays.", refusal)
+                self.assertIn("Your words were:\nIt was lost.\n", refusal)
+                self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                 review_submissions.SavedAnswer(answerer.id, "The label was wrong."))
+
+    def test_a_new_item_with_no_list_producer_saves_the_answer_of_its_agents(self) -> None:
+        for form in SENT_FORMS:
+            # A moved Bug, Investigation or Proposal is only on the List, so it waits for a List producer.
+            if form.route is Route.MOVED and form.kind is not new_item_dialog.SubmissionKind.QUESTION:
+                continue
+            with self.subTest(form=form):
+                case, _, _ = self.filed_studio_team_question()
+                recipient = case.ready_submission_recipient()
+                with patch.object(record_store, "list_keeper", return_value=None):
+                    saved = review_submissions.submit(replace(
+                        case.submission_request(form.kind, recipient.id), page="studio",
+                        page_recipient=new_item_dialog.PageRecipient.SELECTED))
+                    self.assertIsNone(review_submissions.list_place(saved.key))
+                    _, producer, _ = self.question_agents(saved)
+                    outsider = fixture_member("producer", name="page-outsider")
+                    refusal = self.old_answer_command(outsider, saved.key, "It was lost.")
+                    self.assertIn(f"can answer this {form.kind.value}.", refusal)
+                    self.assertIn("Your words were:\nIt was lost.\n", refusal)
+                    self.assertIn(f"answer-question --item {saved.key} ", refusal)
+                    self.assertEqual(self.old_answer_command(producer, saved.key, "The label was wrong."), "")
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                     review_submissions.SavedAnswer(producer.id, "The label was wrong."))
+
+    def follow_up(self, saved: review_submissions.SavedSubmission, identity: str, keeper: staff.StaffId, words: str) -> str:
+        """Let nate ask again after an answer. Give the ID of the follow-up."""
+        if isinstance(saved.record, update_registration.QuestionRecord):
+            asked = the_list.save_message(keeper, identity, sender=Nate.USER, action=ConversationAction.ASK, words=words,
+                                          request="review/" + words.replace(" ", "-"), recipient=saved.owner, notify=True)
+            assert asked is not None
+            return asked.message.local_question
+        if isinstance(saved.record, investigation.Investigation):
+            _ = investigation.review_action(saved.owner, saved.id, "question", words, new_reply_proof=reply_tokens.mint())
+        else:
+            self.assertTrue(proposal_issue.record_review(
+                saved.path, "question: " + words, review_events.ReviewMark.WAITING, date.today(), waiting_why=words,
+                new_reply_proof=reply_tokens.mint()))
+        sent = review_submissions.sent_item(saved.key)
+        return f"{new_item_dialog.read_submission_key(saved.key).item_id}-{sent.wait}"
+
+    def test_a_command_from_before_a_follow_up_saves_nothing(self) -> None:
+        """List 6378: the first token gives no answer to the follow-up, from either answer command."""
+        for form in SENT_FORMS:
+            # Before the move, a question on the card of a report is a List question.
+            if form.route is Route.SOURCE:
+                continue
+            with self.subTest(form=form):
+                question = form.kind is new_item_dialog.SubmissionKind.QUESTION
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                asked, other, *_ = self.route_agents(saved)
+                first = saved.id if question else new_item_dialog.read_submission_key(saved.key).item_id
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual(self.answer_as(asked, identity, first, "The label was wrong."), "")
+                second = self.follow_up(saved, identity, keeper, "Which label was wrong?")
+                # A follow-up of a question on the List is a List question.
+                self.assertEqual(second, "Q1" if question else first + "-2")
+                path = list_records.item_store(keeper).path(identity)
+                before = path.read_bytes()
+                command = f"the_list.py answer {identity} --keeper {keeper} --question {second} --text "
+                for refusal in (self.answer_as(other, identity, first, "The label\nmoved."),
+                                self.old_answer_command(other, saved.key, "The label\nmoved.", saved.reply_token),
+                                self.old_answer_command(other, saved.key, "The label\nmoved.", "")):
+                    self.assertIn(f"{asked.name} already answered this question. The first answer stays." if question
+                                  else f"{first} no longer waits for an answer. nate asked a follow-up.", refusal)
+                    self.assertIn("The answer is not saved. Your words were:\nThe label\nmoved.\n", refusal)
+                    self.assertIn(command, refusal)
+                    self.assertEqual(refusal.count("--question "), 1)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertIn(command, change_page.scoped_reply_message(saved.key).text)
+                if not question:
+                    self.assertIn(f"Unknown question. Use --question {second}.",
+                                  self.answer_as(other, identity, first + "-3", "The top label."))
+                    self.assertEqual((receivers(10), receivers(300)), ([], []))
+                    self.assertFalse(self.question_is_late(identity, keeper))
+                # Only the recipient can answer a List question.
+                self.assertEqual(self.answer_as(asked if question else other, identity, second, "The top label."), "")
+                if question:
+                    answered, = list_records.load(keeper, identity).questions
+                    assert answered.answer is not None
+                    self.assertEqual(answered.answer.text, "The top label.")
+                    continue
+                self.assertIn(f"{other.name} already answered this {form.kind.value}.",
+                              self.answer_as(asked, identity, second, "The low label."))
+                self.assertEqual(self.follow_up(saved, identity, keeper, "Is it correct now?"), first + "-3")
+                newest = reply_tokens.derive(review_submissions.current_reply_proof(saved.key))
+                self.assertEqual(self.old_answer_command(asked, saved.key, "Yes, the label is correct.", newest), "")
+                self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                 review_submissions.SavedAnswer(asked.id, "Yes, the label is correct."))
+
+    def test_a_follow_up_during_the_text_check_refuses_the_answer(self) -> None:
+        saved, identity, keeper = self.runner_item(SENT_FORMS[-3], "Find why the label moved.")
+        asked, *_ = self.route_agents(saved)
+        first, answer = new_item_dialog.read_submission_key(saved.key).item_id, review_submissions.answer
+
+        def ask_before_the_save(key: str, words: str, answerer: staff.StaffId, *, members: staff.StaffSnapshot, wait: int) -> bool:
+            self.assertTrue(investigation.prepare_submission_reply(
+                saved.path, new_item_dialog.read_submission_key(key), "It moved.", asked.id, owner=saved.owner)())
+            _ = self.follow_up(saved, identity, keeper, "Where did it move?")
+            return answer(key, words, answerer, members=members, wait=wait)
+
+        with patch.object(review_submissions, "answer", side_effect=ask_before_the_save):
+            refusal = self.answer_as(asked, identity, first, "The label was wrong.")
+        self.assertIn("The selected item changed.", refusal)
+        self.assertIn(f"--question {first}-2 ", refusal)
+        self.assertEqual(review_submissions.sent_item(saved.key).answer, review_submissions.SavedAnswer(asked.id, "It moved."))
+
+    def test_a_report_from_before_the_start_of_the_route_gives_no_order(self) -> None:
+        """List 6378: morty has the older reports. A question has no start time."""
+        start = datetime(2026, 12, 25, 10, tzinfo=UTC)
+        self.assertEqual(getattr(the_list, "_REPORT_ROUTE_START"), start)
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                question = form.kind is new_item_dialog.SubmissionKind.QUESTION
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agent, following, *_ = self.route_agents(saved)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                item = list_records.load(keeper, identity)
+                sent = datetime.fromisoformat(review_submissions.sent_item(saved.key).filed or list_records.time_text(item.opened))
+                with patch.object(the_list, "_REPORT_ROUTE_START", sent + timedelta(microseconds=1)):
+                    self.assertEqual((receivers(10), receivers(20)), ([agent.id], [following.id]) if question else ([], []))
+                    self.assertEqual(self.question_is_late(identity, keeper), question)
+                assert isinstance(item.opened, datetime)
+                published = the_list.waiting_new_item_ids(item)
+                self.assertTrue(published)
+                with patch.object(the_list, "_REPORT_ROUTE_START", item.opened + timedelta(microseconds=1)):
+                    self.assertEqual(the_list.waiting_new_item_ids(item), published if question else ())
+                    if not question:
+                        first = new_item_dialog.read_submission_key(saved.key).item_id
+                        self.assertEqual(self.answer_as(agent, identity, first, "The label was wrong."), "")
+                        self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                         review_submissions.SavedAnswer(agent.id, "The label was wrong."))
+
+    def test_a_report_from_the_start_of_the_route_gives_an_order(self) -> None:
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agent, following, *_ = self.route_agents(saved)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                item = list_records.load(keeper, identity)
+                sent = datetime.fromisoformat(review_submissions.sent_item(saved.key).filed or list_records.time_text(item.opened))
+                with patch.object(the_list, "_REPORT_ROUTE_START", sent):
+                    self.assertEqual((receivers(10), receivers(20)), ([agent.id], [following.id]))
+                    self.assertTrue(self.question_is_late(identity, keeper))
+
+    def test_a_proposal_from_before_the_start_that_goes_on_the_list_later_gives_no_order(self) -> None:
+        """The List item is from after the start. The day in the Proposal is from before it."""
+        saved, identity, keeper = self.runner_item(SENT_FORMS[3], "Move the label.")
+        agent, *_ = self.route_agents(saved)
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        opened = list_records.load(keeper, identity).opened
+        assert isinstance(opened, datetime)
+        today = opened.astimezone(user_zone())
+        text = saved.path.read_text(encoding="utf-8")
+        day = f'date_created: "[[{today.date().isoformat()}]]"'
+        self.assertIn(day, text)
+        start = today.replace(hour=0, minute=0, second=0, microsecond=0)
+        with patch.object(the_list, "_REPORT_ROUTE_START", start):
+            _ = saved.path.write_text(text.replace(day, f'date_created: "[[{today.date() - timedelta(days=1)}]]"'), encoding="utf-8")
+            self.assertEqual((receivers(10), receivers(20)), ([], []))
+            self.assertFalse(self.question_is_late(identity, keeper))
+            _ = saved.path.write_text(text, encoding="utf-8")
+            self.assertEqual(receivers(30), [agent.id])
+
+    def test_only_a_bug_an_investigation_and_a_proposal_are_reports_with_orders(self) -> None:
+        for kind in (list_records.ReportKind.ENHANCEMENT, list_records.ReportKind.FEATURE, list_records.ReportKind.TASK):
+            with self.subTest(kind=kind):
+                saved, identity, keeper = self.runner_item(SENT_FORMS[1], "Find why the label moved.")
+                agent, *_ = self.route_agents(saved)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                store, item = list_records.item_store(keeper), list_records.load(keeper, identity)
+                assert isinstance(item.report, list_records.ListReport)
+                with store.locked():
+                    the_list.save_item(store, replace(item, report=replace(item.report, kind=kind)))
+                self.assertEqual((receivers(10), receivers(300)), ([], []))
+                self.assertFalse(self.question_is_late(identity, keeper))
+                first = new_item_dialog.read_submission_key(saved.key).item_id
+                self.assertEqual(self.answer_as(agent, identity, first, "The label was wrong."), "")
+                self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                 review_submissions.SavedAnswer(agent.id, "The label was wrong."))
+
+    def test_a_report_with_a_question_on_its_card_gives_no_order(self) -> None:
+        """The List question replaces the report. A refused answer names its ID."""
+        for form in SENT_FORMS[1:]:
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agent, *_ = self.route_agents(saved)
+                first = new_item_dialog.read_submission_key(saved.key).item_id
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual((receivers(10), receivers(20)[:1] != []), ([agent.id], True))
+                self.assertTrue(self.question_is_late(identity, keeper))
+                proposal = form.kind is new_item_dialog.SubmissionKind.PROPOSAL
+                key = (review_items.proposal_key(proposal_issue.read_proposal(saved.path)) if proposal
+                       else f"investigation/{saved.owner}/{saved.id}")
+                _ = list_question_delivery.ask_work(keeper, identity, key, agent.id, "Which label moved?",
+                                                    change_page.DeliveryStatus(review_link.review_root()), replace_wait=True)
+                asked, = list_records.load(keeper, identity).questions
+                orders = list[str]()
+
+                def keep_order(_: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+                    self.assertTrue(urgent and once_key)
+                    orders.append(text)
+
+                with (patch.object(the_list, "now", return_value=datetime.now(UTC) + timedelta(minutes=40)),
+                      patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                      patch.object(the_list, "_session_stopped", return_value=False),
+                      patch.object(the_list, "_send_assignment_notice", side_effect=keep_order)):
+                    the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+                self.assertTrue(orders)
+                for order in orders:
+                    self.assertIn(f" --question {asked.question_id} ", order)
+                self.assertIn(f" --question {asked.question_id} ", change_page.scoped_reply_message(saved.key).text)
+                for refusal in (self.answer_as(agent, identity, first, "The top label."),
+                                self.old_answer_command(agent, saved.key, "The top label.", saved.reply_token)):
+                    self.assertIn(f"This request has a replacement. Answer question {asked.question_id}.", refusal)
+                    self.assertIn("Your words were:\nThe top label.\n", refusal)
+                    self.assertIn(f"the_list.py answer {identity} --keeper {keeper} --question {asked.question_id} ", refusal)
+                self.assertIsNone(review_submissions.sent_item(saved.key).answer)
+                self.assertEqual(self.answer_as(agent, identity, asked.question_id, "The top label."), "")
+                # The answer of the List question does not open the report again.
+                reply = review_submissions.list_reply(saved.key)
+                assert reply is not None
+                self.assertEqual(reply.command, "")
+                self.assertEqual(change_page.scoped_reply_message(saved.key, "New report.\n\n").text, "New report.")
+                with (self.assertRaisesRegex(question_record.AnswerRefused, "^The item is not waiting for a reply.$"),
+                      change_page.waiting_submission_reply(saved.key)):
+                    self.fail("A replaced report gave a reply command.")
+                refusal = self.answer_as(agent, identity, first, "The low label.")
+                # The answer of the List question also answers the record of some reports.
+                answered = review_submissions.sent_item(saved.key).answer is not None
+                self.assertIn("The first answer stays.\n" if answered else "This request has a replacement.\n", refusal)
+                self.assertIn("Your words were:\nThe low label.\nNo question waits for this answer.\n", refusal)
+
+    def test_a_question_that_comes_during_the_save_of_a_proposal_stops_the_answer(self) -> None:
+        for form in (SENT_FORMS[3], SENT_FORMS[6]):
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Move the label.")
+                agent, *_ = self.route_agents(saved)
+                first = new_item_dialog.read_submission_key(saved.key).item_id
+                key, record_review = review_items.proposal_key(proposal_issue.read_proposal(saved.path)), proposal_issue.record_review
+
+                def ask_before_the_save(path: Path, words: str, change: review_events.MarkChange, today: date, who: str, *,
+                                        submission_reply: proposal_issue.ProposalSubmissionReply) -> bool:
+                    _ = list_question_delivery.ask_work(keeper, identity, key, agent.id, "Which label moved?",
+                                                        change_page.DeliveryStatus(review_link.review_root()), replace_wait=True)
+                    return record_review(path, words, change, today, who, submission_reply=submission_reply)
+
+                with patch.object(proposal_issue, "record_review", side_effect=ask_before_the_save):
+                    refusal = self.answer_as(agent, identity, first, "The top label.")
+                asked, = list_records.load(keeper, identity).questions
+                self.assertIn(f"This request has a replacement. Answer question {asked.question_id}.", refusal)
+                self.assertIsNone(review_submissions.sent_item(saved.key).answer)
+
+    def test_an_unknown_question_names_each_open_report_in_any_state(self) -> None:
+        for form in SENT_FORMS[1:]:
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agent, *_ = self.route_agents(saved)
+                first = new_item_dialog.read_submission_key(saved.key).item_id
+                store, item = list_records.item_store(keeper), list_records.load(keeper, identity)
+                with store.locked():
+                    the_list.save_item(store, replace(item, state=list_records.ItemState.QUEUED))
+                refusal = self.answer_as(agent, identity, "Q99", "It was lost.")
+                self.assertIn(f"Unknown question. Use --question {first}.", refusal)
+                self.assertIn(f"--keeper {keeper} --question {first} --text ", refusal)
+                self.assertEqual(self.answer_as(agent, identity, first, "The label was wrong."), "")
+                refusal = self.answer_as(agent, identity, "Q99", "It was lost.")
+                self.assertNotIn(first, refusal)
+                self.assertIn("Your words were:\nIt was lost.\nNo question waits for this answer.\n", refusal)
+
+    def test_a_new_session_that_the_staff_copy_of_the_mac_does_not_have_can_answer(self) -> None:
+        saved, _, _ = self.runner_item(SENT_FORMS[1], "Find why the label moved.")
+        agent, outsider = self.route_agents(saved)[0], fixture_member("producer", name="page-outsider")
+        members = staff.snapshot()
+        late = replace(members, rows=tuple(replace(row, current_session=staff.StaffId("earlier-session")) if row.id == agent.id else row
+                                           for row in members.rows))
+        self.assertIsNone(late.by_current_session(agent.current_session))
+        with (patch.object(staff, "is_owner", return_value=False), patch.object(staff, "local_snapshot", return_value=late),
+              patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreachable("natedev")) as authority):
+            self.assertIn("The current session has no staff row.", self.old_answer_command(agent, saved.key, "It was lost."))
+            authority.assert_called_once()
+            authority.side_effect = staff.StaffRefused("The staff command failed.")
+            refusal = self.old_answer_command(agent, saved.key, "It was lost.")
+            self.assertIn("The current session has no staff row.", refusal)
+            self.assertIn("Your words were:\nIt was lost.\n", refusal)
+            self.assertEqual(authority.call_count, 2)
+            # The copy can have an old route, so a refusal needs the record of natedev one time.
+            self.assertIn("can answer this bug.", self.old_answer_command(outsider, saved.key, "It was lost."))
+            self.assertEqual(authority.call_count, 3)
+            authority.side_effect = None
+            authority.return_value = members
+            self.assertEqual(self.old_answer_command(agent, saved.key, "The label was wrong."), "")
+            self.assertEqual(authority.call_count, 4)
+        self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                         review_submissions.SavedAnswer(agent.id, "The label was wrong."))
+
+    def test_a_refused_answer_to_an_older_question_gives_the_words_back(self) -> None:
+        failure = update_registration.RegistrationFailure("reply", "The selected Question changed.")
+        with patch.object(change_page, "answer_item", side_effect=failure), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(change_page.main(["answer-question", "--item", "question/owner/file.md", "--question", "one",
+                                               "--text", "The top label."]), 1)
+        self.assertEqual(errors.getvalue(), "change page: The selected Question changed.\n"
+                         + "The answer is not saved. Your words were:\nThe top label.\n")
+
+    def test_an_old_route_in_the_staff_copy_of_the_mac_does_not_stop_an_answer(self) -> None:
+        saved, _, _ = self.runner_item(SENT_FORMS[1], "Find why the label moved.")
+        *_, last = self.route_agents(saved)
+        members = staff.snapshot()
+        late = replace(members, rows=tuple(replace(row, duties=()) if row.id == last.id else row for row in members.rows))
+        with (patch.object(staff, "is_owner", return_value=False), patch.object(staff, "local_snapshot", return_value=late) as copy,
+              patch.object(staff, "authority_snapshot", return_value=members) as authority):
+            self.assertEqual(self.old_answer_command(last, saved.key, "The label was wrong."), "")
+            authority.assert_called_once()
+            copy.return_value = members
+            self.assertEqual(self.old_answer_command(last, saved.key, "The label was wrong."), "")
+            # A copy with the route needs no connection.
+            authority.assert_called_once()
 
     def test_the_route_of_a_question_has_each_agent_one_time(self) -> None:
         runner = fixture_member("showrunner", name="route-runner")
@@ -2412,7 +2914,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
             with self.assertRaisesRegex(Exception, "not waiting for a reply"):
                 _ = change_page.resend_submission_reply(saved.key)
             with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
-                _ = review_submissions.answer(saved.key, "Use the wide one.", saved.reply_token)
+                _ = review_submissions.answer(saved.key, "Use the wide one.", saved.owner)
             sent.assert_not_called()
         self.assertEqual(saved.path.read_bytes(), before)
 

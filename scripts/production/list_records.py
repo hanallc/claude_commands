@@ -38,6 +38,10 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
+class NotAnAnswerer(ListError, question_record.AnswerRefused):
+    """The staff record does not let the agent answer the New item."""
+
+
 class ActionChanged(ListError, question_record.AnswerRefused):
     """The item no longer permits the action on the signed form."""
 

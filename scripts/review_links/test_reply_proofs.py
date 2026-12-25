@@ -437,7 +437,7 @@ class ReplyProofTests(unittest.TestCase):
         self.assertTrue(backup_copy.read_bytes() == legacy)
         self.assertEqual(reply_proofs.read_move_report(), {note: ("reply_token_sha256", "reply_token_nonce")})
         self.assertEqual(review_submissions.move_reply_proofs(move, dry_run=False), (0, 0))
-        self.assertTrue(review_submissions.answer(saved.key, "Restored reply", token, members=staff.local_snapshot()))
+        self.assertTrue(review_submissions.answer(saved.key, "Restored reply", saved.owner, members=staff.local_snapshot()))
 
     def test_startup_moves_a_question_from_a_store_in_production_backup_history(self) -> None:
         question = self._archive_legacy_question_in_former_store()
