@@ -23,7 +23,7 @@ The folder audit only lists registered test clones in the unit folders and direc
 The audit also checks scratch clones and loose Git clones.
 For these clones, `clone_max_hours` in `hana_instances.conf` sets the idle limit.
 On the Mac, the audit removes the oldest idle clones first until free space reaches `free_floor_gib` in `mac_test.conf`.
-A clone with unsaved work keeps its source and loses only its `target`.
+A clone with unsaved work keeps its source and its `target`.
 Holds, busy locks, live process paths and sockets still keep a clone.
 An unavailable process scan keeps it too, including a Hana whose environment
 cannot be read. No Hana is stopped to reclaim a busy clone. The audit's arm

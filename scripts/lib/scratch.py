@@ -40,8 +40,8 @@ The holds record lists their paths, so task end can find them.
 Each folder holds copy_record.RECORD with its task, maker and
 times. The hourly sweep (scripts/lint/tmp_sweep.py) checks each folder in ROOT.
 After its until: deadline or 7 idle days, the sweep lists it for vetted manual removal if the other checks pass.
-A row's folder waits for its verdict. A git
-worktree goes through `git worktree remove`, so its source repo keeps no stale entry.
+A row's folder waits for its verdict.
+The removal of a Git worktree also removes its Git registration.
 Removal writes versioned deletion intent to `.scratch-removing-<folder>.json` beside the source.
 The intent preserves the task and source evidence across interruptions.
 A retry compares ref file metadata with the intent and checks other file timestamps.
@@ -74,7 +74,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -1148,11 +1147,18 @@ def new(task: str = "", word: str = "", now: float | None = None, *,
 def temporary_folder(word: str) -> Generator[Path]:
     """Own one private scratch folder and remove it when the scope ends."""
     path = new(word=word, throwaway=True)
-    try:
+    made = path.lstat()
+
+    def remove_made() -> None:
+        with (build_folders.authorized_removal_parent(path) as parent,
+              build_folders.hold_removal_names(path, parent)):
+            if parent.contains(path.name):
+                build_folders.CheckedRemovalTree(path, parent, made).remove(
+                    repair_access=True, metadata_last=(copy_record.RECORD,))
+
+    with build_folders.remove_at_end(remove_made):
         path.chmod(0o700)
         yield path
-    finally:
-        remove(path)
 
 
 def worker_task(staff_id: str) -> str:
@@ -3076,19 +3082,6 @@ def remove_numbered_folder(path: Path, *, dry_run: bool) -> RemovedCopy | KeptFo
     return KeptFolder(path, reason)
 
 
-def delete_sweep_tree(path: str) -> None:
-    """Remove a source owned by the legacy folder audit."""
-    if os.path.islink(path) or not os.path.isdir(path):
-        os.unlink(path)
-        return
-    try:
-        shutil.rmtree(path)
-    except PermissionError:
-        for _, _, _, descriptor in os.fwalk(path, follow_symlinks=False):
-            os.fchmod(descriptor, 0o700)
-        shutil.rmtree(path)
-
-
 @dataclass(frozen=True)
 class FinishAbsentRemoval:
     """Complete a saved removal only while its source is absent."""
@@ -3437,42 +3430,14 @@ def _release_worktree(path: Path) -> None:
         raise ScratchError(str(error)) from error
 
 
-def _remove_worktree_registration(path: Path, checkout: git_files.Checkout) -> None:
-    with build_folders.child_publication_descriptors((path, checkout.git_dir)) as descriptors:
-        _ = subprocess.run(["git", "--git-dir", str(checkout.common_dir), "worktree", "remove",
-                            "--force", "--force", str(path)], capture_output=True, check=False,
-                           pass_fds=descriptors)
-
-
 def remove(source: Path) -> None:
-    """Delete the checked source and leave its task record until last."""
-    if build_folders.hidden_removal_path(source):
-        for held in _REMOVAL_LOCKS.get():
-            staged = held.staged
-            if held.in_this_thread() and staged is not None and staged.path == source:
-                staged.remove(repair_access=True, metadata_last=(copy_record.RECORD,))
-                return
-        raise ScratchError(f"{source}: the staged source has no removal lease in this thread")
-    with build_folders.authorized_removal_parent(source) as parent:
-        try:
-            info = parent.check_entry(source.name)
-        except FileNotFoundError:
+    """Delete the held stage and leave its task record until last."""
+    for held in _REMOVAL_LOCKS.get():
+        staged = held.staged
+        if held.in_this_thread() and staged is not None and staged.path == source:
+            staged.remove(repair_access=True, metadata_last=(copy_record.RECORD,))
             return
-        directory = stat.S_ISDIR(info.st_mode)
-        git = git_directory(source) if directory and (source / ".git").is_file() else NoGitDirectory()
-        names = build_folders.path_change_names((git.checkout.git_dir,)) if isinstance(git, GitDirectory) else ()
-        with (build_folders.hold_publication_names(names, extend=True),
-              build_folders.hold_removal_names(source, parent)):
-            if not os.path.samestat(info, parent.check_entry(source.name)):
-                raise ScratchError(f"{source}: the folder changed during hold acquisition")
-            if not directory:
-                os.unlink(source.name, dir_fd=parent.directory)
-                return
-            if isinstance(git, GitDirectory):
-                _release_worktree(source)
-            build_folders.CheckedRemovalTree(source, parent, info).remove(metadata_last=(copy_record.RECORD,))
-            if isinstance(git, GitDirectory) and not os.path.lexists(source):
-                _remove_worktree_registration(source, git.checkout)
+    raise ScratchError(f"{source}: the staged source has no removal lease in this thread")
 
 
 def remove_marked(path: Path, *, source_deletion: SourceDeletion = SourceDeletion.STANDARD,

@@ -26,7 +26,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -2704,15 +2704,32 @@ def _tracked_target_paths(checkout: Path) -> frozenset[Path]:
     return frozenset(Path(os.fsdecode(name)) for name in result.stdout.split(b"\0") if name)
 
 
-def _copy_worktree_source(source: Path, stage: Path) -> None:
-    """Copy the checkout and leave untracked Cargo artifacts at the source."""
+def _copy_worktree_source(source: Path, stage: Path) -> FolderIdentity:
+    """Make the stage, copy the checkout into it, and return its identity."""
+    source = source.absolute()
+    with ExitStack() as held:
+        with build_folders.authorized_removal_parent(stage, root=stage.parent) as parent:
+            os.mkdir(stage.name, 0o700, dir_fd=parent.directory)
+            made = held.enter_context(parent.open_child(stage.name, parent.check_entry(stage.name)))
+        _copy_checkout_into(source, stage, made.directory)
+        status = os.fstat(made.directory)
+        return FolderIdentity(status.st_dev, status.st_ino)
+
+
+def _copy_checkout_into(source: Path, stage: Path, directory: int) -> None:
+    """Copy into the open stage and leave untracked Cargo artifacts at the source.
+
+    Each copy writes to "." with the open stage as its working folder. rsync refuses a /proc path as destination.
+    On the Mac, the working folder of this process changes. The callers of a move run no other thread.
+    """
     if not _is_real_target(source / "target"):
         if sys.platform == "linux":
             with build_folders.child_publication_descriptors((source, stage)) as descriptors:
-                _ = subprocess.run(["cp", "-a", "--reflink=auto", "--", str(source), str(stage)],
-                                   check=True, pass_fds=descriptors)
+                _ = subprocess.run(["cp", "-a", "--reflink=auto", "--", f"{source}/.", "."],
+                                   check=True, cwd=git_files.descriptor_path(directory), pass_fds=descriptors)
         else:
-            _ = shutil.copytree(source, stage, symlinks=True)
+            with chdir(directory):
+                _ = shutil.copytree(source, ".", symlinks=True, dirs_exist_ok=True)
         return
 
     tracked = _tracked_target_paths(source)
@@ -2727,14 +2744,16 @@ def _copy_worktree_source(source: Path, stage: Path) -> None:
         includes = b"".join(map(include_pattern, entries))
         with build_folders.child_publication_descriptors((source, stage)) as descriptors:
             _ = subprocess.run(["rsync", "-aHAXS", "--from0", "--include-from=-", "--exclude=/target/***", "--",
-                                f"{source}/", str(stage)], input=includes, check=True, pass_fds=descriptors)
+                                f"{source}/", "."], input=includes, check=True,
+                               cwd=git_files.descriptor_path(directory), pass_fds=descriptors)
         return
 
     def ignore(folder: str, names: list[str]) -> set[str]:
         relative = Path(folder).relative_to(source)
         return {name for name in names if (entry := relative / name).is_relative_to("target") and entry not in entries}
 
-    _ = shutil.copytree(source, stage, symlinks=True, ignore=ignore)
+    with chdir(directory):
+        _ = shutil.copytree(source, ".", symlinks=True, ignore=ignore, dirs_exist_ok=True)
 
 
 def _rename_copy_directory(source: Path, destination: Path, identity: FolderIdentity) -> None:
@@ -2792,8 +2811,7 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
         with protect(old, journal, source_lease) as final_check:
             final_check()
             original = _source_signature(old)
-            _copy_worktree_source(old, stage)
-            journal = replace(journal, destination=FolderIdentity.read(stage))
+            journal = replace(journal, destination=_copy_worktree_source(old, stage))
             write_move(journal)
             if os.path.lexists(journal.backup):
                 raise FileExistsError(f"{journal.backup}: move backup already exists")

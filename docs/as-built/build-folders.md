@@ -293,6 +293,8 @@ A clone stays if its current linked checkouts differ from the planned set.
 A move renames the checkout into the destination only when both paths are on the same mount.
 A move across mounts copies the checkout and renames the source into the backup.
 This includes bind mounts of the same filesystem.
+The move makes the stage itself and copies only into that open folder.
+Each copy tool writes to `.`, with the open stage as its working folder.
 After relocation, recovery continues with publication and repair.
 Recovery repairs nested linked checkouts at their paths under the verified destination.
 Both modes plan from the Git registrations that recovery would produce.
@@ -1279,6 +1281,30 @@ The separate process then holds the leases until the kernel reports that the gro
 A disconnect interrupts the transfer only if the group still has active members.
 If the leader returned success and the group ended, the order of the two pipe closures does not affect success.
 It retires recovered removal authority after the transfer succeeds.
+
+## Folder operations that use a name
+
+The removals through `CheckedRemovalTree` and the copy to a move stage use an open folder or a saved identity.
+The operations in this table use the name of a folder or file after its check.
+A program that replaces the entry between the two gets the write or the move.
+The first 11 operations keep the name because they can lose no work of a person.
+The last two can move a folder that replaced the checked one. They move it and delete nothing.
+
+| Operation | Place | What a replacement can change |
+| --- | --- | --- |
+| Creation of a linked checkout or a numbered copy | `lib/build_folders.py`, `_create_build_folder` | Git data in another repository: a branch, a registration, objects. No work file. |
+| Fetch, push and `git worktree add` of a landing | `lib/land_main.py`, `run_git` | Git objects and refs. No work file. |
+| Registration of a fixed build checkout | `lib/build_folders.py`, `_register_fixed_build_checkout` | Registration data of a build checkout. |
+| `git worktree repair` after a move | `worktree/worktrees.py`, `_publish_move_source` | Git pointer files or a registration. |
+| Fetch for a Mac smoke folder | `mac_test/mac_queue_worker.py`, `run_smoke_folder` | More Git objects. Nothing is lost. |
+| Write and removal of a Mac run bundle | `production/mac_run.sh`, prepare and cleanup | One temporary file with a random name. |
+| Replacement of a `target` folder with its link | `worktree/worktrees.py`, `_link_with_held_target` and `_save_target_and_link` | Build output. |
+| Clone into a copy | `copies/copies.py`, `initialize_git` | Data of a scratch copy. |
+| Publication of a Mac queue run folder | `mac_test/mac_queue_run.py`, `run_directory` | Run state. |
+| Move of a conversation entry | `worktree/worktree_links.py`, `MovedEntry` | One conversation file. Only its own session writes it, and that session is stopped. |
+| Removal of a dispatch fence | `mac_test/offload_folder_record.py` and `mac_test/offload.py` | One empty lock file. |
+| `git worktree move` | `worktree/worktrees.py`, the worktree moves | The location of a checkout. |
+| Rename of a conversation folder | `worktree/worktree_links.py`, `ProjectFolderRename` | The location of a conversation folder. |
 
 ## Publication root record
 

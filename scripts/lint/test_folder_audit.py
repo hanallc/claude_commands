@@ -720,66 +720,12 @@ class FolderAuditTests(unittest.TestCase):
         self.assertEqual(outcomes[clone], folder_audit.REMOVED)
         self.assertFalse(clone.exists())
 
-    def test_below_the_mac_floor_dirty_clone_loses_only_its_target(self) -> None:
+    def test_below_the_mac_floor_a_clone_with_unsaved_work_keeps_its_target(self) -> None:
         clone = self.clone_folder("dirty-clone", 0.25, dirty=True)
-        checkout = clone
-        before = (clone / copy_record.RECORD).read_bytes()
-
-        _ = self.judge_clones([clone], mac=True, free_space=16 * 1024**3)
-        self.assertTrue((checkout / "target" / "build").exists())
-
         outcomes = self.judge_clones([clone], mac=True, free_space=0)
-
-        self.assertEqual(outcomes[clone], folder_audit.TARGET_REMOVED)
-        self.assertFalse((checkout / "target").exists())
-        self.assertEqual((checkout / "asset").read_text(), "unsaved source")
-        self.assertTrue((checkout / ".git").is_dir())
-        self.assertEqual((clone / copy_record.RECORD).read_bytes(), before)
-        _ = self.judge_clones([clone], mac=True, free_space=0)
-        self.assertEqual((checkout / "asset").read_text(), "unsaved source")
-
-        for order in ("dirty-first", "unreadable-first", "dirty-only"):
-            with self.subTest(order=order):
-                clone = self.clone_folder(order, 0.25)
-                target = clone / "target"
-                for name in ("a", "z"):
-                    (target / name).mkdir()
-                first, second = [entry for entry in target.iterdir() if entry.is_dir()]
-                dirty, broken = (second, first) if order == "unreadable-first" else (first, second)
-                repo = folder(dirty / "b/c/repo")
-                git(repo, "init", "-q")
-                if order != "dirty-only":
-                    (broken / ".git").mkdir()
-                age(clone, 0.25 / 24)
-                expected = tmp_sweep.UNSAVED_WORK if order == "dirty-only" else tmp_sweep.UNREADABLE
-                for removing in (False, True):
-                    with self.subTest(removing=removing):
-                        result = self.judge_clones([clone], mac=True, free_space=0, removing=removing)
-                        self.assertEqual(result[clone], expected)
-                        self.assertEqual((repo / "file").read_text(), "x")
-
-    def test_below_the_mac_floor_lists_external_cargo_output_without_freeing_space(self) -> None:
-        clone = self.clone_folder("external-output-clone", 0.25, dirty=True)
-        (clone / "target/build").unlink()
-        (clone / "target").rmdir()
-        _ = (clone / "Cargo.toml").write_text("[workspace]\n")
-        age(clone, 0.25 / 24)
-        cache = self.root / "external-output"
-        cache.mkdir()
-        _ = (cache / "build").write_text("build output")
-        roots = cargo_output.CargoOutputRoots(clone, cache, cache)
-
-        with (unittest.mock.patch.object(cargo_output, "read_cargo_output_roots", return_value=roots),
-              redirect_stdout(io.StringIO()) as output):
-            outcomes = self.judge_clones([clone], mac=True, free_space=0)
-
-        self.assertEqual(outcomes[clone], folder_audit.NO_SPACE_FREED)
-        self.assertEqual((cache / "build").read_text(), "build output")
+        self.assertEqual(outcomes[clone], tmp_sweep.UNSAVED_WORK)
+        self.assertTrue((clone / "target/build").is_file())
         self.assertEqual((clone / "asset").read_text(), "unsaved source")
-        [plan] = list((self.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
-        self.assertEqual(output.getvalue().splitlines(), [f"removal list: {plan}"])
-        [line] = plan.read_text().splitlines()
-        self.assertEqual(removal_guard.ListedEntry.parse(line).path, cache)
 
     def test_clone_cleanup_keeps_process_hold_socket_and_busy_lock_guards(self) -> None:
         used = self.clone_folder("used-clone", 3)

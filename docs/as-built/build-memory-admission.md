@@ -2797,7 +2797,7 @@ A folder made without `--worker` uses `<scratch root>/<kind>-<name>-<word>-<6 ch
 The scratch root is `build_folders.conf` `roots.scratch`: `/tmp/claude/scratch` on natedev and on the Mac.
 An `until:` task's folder is `<word>-<6 chars>`, or `scratch-<6 chars>` with no word. Its record keeps the time.
 Each folder holds `.scratch.json` with its task, maker staff id, and times.
-A Git worktree uses `git worktree remove` for removal.
+The removal of a Git worktree also removes its Git registration.
 A failed removal prints a warning and does not fail the merge or the verdict.
 
 The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.
@@ -2873,8 +2873,8 @@ A run and `verify.sh --session-dir` use the run's own `tmp` folder.
 The sweep lists eligible temporary entries after four idle hours.
 It uses folder modification time in temporary roots because systemd can change folder ctime.
 
-The daily folder audit (`scripts/lint/folder_audit.py --send`) checks loose folders that can hold work.
-A `nate.jobs` job runs it on natedev and the Mac.
+The folder audit (`scripts/lint/folder_audit.py --send`) checks loose folders that can hold work.
+No job runs it.
 It checks ~/rust, ~/rust/scratch, /tmp, /tmp/claude and `$TMPDIR`.
 In ~/rust, `config/rust_roots.txt` and `scratch` name kept folders.
 Every folder in ~/rust/scratch is loose.
@@ -2903,18 +2903,6 @@ The director removed its 85.8 GiB target on 2026-11-08 with builds' approval.
 That removal closes the Phase 44 gap for the old target.
 Each folder creator must register its lifetime.
 `~/.cache` remains outside the Mac cleanup roots.
-
-The Mac audit log last changed on 2026-11-07 at 14:13:40 EST.
-Its saved runs predate the deployed `/usr/sbin` PATH repair.
-The old launchd PATH could not resolve the system `lsof`.
-The audit therefore kept due folders because process use was unavailable.
-The loaded `org.nixos.folder-audit` job now includes `/usr/sbin` in its PATH.
-Its plist has a change time of 2026-11-08 at 11:04:48 EST.
-The inspection does not expose the exact job load time.
-The 2026-11-08 inspection reports zero runs and no previous exit for the loaded job.
-The job has `RunAtLoad=false` and an 86400-second interval.
-No audit result after the PATH repair exists in that inspection.
-The next scheduled result must establish the removed count and the count of unavailable process-use rows.
 
 The maker is the earliest-started session whose own command creates the folder.
 The audit uses the scratch guard's `commands()` and `targets()` parser and resolves targets against the transcript row's `cwd`.
