@@ -19,7 +19,7 @@ from scripts.agents.remote import local_machine
 from scripts.lib import conf, showrunner_state, testing_marker
 from scripts.lib.garbage_test_support import loop_objects
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import issues, record_store, staff, the_list
+from scripts.production import issues, production_names, record_store, staff, the_list
 from scripts.production.issues import Issue
 
 
@@ -256,6 +256,34 @@ class NumberedRecordsTests(unittest.TestCase):
         self.assertEqual(logs_read({folder, new}), 1)
         _ = self.git(root, "reset", "--hard", first)
         self.assertEqual(logs_read({folder}), 1)
+
+    def test_a_backup_is_read_again_only_after_a_commit_that_changes_the_document(self) -> None:
+        backup = self.git_history_fixture().parent
+        saved = backup / production_names.BACKUP_DOCUMENT_DIRECTORY / "production.md"
+        saved.parent.mkdir()
+        doc = backup.parent / "owner" / saved.name
+        old, new = backup / "old", backup / "new"
+        _ = self.commit_folder(saved, old)
+        _ = self.enterContext(patch.object(record_store, "production_backup_checkout", return_value=backup))
+        owner = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+
+        def logs_read(expected: set[Path]) -> tuple[int, int]:
+            """Read the folders and count the Git commands and the full log reads."""
+            with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+                found = record_store._backup_issue_folders(  # pyright: ignore[reportPrivateUsage]
+                    owner, doc, record_store.DerivedSources(), review_scan=False,
+                    history_scope=record_store.HistoryScope.ALL)
+            self.assertEqual(set(found), expected)
+            return git.call_count, sum("--follow" in str(call) for call in git.call_args_list)
+
+        self.assertEqual(logs_read({old})[1], 1)
+        self.assertEqual(logs_read({old}), (0, 0), "a backup with no change needs no Git command")
+        _ = (backup / "other.md").write_text("Another file.\n")
+        _ = self.git(backup, "add", "other.md")
+        _ = self.git(backup, "commit", "-m", "Change another file.")
+        self.assertEqual(logs_read({old})[1], 0)
+        _ = self.commit_folder(saved, new)
+        self.assertEqual(logs_read({old, new})[1], 1)
 
     def test_live_history_ignores_a_checkpoint_move(self) -> None:
         home = self.git_history_fixture().parent

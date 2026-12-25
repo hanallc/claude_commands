@@ -434,11 +434,6 @@ TEST_CONFIG_DEFAULTS = {
         "page.aws.title=AWS\n"
         "page.aws.url=python:scripts.aws_target.aws_page:page_url\n"
         "page.aws.owner=be0d886f-1fae-4a41-abde-984a9f3226c2\n"
-        "page.aws_machines.label=AWS Machines\n"
-        "page.aws_machines.icon=server\n"
-        "page.aws_machines.title=AWS Machines\n"
-        "page.aws_machines.url=python:scripts.aws_target.machines_page:page_url\n"
-        "page.aws_machines.owner=be0d886f-1fae-4a41-abde-984a9f3226c2\n"
         "page.builds.label=Builds\n"
         "page.builds.icon=hammer\n"
         "page.builds.title=Builds\n"
@@ -533,7 +528,7 @@ TEST_CONFIG_DEFAULTS = {
         "name./=System drive\n"
         "measure.memory_max=2G\n"
         "cleanup.dead.natedev=/build/p-9om5yz3a, /build/p-_5sb323i, /build/p-f0k3fxl8, /build/p-hlvomrad, /build/p-n_s_43bh, /build/p-nbppoc1y, /build/p-z1w_2_l_, ~/worktrees/gates, /tmp/claude/p34-merge-13b549f57c, ~/port-gate-tree*, ~/.cache/trunk_catalyst/target, ~/.cache/trunk_p175/target, ~/.local/state/tile-deploy31/target, ~/.local/state/tile-deploy-main/target, ~/.local/state/tile-p49/target, ~/.local/state/tile-p43/discovery-red-src/target, ~/rust/.saved-target-*, ~/worktrees/**/.saved-target-*\n"
-        "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh, ~/build/cargo/claude_commands-slot1\n"
+        "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh\n"
         "cleanup.list_only.natedev=/build/sccache\n"
         "cleanup.list_only_reason.natedev=shared tool cache\n"
     ),
@@ -686,7 +681,10 @@ TEST_CONFIG_DEFAULTS = {
         "[claude.context]\n"
         "default=200k\n"
         "mythos=5:1m\n\n"
-        "[producer_creations]\n"
+        "[producer_creations]\n\n"
+        "[code_mode]\n"
+        "unit=false\n"
+        "showrunner=false\n"
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"

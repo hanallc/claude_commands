@@ -430,7 +430,7 @@ def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
 
 
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
-    """Only a fixed cause counts: a refused GPU setup, a refused key, or an unreachable SSH target."""
+    """Only a fixed cause counts: a refused setup, a refused key, or an unreachable SSH target."""
     from scripts.aws_target import hana_placement
     from scripts.build_targets import targets
     from scripts.build_targets.execution_transport import HanaGpuNextestTransport
@@ -440,7 +440,7 @@ def unusable(target: Target, transport: Transport) -> Outage | Usable:
     if not isinstance(target, SshTarget):
         return USABLE
     if isinstance(transport, HanaGpuNextestTransport):
-        setup = hana_placement.gpu_setup(transport)
+        setup = hana_placement.open_setup(transport)
         if isinstance(setup, hana_placement.HanaStepRefused):
             return Outage(Unusable(setup.reason), FIRST_SEEN)
         refused = refused_credential()
@@ -626,17 +626,18 @@ def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[s
 
 
 def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPaths, now: float) -> Reading:
-    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import MAC_TARGET, ScalerTarget
 
     if isinstance(target, ScalerTarget):
         saved = mac_idle.read_record(paths.state / f"{target.name}-daily-limit.json")
         day = saved.get("day")
         return scaler_reading(target, now, notified_day=day if isinstance(day, str) else "")
-    if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
+    if target.name == MAC_TARGET:
         return mac_reading(paths, now)
     broken = unusable(target, transport)
     if isinstance(broken, Outage):
-        return broken
+        # Another Mac can leave and return at any time, so its absence is no outage (List 2782).
+        return NO_OUTAGE if target.platform == "macos" else broken
     count = waiting_steps(target)
     return Outage(StepsWait(count), FIRST_SEEN) if count else NO_OUTAGE
 
@@ -659,9 +660,8 @@ def send_session(to: str, text: str, key: str, *, once_per_key: bool = False) ->
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(to, sender=SENDER, urgent=False, once_key=key if once_per_key else "")
-    if not once_per_key:
-        command.extend(["--key", key])
+    options = () if once_per_key else ("--key", key)
+    command = session_send_argv(to, *options, sender=SENDER, urgent=False, once_key=key if once_per_key else "")
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
                                 timeout=send_budget.seconds(), check=False)
@@ -811,11 +811,12 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the notice rule to one machine."""
-    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import MAC_TARGET, ScalerTarget
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
-    if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
+    # The idle file and the block file hold the facts of MAC_TARGET only.
+    if target.name == MAC_TARGET:
         try:
             watch_idle_block(target.name, paths, now, notice)
         except (OSError, ValueError, subprocess.SubprocessError) as error:

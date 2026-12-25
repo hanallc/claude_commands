@@ -136,6 +136,7 @@ The check grants no permission and records no caller version.
 The admission service starts `mac_queue_run.py` after the Mac answers its return probe.
 The install requests a cargo-liner placement and builds the fetched `origin/main` in a detached Git worktree.
 The Mac cargo gate checks the placement for that build.
+It accepts a current placement on `mac` or on another target with `platform.<target>=macos`.
 Only the installer that the service starts can pass the return hold.
 If the install fails, the service saves the failure text and shows it on the Builds page until the next try.
 The next scheduled probe that confirms the Mac answers starts one new install.
@@ -543,11 +544,8 @@ The watcher keeps result collection and loser stopping.
 `CloudQueueRead` extends the local queue reading with cloud rows and the slot limit.
 Local queue readings keep their existing wire form when no cloud row exists.
 
-Linux target steps set `BUILDLOG_CALLER=verify-linux`.
-`memory_gate.sh` grants these steps without a local admission socket or a natedev hold check.
-Target slots and the target build budget provide admission there.
-AWS admission still requires the spending guard.
-Other Linux callers keep the local admission and hold checks.
+AWS admission requires the spending guard.
+Each Linux caller except `verify-mac` uses the local admission and hold checks.
 
 ### Temporary build folders
 
@@ -1684,6 +1682,7 @@ The first hash uses only the resolved absolute working folder.
 The second hash uses the given ID or name and the command program.
 The key has no process ID or time.
 The source alert sender claims and clears ledger entries outside the admission pass.
+The service sends a failed alert or clear again at the next source check (`source_check_seconds`).
 The alert shows the command, process, and parent program names.
 The alert shows the repository and folder. The sender reads the repository name if the request does not give it.
 The alert shows `Given: not resolved.` in place of a caller ID or name.
@@ -1923,7 +1922,15 @@ That script removes the folder, route and session variables and starts sccache, 
 With no `sccache` on PATH, it starts the compiler directly.
 Cargo and the tests keep the variables. A wrapper that the caller chose stays, also an empty one.
 `test_cargo_wrapper.test_worktrees_give_sccache_the_same_cargo_variables` proves the variables and the choice of the wrapper.
-A crate that includes a file from its `OUT_DIR`, such as `serde_core`, still has a result for each worktree, and so do the crates that use it.
+sccache also puts the value of `OUT_DIR` into its key. A library of the registry or of Git that includes a file from `OUT_DIR`, such as `serde_core`, gets a copy of this folder.
+The copy is in `$XDG_RUNTIME_DIR/sccache-out-dirs`, and the hash of its content is its name, so the same generated files give the same key in each worktree.
+A copy stays only while a compile holds a shared lock on it. The end of each compile removes the copies with no lock, also those of a stopped compile. The cleanup removes a path only while it is the folder that it locked. The script writes the `OUT_DIR` of the build back into the `.d` file.
+A signal such as Ctrl-C ends the script with the same signal, and no second compile starts.
+These crates compile with their own `OUT_DIR`: a workspace crate, a proc macro, a crate that uses `OUT_DIR` for more than `include!`, `include_str!` or `include_bytes!`, and a crate that writes into the folder. The copy is read-only, so such a write fails and the crate compiles again.
+Each compile that cannot use its copy leaves one journal line with the crate name and the reason `copy not made` or `copy compile failed`. Count the lines with `journalctl -t sccache-out-dirs`.
+`test_cargo_wrapper.test_worktrees_give_sccache_the_same_generated_files_folder` proves this.
+The wrapper removes the `-rpath` words that end in `/outputs/out/lib` from `NIX_LDFLAGS`. A Nix development shell adds them, and they name the worktree in each proc macro.
+The content of a proc macro is a part of the key of each crate that uses it. `test_cargo_wrapper.test_a_build_links_with_no_run_path_into_the_worktree` proves this.
 A call already in `builds.slice` runs at once, unless it runs under `builds-detached.slice`.
 Such a call comes from a queued step or an editor scope, so it has no second queue place.
 A queued step or a reserved `queue_place` program of a detached run also runs its calls at once.
@@ -2156,7 +2163,7 @@ Slice lines use the snapshots nearest each edge within `SNAPSHOT_DISTANCE_S` (12
 ### Mac sync pause (`scripts/buildlog/sync.py`)
 
 The hourly task exchanges records with every configured SSH peer.
-After a completed Linux offload run, natedev releases the slot claim before it calls `sync_target(target)`.
+`sync_target(target)` exchanges records with one target. No program calls it.
 This exchange contacts only that target and preserves its configured host paths, including `aws-build/`.
 It skips a paused sync and never waits for the sync lock.
 It uses the configured connection, reach, and rsync timeouts.
@@ -2557,7 +2564,7 @@ The `clear`, `drain`, `status`, and `audit` commands accept `--proc-root` for a 
 
 The audit calls `hold_enforcer.record_build(..., action="audit")` for each `other_session` or `no_session` build. The enforcer uses the same writer with `action="stopped"` for each stopped root. Both call `store.append_line` in the current process, after the audit read; no detached audit recorder runs. The kernel boot id, PID and process start time identify the build. The permanent file is `buildlog/<host>/hold-builds-<hold hash>.jsonl`. A separate `.lock` file covers the duplicate check and append, once per build, holder key, `since` and action. A new hold or a reused PID gets a new row. Index schema 21 adds `action` to `hold_builds`; old rows read as `audit`. Rows record hold identity, build identity, class, owner, command as shell text, working directory and observation time. Holder and admitted builds get no audit row.
 
-**Holder key.** A staff holder uses its fixed staff ID as the file key. Without `--holder`, `CLAUDE_CODE_SESSION_ID` must resolve through `staff.snapshot().by_current_session`. A given holder resolves through its fixed ID, current session, or current staff name. An explicit holder outside staff keeps its given text as the key. Registry names and former names do not select holds or release records. `Holder.name` shows the current staff name when the key resolves. `cycle["holders"]` retains the key from `start_hold`. `holder_path` replaces unsafe file-name characters in that key. A recorded release matches the resulting file name and its `since` instant. The deployment converter handles old keys once; runtime readers accept only the fixed key.
+**Holder key.** A staff holder uses its fixed staff ID as the file key. Without `--holder`, the session of the caller (`staff.lead_identity`) must resolve through `staff.snapshot().by_current_session`. A given holder resolves through its fixed ID, current session, or current staff name. An explicit holder outside staff keeps its given text as the key. Registry names and former names do not select holds or release records. `Holder.name` shows the current staff name when the key resolves. `cycle["holders"]` retains the key from `start_hold`. `holder_path` replaces unsafe file-name characters in that key. A recorded release matches the resulting file name and its `since` instant. The deployment converter handles old keys once; runtime readers accept only the fixed key.
 
 **Hold cycle.** `release_directory()` uses `BUILD_HOLD_RELEASE_DIR` when set.
 Otherwise, it uses a sibling of `holder_directory()` named `<hold folder name>-release`.
@@ -2681,6 +2688,14 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   Only the whole scratch folder of an ended session gets the `scratch` kind.
   Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
   The sweep only lists `dataclass-code` rows and temporary rows without a removal kind.
+  Each run saves its summary as one line in `~/.local/state/lint-sweep/tmp-sweep-summary.jsonl` (`LOG_NAME`, List 5699).
+  The old `tmp-sweep.jsonl` beside it holds the only record of the removals until 2026-11-19. No run changes it.
+  The line holds the start and end time, the removal list, the rows for each reason, the total size and the kept entries for each reason.
+  `failed` holds each error in full; an error gives exit 1. `faults` holds each record or folder that the run could not judge and kept.
+  The run writes the line at its start with `ended` as `not ended`, and replaces it at its end. A run that stopped early stays `not ended`.
+  A line stays 7 days (`LOG_KEEP_SECONDS`).
+  The output holds one count for each reason, the errors and the summary. It names no listed path, because the system journal dropped lines of the long output.
+  The removal list holds the paths. A dry run prints each path and saves no summary.
   Run `tmp_sweep.py [--dry-run]` to start an assessment now.
   Run `tmp_sweep.py --plan <new-plan.json>` to save each candidate with `keep` or `remove` and a reason.
   The diagnostic plan requires end evidence from ended workers, an expired scratch task, or a stopped Verify run.
@@ -2693,6 +2708,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   With the live `/tmp/claude` root, it also checks `/dev/shm` (`MEMORY_ROOT`, List 2673), where agents make hand folders with mktemp.
   There it judges only an entry this user owns that is no link and has no `MEMORY_SYSTEM_PREFIXES` name (`lttng-ust-wait-`, `sem.`).
   Such an entry takes the 4-hour rule and the process-use and git checks. The sweep only lists it; removal is by hand.
+  It does not judge `test-runs`, the parent of the `r*` folders of the style tests. The next style test removes the folder of a stopped test.
   It checks legacy `-`-prefixed project folders in each `/tmp/claude-<uid>` folder the user owns.
   It also checks them in each `/session/<name>/unit/tmp/claude-<uid>` folder the user owns, where natedev keeps most session scratch. A session that started before List 5699 keeps its tree in `/session/<name>/claude-<uid>`, which the sweep also reads. A missing or unreadable parent holds none.
   This leaves Claude Code's `bash-edit-diff/` folder in place.
@@ -3029,7 +3045,10 @@ A Verify call that a session shell started has no detached record, so it stops b
 The top `verify.sh` is the highest `verify.sh` above the step holder, with no `copies.py` or other stop owner above it.
 It must be outside a detached scope and have no detached record.
 `verify.sh` stops its step on TERM and ends with 143; the row shows **Stopped** when that `verify.sh` ends.
-`kill_action.queued_target` picks the route of a queued row in this order: detached record, `copies.py` run, session Cargo tree, session Verify call.
+Another command that `copies.py run` starts, such as a shell command, stops by one TERM to its `copies.py` (List 1010).
+`copies.py` sends TERM to its whole command group, removes its copy and ends; the row shows **Stopped** when it ends.
+The nearest stop owner above the step holder must be that `copies.py`, with no `gate.py` above it.
+`kill_action.queued_target` picks the route of a queued row in this order: detached record, Verify call of `copies.py`, other command of `copies.py`, session Cargo tree, session Verify call.
 A hold row between steps keeps the Kill of its steps (List 1010).
 Its `verify.sh` holds no queue place then, so the route starts from the run's own `verify.sh` with the session of the hold's staff row.
 The row then has the same reference as its step rows, so Kill takes the same route.
@@ -3125,11 +3144,36 @@ The page checks results at `page_refresh_seconds` intervals.
 The result stays visible outside the table when the row leaves.
 The page shows finished results for two refresh intervals.
 The Kill cell shows the unavailable tip when the server has no verified stop route.
-A Mac row of a placed run offers Kill when it is not a CI, Verify or merge test row.
+A Mac row of a placed run offers Kill. A CI row and a merge test row use the shared Kill below.
 The server checks the PID, the start time and the owner on the Mac over SSH, then sends one TERM to that process.
 The row shows **Stopping** until the process ends. After `program_stop_seconds` with a live process, it shows the reason and offers Kill again.
 A Mac row keeps no message, because it has no registered starter.
-CI rows need a GitHub job cancellation route.
+A merge test and a GitHub CI run each have one Kill that all their rows share (List 1010).
+The confirmation then shows `KillOffer.warning` and hides the PID and the progress of the row.
+The warning is **This stops the whole merge test.** or **This cancels the whole CI run.**
+Each part of a merge test, on natedev, AWS or the Mac, uses the Kill of the merge run above it.
+`land_queue.land_can_stop` offers this Kill only when the detached run record holds the live merge run and its push has not started.
+A merge run with no group and no claim gets no Kill, because its record cannot show the start of a push.
+The server checks this again at confirmation, then stops the detached run through its record.
+The row shows **Stopped** when the run slice is empty and no gate controller of the run is unconfirmed.
+The merge stays stopped (List 1010). The server saves the Kill hold of its group or urgent claim before the stop.
+When the stop does not happen, the server removes the hold.
+Then the merge line shows **Killed from the Builds page**, and only `land_queue.py resume-group <id>` lets the merge run again.
+The showrunner of the merge unit gets the one Kill message, with that command. With no merge unit, the starter gets it.
+A CI row offers Kill when its step has a `GitHubRun`: the repository, the run id and the run attempt.
+The runners on natedev use a pinned copy that sends no run, and the Mac reader cannot read the run of the user `hana-ci`.
+For such a row, `ci_runs.py` finds the run through the running jobs at GitHub.
+A job owns the row when it runs on the machine and the runner of the row, started at or before the row, and was still running after the row started.
+A Mac row records no runner, so exactly one of our Mac jobs must match.
+The feed asks GitHub only while such a row with no known job is on the page, and at most once in `memory_feed.mac_activity_refresh_seconds`.
+It saves one answer, `ci-runner-jobs.json`, in the feed folder. Each page view and the page server use that answer.
+Without an answer, the row has no Kill.
+At confirmation the server reads that attempt at GitHub.
+Exactly one running job must have the runner and the machine of the row, and a start at or before the start of the row.
+The server then runs `gh run cancel`, which cancels each job of the run.
+The row shows **Stopping** until GitHub reports the attempt as completed, then **Stopped**.
+After `cloud_gate.termination_timeout_s` without that report, the row shows the reason and offers Kill again.
+A cold `gh` login also gives **Stop unconfirmed**. A CI run has no registered caller, so Kill sends no message.
 The targeted gate cleanup reaps module leaders and has no confirmation for all descendants.
 
 ## Invariants
@@ -3727,8 +3771,10 @@ This rule covers terminal apps and editors such as Zed.
 If the chain reaches launchd with no app ancestor, the row shows `script · <program>`.
 The name comes from the program that launchd started.
 A shell in another multiplexer shows as a script when launchd starts its server.
-The feed sends the `build-queue-alerts` duty holder one alert for that script source.
-It uses the same ledger with an empty ID and the program that launchd started.
+The feed sends the `build-queue-alerts` duty holder one message for each Mac process that compiles with no queue placement.
+This includes a cargo tile run with no placement and a build that a program under launchd started.
+A build that a terminal app started gives no message. `cargo fmt` and other commands that compile nothing give no message and no page line.
+Only a request that the queue refused gives the source refusal alert.
 The Step column uses the shared layout.
 The Mac reader identifies hana CI by a `Runner.Worker` or `Runner.Listener` process ancestor.
 A placed Mac row shows only its step name; the placement id stays in the row's `gate_label`.
@@ -3973,6 +4019,9 @@ The read needs a readable `Runner.Worker` ancestor, and a request pid with anoth
 So a CI step that waited from an older front gets its job start when it reconnects after a service reload.
 A later failed read keeps the saved job start.
 The service copies a `JobStart` into the waiting row as `ci_job_start` and into the saved `WaiterPlace`.
+`ServiceEstimateRequest.github_run` carries `GitHubRun(repository, run_id, attempt)` from `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`, or `GitHubRunNotRecorded`.
+The service keeps it in the waiting row, the saved `WaiterPlace` and the running step.
+A repeated request without it uses the saved one. The Mac reading keeps the same identity in `MacBuild.github_run`.
 The service sets `order_since` to the earliest of the step arrival, the run place, and the job start.
 So each step of one CI job ranks at the job start, ahead of steps that arrived after the job started.
 The service uses this time within the run's group.

@@ -575,10 +575,11 @@ A forwarded variable can name a folder or a file outside the work folder. The Ma
 
 Linux cleanup reads the real UID from `/proc/<pid>/status` before it reads process ownership evidence.
 It excludes processes from other users.
-Cleanup excludes processes that started before the recorded run and ancestors of the checking process.
+Cleanup excludes ancestors of the checking process.
 It also excludes direct children of another user, except children of PID 1.
-Slot processes keep their user, but an orphan can acquire PID 1 as its parent.
-Other same-user processes with unreadable evidence keep the slot busy.
+Checkout processes keep their user, but an orphan can acquire PID 1 as its parent.
+The scan skips and counts a process that it has no permission to read.
+Other processes with an incomplete file inventory keep the checkout busy.
 
 A missing completion marker reports the runner exit status when available.
 It does not prove a link failure.
@@ -634,6 +635,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The runner prints `mac_test: running on the Mac (macOS, host <host>); tree copied in <N> s`.
   Nextest exit 4 becomes `NoTestMatchedOnMac` and runner exit 75.
   The runner prints `mac_test: no test matched on the Mac; running on natedev instead`.
+- **Deletion switch.** `delete_build_output=off` in the settings file of a Mac target stops the next two deletions and the floor sweep there.
+  A run then reports `mac_cleanup=kept`. Below `free_floor_gib`, the Mac gets no run.
+  A file with no key keeps the deletions on. A value other than `on` stops them.
 - **Abandoned compiler sessions.** Before a build on the Mac, the step removes old abandoned compiler sessions and their locks.
   It removes them only from its own mirror's default build folder.
   `abandoned_session_minutes` sets the minimum age.
@@ -702,9 +706,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   Other missing completions report the runner's exit status and exit 75 after cleanup.
   `check_leftovers` uses the two selectors from `mirror_selector_script(scope)`.
   The claim watcher uses `ALL_MIRRORS` for the host activity check and the saved mirror for the read-only release check.
-  On Linux, `linux_runner.mirror_selector_script` runs `scripts.mac_test.slot_processes.print_slot_processes` from the remote `~/.claude` checkout.
-  If the checkout lacks that module, the check fails and the claim stays in place.
-  On the Mac, the command selector uses `pgrep` for mirror command paths.
+  The command selector uses `pgrep` for mirror command paths.
   The working-directory selector uses `lsof` and `awk`.
 
   Mac control scripts quote each mirror path component separately.
@@ -715,8 +717,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
   The stopped-work check includes processes with the exact start fence file open on descriptor 8 in the leftover count.
   The fence check supplies PIDs only to the count.
-  On the Mac, the mirror command and working-directory selectors supply PIDs only to the count.
-  On a Linux target, they also supply PIDs to TERM and KILL.
+  The mirror command and working-directory selectors supply PIDs only to the count.
   Release and the watcher keep the claim while the fence is held.
   They report each holder's PID and command.
   If the holder check gives no answer, they report that result.
@@ -934,7 +935,9 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores offload source in the fixed checkout under `~/build`.
-  The floor sweep can remove Cargo output from the checkout.
+  The floor sweep lists the `target` folder of the checkout and removes nothing of its repository.
+  A checkout with no `target` folder also keeps its repository.
+  The list line ends `waits for nate's approval`. The trim after a run can remove Cargo groups from that folder.
   The Mac writes step records. Natedev writes call records.
 - Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
@@ -1002,7 +1005,7 @@ The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 `scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
 The holder imports `offload.py` only to recover a busy checkout.
 The Mac selector in `offload_folder_record.py` checks commands and open files.
-The Linux selector uses `scripts/mac_test/slot_processes.py` for the same check.
+The Linux selector uses `scripts/mac_test/checkout_processes.py` to check working folders and open files.
 
 No run copies source to the historical mirrors below `mirror_root`.
 Three of them still have a registration on natedev: `cargo-liner`, `hana`, and `.claude`.
@@ -1070,11 +1073,11 @@ Old `failed` records expire at their `unreachable_until` deadline.
 A missing or unreadable deadline leaves an old mark inactive.
 A successful probe removes the mark and retry backoff if both records predate the probe.
 
-While the Mac switch is off, admission on natedev runs the shared host probe every `unreachable_backoff_s` seconds.
+While the switch of a macOS target is off, admission on natedev runs the shared host probe of that Mac every `unreachable_backoff_s` seconds.
 Each completed probe sets the next probe time.
 The alert probe uses no claim and writes no queue backoff or failed-probe record.
-The admission state keeps the last off-switch result for the physical Mac.
-A change from no answer to answer sends alert 76 once.
+The admission state keeps the last off-switch result of each Mac.
+A change from no answer to answer sends alert 76 once for that Mac. The message names the switch.
 The guest has no separate return alert.
 An on switch clears this alert state.
 An unresolved startup or an interrupted target keeps the record unchanged.
@@ -1179,8 +1182,12 @@ The replacement process ends the old threads at `os.execv`.
 An interrupted sweep releases the natedev floor lock and leaves the interruption message.
 
 `floor_claims.serve()` reads claims and mirror leases under `state.lock`.
-It builds the reply under the lock and prints after the lock closes.
+It holds the lock of one target at a time and prints after the last lock closes.
 It exits without reading stdin.
+`--host` names the reading machine. A Mac gets the claims of its own target (`sync.hosts.<target>`), so a run on one Mac stops no cleanup on the other Mac.
+Each other reader gets the claims of `mac` and of every target with `platform.<target>=macos`, also when `targets` does not name it.
+The host name `Mac` identifies no Mac, because macOS gives it to each Mac with no name of its own. Such a reader gets the claims of every Mac.
+The reply leaves out the mirror leases of the other Mac.
 `read_claims()` closes both reader processes before it returns a `ClaimSnapshot`.
 A lost SSH session cannot retain the state lock while the sweep runs.
 An unavailable or unreadable claim reply protects all output.

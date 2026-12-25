@@ -23,7 +23,7 @@ from scripts.build_queue.queue_wait import public_queue_text
 from scripts.build_targets import target_config, targets
 from scripts.build_targets.execution_transport import BoxTransport, HanaGpuNextestTransport
 from scripts.buildlog import machine_facts, repository, store
-from scripts.lib import conf, git_files
+from scripts.lib import conf, git_files, machines
 from scripts.lint.memory_admit import gpu_test_repository, gpu_test_reservation, repository_run_owner, reserved_repository_runs
 from scripts.mac_test import claim_state, mac_test
 
@@ -144,6 +144,15 @@ CLOUD_GATE_REPOSITORY = records.CLOUD_GATE_REPOSITORY
 LANE_TARGETS = ("hana-gpu", "natedev", "mac", "mac-linux", "claude-aws")
 
 
+class LocalRole(StrEnum):
+    HOME = "home"
+    NATIVE = "native"
+    GUEST = "guest"
+
+
+LOCAL_COLUMNS = {LocalRole.HOME: "natedev", LocalRole.NATIVE: "mac", LocalRole.GUEST: "mac_linux"}
+
+
 @dataclass(frozen=True)
 class LaneSetting:
     key: str
@@ -216,23 +225,48 @@ def lane_table_settings(config: conf.ConfigRead) -> LaneTableSettings:
 def editable_lane_count(value: str) -> str:
     """Return the lane count used by the plus and minus buttons."""
     if len(value) <= 64 and value.isascii() and value.isdecimal():
-        return value
+        return str(int(value))
     raise ValueError("Enter a nonnegative whole number for the lane limit.")
 
 
-def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
+def local_targets(config: conf.ConfigRead) -> dict[LocalRole, str]:
+    """Resolve the local targets for Builds and Machines from the same registry."""
+    names: dict[LocalRole, str] = {}
+    for target in target_config.read_targets(configuration=config, purpose=target_config.RegistryRead.PLACEMENT):
+        if isinstance(target, target_config.LocalTarget):
+            names[LocalRole.HOME] = target.name
+        elif target.platform == "macos" and (target.settings.stem == "mac_test" or any(
+                row.alias == target.name and row.platform == "darwin" for row in machines.workstations())):
+            names[LocalRole.NATIVE] = target.name
+        elif target_config.is_gate_guest(target, inspect_settings=False):
+            names[LocalRole.GUEST] = target.name
+    return names
+
+
+def local_lane_targets(config: conf.ConfigRead) -> dict[str, str]:
+    """Give each local target under its Builds column."""
+    return {LOCAL_COLUMNS[role]: name for role, name in local_targets(config).items()}
+
+
+def lane_settings(config: conf.ConfigRead, *, include_off: bool = False) -> dict[str, dict[str, LaneSetting]]:
     """Map each editable cell to one existing setting and its bounds."""
     settings: dict[str, dict[str, LaneSetting]] = {machine: {} for machine in (*REPOSITORY_LANE_TARGETS, "aws")}
     entries = config.settings
     if not isinstance(entries, dict):
         return settings
+    targets_by_column = REPOSITORY_LANE_TARGETS.copy()
+    if "targets" in entries:
+        try:
+            targets_by_column.update(local_lane_targets(config))
+        except conf.Unusable:
+            pass
     # The page disables edits while the Mac target is off.
     cells: dict[str, list[tuple[str, str]]] = {
         machine: [(match[1], key) for key in entries
                   if (match := re.fullmatch(rf"lanes\.{re.escape(target)}\.([a-z0-9][a-z0-9_-]*)", key))]
-        if machine == "natedev" or target_config.target_enabled(config, target) else []
-        for machine, target in REPOSITORY_LANE_TARGETS.items()}
-    cells["natedev"].append((HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests"))
+        if include_off or machine == "natedev" or target_config.target_enabled(config, target) else []
+        for machine, target in targets_by_column.items()}
+    cells["natedev"].append((HANA_GPU_TESTS, target_config.lane_key(targets_by_column["natedev"], "hana", gpu_tests=True)))
     cells["aws"] = [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
                     (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")]
     for machine, rows in cells.items():
@@ -756,10 +790,10 @@ class MacReading:
 
 
 def mac_snapshot(snapshots: target_availability.Snapshots) -> targets.TargetSnapshot | None:
-    if isinstance(snapshots, tuple):
-        return next((snapshot for snapshot in snapshots
-                     if isinstance(snapshot.target, target_config.SshTarget) and snapshot.target.platform == "macos"), None)
-    return None
+    if isinstance(snapshots, target_availability.SnapshotsUnreadable):
+        return None
+    snapshot = target_availability.macos_snapshot(snapshots)
+    return None if isinstance(snapshot, target_availability.NoMacTarget) else snapshot
 
 
 def read_mac(snapshot: targets.TargetSnapshot) -> MacReading:

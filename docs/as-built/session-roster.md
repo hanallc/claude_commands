@@ -10,6 +10,8 @@ It finds the user's Codex sessions in Herdr panes and account daemons.
 `scripts/message/roster.py` only lists. `send.py` selects identity from staff and checks transport through the roster. It reaches a staff member on either machine. `broadcast.py` selects roles, a production's unit directors, or a unit's workers on both machines. Each kind of session lists its own kind natively where it can and uses the roster for the rest; the instruction texts say which tool to use. Every message to the user passes one gate, `scripts/notify/pushover.py`, which refuses a message that neither states the user's action (`--action`) nor says none is needed (`--no-action`). A headless reviewer then checks each push for clarity before it is posted (`docs/as-built/message-clarity.md`). Shutdown tests run under a guard that fails a test, instead of sending, when it reaches a real send.
 
 Outside tests, `session_send.send_argv` defaults to `~/.claude/scripts/message/send.py` when available. Tests and hosts without that file use the checkout sender.
+`send_argv` starts `cargo-courier send` when the staff row of the recipient has `"mailbox": "cargo-courier"` and the command uses only options that cargo-courier accepts. It then gives the address `staff:<id>`. The `send.conf` key `courier.program` names the program; without the key it is `cargo-courier`. No staff row has the field, so each send starts `send.py`. A caller gives each option to `send_argv` or `session_send_argv`. An option that a caller adds to the finished command has no part in the selection.
+A `session:` or `codex:` address has no such record and starts `send.py`. The selection does not protect the old mailbox, because the row can change after the read.
 
 ### Data flow
 
@@ -67,7 +69,7 @@ Unit waits leave phase pause time and ETA unchanged.
 
 | Source | Where | Gives |
 |---|---|---|
-| Showrunner registrations | notifier timers under `~/.local/state/notifier/showrunner-*` (`NOTIFIER_STATE_DIR`), via `showrunners.registered_showrunners()` | Owner staff id; staff supplies the current session, name, and document; native records supply the socket |
+| Showrunner registrations | notifier timers under `~/.local/state/notifier/showrunner-*` (`NOTIFIER_STATE_DIR`), via `showrunners.registered_showrunners()` | Owner staff id; staff supplies the current session, name, and document; native records supply the socket; a showrunner on Codex has a `codex:` address and no socket |
 | Unit staff rows | `staff.json`, via `unit_lookup.doc_units` with a present worktree | unit id and worktree per row (fallback only) |
 | Open runs | The director's staff row | `run` stores the run folder; `current_session` selects the director |
 | Run heartbeats | `<run>/heartbeat.log` | a run is live if written within `unit_runs.LIVE_HEARTBEAT_SECS` (600 s) |
@@ -292,7 +294,8 @@ Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/messa
 Send prints an outcome header and logs the full text in `$XDG_STATE_HOME/message/log.jsonl` (default directory `~/.local/state/message`).
 After Review creates `message/review-asks.jsonl`, Send also logs Review Asks there under the same lock (see [review-links.md](review-links.md)).
 Exclude rows with `kept_event` or the outcome `measured` when you count send outcomes. Count each send attempt separately.
-Send logs `Release inbox wait` and `Release worker past lifetime` as `measured`. These rows record timing and contain no message.
+Send logs `Release inbox wait`, `Release worker past lifetime` and `Delivery try without an arrival` as `measured`. These rows contain no message text.
+The last row gives the reason, the duration (`try_seconds`) and the message IDs (`kept_ids`) of each kept delivery try that ends without a delivery.
 
 | Line | Exit | Meaning |
 |---|---|---|

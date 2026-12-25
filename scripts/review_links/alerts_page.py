@@ -593,13 +593,14 @@ function updateReceivers(duty,recipient,name){
  hideReceiverTip();apply();
 }
 // The control shows the choice at the press (pageLatestSave). A failed save shows the saved state again.
-async function saveAlert(values){
+async function saveAlert(values,buttonName){
  saving++;generation++;active=false;pageRefresh.abandon();
  let saved=false;
  try{
   const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    slot:values.duty ? 'receiver/'+values.duty : 'alert/'+values.alert,replace:true,
-   itemName:values.duty || 'Alert '+values.alert,buttonName:values.switch || values.recipient,
+   itemName:document.getElementById('alert-'+values.alert).querySelector('.name').textContent.trim(),
+   buttonName,hasWords:false,
    body:new URLSearchParams(values)});
   const reply=await pageSaveReply(response);
   saved=true;noteSaveSuccess('Alerts');
@@ -683,7 +684,7 @@ function bind(){
    saved:button.getAttribute('aria-checked')==='true',
    show:on=>button.setAttribute('aria-checked',String(on)),
    send:async on=>{
-    const result=await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'});
+    const result=await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'},button.getAttribute('aria-label'));
     return result.replaced ? result : on;
    },
    failed:failure=>showSaveFailure(status,'Alerts',failure),
@@ -721,7 +722,7 @@ function bind(){
     // A function is the saved state from before the first save; an object is a receiver.
     show:value=>typeof value==='function' ? value() : updateReceivers(duty,value.recipient,value.name),
     send:async value=>{
-     const result=await saveAlert({alert:value.alert,duty,recipient:value.recipient});
+     const result=await saveAlert({alert:value.alert,duty,recipient:value.recipient},value.name);
      return result.replaced ? result : {recipient:value.recipient,name:result.receiver ?? value.name};
     },
     failed:error=>showSaveFailure(entry.failure,'Alerts',error),
