@@ -208,10 +208,53 @@ os.execvp(program, [program, {str(self.remote)!r}])
         return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", f"--working-directory={self.repo}", "--",
                 sys.executable, "-u", str(SCRIPTS / "worktree/tips.py"), "landed"]
 
+    def sweep_submission(self, *branches: str) -> list[str]:
+        return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
+                sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo),
+                *(f"--branch={branch}" for branch in branches)]
+
+    def linked_worktree(self, branch: str, commit: str) -> Path:
+        linked = self.root / f"linked-{branch}"
+        _ = self.git("worktree", "add", "-b", branch, str(linked), commit)
+        return linked
+
+    def push_and_capture(self, commit: str) -> tuple[list[list[str]], str]:
+        with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              self.capture_sweep_submissions() as submissions, redirect_stderr(io.StringIO()) as errors):
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        return submissions, errors.getvalue()
+
+    def test_one_push_of_two_merged_branches_submits_one_sweep_of_both(self) -> None:
+        _ = self.linked_worktree("earlier", self.git("rev-parse", "HEAD").stdout.strip())
+        _ = self.linked_worktree("first", self.next_commit("first\n"))
+        _ = self.linked_worktree("second", self.next_commit("second\n"))
+        merged = self.git("rev-parse", "HEAD").stdout.strip()
+        waiting = self.linked_worktree("waiting", merged)
+        _ = self.git("-C", str(waiting), "commit", "--allow-empty", "-m", "Work not on main")
+        _ = self.git("branch", "no-worktree", merged)
+        submissions, errors = self.push_and_capture(merged)
+        self.assertEqual(submissions, [self.sweep_submission("first", "second"), self.tips_landed_submission()])
+        self.assertEqual(errors, "")
+
+    def test_a_push_without_a_merged_worktree_submits_no_sweep_and_says_so(self) -> None:
+        submissions, errors = self.push_and_capture(self.next_commit())
+        self.assertEqual(submissions, [self.tips_landed_submission()])
+        self.assertEqual(errors, f"lint sweep: {self.repo}: no merged branch has a worktree; "
+                                 + "the timer sweep covers all folders\n")
+
+    def test_a_push_with_no_known_old_main_submits_no_sweep_and_says_so(self) -> None:
+        commit = self.next_commit()
+        _ = self.linked_worktree("phase", commit)
+        _ = self.git("update-ref", "-d", "refs/remotes/origin/main")
+        submissions, errors = self.push_and_capture(commit)
+        self.assertEqual(submissions, [self.tips_landed_submission()])
+        self.assertIn("the merged branches are not known: ", errors)
+        self.assertIn("; the timer sweep covers all folders\n", errors)
+
     def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
         commit = self.next_commit()
-        linked = self.root / "linked"
-        _ = self.git("worktree", "add", "--detach", str(linked), commit)
+        linked = self.linked_worktree("phase", commit)
         with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
               self.capture_sweep_submissions(exit_status=1) as submissions,
               redirect_stderr(io.StringIO()) as errors):
@@ -219,9 +262,7 @@ os.execvp(program, [program, {str(self.remote)!r}])
             self.assertIsInstance(land_main.land(linked, commit).push, land_main.AlreadyLanded)
         self.assertIsInstance(result.push, land_main.Pushed)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
-                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command])
+        self.assertEqual(submissions, [self.sweep_submission("phase")])
         self.assertIn("lint sweep: submission failed:", errors.getvalue())
 
     @unittest.skipUnless(sys.platform == "linux", "requires systemd submission")
@@ -252,9 +293,8 @@ with Path({str(log)!r}).open("a") as out:
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         self.assertTrue(log.exists(), result.stderr)
         submissions = log.read_text().splitlines()
-        self.assertEqual(len(submissions), 2)
-        self.assertEqual(cast(list[str], json.loads(submissions[0]))[-3:], ["--unused-folders", "--repo", str(self.repo)])
-        self.assertEqual(cast(list[str], json.loads(submissions[1])), self.tips_landed_submission()[1:])
+        # The configured checkout does not have the commit of the clone, so its merged branches are not known.
+        self.assertEqual([cast(list[str], json.loads(line)) for line in submissions], [self.tips_landed_submission()[1:]])
 
         fork = self.root / "fork" / self.remote.name
         fork.parent.mkdir()
@@ -273,6 +313,7 @@ with Path({str(log)!r}).open("a") as out:
         _ = self.git("-C", str(clone), "remote", "set-url", "--push", "origin", str(self.remote))
         _ = self.git("-C", str(clone), "remote", "set-url", "origin", str(fork))
         commit = self.next_commit()
+        _ = self.linked_worktree("phase", commit)
         _ = self.git("-C", str(clone), "fetch", str(self.repo), commit)
         config = config_environment(self.root / "config")
         _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
@@ -280,21 +321,13 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(clone, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 2)
-        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
-        self.assertEqual(submissions[1], self.tips_landed_submission())
+        self.assertEqual(submissions, [self.sweep_submission("phase"), self.tips_landed_submission()])
 
-    def test_retirement_submits_the_same_repository_sweep_as_a_main_push(self) -> None:
-        commit = self.next_commit()
+    def test_retirement_submits_a_sweep_of_the_whole_repository(self) -> None:
         with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
               self.capture_sweep_submissions() as submissions):
-            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
             finished_output.submit_unused_folder_sweep(self.repo)
-
-        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
-                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        tips = self.tips_landed_submission()
-        self.assertEqual(submissions, [command, tips, command, tips])
+        self.assertEqual(submissions, [self.sweep_submission(), self.tips_landed_submission()])
 
     def test_a_relative_ssh_push_path_does_not_match_an_absolute_origin(self) -> None:
         relative = "git@example.invalid:group/remote.git"
@@ -322,13 +355,12 @@ with Path({str(log)!r}).open("a") as out:
         _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
                                  f"main_checkout.alias={self.repo}\n")
         commit = self.next_commit()
+        _ = self.linked_worktree("phase", commit)
 
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 2)
-        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
-        self.assertEqual(submissions[1], self.tips_landed_submission())
+        self.assertEqual(submissions, [self.sweep_submission("phase"), self.tips_landed_submission()])
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()
