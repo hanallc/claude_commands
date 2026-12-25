@@ -3448,6 +3448,16 @@ def recover_after_restart(row: StaffRow) -> None:
     from scripts.agents import remote
 
     _request_unread(row.id, row.current_session, remote.local_machine(), datetime.now(timezone.utc).isoformat())
+    if not _can_take_mail(row) or not _courier_members([row]):
+        return
+    from scripts.production import courier_index
+
+    try:
+        members = [member.id for member in _courier_members(local_snapshot().all_rows)]
+        courier_index.add_wakes(record_path(), [row.id])
+        courier_index.start_due(record_path(), members, [row.id])
+    except (OSError, ValueError, StaffRefused) as error:
+        courier_index.report_no_start(error)
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
@@ -3501,6 +3511,35 @@ def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[S
                 generation += 1
         if row.delivery_generation != generation:
             proposed[index] = replace(row, delivery_generation=generation)
+
+
+def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
+    """The members of this machine whose mail cargo-courier owns."""
+    members = [row for row in rows if row.mailbox_owner is MailboxOwner.CARGO_COURIER]
+    if not members:
+        return []
+    from scripts.agents import remote
+    from scripts.lib import conf
+    from scripts.production import courier_index
+
+    try:
+        return [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+    except conf.Unusable as error:
+        courier_index.report_no_start(error)
+        return []
+
+
+def _can_take_mail(row: StaffRow) -> bool:
+    return isinstance(row.paused, Active) and isinstance(row.exited, Active)
+
+
+def _members_to_wake(original: StaffSnapshot, proposed: Sequence[StaffRow]) -> list[StaffId]:
+    """The members that cargo-courier can deliver to after this write, but not before it in the same session."""
+    ready = [row for row in _courier_members(proposed) if _can_take_mail(row)]
+    if not ready:
+        return []
+    ready_sessions = {row.id: row.current_session for row in _courier_members(original.all_rows) if _can_take_mail(row)}
+    return [row.id for row in ready if ready_sessions.get(row.id) != row.current_session]
 
 
 def _staff_transaction(
@@ -3574,20 +3613,28 @@ def _staff_transaction(
                         if any(identity[14:15] == "5" for identity in (row.id, row.current_session)):
                             raise StaffRefused("fixture runtime id cannot enter the real staff record")
             proposed.sort(key=lambda row: row.id)
+            members_to_wake: list[StaffId] = []
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
                     and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
                     and proofs == original.priority_request_proofs and receipts == original.publication_receipts
                     and updated is original):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
+                # Row equality ignores the unknown fields, and this branch does not store a change of them.
+                proposed = list(original.all_rows)
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
             else:
+                # Before the store, so that a stop after it does not lose a wake.
+                members_to_wake = _members_to_wake(original, proposed)
+                courier_index.add_wakes(path, members_to_wake)
                 _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
             # In the lock, so that an older index never replaces a newer one.
             courier_index.refresh(path)
+        if members := _courier_members(proposed):
+            courier_index.start_due(path, [row.id for row in members], members_to_wake)
         # Only a committed replacement of an existing session needs recovery.
         for member in proposed:
             prior = original.rows_by_id.get(member.id)
