@@ -1410,15 +1410,12 @@ remove_verify_helper_lock() {
 
 # Remove the files that a killed run left beside its tool folder. Each name holds the process id of its run.
 remove_ended_verify_files() {
-    local file owner
+    # Match only the names that mktemp makes, so a file of a person stays.
+    local file form='/verify-(plan|helper|exit|result)\.([0-9]+)\.[A-Za-z0-9]{6}(\.signal)?$'
     [[ -n "${LINT_TEMP_PARENT:-}" ]] || return 0
-    for file in "$LINT_TEMP_PARENT"/verify-{plan,helper,exit,result}.[0-9]*.*; do
-        [[ -f "$file" && ! -L "$file" ]] || continue
-        owner=${file##*/}
-        owner=${owner#*.}
-        owner=${owner%%.*}
-        [[ "$owner" =~ ^[0-9]+$ ]] || continue
-        kill -0 "$owner" 2>/dev/null || rm -f -- "$file" || true
+    for file in "$LINT_TEMP_PARENT"/verify-{plan,helper,exit,result}.*; do
+        [[ -f "$file" && ! -L "$file" && "$file" =~ $form ]] || continue
+        kill -0 "${BASH_REMATCH[2]}" 2>/dev/null || rm -f -- "$file" || true
     done
 }
 

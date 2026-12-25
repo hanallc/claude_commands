@@ -212,14 +212,20 @@ wait() {
         self.check_next_call_removes_the_files(target)
 
     def test_a_call_that_detaches_leaves_no_file(self) -> None:
+        self.check_detached_call(0)
+
+    def test_a_refused_detach_keeps_its_status_and_leaves_no_file(self) -> None:
+        self.check_detached_call(125)
+
+    def check_detached_call(self, status: int) -> None:
         _ = self.prepare_session_test(assigned=False)
         started = self.fixture.root / "detached"
         script = self.fixture.root / "detached_runs.py"
-        _ = script.write_text(f"from pathlib import Path\nPath({str(started)!r}).touch()\n")
+        _ = script.write_text(f"from pathlib import Path\nPath({str(started)!r}).touch()\nraise SystemExit({status})\n")
         self.fixture.environment.update({"CLAUDE_CODE_SESSION_ID": "fixture", "VERIFY_DETACHED_RUNS_SCRIPT": str(script)})
         _ = self.fixture.environment.pop("UNIT_DETACHED_RUN", None)
         result = self.run_verify("test", "sample")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         self.assertTrue(started.exists())
         self.assertEqual(self.verify_files(self.fixture.root / "tmp"), [])
 
@@ -240,13 +246,15 @@ wait() {
         return sorted(path.name for path in parent.glob("verify-*") if path.is_file() and path.suffix not in (".lock", ".json"))
 
     def check_next_call_removes_the_files(self, parent: Path) -> None:
-        """The next call removes the files of the killed run and keeps the files of a live run."""
+        """The next call removes the files of the killed run. A file of a live run and a file of a person stay."""
         self.assertNotEqual(self.verify_files(parent), [])
         live = parent / f"verify-helper.{os.getpid()}.live01"
         live.touch()
+        person = parent / "verify-result.999999999.txt"
+        person.touch()
         refused = self.run_verify("test", "sample", "--unknown")
         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertEqual(self.verify_files(parent), [live.name])
+        self.assertEqual(self.verify_files(parent), [live.name, person.name])
 
     def check_killed_verify(self, temporary: Path) -> None:
         run, observed = self.prepare_session_test()
