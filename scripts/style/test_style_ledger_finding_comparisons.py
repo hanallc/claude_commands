@@ -577,7 +577,7 @@ class FindingComparisons(LedgerTestCase):
                 with db:
                     _ = db.execute("UPDATE schema_version SET version=999")
                 try:
-                    return current, self.refusal(version)
+                    return style_next_adapter.PresentLedgerRevision(current), self.refusal(version)
                 finally:
                     with db:
                         _ = db.execute("UPDATE schema_version SET version=?", (max(MIGRATIONS),))

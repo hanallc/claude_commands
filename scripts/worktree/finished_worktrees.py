@@ -2,7 +2,7 @@
 
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import fcntl
 from functools import cache
@@ -633,10 +633,20 @@ class CheckoutOutputWaitingForMove(worktrees.Kept):
     """The checkout is gone and the move lock kept its output."""
 
 
-def remove_output(output: Path) -> str | CheckoutOutputWaitingForMove:
+def unit_name_approval(path: Path, output: Path) -> finished_output.UnitNameApproval:
+    """Let the record approve the unit name only for the build folder of its own worktree path."""
+    form = build_folders.parse_form(output)
+    if (isinstance(form, build_folders.WorktreeOutput)
+            and build_folders.worktree_path(form.repo, form.unit, form.short_name).resolve() == path):
+        return finished_output.UnitNameApproval.WORKTREE_RECORD
+    return finished_output.UnitNameApproval.STAFF
+
+
+def remove_output(output: Path, approval: finished_output.UnitNameApproval = finished_output.UnitNameApproval.STAFF,
+                  ) -> str | CheckoutOutputWaitingForMove:
     """Remove the build output of a removed checkout; return the reason it stays."""
     with build_folders.authorized_removal_parent(output) as parent:
-        result = finished_output.remove_finished_output(output, parent=parent)
+        result = finished_output.remove_finished_output(output, parent=parent, approval=approval)
     if isinstance(result, finished_output.OutputWaitingForMove):
         return CheckoutOutputWaitingForMove(output, f"the checkout is removed; its build output stays: {result.reason}")
     return result.reason if isinstance(result, removal_guard.Kept) else ""
@@ -715,10 +725,15 @@ def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
         if isinstance(found, worktrees.Kept):
             return found
         discard_line = worktrees.save_discard(record, found[1])
-    if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
+    if (output := worktrees.output_folder(record)) is not None:
+        # A recheck comes from the sweep, which removes only the output of a staff unit.
+        approval = (unit_name_approval(path, output) if recheck is None
+                    else finished_output.UnitNameApproval.STAFF)
+        reason = remove_output(output, approval)
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
-        return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
+        if reason:
+            return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes)
     return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)
@@ -802,6 +817,21 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
             return FinishExit.KEPT.value
 
 
+def checked_paths(repo: str, unit: str, short_name: str, approval: finished_output.UnitNameApproval,
+                  ) -> worktrees.CheckedWorktreePaths:
+    """Ask the removal guard about the output of a new worktree, so that make accepts only what finish can end."""
+    checkout = build_folders.worktree_path(repo, unit, short_name)
+    root = build_folders.build_root()
+    with build_folders.use_build_root(root):
+        layout = worktrees.output_record(repo, unit, short_name)
+    guard = removal_guard.read(build_top=root, allow_missing_root=True)
+    if approval is finished_output.UnitNameApproval.WORKTREE_RECORD:
+        guard = replace(guard, recorded_output=layout.output)
+    if guard.match_planned_path(layout.output) is not removal_guard.Form.SHORT:
+        raise removal_guard.Refused(removal_guard.RefusalReason.UNMATCHED_FORM, str(layout.output))
+    return worktrees.CheckedWorktreePaths(checkout, layout, guard.build_root)
+
+
 def main(arguments: list[str]) -> int:
     if len(arguments) != 3:
         print("usage: make_worktree.sh <repo-word> <unit> <short-name>", file=sys.stderr)
@@ -816,13 +846,7 @@ def main(arguments: list[str]) -> int:
         _ = worktrees.require_make_owner(unit, snapshot)
         finished = finished_worktrees(source, checkout.resolve(), unit, snapshot)
         if not finished:
-            root = build_folders.build_root()
-            with build_folders.use_build_root(root):
-                layout = worktrees.output_record(repo, unit, short_name)
-            guard = removal_guard.read(build_top=root, allow_missing_root=True)
-            if guard.match_planned_path(layout.output) is not removal_guard.Form.SHORT:
-                raise removal_guard.Refused(removal_guard.RefusalReason.UNMATCHED_FORM, str(layout.output))
-            paths = worktrees.CheckedWorktreePaths(checkout, layout, guard.build_root)
+            paths = checked_paths(repo, unit, short_name, finished_output.UnitNameApproval.STAFF)
             print(worktrees.make(repo, unit, short_name, snapshot, checked_paths=paths))
             return 0
     except worktree_records.Refused as error:
@@ -844,13 +868,21 @@ def idle_refusal(unit: str, finished: tuple[Path, ...]) -> str:
 
 
 def make_refusal(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot) -> str:
-    """The refusal of `worktrees.py make` while the unit has an idle worktree, or nothing."""
+    """The refusal of `worktrees.py make` for an idle worktree or for a name that finish cannot end, or nothing."""
     source = build_folders.verified_main_checkouts().get(repo)
     if source is None:
         return ""
     finished = finished_worktrees(source, build_folders.worktree_path(repo, unit, short_name).resolve(), unit, snapshot,
                                   read_directories=checkout_safety.process_directories)
-    return idle_refusal(unit, finished) if finished else ""
+    if finished:
+        return idle_refusal(unit, finished)
+    try:
+        # A new read of the staff record can need the network.
+        with staff.supplied_snapshot(snapshot):
+            _ = checked_paths(repo, unit, short_name, finished_output.UnitNameApproval.WORKTREE_RECORD)
+    except removal_guard.Refused as error:
+        return str(error)
+    return ""
 
 
 if __name__ == "__main__":

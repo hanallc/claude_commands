@@ -12,7 +12,7 @@ A make from a fixed commit refuses a branch that moved after the saved make.
 The caller session's staff row decides the unit. A worker's row counts as its parent unit's row.
 `worktrees.py make` and `make_worktree.sh` refuse a unit name that is not the row's current name.
 They refuse a working directory inside the worktree of another staff row.
-A session with no staff row makes the typed unit, as before the staff check. The folder guard still accepts only a unit name from staff.
+A session with no staff row makes the typed unit, as before the staff check. For `make_worktree.sh`, the folder guard accepts only a unit name from staff. [Finish](#finish) gives the names that `worktrees.py make` accepts.
 A staff file that cannot be read refuses the make.
 
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
@@ -123,6 +123,14 @@ Then it takes the move lock, checks the ignored files again and runs `git worktr
 When the checkout is gone, it deletes `<checkout>.lease.json` and `<checkout>.lock` before it removes the build output.
 If the checkout stays, the record names its first branch again.
 `finished_output.remove_finished_output` removes the build output.
+`make` accepts a unit name that no staff unit has, for example the name of a showrunner. The removal guard approves only the names of staff units.
+So the command approves the unit name for one exact folder: the output that the record names, if that output belongs to the path of the ended worktree (`finished_worktrees.unit_name_approval`). All other checks of the guard stay.
+The record approves no reserved name (`main`, `ci`, `scratch`) and no machine name with a `per-repository` build folder.
+If a record has the unit name `scratch`, or a machine name that no staff unit has, and its build folder exists, `finish` removes the checkout. It exits with code 1 and keeps the build folder, the record and the branches.
+`worktrees.py make` asks the guard the same question before it writes anything (`finished_worktrees.checked_paths`). So it refuses each name that `finish` can never end, with the refusal text of the guard.
+`make_worktree.sh` uses the same check without the record approval. It accepts only the names of staff units.
+The sweep gives no such approval. A folder without a worktree record gets none.
+`RecordedUnitNameProofTests` proves these rules in bubblewrap.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.
 If output removal fails, retry `worktrees.py finish <checkout-path>` after you correct the cause.

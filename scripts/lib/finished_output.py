@@ -1273,7 +1273,15 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Removed(stamp_error)
 
 
+class UnitNameApproval(Enum):
+    """What approves the unit name of one finished worktree output."""
+
+    STAFF = "a staff unit has or had the name"
+    WORKTREE_RECORD = "the record of the worktree that ends names this exact folder"
+
+
 def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
+                           approval: UnitNameApproval = UnitNameApproval.STAFF,
                            ) -> removal_guard.Removed | removal_guard.Kept:
     """Assess one finished worktree output and apply its removal row."""
     form = build_folders.parse_resolved_form(path, build_folders.build_root().resolve())
@@ -1287,6 +1295,9 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
     plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
     try:
         guard = removal_guard.read()
+        if approval is UnitNameApproval.WORKTREE_RECORD:
+            guard = replace(guard, recorded_output=path)
+
         def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
             protected = _protected_outputs(guard.root, staff_folders.local_folder_sources(), HomeOutputRule.OUTPUT_STAYS)
             return _protected_output_use((path,), protected) or form_folder_use(path, guard)

@@ -5657,7 +5657,7 @@ if mode == "stop":
         "sys.path.insert(0, sys.argv[1])\\n"
         "from scripts.lint import sweep\\n"
         "from scripts.worktree import finished_worktrees\\n"
-        "finished_worktrees.remove_output = lambda output: os._exit(9)\\n"
+        "finished_worktrees.remove_output = lambda output, approval: os._exit(9)\\n"
         "sweep.main(['--unused-folders'])\\n"), checkout]
 if mode == "commits":
     # A commit is made after all checks of finish, directly before the removal checks the worktree again.

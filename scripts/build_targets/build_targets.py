@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from scripts.build_hold import build_hold
     from scripts.build_queue.placement import SubmittingSession
     from scripts.build_queue import placement
+    from scripts.build_queue.admission_records import RunningStep
     from scripts.mac_test import eligibility, mac_test
     from scripts.message import roster
     from scripts.build_targets.targets import (
@@ -392,6 +393,52 @@ def guest_slot_status(name: str, state: TargetState,
     return line + kept_claims_suffix(state.kept_claims, labels)
 
 
+def queue_line(name: str) -> str:
+    """Name the runs that the build queue has at work on the named machine and count the runs that wait for it.
+
+    Only that machine has the queue. On another machine, name the place to read it.
+    """
+    from scripts.build_queue import admission_client, admission_protocol, admission_records
+    from scripts.build_queue.scope_activity import LiveBuildRun
+    from scripts.lib import machines
+
+    shown = display_field(name)
+    try:
+        if machines.this_machine() != name:
+            return f"{shown}: the queue is on {shown}; read it there"
+        view = admission_client.view().view
+    except (admission_protocol.AdmissionUnavailable, conf.Unusable):
+        return f"{shown}: the queue did not answer"
+    # Only work on this machine holds a reservation here.
+    steps = [step for step in view.running if admission_records.running_has_reservation(step)]
+    at_work = {admission_records.step_run(step) for step in steps}
+    # A run with one step at work and one step in the line counts one time, as a run at work.
+    waiting = len({admission_records.step_run(step) for step in view.waiting
+                   if admission_records.can_take(step, name)} - at_work)
+    wait_text = "1 run waits" if waiting == 1 else f"{waiting} runs wait"
+    if not steps:
+        between_steps = any(isinstance(step.measured, admission_records.UnownedSliceMemory)
+                            and isinstance(step.run, LiveBuildRun) for step in view.running)
+        return f"{shown}: " + (f"no run at work; {wait_text}" if waiting else "no run at work" if between_steps else "free")
+    work = queue_step_text(min(steps, key=lambda step: step.started_at))
+    line = f"{shown}: " + (f"running {work}" if len(at_work) == 1 else f"{len(at_work)} runs at work, the oldest is {work}")
+    return f"{line}; {wait_text}" if waiting else line
+
+
+def queue_step_text(step: RunningStep) -> str:
+    """Show the step, its repository, its unit and its start. Leave out a name that the queue does not know."""
+    from scripts.build_queue.snapshot_codec import public_queue_text
+    from scripts.build_targets.targets import since_text
+    from scripts.lib.user_zone import user_zone
+
+    # The unit field of a CI step holds the name of its runner.
+    unit = "" if step.ci_runner else public_queue_text(step.unit)
+    names = ", ".join(display_field(text) for text in (step.project, f"unit {unit}" if unit else "") if text)
+    owner = f" ({names})" if names else ""
+    start = since_text(datetime.fromtimestamp(step.started_at, timezone.utc), user_zone())
+    return f"{display_field(step.step)}{owner} since {start}"
+
+
 def command_status(probe: bool = False) -> int:
 
 
@@ -434,6 +481,9 @@ def command_status(probe: bool = False) -> int:
         guest = guest_slot_status(name, state, labels) if not isinstance(state, Held) and is_gate_guest(target) else ""
         if guest:
             print(guest)
+            continue
+        if isinstance(target, LocalTarget) and isinstance(state, Free):
+            print(queue_line(name))
             continue
         backoff = (eligibility.active_mirror_busy(eligibility.state_directory(), utc_now().timestamp())
                    if name == "mac" and not isinstance(state, SwitchedOff) else eligibility.NO_MIRROR_BUSY_BACKOFF)

@@ -378,6 +378,8 @@ class RemovalGuard:
     forms: tuple[Form, ...]
     names: KnownNames
     mounts: Mounts
+    # The one exact build folder of a worktree that make creates or finish ends. Its unit name needs no staff unit.
+    recorded_output: Path | None = None
 
     @property
     def root(self) -> Path:
@@ -410,9 +412,16 @@ class RemovalGuard:
         if staff_repo not in self.names.repositories and not (verify and repo == VERIFY_REPO):
             raise Refused(RefusalReason.UNAPPROVED_REPO, repo)
         for form in forms:
-            if "<unit>" not in form.value or parts[1].casefold() in self.names.units:
+            if "<unit>" not in form.value or self._approves_unit(parts):
                 return form
         raise Refused(RefusalReason.UNAPPROVED_UNIT, parts[1])
+
+    def _approves_unit(self, parts: Sequence[str]) -> bool:
+        """The recorded output needs no staff unit, but a reserved name and a machine name stay refused."""
+        unit = parts[1].casefold()
+        return unit in self.names.units or (
+            self.root.joinpath(*parts) == self.recorded_output
+            and unit not in RESERVED_UNIT_NAMES | self.names.fixed_machines)
 
     def _planned_forms(self, path: Path) -> tuple[Path, tuple[Form | MirrorForm, ...]]:
         # No build form applies here, even when the build root contains this folder.
