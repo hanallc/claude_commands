@@ -147,9 +147,11 @@ exec "$REAL_GIT" "$@"
             _ = subprocess.run(["git", "-C", str(self.checkout), *command], check=True, capture_output=True)
 
     def test_the_repository_config_names_the_nixos_checkout_of_each_machine(self) -> None:
-        settings = conf.settings(REPOSITORY_CONFIG.read_text())
-        values = {host: settings[conf.effective_key(settings, "main_checkout.nixos", host_name=host)].value
-                  for host in ("natedev", "nates-macbook-pro-2023")}
+        key = "main_checkout.nixos"
+        values: dict[str, str] = {}
+        for host in ("natedev", "nates-macbook-pro-2023"):
+            with mock.patch.object(conf, "local_host_key_name", return_value=host):
+                values[host] = conf.read(REPOSITORY_CONFIG).values(key)[key]
         self.assertEqual(values, {"natedev": "/etc/nixos", "nates-macbook-pro-2023": "~/nixos"})
 
 
