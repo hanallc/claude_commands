@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    change_move, change_reasons, change_review, delivery_state, delivery_store, investigation, item_changes, list_destination,
+    change_move, change_reasons, change_review, change_routing, delivery_state, delivery_store, investigation, item_changes, list_destination,
     list_exchange, list_records, list_settings, new_records,
     merge_records, record_store, repeat_rule, staff, the_list, update_registration, waiting_why, workflow,
 )
@@ -5655,6 +5655,42 @@ class ListPageTests(ListPageFixture):
             version = row.split(b'data-list-card-version="', 1)[1].split(b'"', 1)[0]
             versions.append(version)
         self.assertEqual(len(set(versions)), 3)
+        # A published change can be the first report. The answer to the filed report keeps its links correct.
+        named = self.add("The named item")
+        change = list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C15", "The switch is blue.")
+        item = replace(entry.item, report=change, later_reports=(report,), record_details={change.evidence_key: {}})
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, item)
+        answer = replace(source.record, answer=f"See item {named.number}.")
+        # The page shows the answer only when the publication holds each review of the item.
+        change_source = review_items.ChangeSource(
+            self.root / "changes.md", {"#": "C15"},
+            change_routing.ChangeAssignment(change_routing.ShowrunnerOwnChange(OWNER.id, OWNER.name), self.root / "sdlc.md"),
+            delivery_state.DeliverySlots(delivery_state.NoDelivery(), delivery_state.NoDelivery()))
+        change_review_item = review_items.ReviewItem(
+            change.evidence_key, "C15", review_items.ReviewType.CHANGE, OWNER.id, OWNER.id, change.words,
+            review_items.ReviewState.OPEN, review_items.ReviewTimes(NOW, NOW), (), (), change_source)
+        published = replace(snapshot, list_detail_records={
+            scope: replace(review, source=replace(source, record=answer)), change.evidence_key: change_review_item})
+
+        def answer_link() -> tuple[str, str]:
+            body = list_page.render(root, defer_counts=True, review_records=published.records).decode()
+            row = body.split(f'data-key="{entry.key}"', 1)[1].split(">", 1)[0]
+            detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item), status=change_page.DeliveryStatus(root),
+                                                  review_records=published.records).decode()
+            link = re.search(rf'See item <a [^>]*href="([^"]+)"[^>]*>{named.number}</a>', detail)
+            assert link is not None
+            return row.split('data-list-prose-version="', 1)[1].split('"', 1)[0], link[1]
+
+        opened = item_links.ItemLinkTarget(MORTY.id, named.number, named.title, closed=False)
+        before, href = answer_link()
+        self.assertNotEqual(before, "")
+        self.assertEqual(href, html.escape(opened.fragment()))
+        _ = the_list.close(MORTY.id, named.id, "Done.", source="morty")
+        after, href = answer_link()
+        self.assertNotEqual(after, before)
+        self.assertEqual(href, html.escape(replace(opened, closed=True).fragment()))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_report_shows_the_screenshot_without_page_details_or_data(self) -> None:

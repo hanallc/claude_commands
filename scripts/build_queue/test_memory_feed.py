@@ -5092,7 +5092,8 @@ class BuildsMergeGroupTests(unittest.TestCase):
     def test_the_merge_change_fallback_opens_the_list_item_in_studio(self) -> None:
         browser = self.merge_group_browser()
         target = item_links.ItemLinkTarget("fixture-producer", 2467, "Change alpha", closed=False)
-        markup = item_links.link_html("L2467", lambda _number: target, item_links.ItemLinkLocation.STUDIO_PAGE)
+        markup = item_links.link_html("L2467", item_links.LinkTargets({2467: target}, frozenset()),
+                                      item_links.ItemLinkLocation.STUDIO_PAGE)
         expected = unescape(markup.split(' href="', 1)[1].split('"', 1)[0])
         self.assertEqual(self.evaluate(browser, """(() => {
           window.studioCard = undefined;

@@ -2089,7 +2089,7 @@ def pending_followup_cards(item: list_records.ListItem, today: datetime, failed:
 
 @dataclass(frozen=True)
 class AnswerLinks:
-    """Resolve the item links in the texts of one List folder."""
+    """Resolve the item and tag links in the texts of one List folder."""
 
     keeper: staff.StaffId
     links: ListLinks
@@ -2098,13 +2098,9 @@ class AnswerLinks:
         item = self.links.read(number)
         return item_link_target(self.keeper, item) if item is not None else None
 
-    def tag_href(self, tag: str) -> str | None:
-        """List 2517: '#gpuhana' in item text shows the List filtered by that tag."""
-        return list_tag_fragment(tag) if tag in self.links.tags else None
-
-
-def list_tag_fragment(tag: str) -> str:
-    return "#" + urlencode({"tag": json.dumps([tag])})
+    @property
+    def tags(self) -> frozenset[str]:
+        return self.links.tags
 
 
 def prose_markups(entry: ListRecord) -> Iterator[str]:
@@ -2125,7 +2121,7 @@ def prose_markups(entry: ListRecord) -> Iterator[str]:
 
 
 def field_markups(entry: ListRecord, log: ItemLog) -> Iterator[str]:
-    """Give the HTML of each other text on a card or its row that can contain item numbers."""
+    """Give the HTML of each other text on a card or its row that can contain links."""
     item = entry.item
     names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
     progress = item_progress(item, names, schedule_display(item))
@@ -2166,19 +2162,18 @@ def saved_texts(value: object) -> Iterator[str]:
 
 
 def prose_references(entry: ListRecord, log: ItemLog) -> tuple[list[int], list[str]]:
-    markups = tuple(prose_markups(entry))
-    return (sorted({number for markup in chain(markups, field_markups(entry, log)) for number in item_links.reference_numbers(markup)}),
+    markups = (*prose_markups(entry), *field_markups(entry, log))
+    return (sorted({number for markup in markups for number in item_links.reference_numbers(markup)}),
             sorted({tag for markup in markups for tag in item_links.reference_tags(markup)}))
 
 
 def resolve_prose_targets(keeper: staff.StaffId, links: ListLinks, numbers: Iterable[int],
                           tags: Iterable[str]) -> tuple[item_links.ItemLinkTarget | str, ...]:
-    targets = AnswerLinks(keeper, links)
-    return (*(target for number in numbers if (target := targets.target(number)) is not None),
-            *(tag for tag in tags if tag in links.tags))
+    return item_links.named_targets(AnswerLinks(keeper, links), numbers, tags)
 
 
-def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
+def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead
+                            ) -> tuple[item_links.ItemLinkTarget | str, ...]:
     if entry.item.state is list_records.ItemState.CLOSED or not isinstance(reviews, review_page.ReviewCardRecords):
         return ()
     keys = {exchange.source_key for exchange in entry.item.filed_exchanges
@@ -2190,7 +2185,7 @@ def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedRe
 
 def review_answer_targets(entry: ListRecord, reviews: ReviewDisplay, links: ListLinks, change_keys: frozenset[str]
                           ) -> tuple[item_links.ItemLinkTarget | str, ...]:
-    """Give the items that the answer of a linked review names. The row facts hold only the words of the item record."""
+    """Give the items and tags that the answer of a linked review names. The row facts hold only the words of the item record."""
     if entry.item.state is list_records.ItemState.CLOSED or reviews is LinkedReviewRead.AFTER_RENDER:
         return ()
     item = entry.item
@@ -2199,19 +2194,18 @@ def review_answer_targets(entry: ListRecord, reviews: ReviewDisplay, links: List
             and (review := reviews.get(report.evidence_key)) is not None
             and isinstance(review.source, review_items.InvestigationSource)):
         details += item_text_html(review.source.record.answer, paragraphs=True)
-    return resolve_prose_targets(entry.keeper, links, sorted(set(item_links.reference_numbers(details))), ())
+    return resolve_prose_targets(entry.keeper, links, sorted(set(item_links.reference_numbers(details))),
+                                 sorted(set(item_links.reference_tags(details))))
 
 
-def linked_html(markup: str, links: AnswerLinks | None, *, link_tags: bool = False,
+def linked_html(markup: str, links: AnswerLinks | None, *,
                 location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_DIALOG) -> str:
-    """Link the item numbers in the HTML of an item's texts. Each text of an item gets its links here."""
-    return (item_links.link_html(markup, links.target, location,
-                                 links.tag_href if link_tags else None)
-            if links is not None else markup)
+    """Link the item numbers and tags in the HTML of an item's texts. Each text of an item gets its links here."""
+    return item_links.link_html(markup, links, location) if links is not None else markup
 
 
 def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
-    return linked_html(item_text_html(text, paragraphs=paragraphs), links, link_tags=True)
+    return linked_html(item_text_html(text, paragraphs=paragraphs), links)
 
 
 def exchange_question_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
@@ -2578,11 +2572,12 @@ class ListProgress(NamedTuple):
 
     def next_step_cell(self, item: list_records.ListItem, links: Callable[[], AnswerLinks], *,
                        location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_DIALOG) -> str:
-        """Read the links only for a next step that names an item."""
+        """Read the links only for a next step that names an item or a tag."""
         if next_step_in_panel(item):
             return "—"
         markup = self.next_step_html()
-        return linked_html(markup, links(), location=location) if any(item_links.reference_numbers(markup)) else markup
+        named = any(chain(item_links.reference_numbers(markup), item_links.reference_tags(markup)))
+        return linked_html(markup, links(), location=location) if named else markup
 
     def next_step_html(self) -> str:
         if self.repair_producer_html:
@@ -4542,7 +4537,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               hidden: bool = False, links: ListLinks,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
-              inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
+              inline_targets: tuple[item_links.ItemLinkTarget | str, ...] = (),
               reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "",
               definition: workflow.Definition,
               queued: owner_work.QueuedWork | owner_work.NoWork = owner_work.NoWork.NOT_IN_WORK) -> str:
@@ -16420,6 +16415,8 @@ document.addEventListener('click',event=>{
  event.preventDefault();
  event.stopPropagation();
 },true);
+// A tag link filters the List as the Tag menu does: an open row that has the tag stays open.
+let pressedTagLink='';
 document.addEventListener('click',event=>{
  const titleButton=event.target instanceof Element && event.target.closest('[data-edit-title]');
  if(titleButton && !event.defaultPrevented && event.button===0){showTitleEditor(titleButton);return;}
@@ -16428,8 +16425,25 @@ document.addEventListener('click',event=>{
  if(logFolds.handleClick(event)) return;
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
- // A tag link filters the List behind the card, so close the card first.
- if(link.hasAttribute('data-list-tag-link')){closeActiveDialogCard({resume:false});return;}
+ // A tag link filters the List behind the card. The browser follows a pressed link only after the Back step of the
+ // closed dialog, and that step ends the filter. So go to the tag here, in the history entry of the dialog.
+ if(link.hasAttribute('data-list-tag-link')){
+  // A page that shows only the item has no List behind it. So the console opens the filtered List.
+  if(document.documentElement.hasAttribute('data-list-card-only')){
+   if(link.hash) link.href='/console/?'+new URLSearchParams({page:'studio','at.studio':location.pathname+link.hash});
+   link.target='_top';
+   window.parent.frameElement?.consoleLinkHandler?.(event);
+   return;
+  }
+  event.preventDefault();
+  const fromDialog=Boolean(overlayURL);
+  closeActiveDialogCard({resume:false});
+  if(link.href===location.href) return;
+  pressedTagLink=link.href;
+  if(fromDialog) location.replace(link.href);
+  else location.assign(link.href);
+  return;
+ }
  const row=recordFromDetail(link);
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){
@@ -16586,7 +16600,12 @@ addEventListener('popstate',event=>{
  }
  tableView.restorePlace(event);
 });
-addEventListener('hashchange',event=>{expandStudioNumber();tableView.restorePlace(event);});
+addEventListener('hashchange',event=>{
+ const keepOpen=event.newURL===pressedTagLink;
+ pressedTagLink='';
+ expandStudioNumber();
+ tableView.restorePlace(event,{keepOpen});
+});
 window.consoleNavigate=place=>{
  const target=new URL(place.replace(goPlace,needsMePlace),location.href);
  const params=recordPlaceParams({},target);

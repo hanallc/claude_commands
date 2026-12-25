@@ -2092,19 +2092,23 @@ class ListPageTests(ListPageFixture):
 
         close.assert_called_once_with()
 
-    def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
+    def team_question_with_context(self, words: str) -> list_records.ListItem:
+        """File the team question with more words in its context."""
         file_question = answer_sources.file_saved_question
 
         def file_question_with_reference(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
             assert 'parts' in record.item
             parts = record.item['parts']
-            parts['context'] += ' Compare item 2262.'
+            parts['context'] += words
             record.item['question'] = update_registration.question_text(parts)
             update_registration.write_question_record(record)
             file_question(record, members)
 
         with patch.object(answer_sources, 'file_saved_question', new=file_question_with_reference):
-            item = self.studio_team_question()
+            return self.studio_team_question()
+
+    def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
+        item = self.team_question_with_context(' Compare item 2262 and #gpuhana.')
         source, = item.filed_exchanges
         query = urlencode({'body': source.source_key, 'view': 'studio-inline', 'item': f'{MORTY.id}/{item.id}'})
         root = self.root / 'reviews'
@@ -2115,19 +2119,24 @@ class ListPageTests(ListPageFixture):
         row_revision = re.compile(rb'<tbody data-list-item[^>]* data-key="' + re.escape(studio_key.encode())
                                   + rb'"[^>]* data-list-card-version="([^"]+)"')
         versions: list[bytes] = []
-        for title in ('Original layout result', 'Renamed layout result'):
-            with self.subTest(filed_question_target=title):
-                if title != target.title:
+        tag_link = f'data-list-tag-link href="{page_frame.list_tag_fragment("gpuhana")}">#gpuhana</a>'.encode()
+        for title, tagged in (('Original layout result', False), ('Renamed layout result', False),
+                              ('Renamed layout result', True)):
+            with self.subTest(filed_question_target=title, tagged=tagged):
+                if tagged:
+                    _ = the_list.add_tag(DWIGHT.id, target.id, list_records.Tag('gpuhana'), source='test')
+                elif title != target.title:
                     _ = the_list.update(DWIGHT.id, target.id, {'title': title}, source='test')
                 snapshot = review_page.build_snapshot(root)
                 body = snapshot.body(source.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
                                      studio_item=studio_key)
                 self.assertIn(f'title="{title}">2262</a>'.encode(), body)
+                self.assertEqual(tag_link in body, tagged)
                 page = list_page.render(root, include_counts=False, review_records=snapshot.records)
                 revision = row_revision.search(page)
                 assert revision is not None
                 versions.append(revision[1])
-        self.assertEqual(len(set(versions)), 2)
+        self.assertEqual(len(set(versions)), 3)
         published = threading.Event()
 
         def report(line: str) -> None:
@@ -4344,12 +4353,12 @@ addEventListener('load',async()=>{
         with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail scanned the folder")):
             markup = self.render_sequence_detail(base)
         self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
-        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+        self.assertIn(page_frame.list_tag_fragment(tag.text), markup)
 
         _ = the_list.remove_tag(MORTY.id, other.id, tag, source="morty")
         self.add_after(later, other.number)
         changed = self.render_sequence_detail(base)
-        self.assertNotIn(list_page.list_tag_fragment(tag.text), changed)
+        self.assertNotIn(page_frame.list_tag_fragment(tag.text), changed)
         self.assertEqual(sequence_numbers(sequence_section(changed)), [[71]])
         with patch.object(the_list, "_folder_rows", side_effect=AssertionError("detail rescanned the folder")):
             self.assertEqual(sequence_numbers(sequence_section(self.render_sequence_detail(other))), [[73], [72]])
@@ -4372,7 +4381,7 @@ addEventListener('load',async()=>{
             markup = self.render_sequence_detail(base)
         self.assertEqual({cast(Path, call.args[1]).stem for call in reads.call_args_list}, {base.id, later.id})
         self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
-        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+        self.assertIn(page_frame.list_tag_fragment(tag.text), markup)
         _ = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
         published = self.render_sequence_detail(base)
         first, second = (ElementTree.tostring(sequence_section(text), encoding="unicode") for text in (markup, published))
@@ -5639,15 +5648,18 @@ addEventListener('load',async()=>{
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_a_tag_word_in_the_description_filters_the_list(self) -> None:
+    def test_browser_a_tag_word_in_a_text_filters_the_list(self) -> None:
         source = self.add("Use the GPU", number=2517)
         other = self.add("Another GPU item", number=2518)
-        _ = self.add("GPU without a tag", number=2519)
+        untagged = self.add("GPU without a tag", number=2519)
         for item in (source, other):
             _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
         _ = the_list.update(MORTY.id, source.id, {
             "description": "Same GPU work as #gpuhana and #2518. Keep #unknown as text.\n\n```\nGPU\n```",
         }, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {
+            "latest_status": "The status names #gpuhana.", "next_step": "Test #gpuhana."}, source="morty")
+        _ = the_list.update(MORTY.id, untagged.id, {"next_step": "Test #gpuhana."}, source="morty")
         self.browser_action_sequence(r'''
  const description=recordDetails(row).querySelector('[data-description-text]');
  const links=[...description.querySelectorAll('a')];
@@ -5676,14 +5688,108 @@ addEventListener('load',async()=>{
  check(shown==='2517,2518','The tag link shows only the items with that tag.');
  check(document.querySelector('[data-picker="tag"] [data-value-pill="gpuhana"]'),'The Tag filter shows the tag.');
 ''', reduced_motion=True, add_item=False, open_number=source.number)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const shown=()=>[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.hidden && item.getClientRects().length)
+  .map(item=>item.dataset.number).sort().join(',');
+ const press=async(link,message)=>{
+  const filtered=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  link.click();
+  await filtered;
+  await until(()=>shown()==='2517,2518');
+  check(document.querySelector('[data-picker="tag"] [data-value-pill="gpuhana"]'),message+' filters the List for the tag.');
+ };
+ const back=async()=>{history.back();await until(()=>shown()==='2517,2518,2519');};
+ const step=number=>row(number).querySelector('[data-label="Next step"] a');
+ await press(step(2517),'The tag in the next step');
+ check(!recordIsOpen(row(2517)),'The tag in the next step leaves the row closed.');
+ await back();
+ await press(step(2519),'The tag in the next step of an item without the tag');
+ await back();
+ const status=[...(await openRow(row(2517))).querySelectorAll('a[data-list-tag-link]')]
+  .find(link=>link.parentElement.textContent==='The status names #gpuhana.');
+ await press(status,'The tag in the status');
+ check(recordIsOpen(row(2517)),'The tag in the status leaves the row open.');
+""")
 
-    def test_each_text_of_an_item_links_the_numbers_of_existing_items(self) -> None:
-        """List 2268: a missing item, code and a URL get no item link."""
-        _ = self.add("The named item", number=62)
-        words = "reads item 62, item 9999, `item 62` and https://x.test/62#62."
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_a_mouse_press_on_a_link_in_the_item_dialog_goes_to_its_place(self) -> None:
+        for number, status in ((2517, "Read item 2518."), (2518, "The status names #gpuhana."), (2519, "Read item 2517.")):
+            item = self.add(f"GPU item {number}", number=number)
+            if number != 2519:
+                _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": status, "next_step": "Test #gpuhana."}, source="morty")
+        dialog = "document.querySelector('[data-list-review-dialog]')"
+        row = "document.querySelector('[data-list-item][data-number=\"%d\"]')"
+        # The scripted click() of a test follows a link before the dialog takes its Back step. A mouse press does not.
+        link = "[...(%s?.querySelectorAll('a.list-number-reference') ?? [])].find(link=>link.textContent==='%s' && %s)"
+        in_status = "link.parentElement.textContent.startsWith('%s')"
+        shows = ("[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.closest('dialog') && !item.hidden"
+                 " && item.getClientRects().length).map(item=>item.dataset.number).sort().join(',')==='%s'")
+
+        def shows_in_dialog(number: int) -> str:
+            return f"{dialog}.open && {dialog}.querySelector('[data-list-item]')?.dataset.number==='{number}'"
+
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("await openRow(row(2519));")
+            self.studio_click(link % (f"recordDetails({row % 2519})", "2517", in_status % "Read item"))
+            item_link = link % (dialog, "2518", in_status % "Read item")
+            self.studio_wait(f"{shows_in_dialog(2517)} && {item_link}")
+            self.studio_click(item_link)
+            tag_link = link % (dialog, "#gpuhana", in_status % "The status names")
+            self.studio_wait(f"{shows_in_dialog(2518)} && {tag_link}")
+            self.studio_click(tag_link)
+            # The dialog sets 'manual' while its history entry is open.
+            self.studio_wait(f"!{dialog}.open && history.scrollRestoration==='auto' && {shows % '2517,2518'}")
+            self.studio_review_check(f"await paint();check({shows % '2517,2518'},'The List keeps the filter.');")
+            _ = self.studio_evaluate("history.back()")
+            self.studio_wait(f"!{dialog}.open && {shows % '2517,2518,2519'}")
+            # A second press on the same tag must not keep a row open at a later Back.
+            next_step = link % (row % 2517, "#gpuhana", "link.closest('[data-label=\"Next step\"]')")
+            self.studio_click(next_step)
+            self.studio_wait(shows % "2517,2518")
+            self.studio_click(next_step)
+            self.studio_wait("location.hash==='#'+new URLSearchParams({tag:JSON.stringify(['gpuhana'])})")
+            self.studio_click(next_step)
+            self.studio_click("document.querySelector('[data-picker=\"tag\"] [data-value-pill] button')")
+            self.studio_wait(shows % "2517,2518,2519")
+            self.studio_review_check("await openRow(row(2517));")
+            _ = self.studio_evaluate("history.back()")
+            self.studio_wait(shows % "2517,2518")
+            self.studio_review_check("await paint();check(!recordIsOpen(row(2517)),'Back closes the row again.');")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_the_loaded_question_card_links_a_tag(self) -> None:
+        question = self.team_question_with_context(" Compare #gpuhana, not #other.")
+        tagged = self.add("Use the GPU", number=2518)
+        _ = the_list.add_tag(MORTY.id, tagged.id, list_records.Tag("gpuhana"), source="morty")
+        card = f"document.querySelector('[data-list-item][data-number=\"{question.number}\"]')"
+        links = f"[...recordDetails({card}).querySelectorAll('[data-studio-question-card][data-loaded=ready] a[data-list-tag-link]')]"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(f"""
+ await openRow({card});
+ await until(()=>recordDetails({card}).querySelector('[data-studio-question-card][data-loaded=ready]'));
+ check({links}.map(link=>link.textContent).join()==='#gpuhana','The loaded card links only the known tag.');
+""")
+            self.studio_click(links + "[0]")
+            self.studio_wait(f"{card}.hidden && !document.querySelector('[data-list-item][data-number=\"2518\"]').hidden")
+
+    def test_each_text_of_an_item_links_existing_items_and_tags(self) -> None:
+        """List 2268 and List 2517: a missing item or tag, code and a URL get no link."""
+        named = self.add("The named item", number=62)
+        _ = the_list.add_tag(MORTY.id, named.id, list_records.Tag("gpuhana"), source="morty")
+        words = ("reads item 62, item 9999, `item 62`, #gpuhana, #other, `#gpuhana`, #1, #90fe42, https://x.test/a#gpuhana"
+                 " and https://x.test/62#62.")
         linked = (r' reads item <a class="list-number-reference" data-list-linked-card aria-haspopup="dialog"'
                   rf' href="#item={MORTY.id}%2FL62" title="The named item">62</a>, item 9999,'
-                  r' (<code>item 62</code>|`item 62`) and <a (class="item-url" )?href="https://x.test/62#62"'
+                  r' (<code>item 62</code>|`item 62`),'
+                  rf' <a class="list-number-reference" data-list-tag-link href="{page_frame.list_tag_fragment("gpuhana")}">#gpuhana</a>,'
+                  r' #other, (<code>#gpuhana</code>|`#gpuhana`), #1, #90fe42,'
+                  r' <a (class="item-url" )?href="https://x.test/a#gpuhana" [^>]*>https://x.test/a#gpuhana</a>'
+                  r' and <a (class="item-url" )?href="https://x.test/62#62"'
                   r' [^>]*>https://x.test/62#62</a>\.')
         item = self.add("Name an item in each text", number=71)
         _ = the_list.update(MORTY.id, item.id, {"latest_status": f"The log row {words}"}, source="morty")
@@ -5711,7 +5817,9 @@ addEventListener('load',async()=>{
                            log=(replace(imported.log[0], source=the_list.CLOSED_IMPORT_SOURCE), *imported.log[1:]))
         self.assertTrue(the_list.closed_import(imported))
         entry = list_page.ListRecord(MORTY.id, imported)
-        self.assertIn(62, list_page.prose_references(entry, list_page.facts_log(entry))[0])
+        numbers, tags = list_page.prose_references(entry, list_page.facts_log(entry))
+        self.assertIn(62, numbers)
+        self.assertEqual(tags, ["gpuhana", "other"])
         import_detail = self.render_sequence_detail(imported)
         links = list_page.AnswerLinks(MORTY.id, list_page.ListLinks.loaded(MORTY.id))
         reviewed = list_records.with_report(self.add("Read a review", number=85), list_records.ListReport(
@@ -5721,12 +5829,12 @@ addEventListener('load',async()=>{
             review_items.ReviewState.OPEN, review_items.ReviewTimes(NOW, NOW),
             (review_items.ReviewLog(NOW, "sdlc", f"Answer: The review answer {words}"),), (), review_items.ProposalLedgerSource(self.root / "proposals.md"))}
         self.assertEqual(list_page.review_answer_targets(list_page.ListRecord(MORTY.id, reviewed), reviews, links.links, frozenset()),
-                         (links.target(62),))
+                         (links.target(62), "gpuhana"))
         review = list_page.review_links(reviewed, reviews, NOW, links)
         command = self.add("Run a command", number=86)
-        command = the_list.update(MORTY.id, command.id, {"next_step": "Run this command: `check item 62`"}, source="morty")
+        command = the_list.update(MORTY.id, command.id, {"next_step": "Run this command: `check item 62 #gpuhana`"}, source="morty")
         step = list_page.item_progress(command, staff_names.read(), list_records.NoSchedule.UNSET).next_step_cell(command, lambda: links)
-        self.assertIn("check item 62", step)
+        self.assertIn("check item 62 #gpuhana", step)
         self.assertNotIn("<a ", step)
         detail = self.render_sequence_detail(asked)
         body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
@@ -5752,11 +5860,11 @@ addEventListener('load',async()=>{
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved.get("next_step_html"), cell)
 
-    def test_a_card_changes_when_an_item_that_its_status_names_closes(self) -> None:
+    def test_a_card_changes_when_an_item_or_a_tag_that_its_status_names_changes(self) -> None:
         target = self.add("The named item", number=62)
         source = self.add("Wait for an item", number=71)
         other = self.add("Name no item", number=72)
-        _ = the_list.update(MORTY.id, source.id, {"latest_status": "Wait for item 62."}, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"latest_status": "Wait for item 62 and #gpuhana."}, source="morty")
 
         def versions() -> dict[str, str]:
             _ = the_list.refresh_list_projections()
@@ -5764,14 +5872,20 @@ addEventListener('load',async()=>{
             return {found[1]: found[2] for found in re.finditer(
                 r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"', page)}
 
+        tagged, tag = self.add("Use the GPU", number=73), list_records.Tag("gpuhana")
         before = versions()
-        _ = the_list.close(MORTY.id, target.id, "Done.", source="morty")
-        after = versions()
-        self.assertNotEqual(before[source.id], after[source.id])
-        self.assertEqual(before[other.id], after[other.id])
+        for change in (lambda: the_list.close(MORTY.id, target.id, "Done.", source="morty"),
+                       lambda: the_list.add_tag(MORTY.id, tagged.id, tag, source="morty"),
+                       lambda: the_list.remove_tag(MORTY.id, tagged.id, tag, source="morty")):
+            _ = change()
+            after = versions()
+            self.assertNotEqual(before[source.id], after[source.id])
+            self.assertEqual(before[other.id], after[other.id])
+            before = after
 
     def test_item_links_in_the_rows_add_no_store_read(self) -> None:
         items = [self.add(f"Item {number}", number=number) for number in (71, 72, 73)]
+        _ = the_list.add_tag(MORTY.id, items[0].id, list_records.Tag("gpuhana"), source="morty")
         read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
 
         def reads() -> tuple[int, int]:
@@ -5782,19 +5896,21 @@ addEventListener('load',async()=>{
                 reply = list_page.saved_action_state(MORTY.id, items[1].id, include_detail=True)
             self.assertEqual("<a " in reply.get("next_step_html", ""), bool(named))
             self.assertEqual(page.count(b'<td data-label="Next step"><p>After item <a '), named)
+            self.assertEqual(page.count(b'data-list-tag-link href='), named)
             return rows.call_count, records.call_count
 
         named = 0
         plain = reads()
         for item in items:
-            _ = the_list.update(MORTY.id, item.id, {"next_step": "After item 71."}, source="morty")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "After item 71 and #gpuhana."}, source="morty")
         named = len(items)
         self.assertEqual(reads(), plain)
 
     def test_a_save_reply_reads_the_links_one_time(self) -> None:
-        """List 2268: only a text that names an item needs the links."""
+        """List 2268: only a text that names an item or a tag needs the links."""
         root = self.root / "reviews"
         item = self.add("Name an item", number=71)
+        item = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
         loaded, model = list_page.ListLinks.loaded, list_settings.read_model
         reported = list_records.with_report(item, list_records.ListReport(
             list_records.ReportKind.BUG, f"investigation/{OWNER.id}/I1", "The page is slow."))
@@ -5805,14 +5921,15 @@ addEventListener('load',async()=>{
                   patch.object(list_settings, "read_model", side_effect=model) as models):
                 state = list_page.action_state(MORTY.id, saved, include_detail=include_detail, include_top_band=True,
                                                top_priority=list_page.TopPriority.SHOWN)
-            self.assertEqual("<a " in state.get("next_step_html", ""), "71" in next_step)
+            self.assertEqual("<a " in state.get("next_step_html", ""), next_step != "Read the page.")
             return links.call_count, models.call_count
 
         for include_detail, plain_reads in ((False, 0), (True, 1)):
             with self.subTest(include_detail=include_detail):
-                plain, named = reads("Read the page.", include_detail), reads("After item 71.", include_detail)
-                self.assertEqual((plain[0], named[0]), (plain_reads, 1))
-                self.assertEqual(plain[1], named[1])
+                plain = reads("Read the page.", include_detail)
+                self.assertEqual(plain[0], plain_reads)
+                for next_step in ("After item 71.", "See #gpuhana."):
+                    self.assertEqual(reads(next_step, include_detail), (1, plain[1]))
         words = json.dumps([the_list.item_description(item), "Read item 71."])
         with patch.object(list_page.ListLinks, "loaded", side_effect=loaded) as links:
             _, state = list_page.save_action(root, urlencode(self.fields(item, "edit-description", words=words)), include_detail=True)
@@ -6785,9 +6902,14 @@ function refreshAfterNewItem""", 1)
     def test_browser_studio_card_host_opens_the_studio_item_overlay_on_another_page(self) -> None:
         """dwight 12-10 (List 2626): another page shows a List item in the Studio's own overlay, and Esc closes one level."""
         item = self.add("Show the item from the Builds page", number=2626)
+        _ = self.add("An item without the tag", number=2627)
+        _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "The status names #gpuhana."}, source="morty")
         style, script = (re.search(f"<{tag}>(.*?)</{tag}>", page_frame.STUDIO_CARD_HOST, re.S) for tag in ("style", "script"))
         assert style is not None and script is not None
-        with self.studio_review_server() as origin:
+        pages = tuple(console.ConsolePage(name, title, "clapperboard", title, console.AvailablePage(path)) for name, title, path in (
+            ("studio", "Studio", studio_page.PAGE_PATH), ("builds", "Builds", "/studio-card-host")))
+        with patch.object(console, "read_pages", return_value=pages), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.chrome().navigate(origin + "/studio-card-host")
             self.studio_review_check(r"""
@@ -6827,6 +6949,29 @@ function refreshAfterNewItem""", 1)
  check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
 """.replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
                 .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            # List 2517: in the console, a tag in the item opens the filtered List. The console does not load again.
+            self.chrome().navigate(origin + "/console/?page=builds")
+            page = "document.querySelector('iframe[data-console-page=\"%s\"]')"
+            builds = page % "builds"
+            self.studio_wait(f"{builds}?.contentWindow.location.pathname==='/studio-card-host' && {builds}.contentDocument.readyState==='complete'")
+            _ = self.studio_evaluate(r"""(()=>{
+ window.sameConsole=true;
+ const child=__PAGE__.contentWindow;
+ child.document.head.insertAdjacentHTML('beforeend','<style>'+__STYLE__+'</style>');
+ child.eval(__SCRIPT__);
+ child.studioCard.open(__KEY__);
+})()""".replace("__PAGE__", builds).replace("__STYLE__", json.dumps(style.group(1)))
+                .replace("__SCRIPT__", json.dumps(script.group(1)))
+                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            tag_link = (f"{builds}.contentDocument.querySelector('iframe[data-studio-card-host][data-open]')"
+                        + "?.contentDocument.querySelector('[data-list-linked-overlay] [data-list-tag-link]')")
+            self.studio_wait(f"Boolean({tag_link})")
+            _ = self.studio_evaluate(f"{tag_link}.click()")
+            studio = page % "studio"
+            self.studio_wait(f"{studio} && !{studio}.hidden && {builds}.hidden && "
+                             + f"[...{studio}.contentDocument.querySelectorAll('[data-list-item]')]"
+                             + ".filter(row=>row.getClientRects().length).map(row=>row.dataset.number).join(',')==='2626'")
+            self.assertIs(self.studio_evaluate("window.sameConsole===true"), True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_close_handles_missing_item_and_returns_focus(self) -> None:

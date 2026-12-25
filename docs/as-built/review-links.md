@@ -768,6 +768,9 @@ The group heading says "Stops work now · <n> · oldest first". The oldest reque
 The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
+The title, the reason and the other sentences of each row link item numbers and `#tag` words. A command and an answer button have no link.
+An item link opens the item dialog. A tag link shows the List filtered for that tag.
+The page reads the known tags only when a text has a `#word`. It does one read for all the rows (`the_list.known_tags`).
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
@@ -3471,18 +3474,21 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
-These texts of an item link existing item numbers: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
+These texts of an item link existing item numbers and `#tag` words: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
 The answer of a linked review and the Question and Answer of an old closed import link them too.
 These texts stay plain: the State note, the condition of a blocker, and the old proposal or change text of a closed import.
 Review change text links them too.
-The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link.
-The forms are `item N`, `#N`, `List N`, and `LN`.
+The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link and no tag link.
+A `#tag` word is a link only if an item has that tag. The word starts with a letter, thus `#1` and `#90fe42` name no tag.
+A press on a tag link shows the List filtered for that tag and removes the other filters. It opens no row. An open row stays open if its item has the tag.
+The forms of an item number are `item N`, `#N`, `List N`, and `LN`.
 The links use the Sequence number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
-An open card updates its links and hover titles when the targets change.
+An open card updates its links and hover titles when the targets change, and when a named tag appears or goes away.
 Filed questions use Review's item lookup for their links and card updates.
-On the full Review page, a link opens the console on Studio.
+On the full Review page, a link opens the console on Studio. There, a tag link shows the List filtered for that tag.
+A page outside Studio, such as Builds, shows an item with no List behind it. There, an item link shows the other item in the same place, and a tag link opens Studio with the List filtered for that tag.
 Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.

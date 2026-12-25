@@ -146,7 +146,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertIsNot(cache.read(""), page)
             page = cache.read("")
             number = int(identity[1:])
-            targets = {**snapshot.item_targets, number: replace(snapshot.item_targets[number], title="New target")}
+            items = snapshot.item_targets.items
+            targets = replace(snapshot.item_targets, items={**items, number: replace(items[number], title="New target")})
             with (self.subTest(change="inline question target"),
                   patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
                 self.assertIsNot(cache.read(""), page)

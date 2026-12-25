@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 from urllib.parse import SplitResult, urlencode, urlsplit
 
 from scripts.lib import conf
@@ -140,10 +140,33 @@ def change_link(key: str) -> str:
     return ""
 
 
-type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
-# Give the href that filters the List by a tag, or None when no item has that tag.
-type TagLinkLookup = Callable[[str], str | None]
-NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
+class TextLinks(Protocol):
+    """Give the items and the tags that a text can link."""
+
+    @property
+    def tags(self) -> frozenset[str]: ...
+
+    def target(self, number: int) -> ItemLinkTarget | None: ...
+
+
+@dataclass(frozen=True)
+class LinkTargets:
+    """Keep the items and the tags for texts that a page renders without a List read."""
+
+    items: Mapping[int, ItemLinkTarget]
+    tags: frozenset[str]
+
+    def target(self, number: int) -> ItemLinkTarget | None:
+        return self.items.get(number)
+
+
+NO_ITEM_TARGETS = LinkTargets(MappingProxyType({}), frozenset())
+
+
+def named_targets(links: TextLinks, numbers: Iterable[int], tags: Iterable[str]) -> tuple[ItemLinkTarget | str, ...]:
+    """Select the items and the tags that get a link."""
+    return (*(target for number in numbers if (target := links.target(number)) is not None),
+            *(tag for tag in tags if tag in links.tags))
 
 
 def select_old_item[Row: list_records.ScannedListRow](keys: frozenset[str], candidates: Iterable[Row]) -> Row:
@@ -382,6 +405,11 @@ def _item_references(markup: str) -> Iterator[ItemReference]:
     return (reference for reference in _references(markup, _text_references) if reference.start not in excluded)
 
 
+def _tag_references(markup: str) -> Iterator[TagReference]:
+    # Most texts name no tag. This search is much faster than the read of the text nodes.
+    return _references(markup, _text_tags) if _TAG_REFERENCE.search(markup) else iter(())
+
+
 def reference_numbers(markup: str) -> Iterator[int]:
     """Read item numbers from the same text nodes that can contain links."""
     for reference in _item_references(markup):
@@ -390,7 +418,7 @@ def reference_numbers(markup: str) -> Iterator[int]:
 
 def reference_tags(markup: str) -> Iterator[str]:
     """Read the '#word' tag names from the same text nodes that can contain links."""
-    for reference in _references(markup, _text_tags):
+    for reference in _tag_references(markup):
         yield reference.tag
 
 
@@ -405,23 +433,34 @@ def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "
             + (f' title="{html.escape(title, quote=True)}"' if title else '') + f'>{label}</a>')
 
 
-def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
-              tag_lookup: TagLinkLookup | None = None) -> str:
+def _console_href(fragment: str) -> str:
+    return "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + fragment})
+
+
+def _tag_link(tag: str, label: str, location: ItemLinkLocation) -> str:
+    # Only a page that shows the List can filter it in place.
+    href, attributes = page_frame.list_tag_fragment(tag), " data-list-tag-link"
+    if location not in (ItemLinkLocation.STUDIO_DIALOG, ItemLinkLocation.STUDIO_ROW):
+        href, attributes = _console_href(href), ' target="_top"'
+    return f'<a class="list-number-reference"{attributes} href="{html.escape(href, quote=True)}">{label}</a>'
+
+
+def link_html(markup: str, links: TextLinks, location: ItemLinkLocation) -> str:
     """Link references in text nodes. Keep tags, links and code as they are."""
+    if links is NO_ITEM_TARGETS:
+        return markup
     parts: list[str] = []
     end = 0
-    tags = _references(markup, _text_tags) if tag_lookup is not None else iter(())
+    tags = _tag_references(markup) if links.tags else iter(())
     references = heapq.merge(_item_references(markup), tags, key=lambda reference: reference.start)
     for reference in references:
         label = markup[reference.start:reference.end]
         if isinstance(reference, TagReference):
-            tag_href = tag_lookup(reference.tag) if tag_lookup is not None else None
-            if tag_href is not None:
-                parts.extend((markup[end:reference.start], '<a class="list-number-reference" data-list-tag-link'
-                              + f' href="{html.escape(tag_href, quote=True)}">{label}</a>'))
+            if reference.tag in links.tags:
+                parts.extend((markup[end:reference.start], _tag_link(reference.tag, label, location)))
                 end = reference.end
             continue
-        target = lookup(reference.number)
+        target = links.target(reference.number)
         if target is None:
             continue
         href = target.fragment()
@@ -433,7 +472,7 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
         else:
             frame = ""
             if location is ItemLinkLocation.STUDIO_PAGE:
-                href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
+                href = _console_href(href)
                 frame = ' target="_top"'
             parts.append(f'<a class="list-number-reference"{frame} href="{html.escape(href, quote=True)}"'
                          + f' title="{html.escape(target.title, quote=True)}">{label}</a>')

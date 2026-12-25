@@ -97,10 +97,11 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-The reader skips the record for a version 15 entry with the current record stamp.
-For versions 6 through 14 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The reader skips the record for a version 16 entry with the current record stamp.
+For versions 6 through 15 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
 The first scan reads each older record once.
-Version 15 names the items in each text of the card. The reader reuses an older entry only if the record names no other item and no investigation.
+Version 16 names the tags in each text of the card. The reader reuses an older entry only if the record has no `#word` and names no investigation.
+Version 15 names the items in each text of the card. An entry of version 14 or older also requires a record that names no other item.
 Version 14 names the published changes. An entry of version 13 or older also requires a record without `record_details`.
 An entry of version 12 or older also requires a row without replies and an open item without feedback.
 An entry of version 11 or older also requires a record without `question_registration`.

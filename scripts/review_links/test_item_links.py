@@ -2,6 +2,7 @@
 
 import re
 import unittest
+from dataclasses import replace
 from html import escape
 from time import process_time
 
@@ -17,7 +18,8 @@ class ItemLinkTests(unittest.TestCase):
             with self.subTest(declaration=declaration):
                 markup = f"<p>Use {declaration}. See #222.</p>"
                 self.assertEqual(tuple(item_links.reference_numbers(markup)), (222,))
-                linked = item_links.link_html(markup, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+                linked = item_links.link_html(markup, item_links.LinkTargets(targets, frozenset()),
+                                              item_links.ItemLinkLocation.REVIEW_DIALOG)
                 self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#222"])
                 self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
 
@@ -35,7 +37,7 @@ class ItemLinkTests(unittest.TestCase):
         self.assertEqual(tuple(item_links.reference_numbers(markup)), (2461, 2461))
         for location in item_links.ItemLinkLocation:
             with self.subTest(location=location):
-                linked = item_links.link_html(markup, targets.get, location)
+                linked = item_links.link_html(markup, item_links.LinkTargets(targets, frozenset()), location)
                 self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461", "#2461"])
                 self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
 
@@ -48,7 +50,7 @@ class ItemLinkTests(unittest.TestCase):
         self.assertEqual(tuple(item_links.reference_numbers(markup)), (2461,))
         for location in item_links.ItemLinkLocation:
             with self.subTest(location=location):
-                linked = item_links.link_html(markup, targets.get, location)
+                linked = item_links.link_html(markup, item_links.LinkTargets(targets, frozenset()), location)
                 self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461"])
                 self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
 
@@ -56,19 +58,24 @@ class ItemLinkTests(unittest.TestCase):
         markup = ("<p>Same GPU work as #GPUhana and #2461. See #other, x.test/a#gpuhana, &#x27;"
                   " and <code>#gpuhana</code>.</p>")
         item = item_links.ItemLinkTarget("keeper", 2461, "Item 2461", False)
-
-        def tag_lookup(tag: str) -> str | None:
-            return list_page.list_tag_fragment(tag) if tag == "gpuhana" else None
+        links = item_links.LinkTargets({2461: item}, frozenset({"gpuhana"}))
 
         self.assertEqual(tuple(item_links.reference_tags(markup)), ("gpuhana", "other"))
-        linked = item_links.link_html(markup, {2461: item}.get, item_links.ItemLinkLocation.STUDIO_DIALOG, tag_lookup)
+        linked = item_links.link_html(markup, links, item_links.ItemLinkLocation.STUDIO_DIALOG)
         self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#GPUhana", "#2461"])
         self.assertIn(('<a class="list-number-reference" data-list-tag-link'
                        ' href="#tag=%5B%22gpuhana%22%5D">#GPUhana</a>'), linked)
         self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
-        self.assertEqual(item_links.link_html(markup, {2461: item}.get, item_links.ItemLinkLocation.STUDIO_DIALOG),
-                         item_links.link_html(markup, {2461: item}.get, item_links.ItemLinkLocation.STUDIO_DIALOG,
-                                              lambda _: None))
+        for location in item_links.ItemLinkLocation:
+            with self.subTest(location=location):
+                linked = item_links.link_html(markup, links, location)
+                in_studio = location in (item_links.ItemLinkLocation.STUDIO_DIALOG, item_links.ItemLinkLocation.STUDIO_ROW)
+                attributes = 'data-list-tag-link href="' if in_studio else (
+                    'target="_top" href="/console/?page=studio&amp;at.studio=%2Fconsole%2Fstudio.html')
+                self.assertIn('<a class="list-number-reference" ' + attributes, linked)
+                self.assertEqual("data-list-tag-link" in linked, in_studio)
+        untagged = item_links.link_html(markup, replace(links, tags=frozenset()), item_links.ItemLinkLocation.STUDIO_DIALOG)
+        self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', untagged), ["#2461"])
 
     def test_css_property_names_do_not_hide_list_references_in_prose(self) -> None:
         for words, number in (
@@ -81,7 +88,8 @@ class ItemLinkTests(unittest.TestCase):
             with self.subTest(words=words):
                 target = item_links.ItemLinkTarget("keeper", number, "Open the item", False)
                 self.assertEqual(tuple(item_links.reference_numbers(words)), (number,))
-                linked = item_links.link_html(words, {number: target}.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+                linked = item_links.link_html(words, item_links.LinkTargets({number: target}, frozenset()),
+                                              item_links.ItemLinkLocation.REVIEW_DIALOG)
                 self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), [f"#{number}"])
 
     def test_backtick_runs_match_only_delimiters_of_equal_length(self) -> None:
@@ -89,7 +97,8 @@ class ItemLinkTests(unittest.TestCase):
         code = "``item 2262 `\n#2262``"
         markup = code + " and item 2262. Then ``item 2262``` and #2262"
         self.assertEqual(tuple(item_links.reference_numbers(markup)), (2262, 2262, 2262))
-        linked = item_links.link_html(markup, {2262: target}.get, item_links.ItemLinkLocation.STUDIO_DIALOG)
+        linked = item_links.link_html(markup, item_links.LinkTargets({2262: target}, frozenset()),
+                                      item_links.ItemLinkLocation.STUDIO_DIALOG)
         labels = re.findall(r'<a class="list-number-reference"[^>]+>([^<]+)</a>', linked)
         self.assertEqual(labels, ["2262", "2262", "#2262"])
         self.assertTrue(linked.startswith(code + " and item <a "))
@@ -97,7 +106,7 @@ class ItemLinkTests(unittest.TestCase):
     def test_long_unmatched_backtick_run_has_bounded_cpu_time(self) -> None:
         markup = "`" * 8000 + " item 2262"
         target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", False)
-        lookup = {2262: target}.get
+        links = item_links.LinkTargets({2262: target}, frozenset())
         with self.subTest(call="reference_numbers"):
             start = process_time()
             candidates = tuple(item_links.reference_numbers(markup))
@@ -105,7 +114,7 @@ class ItemLinkTests(unittest.TestCase):
             self.assertEqual(candidates, (2262,))
         with self.subTest(call="link_html"):
             start = process_time()
-            linked = item_links.link_html(markup, lookup, item_links.ItemLinkLocation.STUDIO_DIALOG)
+            linked = item_links.link_html(markup, links, item_links.ItemLinkLocation.STUDIO_DIALOG)
             self.assertLess(process_time() - start, 1)
             self.assertTrue(linked.startswith("`" * 8000 + " item <a "))
             self.assertTrue(linked.endswith("2262</a>"))
@@ -190,4 +199,4 @@ class ItemLinkTests(unittest.TestCase):
         ):
             with self.subTest(markup=markup, location=location):
                 self.assertEqual(tuple(item_links.reference_numbers(markup)), candidates)
-                self.assertEqual(item_links.link_html(markup, targets.get, location), expected)
+                self.assertEqual(item_links.link_html(markup, item_links.LinkTargets(targets, frozenset()), location), expected)

@@ -564,9 +564,13 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (15, "copy", 0), (15, "same", 0), (15, "published change", 0), (15, "item number", 0), (15, "title", 1),
-            (14, "copy", 0), (14, "same", 0), (14, "feedback", 0), (14, "published change", 0), (14, "item number", 1), (14, "title", 1),
-            (13, "copy", 0), (13, "same", 0), (13, "feedback", 0), (13, "item number", 1), (13, "title", 1), (13, "published change", 1),
+            (16, "copy", 0), (16, "same", 0), (16, "published change", 0), (16, "item number", 0), (16, "tag", 0), (16, "title", 1),
+            (15, "copy", 0), (15, "same", 0), (15, "feedback", 0), (15, "published change", 0), (15, "item number", 0), (15, "tag", 1),
+            (15, "title", 1),
+            (14, "copy", 0), (14, "same", 0), (14, "feedback", 0), (14, "published change", 0), (14, "item number", 1), (14, "tag", 1),
+            (14, "title", 1),
+            (13, "copy", 0), (13, "same", 0), (13, "feedback", 0), (13, "item number", 1), (13, "tag", 1), (13, "title", 1),
+            (13, "published change", 1),
             (12, "copy", 0), (12, "same", 0), (12, "feedback", 1), (12, "keyless", 0), (12, "item number", 1), (12, "title", 1),
             (12, "published change", 1),
             (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 1), (11, "parked", 0),
@@ -636,13 +640,15 @@ class TheListTests(unittest.TestCase):
                     with store.locked():
                         the_list.save_item(store, item)
                     self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[old.request].typed_words)
+                if change == "tag":
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": "See #gpuhana."}, source="morty")
                 if change == "item number":
                     _ = the_list.update(MORTY.id, item.id, {"latest_status": f"List {plan.number} is done."}, source="morty")
                 if change in ("feedback", "legacy"):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 15:
+                if version < 16:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if version < 14:
@@ -696,7 +702,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 15)
+                self.assertEqual(repaired["version"], 16)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":

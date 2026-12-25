@@ -1812,10 +1812,12 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 15
+_LIST_PROJECTION_VERSION = 16
 # These words can name an item in a saved record. A rendered log row also names each dependency and each found item.
 # A closed card shows the words of a linked investigation, which are not in the record.
 _ITEM_WORDS = re.compile(rb'(?i)items\b|"blocked_by"|investigation/|agent_questions: "\[\{|(?:#|l|item(?:\s|\\t)+|list(?:\s|\\t)+)0*([1-9][0-9]*)')
+# These words can name a tag in a saved record. JSON can write a letter as an escape.
+_TAG_WORDS = re.compile(rb'(?i)investigation/|#(?:[a-z\x80-\xff]|\\u)')
 _TEAM_TURN = "nate_waits_for_team"
 _TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
@@ -1870,7 +1872,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1924,6 +1926,11 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
 
 def _compatible_older_row(version: int, kind: str, identity: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
+    # Version 16 names the tags in each text of the card.
+    if _TAG_WORDS.search(content):
+        return False
+    if version >= 15:
+        return True
     # Version 15 names the items in each text of the card. A record that names only its own item has none.
     own = identity.removeprefix("L").encode()
     if any(found[1] != own for found in _ITEM_WORDS.finditer(content)):
@@ -9132,6 +9139,11 @@ def _folder_index(keeper: staff.StaffId) -> _FolderIndex:
 def folder_tags(keeper: staff.StaffId) -> frozenset[str]:
     """Give each tag in one List folder."""
     return frozenset(tag for row in _folder_rows(keeper) for tag in row.tags)
+
+
+def known_tags() -> frozenset[str]:
+    """Give each tag in all the List folders."""
+    return frozenset(_display_list_folders(lambda keeper: list(folder_tags(keeper))))
 
 
 def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
