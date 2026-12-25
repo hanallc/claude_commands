@@ -59,8 +59,8 @@ too. The sweep checks it for vetted manual removal after its named run ends. In 
 wide root) every other empty folder this user owns, also one that holds only folders, is an entry
 too, whatever its name, and uses the configured folder removal age instead. A folder a system tool owns (SYSTEM_TEMP_NAMES,
 SYSTEM_TEMP_PREFIXES; an empty EMPTY_PREFIXES one aside), another root and a
-folder that holds one stay. A folder in /tmp that holds something is
-folder_audit.py's, which checks it for unsaved git work first. Roots are real paths on both machines.
+folder that holds one stay. A folder in /tmp that holds something stays,
+because it can hold work. Roots are real paths on both machines.
 The sweep lists an entry for vetted manual removal only if both conditions apply:
 
   * nothing in it changed for IDLE_SECONDS. A change is the newer of mtime and
@@ -141,7 +141,6 @@ from urllib.parse import unquote, urlparse
 from scripts.lib import build_folders, checkout_safety, conf, copy_record, file_lock, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
-from scripts.lib.scratch import delete_sweep_tree
 from scripts.lib.python_startup.sitecustomize import dataclass_code_root, dataclass_code_usable  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.message import sessions  # noqa: E402
@@ -154,8 +153,6 @@ from scripts.worktree import worktree_records
 if TYPE_CHECKING:
     from scripts.lint import scratch_references
     from scripts.production import staff
-
-delete_tree = delete_sweep_tree
 
 GIB = 1 << 30
 HOUR_SECONDS = 3600

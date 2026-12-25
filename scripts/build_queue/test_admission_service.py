@@ -5640,6 +5640,38 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_a_refusal_by_the_mac_keeps_its_own_claim_busy_until_the_claim_goes(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            key = self.open_assignment(fixture, request, claim.reference.episode, destination)
+            saved = server.assignments[key]
+            refused = placement.TerminalAttemptReport(placement.PrelaunchRefused("busy"),
+                placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(saved, state=placement.ClosedAssignment("busy"),
+                assignment=replace(saved.assignment, attempt=claim.reference.attempt),
+                provider=claim.reference, terminal_report=refused)
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.TemporaryExclusion("busy"))
+            fixture.clock.advance(1)
+            released = replace(evidence, observed_at=fixture.clock.now(), cleanup_claims=(), executions=())
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
+                             placement.AllowedHost())
+
+    def test_a_takeover_that_the_link_cut_lets_the_next_step_take_over(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            key = self.open_assignment(fixture, request, "taker", destination)
+            refused = placement.TerminalAttemptReport(placement.PrelaunchRefused("unreachable"),
+                placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(server.assignments[key], state=placement.ClosedAssignment("unreachable"),
+                provider=claim.reference, terminal_report=refused)
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.AllowedHost())
+
     def test_a_final_busy_report_lets_the_next_caller_take_over_pending_mac_cleanup(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, placement_request
         from scripts.mac_test import claim_state

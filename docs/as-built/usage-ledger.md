@@ -609,7 +609,6 @@ Decompression uses zstd and temporary disk storage rather than holding the trans
 Usage collection, context economy, and screenshot reports use it.
 Reply review uses it.
 Inventory and build-launch collection also use it.
-The folder audit uses it for transcript discovery, creation commands, and session start times.
 The screenshot report sends the same reader source to the Mac.
 The hana_shot report reads timing records rather than transcripts and needs no change.
 `usage/rollouts.py` already parses supplied streams and needs no reader change.

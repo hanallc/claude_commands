@@ -33,7 +33,9 @@ RECEIPT = "0123456789abcdef0123456789abcdef"
 WAKES = [[PROGRAM, "wake", "--mailbox", name] for name in ("staff-recipient", "session-recipient")]
 
 
-class CourierGuardTests(SendFixture):
+class CourierGuardFixture(SendFixture):
+    """A record in which each test can transfer a mailbox."""
+
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.wakes: list[list[str]] = []
@@ -104,6 +106,16 @@ class CourierGuardTests(SendFixture):
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.saved(), {})
 
+    def assert_handed_over(self) -> None:
+        """A new send starts cargo-courier one time and saves nothing in the old mailbox."""
+        answer = "KEPT: saved\nSEND_ID: 0199\nSEND_STATE: saved\n"
+        with mock.patch.object(send, "run", return_value=(0, answer, "")) as run:
+            result = self.send_report()
+        self.assertEqual(result.outcome, "kept", result.detail)
+        run.assert_called_once()
+        self.assertEqual(cast(list[str], run.call_args.args[0])[:4], [PROGRAM, "send", "--to", OWNER_KEY])
+        self.assertEqual((self.relayed, self.saved()), ([], {}))
+
     def assert_left(self, saved: dict[Path, bytes], release: Callable[[], object]) -> None:
         """A release leaves the saved bytes and the timers, and starts one wake for each mailbox of the member."""
         self.assertTrue(saved)
@@ -118,6 +130,8 @@ class CourierGuardTests(SendFixture):
         line, = errors.getvalue().splitlines()
         self.assertIn(f"{NAME}: the mailbox is transferred to cargo-courier", line)
 
+
+class CourierGuardTests(CourierGuardFixture):
     def test_each_address_of_a_transferred_member_is_refused(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
@@ -177,7 +191,7 @@ class CourierGuardTests(SendFixture):
                 write()
             self.assertEqual(self.saved(), {}, name)
         self.assertEqual(self.relayed, [])
-        self.assert_refused(self.send_report())
+        self.assert_handed_over()
 
     def test_a_relay_reply_stays_in_its_file(self) -> None:
         self.session("recipient", "Recipient")
@@ -227,7 +241,7 @@ class CourierGuardTests(SendFixture):
                 _ = prepare()
                 self.write_record()
                 with mock.patch.object(mailbox_guard, "require_old_mailbox", side_effect=transfer_after_check):
-                    self.assert_refused(self.send_report())
+                    self.assert_handed_over()
                 self.clear_mailbox()
 
     def test_a_refused_send_leaves_its_key_free(self) -> None:
@@ -238,7 +252,9 @@ class CourierGuardTests(SendFixture):
                 self.relayed.clear()
                 saved = self.saved()
                 self.set_mailbox()
-                self.assertEqual(self.send_report(*flags).outcome, "refused")
+                with mock.patch.object(send, "run", return_value=(2, "REFUSED: a reason\nSEND_ID: 0199\n", "")) as run:
+                    self.assertEqual(self.send_report(*flags).outcome, "refused")
+                run.assert_called_once()
                 self.assertEqual(self.relayed, [])
                 self.assertEqual(self.saved(), saved)
                 self.clear_mailbox()
@@ -303,12 +319,19 @@ class CourierGuardTests(SendFixture):
         self.set_mailbox()
         self.assert_left(self.saved(), lambda: send.main(["release-legacy-review", "recipient"]))
 
-    def test_the_unread_recovery_ends_without_a_search(self) -> None:
+    def test_the_unread_recovery_gives_each_message_to_the_reader_one_time(self) -> None:
         self.set_mailbox()
-        with (mock.patch.object(send, "unread_peers") as search, redirect_stderr(io.StringIO())):
-            self.assertTrue(send.recover_unread(MEMBER, ["deliver-kept", MEMBER, "--unread", fixture_runtime_id("previous")],
-                                                [], self.root))
-        search.assert_not_called()
+        reader = self.add_reader()
+        found = send.UnreadSearch([self.message()], {})
+        with (mock.patch.object(send, "unread_peers", return_value=found), redirect_stderr(io.StringIO()),
+              mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
+            for _ in range(2):
+                self.assertTrue(send.recover_unread(
+                    MEMBER, ["deliver-kept", MEMBER, "--unread", fixture_runtime_id("previous")], [], self.root))
+        notice, = self.queued(reader)
+        self.assertIn(BODY, notice["text"])
+        self.assertIn("The mailbox is transferred to cargo-courier", notice["text"])
+        self.assertEqual(self.queued(MEMBER), [])
 
     def test_an_absent_program_gives_one_line(self) -> None:
         with (mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")),
@@ -382,6 +405,7 @@ class CourierGuardTests(SendFixture):
         outcomes: list[str] = []
         for _ in range(2):
             with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
+                  mock.patch.object(send, "run", return_value=(2, "REFUSED: a reason\nSEND_ID: 0199\n", "")),
                   redirect_stderr(io.StringIO())):
                 outcomes.append(send.release_director_batch("recipient", force=True).outcome)
             notice, = self.queued(reader)

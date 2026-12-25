@@ -3514,13 +3514,24 @@ def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[S
 
 
 def _find_courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
-    """The members of this machine whose mail cargo-courier owns. A wrong machine setting raises `conf.Unusable`."""
-    members = [row for row in rows if row.mailbox_owner is MailboxOwner.CARGO_COURIER]
+    """The one rule for the wakes, the restore, their due files, their notices and the scan timer of cargo-courier.
+
+    A row of this machine is a member if cargo-courier owns its mail, or if mail waits in one of its two mailboxes there. Such
+    mail stays after a rollback. A wrong machine setting raises `conf.Unusable`.
+    """
+    from scripts.production import courier_index
+
+    has_mailboxes = courier_index.has_mailboxes()
+    members = [row for row in rows if has_mailboxes or row.mailbox_owner is MailboxOwner.CARGO_COURIER]
     if not members:
         return []
     from scripts.agents import remote
 
-    return [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+    members = [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+    waiting = courier_index.find_waiting(name for row in members if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
+                                         for name in courier_mailboxes(row))
+    return [row for row in members if row.mailbox_owner is MailboxOwner.CARGO_COURIER
+            or not waiting.isdisjoint(courier_mailboxes(row))]
 
 
 def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
@@ -3601,12 +3612,16 @@ def _can_take_mail(row: StaffRow) -> bool:
 
 
 def _mailboxes_to_wake(original: StaffSnapshot, proposed: Sequence[StaffRow]) -> list[str]:
-    """The mailboxes of the members that cargo-courier can deliver to after this write, but not before it in the same session."""
+    """The mailboxes of the members that cargo-courier can deliver to after this write, but not before it in the same session.
+
+    A change of the owner also wakes them. After a rollback, only a member with waiting mail is in the list.
+    """
     ready = [row for row in _courier_members(proposed) if _can_take_mail(row)]
     if not ready:
         return []
-    ready_sessions = {row.id: row.current_session for row in _courier_members(original.all_rows) if _can_take_mail(row)}
-    return courier_mailboxes(*(row for row in ready if ready_sessions.get(row.id) != row.current_session))
+    before = {row.id: (row.current_session, row.mailbox_owner)
+              for row in _courier_members(original.all_rows) if _can_take_mail(row)}
+    return courier_mailboxes(*(row for row in ready if before.get(row.id) != (row.current_session, row.mailbox_owner)))
 
 
 def _staff_transaction(
@@ -3680,14 +3695,17 @@ def _staff_transaction(
                         if any(identity[14:15] == "5" for identity in (row.id, row.current_session)):
                             raise StaffRefused("fixture runtime id cannot enter the real staff record")
             proposed.sort(key=lambda row: row.id)
+            # Row equality ignores the unknown fields, and the mailbox owner is the one of them that a writer changes.
+            mailbox_owners_unchanged = ([row.mailbox_owner for row in proposed]
+                                        == [row.mailbox_owner for row in original.all_rows])
             mailboxes_to_wake: list[str] = []
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
-                    and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
+                    and mailbox_owners_unchanged and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
                     and proofs == original.priority_request_proofs and receipts == original.publication_receipts
                     and updated is original):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
-                # Row equality ignores the unknown fields, and this branch does not store a change of them.
+                # This branch does not store a change of the other unknown fields.
                 proposed = list(original.all_rows)
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
@@ -4792,6 +4810,29 @@ def set_home(identity: StaffId, home: SessionHome, *, only_unknown: bool = False
         rows[rows.index(row)] = changed
         return changed
     return _transaction(edit)
+
+
+def set_mailbox_owner(checked: StaffRow, owner: MailboxOwner) -> StaffRow:
+    """Record the program that owns the mail of the checked member. Only the staff authority writes it."""
+    if not is_owner():
+        raise StaffRefused(f"{checked.id}: only the staff authority {OWNER_MACHINE} can write the mailbox owner")
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, checked.id)
+        if row.current_session != checked.current_session:
+            raise StaffRefused(f"{row.name} ({row.id}): the session changed during the check. Run the command again")
+        if row.mailbox_owner != checked.mailbox_owner:
+            raise StaffRefused(f"{row.name} ({row.id}): the mailbox owner changed during the check. Run the command again")
+        if row.mailbox_owner is owner:
+            return row
+        fields = {name: value for name, value in row.unknown_fields.items() if name != "mailbox"}
+        if owner is MailboxOwner.CARGO_COURIER:
+            fields["mailbox"] = owner.value
+        changed = replace(row, unknown_fields=fields)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, _pending, _cleanup: edit(rows), report_unchanged=False)
 
 
 def set_run(identity: StaffId, run: OpenRun) -> StaffRow:

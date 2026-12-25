@@ -6,7 +6,7 @@ from scripts.style.style_reader_test_support import candidates, same_judgment
 from scripts.production import list_records, list_settings, style_units
 from scripts.agents import remote
 
-from scripts.style.fixture_storage_test_support import fast_fixture_storage
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
 from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
@@ -546,7 +546,7 @@ class StyleProposalsTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        _ = cls.enterClassContext(fast_fixture_storage())
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
