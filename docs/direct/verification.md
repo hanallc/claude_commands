@@ -83,7 +83,8 @@ Rules:
   and clippy across it, format for every changed member; the unit director
   runs workspace rustdoc with `verify.sh doc` at the checkpoint). A failed
   lint means fix the error it names, wherever it is in the workspace, then lint
-  once more. User, 2026-10-01: a Work Order that said "for each crate, lint
+  once more. When lint changed files of a clean commit, commit the repaired
+  files, then run lint again. User, 2026-10-01: a Work Order that said "for each crate, lint
   first" cost 13 lint runs of one workspace, all failing on one error. Trace
   changed public APIs,
   traits, registration, and plugin wiring to modified callers. Name an integration target explicitly only to re-run it
