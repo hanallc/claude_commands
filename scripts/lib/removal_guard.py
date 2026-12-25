@@ -1260,6 +1260,8 @@ class Removed:
     detail: str = ""
     # The seconds that the removal held a Cargo lock; 0 when it held none.
     lock_seconds: float = 0.0
+    # The longest step of that hold, with its seconds.
+    lock_step: str = ""
 
 
 @dataclass(frozen=True)

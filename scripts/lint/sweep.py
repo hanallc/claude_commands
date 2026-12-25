@@ -2041,6 +2041,7 @@ class OutputParts:
     removed: int = 0
     removed_bytes: int = 0
     lock_seconds: float = 0.0
+    lock_step: str = ""
     notes: dict[str, int] = field(default_factory=dict)
     kept: dict[str, int] = field(default_factory=dict)
     # The user that owns an output of another user; the sweep can not remove its parts, so it does not judge them.
@@ -2062,7 +2063,8 @@ class OutputParts:
             return
         self.removed += 1
         self.removed_bytes += row.size
-        self.lock_seconds = max(self.lock_seconds, result.lock_seconds)
+        if result.lock_seconds > self.lock_seconds:
+            self.lock_seconds, self.lock_step = result.lock_seconds, result.lock_step
         if result.detail and not result.lock_seconds:
             detail = removal_guard.single_line(result.detail)
             self.notes[detail] = self.notes.get(detail, 0) + 1
@@ -2074,7 +2076,7 @@ class OutputParts:
         if self.removal_ran:
             text += f", {self.removed} removed ({gib(self.removed_bytes)})"
         if self.lock_seconds:
-            text += f", longest Cargo lock hold {self.lock_seconds:.2f} s"
+            text += f", longest Cargo lock hold {self.lock_seconds:.2f} s ({self.lock_step})"
         text += "".join(f"; removed {count}: {detail}" for detail, count in sorted(self.notes.items()))
         text += "".join(f"; kept {count}: {reason}" for reason, count in sorted(self.kept.items()))
         if self.removal_ran and (self.stopped or self.tried < len(self.listed)):
@@ -2229,16 +2231,34 @@ def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_g
         return parts, 0
     listing = plan.publish()
     parts.removal_ran = True
-    return parts, removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
-                                                   frozenset(parts.listed), guard, parts.record,
-                                                   stop_requested=stop_requested)
+    with finished_output.part_stage(output):
+        return parts, removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
+                                                       frozenset(parts.listed), guard, parts.record,
+                                                       stop_requested=stop_requested)
+
+
+@dataclass
+class CargoHold:
+    """The Cargo locks of one part removal, and the time of each step under them."""
+
+    group: finished_output.LeasedCargoGroup
+    locks: ExitStack
+    steps: StepTimes = field(default_factory=StepTimes)
+
+    def release(self) -> removal_guard.Removed:
+        """Release the locks, and give the seconds of the hold and its longest step."""
+        self.locks.close()
+        seconds = time.monotonic() - self.steps.started
+        name, longest = max(self.steps.seconds.items(), key=lambda step: step[1])
+        step = f"{name} {longest:.2f} s"
+        return removal_guard.Removed(f"Cargo lock held {seconds:.2f} s ({step})", seconds, step)
 
 
 PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
 
 
 def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
-                       ) -> removal_guard.Removed | removal_guard.Kept:
+                       stage: finished_output.PartStage) -> removal_guard.Removed | removal_guard.Kept:
     """Remove one listed target folder part under the lease and Cargo locks of its output. Kind 3 has its own locks.
 
     The rule reads the output before the locks, so a slow disk does not hold a build (List 2901).
@@ -2246,9 +2266,8 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
     if row.reason not in PART_REASONS or not target_leftovers.names_part(row.path):
         return removal_guard.Kept("the row names no target folder part")
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
-        return remove_old_unit(row, guard)
-    with ExitStack() as locks:
-        checked = locks.enter_context(guard.check_part(row.anchor, row.path))
+        return remove_old_unit(row, guard, stage)
+    with guard.check_part(row.anchor, row.path) as checked, ExitStack() as locks:
         # A per-repository folder has one lease, the one its builds hold.
         children = checked.form is not removal_guard.Form.FIXED
         # An output in use gets no reads.
@@ -2258,13 +2277,16 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
         times = part_times(row, checked)
         if isinstance(times, removal_guard.Kept):
             return times
+        stage.open()
         lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=children))
-        held = time.monotonic()
+        hold = CargoHold(finished_output.LeasedCargoGroup.OUTPUT_PART, locks)
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
-        if reason := finished_output.form_folder_use(row.anchor, guard):
+        with hold.steps.step("checks"):
+            reason = finished_output.form_folder_use(row.anchor, guard)
+        if reason:
             return removal_guard.Kept(reason)
-        return remove_unchanged_part(row, checked, times, finished_output.LeasedCargoGroup.OUTPUT_PART, held)
+        return remove_unchanged_part(row, checked, times, stage, hold)
 
 
 def part_times(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> str | removal_guard.Kept:
@@ -2277,17 +2299,37 @@ def part_times(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEnt
 
 
 def remove_unchanged_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry, times: str,
-                          locks: finished_output.LeasedCargoGroup, held: float,
-                          ) -> removal_guard.Removed | removal_guard.Kept:
-    """Remove one part under the locks that the caller took at held, when nothing changed since part_times read it."""
-    checked.recheck()
-    if target_leftovers.member_times(row.path) != times:
+                          stage: finished_output.PartStage, hold: CargoHold) -> removal_guard.Removed | removal_guard.Kept:
+    """Remove one part when nothing changed since part_times read it.
+
+    Under the Cargo locks are only the checks and the move into the stage. The delete and the build log row come after
+    them (List 6305). A part that cannot move goes under the locks.
+    """
+    with hold.steps.step("checks"):
+        checked.recheck()
+        changed = target_leftovers.member_times(row.path) != times
+    if changed:
         return removal_guard.Kept("a build changed the part, a sibling or a Cargo record after the check")
-    result = remove_checked_part(row, checked, locks)
-    if isinstance(result, removal_guard.Removed) and not result.detail:
-        seconds = time.monotonic() - held
-        return removal_guard.Removed(f"Cargo lock held {seconds:.2f} s", seconds)
-    return result
+    taken = take_part(checked, stage, hold)
+    released = hold.release()
+    if isinstance(taken, removal_guard.CheckedEntry):
+        taken = finished_output.remove_checked_entry(taken, finished_output.LeasedCargoGroup.STAGED_PART)
+    result = record_part_removal(row, taken)
+    return released if result == removal_guard.Removed() else result
+
+
+def take_part(checked: removal_guard.CheckedEntry, stage: finished_output.PartStage, hold: CargoHold,
+              ) -> removal_guard.CheckedEntry | ConfirmedDeletion:
+    """Move the part into the stage, or delete it in place when it cannot move."""
+    try:
+        with hold.steps.step("rename"):
+            staged = stage.take(checked)
+    except OSError as error:
+        return ConfirmedDeletion(0, 1, 0, {}, error)
+    if staged is not None:
+        return staged
+    with hold.steps.step("delete"):
+        return finished_output.remove_checked_entry(checked, hold.group)
 
 
 type ProfileUses = dict[Path, tmp_sweep.ProcessUsesKnown | str]
@@ -2306,7 +2348,7 @@ def profile_uses(profile: Path) -> tmp_sweep.ProcessUsesKnown | str:
 
 
 def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
-                    ) -> removal_guard.Removed | removal_guard.Kept:
+                    stage: finished_output.PartStage) -> removal_guard.Removed | removal_guard.Kept:
     """Remove one listed kind 3 part under the Cargo locks of its profile, not under the output lease.
 
     A merge copy holds its lease for most of each day. Cargo selects its units and crate folders only under the
@@ -2323,26 +2365,25 @@ def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.Removal
         return removal_guard.Kept(uses)
     if use := finished_output.path_use(uses, row.path):
         return removal_guard.Kept(use)
-    with ExitStack() as locks:
-        checked = locks.enter_context(guard.check_part(row.anchor, row.path))
+    with guard.check_part(row.anchor, row.path) as checked, ExitStack() as locks:
         if busy := target_leftovers.busy_lock(profile):
             return removal_guard.Kept(busy)
         times = part_times(row, checked)
         if isinstance(times, removal_guard.Kept):
             return times
+        stage.open()
         cargo = finished_output.lock_trees([str(profile)])
         if isinstance(cargo, finished_output.TargetLockBusy):
             return removal_guard.Kept(f"the Cargo lock is busy: {cargo.path}")
         _ = locks.callback(finished_output.release, cargo.held)
-        held = time.monotonic()
-        return remove_unchanged_part(row, checked, times, finished_output.LeasedCargoGroup.PROFILE_PART, held)
+        return remove_unchanged_part(row, checked, times, stage,
+                                     CargoHold(finished_output.LeasedCargoGroup.PROFILE_PART, locks))
 
 
-def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry,
-                        locks: finished_output.LeasedCargoGroup) -> removal_guard.Removed | removal_guard.Kept:
-    """Remove one checked part while the caller holds its locks, and record the removal in the build log."""
+def record_part_removal(row: removal_guard.ListedEntry, account: ConfirmedDeletion,
+                        ) -> removal_guard.Removed | removal_guard.Kept:
+    """Record the removal of one part in the build log with its path in the output, and give its result."""
     on_failure = SWEEP_NOTICES.get().record_failure
-    account = finished_output.remove_checked_entry(checked, locks)
     stop = account.fault is not None and ends_output(account.fault)
     extent: Literal["whole", "partial"] = "partial" if account.failures else "whole"
     if account.removed and not finished_output.record_sweep_removal(
@@ -2396,7 +2437,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
     try:
         if row.path != row.anchor:
             try:
-                return remove_listed_part(row, guard)
+                with finished_output.part_stage(row.anchor) as stage:
+                    return remove_listed_part(row, guard, stage)
             except OSError as error:
                 if ends_output(error):
                     return removal_guard.Kept(removal_guard.single_line(error), stop=True)
@@ -7478,6 +7520,7 @@ class RetiredBuildSweep:
 
 UNFINISHED_REASON = "a removal of this folder started and did not end"
 GIT_STAGE_REASON = "a stopped removal of this folder holds Git data"
+UNPROVED_STAGE_REASON = "a stopped removal of this folder has content and no valid record"
 
 
 def berth_output_fault() -> str:
@@ -7497,8 +7540,11 @@ class UnfinishedRemovals:
             if isinstance(result, build_folders.StageKept):
                 print(f"kept {str(path)!r}: {result.reason}")
                 self.kept += 1
-                if isinstance(result, build_folders.StageNeedsPerson) and isinstance(plan, removal_guard.RemovalList):
-                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, GIT_STAGE_REASON)
+                if (isinstance(result, (build_folders.StageNeedsPerson, build_folders.StageUnproved))
+                        and isinstance(plan, removal_guard.RemovalList)):
+                    _ = plan.add_manual(
+                        removal_guard.Tool.BUILD, path, path, 0,
+                        GIT_STAGE_REASON if isinstance(result, build_folders.StageNeedsPerson) else UNPROVED_STAGE_REASON)
                 continue
             reason = BERTH_STAGE_REASON if result.test_repositories else UNFINISHED_REASON
             if isinstance(plan, removal_guard.RemovalList):
@@ -7674,7 +7720,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                         listing, digest,
                         select=lambda row: row.reason not in (
                             finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON, FINISHED_WORKTREE_REASON,
-                            BERTH_STAGE_REASON, GIT_STAGE_REASON),
+                            BERTH_STAGE_REASON, GIT_STAGE_REASON, UNPROVED_STAGE_REASON),
                         stop_requested=stop_requested)
             if retirement.approved:
                 with steps.step("retired units"):

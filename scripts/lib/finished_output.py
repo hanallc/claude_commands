@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import errno
 from functools import cache, lru_cache, partial
 import fcntl
 import json
@@ -658,6 +660,7 @@ class LeasedCargoGroup(Enum):
     MAC_OUTPUT = "the caller holds the output locks for this group"
     OUTPUT_PART = "the caller holds the output lease and Cargo locks for this part"
     PROFILE_PART = "the caller holds the Cargo locks of the profile of this part"
+    STAGED_PART = "the caller holds the stage of this part, and no Cargo lock"
 
 
 class OutputUsedAgain(OSError):
@@ -701,6 +704,78 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
         fault = error
         failures = 1
     return ConfirmedDeletion(freed, failures, removed, device_bytes, fault)
+
+
+# The parent of the stage is full or read-only, or the part is read-only or on another mount. The part can go in place.
+_NO_MOVE = frozenset((errno.EXDEV, errno.EACCES, errno.ENOSPC))
+
+
+@dataclass
+class PartStage:
+    """Take the parts of one output out of it under the Cargo locks, so that their delete needs no Cargo lock (List 6305).
+
+    The stage is beside the output. No build reads it there, and the full sweep completes it after a stop.
+    """
+
+    output: Path
+    opened: ExitStack
+    tried: bool = False
+    folder: build_folders.AuthorizedRemovalParent | None = None
+    taken: int = 0
+
+    def open(self) -> None:
+        """Make the stage one time, before the Cargo locks. Without a stage, each part goes in place."""
+        if self.tried:
+            return
+        self.tried = True
+        try:
+            self.folder = self.opened.enter_context(build_folders.removal_stage(self.output))
+        except (OSError, ValueError) as error:
+            print(f"no removal stage beside {self.output}: {removal_guard.single_line(error)}", file=sys.stderr)
+
+    def take(self, checked: removal_guard.CheckedEntry) -> removal_guard.CheckedEntry | None:
+        """Move one checked part into the stage and give its new place, or None when the part must go in place."""
+        if self.folder is None:
+            return None
+        stage, name = self.folder, str(self.taken)
+        with build_folders.hold_path_changes((checked.path, stage.path / name)):
+            checked.recheck()
+            try:
+                build_folders.rename_exclusive(checked.parent, checked.name, stage.directory, name)
+            except OSError as error:
+                if error.errno in _NO_MOVE:
+                    return None
+                raise
+            self.taken += 1
+            moved = os.stat(name, dir_fd=stage.directory, follow_symlinks=False)
+            if not os.path.samestat(moved, checked.info):
+                build_folders.rename_exclusive(stage.directory, name, checked.parent, checked.name)
+                raise removal_guard.ChangedEntry(f"entry changed before removal: {checked.path}")
+        # A build can change the folders of the output now, so the check goes only from the build root to the stage.
+        depth = len(stage.path.relative_to(checked.root).parts) - 1
+        unit = checked.ancestors[depth][0]
+        folder = os.fstat(stage.directory)
+        return replace(checked, path=stage.path / name, parent=stage.directory, name=name,
+                       ancestors=(*checked.ancestors[:depth], (unit, stage.path.name, removal_guard.identity(folder))))
+
+
+PART_STAGE: ContextVar[PartStage | None] = ContextVar("PART_STAGE", default=None)
+
+
+@contextmanager
+def part_stage(output: Path) -> Generator[PartStage]:
+    """Give the one stage of an output. The rows of one output share it."""
+    current = PART_STAGE.get()
+    if current is not None and current.output == output:
+        yield current
+        return
+    with ExitStack() as opened:
+        stage = PartStage(output, opened)
+        token = PART_STAGE.set(stage)
+        try:
+            yield stage
+        finally:
+            PART_STAGE.reset(token)
 
 
 def record_sweep_removal(target: str,
