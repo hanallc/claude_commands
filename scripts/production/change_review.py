@@ -5384,7 +5384,7 @@ class CurrentChangeVerdict:
     kind: ChangeVerdictKind
     words: str
     # The button "Does not work" shows as pressed. An older verdict in other words came from no button.
-    fault_pressed: bool = field(default=False, compare=False)
+    fault_pressed: bool = False
 
 
 NO_CHANGE_VERDICT = CurrentChangeVerdict(ChangeVerdictKind.NONE, '')
@@ -5462,7 +5462,7 @@ def linked_verdict_words(row: Mapping[str, str]) -> str:
                  if _is_linked_verdict(event)), '')
 
 
-def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
+def linked_reviewed_without_works(row: Mapping[str, str]) -> bool:
     """Check if a linked row in the Reviewed table has no Works verdict. A backfill close is such a row."""
     verdict = row.get('Verdict', '')
     if not row.get(ITEM) or not verdict or verdict == WITHDRAWN:

@@ -289,16 +289,34 @@ class ListPageTests(ListPageFixture):
         the_list.apply_linked_change_fault(MORTY.id, item.id, "sdlc/C3", "list-" + uuid4().hex, "It is slow again.")
         self.assertIs(shown(3)[1], page_frame.VerdictAction.NOT_FIXED)
 
+        def press(number: int, outcome: str, words: str) -> None:
+            browser, key = change_page.ReviewBrowser("studio"), f"sdlc/C{number}"
+            change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+            target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+            card = review_page.linked_change_fields(change, target, browser)
+            fields = {name: [value] for name, value in {**card, "outcome": outcome, "feedback": words}.items()}
+            with (patch.object(change_page, "feature_review_id", return_value=""),
+                  patch.object(change_review, "end_row_scratch", return_value=[])):
+                _ = review_page.submit_linked_change(status.root, browser, fields, status)
+
+        def assert_feedback_closed(number: int) -> None:
+            saved = list_records.load(MORTY.id, item.id)
+            pair, = (pair for pair in saved.filed_exchanges if pair.exchange_id == f"question:feedback{number}")
+            self.assertIs(pair.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+            assert saved.conversation is not None
+            self.assertIs(saved.conversation.turn, list_exchange.ConversationTurn.CLOSED)
+            reply = list_page.item_reply(saved, parked=False, unread_reply=False, open_question=the_list.has_open_question(saved),
+                                         open_ask=False, agent_question=the_list.question_needs_nate(saved))
+            self.assertEqual(reply, list_page.ListReply(the_list.OrdinaryStateChip.FROM_ITEM_STATE, None))
+
+        # A verdict does not open the closed feedback again.
+        assert_feedback_closed(4)
+        press(4, "not works", "It is still open.")
+        assert_feedback_closed(4)
         # A Works verdict ends the wait of a moved feedback.
-        browser = change_page.ReviewBrowser("studio")
-        change = review_page.read_linked_changes(status.root, {"sdlc/C5"}, staff.snapshot(), zone=user_zone())["sdlc/C5"]
-        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
-        card = review_page.linked_change_fields(change, target, browser)
-        fields = {name: [value] for name, value in {**card, "outcome": "works", "feedback": ""}.items()}
-        with (patch.object(change_page, "feature_review_id", return_value=""),
-              patch.object(change_review, "end_row_scratch", return_value=[])):
-            _ = review_page.submit_linked_change(status.root, browser, fields, status)
+        press(5, "works", "")
         self.assertIs(shown(5)[0], done)
+        assert_feedback_closed(5)
 
     def test_moved_feedback_recovers_before_the_delivery_receipt(self) -> None:
         item, page, status = self.linked_change_records()
