@@ -246,11 +246,11 @@ class NoticeStates(ReviewLinksServerFixture):
         self.assertIn("the copy count is not saved", errors.getvalue())
 
     @staticmethod
-    def accept_alert(failures: int = 0) -> Callable[[str, str, send.QueuedMessage, str], send.DirectorHandoff]:
+    def accept_alert(failures: int = 0) -> Callable[[staff.StaffRow, str, send.QueuedMessage, str], send.DirectorHandoff]:
         """Record each accepted alert, as the sender does. The first alerts can fail."""
         left = [send.DirectorHandoff.RETRY] * failures
 
-        def accept(_address: str, _heading: str, _entry: send.QueuedMessage, receipt: str) -> send.DirectorHandoff:
+        def accept(_director: staff.StaffRow, _heading: str, _entry: send.QueuedMessage, receipt: str) -> send.DirectorHandoff:
             if left:
                 return left.pop()
             send.record_once("kept-handoff:" + receipt)

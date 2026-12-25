@@ -98,9 +98,10 @@ The check covers the staff ID, the queue key, and the session or socket address 
   If the program is absent, the release prints one line. A failure of one start does not stop the other. Errors of the program go to `staff.courier.log`.
 - A saved socket queue of the member stays in its file. A message that reached the copy limit goes to the archive, as for each member.
 - A saved relay reply to the member stays in its file for up to 15 minutes after the time of the reply. The first recovery after that time moves it to `undelivered-replies`.
-  The sender of the reply then gets a delivery notice. If the sender has no mailbox that `send.py` can use, the reader for failed messages gets it.
-- The run result of a transferred worker goes to its director, also after a stopped pass. The result of a stopped run goes to the reader for failed messages, not to the director. If the director is absent or transferred, it goes to the reader for failed messages.
-- Another result or a notice for the member goes to the reader for failed messages. A transferred member is not a reader.
+  The sender of the reply then gets a delivery notice.
+- The run result of a transferred worker goes to its director, also after a stopped pass. The result of a stopped run goes to the reader for failed messages, not to the director. If the director is absent, it goes to the reader for failed messages.
+- A run result, a worker result and a delivery notice for the member go through its outbox. See "The outbox of a transferred member".
+- The message that continues a member after a pause goes out one time as urgent mail, after the pause mark is removed. If the send fails, the command that ends the pause reports it.
 - The recovery of unread messages gives each message of a transferred row to the reader for failed messages, one time. The reader gets a second copy only if no reader existed at the first pass. The request then ends by the usual rules.
 - `send.py pending` and the Codex queue hook still show the saved messages of the queue folder to the member. They read only that folder, so they do not show held groups.
 - The sender of a message that waits in a queue or a group of the member gets no late notice. This can occur only if a person writes the field by hand. `start` prevents it, because it requires an empty mailbox.
@@ -123,26 +124,27 @@ The claim stays until a result ends it. A repeat that finds the claim follows th
 
 - Routine mail starts `cargo-courier send` again with the saved ID. The program returns the saved result and makes no second copy.
   If this attempt fails, `send.py` starts `cargo-courier status` one time and uses the saved result.
-- Urgent mail starts `cargo-courier status` and sends nothing. Without a record, the result is `PENDING` and tells the sender to ask the recipient.
-- Another text is refused and not sent, unless the repeat window is zero. The claim stays. `send.py reopen KEY` removes it.
+- Urgent mail starts `cargo-courier status` first, because the program keeps no record of direct urgent mail. `SENT`, `KEPT` or `FAILED` is the result.
+  Each other answer starts `cargo-courier send` again with the saved ID. The member can then get the message two times, and no message is lost.
+- Another text does not go out under this key, unless the repeat window is zero. `send.py` saves it in the outbox. The claim stays. `send.py reopen KEY` removes it.
 - If the program refuses the repeat, is absent or does not start, the result is `PENDING` and the claim stays.
 - If the time of the operation ends between the second `send` and `status`, the result is `PENDING` and the claim stays.
 
 A claim has a time limit. The repeat window of the present send sets it:
 
 - With a window above zero, the limit is the window, but not less than the longest time of the `send` call and the `status` call of the earlier send.
-- Without a window, or with a window of zero, the limit is `courier.receipt.keep_hours` in `config/send.conf`.
+- Without a window, or with a window of zero, the limit is `courier.receipt.keep_hours` in `config/send.conf`, or 24 hours without this setting. A `--once-per-key` key also has this limit.
 - With a window of zero, another text is a new message. It gets a new claim and a new ID at once. The same text uses the saved ID inside the limit, if no other text came between them. If text A comes again after text B, it is a new message.
 
 A send after the limit is a new message. It gets a new claim and a new ID, also with another text and also when it is urgent.
-The claim of a `--once-per-key` key has no time limit. Its `PENDING` result and its refusal name the `send.py reopen` command that removes the claim.
+The `PENDING` result and the refusal of a `--once-per-key` key name the `send.py reopen` command that removes the claim before the limit. After the limit, the member can get the message two times, and no message is lost.
 The claim of a `--delivery-id` send has no time limit.
 
 A key can have a marker of the old transport: an earlier delivery of `send.py` to this member that has no result.
 The limit of a claim applies to the marker too. Inside the limit, the marker gives `PENDING` and `send.py` does not start the program.
 This is not so for an uncertain send to a worker or to a Codex conversation whose member moved during that send. Its marker does not name `cargo-courier` or a saved delivery. The next send can then give the message a second time, and no message is lost.
 With a window of zero, the marker of another text ends at once. After the end, the hand-over removes the marker and sends the new message with a new ID.
-The marker of a `--once-per-key` key or a `--delivery-id` send has no time limit, and the `PENDING` result of a `--once-per-key` key names the `send.py reopen` command.
+The marker of a `--delivery-id` send has no time limit.
 A hand-over does not remove the marker of a message group. A send to a member that is not transferred does not remove a marker of the old transport by this limit.
 
 | Result of cargo-courier | Result of send.py | Key |
@@ -150,17 +152,71 @@ A hand-over does not remove the marker of a message group. A send to a member th
 | `SENT`, `KEPT` | The same | Accepted |
 | `PENDING`, no usable result, a signal, a stop at the time limit | `PENDING` | The claim stays |
 | `HELD` | `HELD` | The repeat window applies. A once key is not accepted. |
-| `REFUSED`, `FAILED` for a first send | The same | Free |
-| `FAILED` for a repeat, and the saved result is `FAILED` | `FAILED` | Free |
+| `REFUSED`, `FAILED` for a first send | `KEPT`, and the message is in the outbox | Accepted |
+| `FAILED` for a repeat, and the saved result is `FAILED` | `KEPT`, and the message is in the outbox | Accepted |
 | `FAILED` for a repeat, and the saved result is `SENT` or `KEPT` | The saved result | Accepted |
 | `FAILED` for a repeat, without one of these saved results | `PENDING` | The claim stays |
-| The program is absent or does not start for a first send | `REFUSED`, and one notice each day to the reader for message notices | Free |
-| The time of the send ends before the program starts for a first send | `FAILED`, and no notice | Free |
+| The program is absent or does not start for a first send | `KEPT`, the message is in the outbox, and one notice each day to the reader for message notices | Accepted |
+| The time of the send ends before the program starts for a first send | `KEPT`, the message is in the outbox, and no notice | Accepted |
+
+For each `PENDING` result, the reader for failed messages gets one copy of the message with the words "Delivery remains unconfirmed. Do not resend the message."
+A repeat of the key gives no second copy to the reader.
+These sends have no copy in the outbox: a send of the program `agents lifecycle` with `--once-per-key`, an announcement, the prompt of an account move, and a send that is not counted (`--no-accounting`). They return the result of `cargo-courier`, and the key is free after `REFUSED` or `FAILED`.
+A send to a test role with `--delivery-id` and without `--once-per-key` also has no copy in the outbox, and the reader gets no copy for `PENDING`. Its caller gets the result.
 
 After the result line, `send.py` prints `SEND_HANDOFF`, `SEND_ID`, `SEND_STATE` and `SEND_ACTION` when `cargo-courier` gives them.
 For a test role with `--delivery-id`, a `PENDING` result says `delivery '<id>' is uncertain`.
 
-These sends are refused, because `cargo-courier` cannot keep their rules: `--review-delivery`, an announcement of the user, a pause message and a run result.
+These sends are refused, because `cargo-courier` cannot keep their rules: an announcement of the user and a pause message.
+A program can start `cargo-courier send` without `send.py`, when `session_send.send_argv` selects it. The outbox then has no copy, and the program must use the exit code.
+
+#### Words of the user from a page
+
+A page sends the words of the user with `--review-delivery`. It sends the same key again until it reads a proof of arrival. Only `SENT` with the state `confirmed` is a proof.
+The notice about a stopped run (`kill_action.py`) and the urgent notice of a List item (`the_list.py`) use the same option. After `SENT` or `KEPT` they do not ask for a proof. After `PENDING` they send the same key again, and the rules for a repeat apply.
+
+- If `cargo-courier` accepts the words without a proof, the claim stays. Each repeat of the page starts only `cargo-courier status` with the saved ID. No repeat makes a second copy, also when the page has another text.
+- If `status` gives a proof, the key is accepted and the page closes the reply.
+- If `status` gives `FAILED`, the page gets `FAILED`. It shows the failure and warns the showrunner.
+- If there is no record, no usable result or no program, the page gets `PENDING` and asks again.
+- After `session_batch_minutes` without a proof, `send.py` prints `SEND_NOT_ARRIVED` before `SEND_ID`. The reader for failed messages gets one copy of the words, and the page keeps the reply open. If the page has another text now, the copy has the new text and says that this text was not sent.
+- If the first send gives `REFUSED` or `FAILED`, or the program is absent, the page gets a failure at once. The outbox has no copy, and the key is free.
+
+#### The outbox of a transferred member
+
+The outbox holds the messages that `cargo-courier` must still get. Each transferred member has one: the queue `staff:courier-outbox:<staff id>`.
+It has the same form as each other queue in `send.py`, and no staff row has this ID. Thus it is not the old mailbox of the member.
+`send.py` puts these messages in it:
+
+- A run result for a member that is not a worker.
+- The result of a worker for its director.
+- A delivery notice.
+- A message that `cargo-courier` refused or did not deliver, that waits for a program that is absent, or that has another text than the open send of its key. Its first line names the sender.
+
+A row has its own key. The same message enters the outbox one time. A row that is saved is not lost at a stop of a program.
+A stop between the end of the send and the save of the row loses the message, and its sender gets no result.
+The release worker sends each row with the options `--key` and `--once-per-key` of `send.py`. `cargo-courier send` gets the name of the sender in `--from`, and not the Codex ID of the session that started the worker.
+If a stop comes after the send and before the row leaves the outbox, the next try finds the accepted key and sends nothing.
+
+| Result of a try | The row |
+| --- | --- |
+| `SENT`, `KEPT`, or the key is accepted | Leaves the outbox |
+| Each other result | Stays for the next try. The first two waits are 60 and 120 seconds. A new message in the outbox starts the next try of each row at once |
+| The third try without acceptance, or 15 minutes after the save | Goes to the next reader and leaves the outbox |
+
+`delivery_copy_limit` and `session_batch_minutes` in `config/send.conf` set these two limits. If the last result is `PENDING`, the text for the next reader says that the arrival is unknown.
+The next reader is the holder of `MESSAGE_OWNER_NOTICES` or of `UNROUTED_ALERTS`. A holder whose mailbox stays with `send.py` comes first, because the fault can stop all sends of `cargo-courier`. The member and a reader that had the message are no next readers.
+If there is no next reader, `send.py` writes the message to `undelivered-messages`, prints one line, and the row leaves the outbox.
+
+If the program is absent and each reader is transferred, a row waits in the outbox until the program is back. `send.py` also writes the message to `undelivered-messages` and prints one line.
+The notice about the absent program itself follows the same rules. It goes first to a duty holder whose mailbox stays with `send.py`.
+If the holder of `MESSAGE_OWNER_NOTICES` is transferred, the holder of `UNROUTED_ALERTS` gets it. If both are transferred, the notice waits in the outbox and arrives when the program is back. Until then, only the log line and the file in `undelivered-messages` show the fault.
+Thus one of the two duties must stay with a member whose mailbox stays with `send.py`. `mailbox_transfer.py start` refuses to transfer the last such member. A change of the duties has no such check.
+
+A `SENT` result of a notice proves that its reader received it. A saved run result can then leave its queue.
+A `KEPT` result gives no such proof. The saved result stays in its queue, without more tries.
+
+A keyed send to a staff member reads the key file one more time than before the transfer.
 
 ### Shared ad hoc reviews
 
@@ -255,10 +311,10 @@ The worker includes the first ten words of the message and names the sender.
 For a saved delivery notice, the worker includes the full text of that notice.
 The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
-If no single member holds `MESSAGE_OWNER_NOTICES`, or `send.py` does not own the mailbox of that member, the holder of `UNROUTED_ALERTS` gets the notice.
+If no single member holds `MESSAGE_OWNER_NOTICES`, or the staff row of that member names an unknown mailbox owner, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
 If a staff row names an unknown mailbox owner, `refused_send.py` refuses the send and gives that holder one notice for each wrong value.
-If cargo-courier owns the mailbox and its program is absent, `refused_send.py` refuses the send and gives that holder one notice each day (UTC) for each machine and program name.
+If cargo-courier owns the mailbox and its program is absent, `send.py` keeps the message in the outbox. A duty holder gets one notice each day (UTC) for each machine and program name.
 If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
 If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
 If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.
