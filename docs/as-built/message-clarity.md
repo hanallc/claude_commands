@@ -173,7 +173,7 @@ A program can start `cargo-courier send` without `send.py`, when `session_send.s
 #### Words of the user from a page
 
 A page sends the words of the user with `--review-delivery`. It sends the same key again until it reads a proof of arrival. Only `SENT` with the state `confirmed` is a proof.
-The notice about a stopped run (`kill_action.py`) and the urgent notice of a List item (`the_list.py`) use the same option, but they end at `SENT` or `KEPT`. The rules for a repeat do not apply to them.
+The notice about a stopped run (`kill_action.py`) and the urgent notice of a List item (`the_list.py`) use the same option. After `SENT` or `KEPT` they do not ask for a proof. After `PENDING` they send the same key again, and the rules for a repeat apply.
 
 - If `cargo-courier` accepts the words without a proof, the claim stays. Each repeat of the page starts only `cargo-courier status` with the saved ID. No repeat makes a second copy, also when the page has another text.
 - If `status` gives a proof, the key is accepted and the page closes the reply.

@@ -16353,7 +16353,7 @@ def _report_missing_proof(message: Message, attempt: CourierAttempt, result: Res
     reason = f"No proof of arrival after {minutes:g} minutes."
     # The claim has no copy of the accepted text, and the page can have another text now.
     step = ("Ask the recipient. Do not resend the message." if attempt.claim["text_hash"] == text_hash(message.text) else
-            "This is about an earlier text of the message. The text below is newer and was not sent. Ask the recipient")
+            "This is about an earlier text of the message. The text below is newer and was not sent. Ask the recipient.")
     _ = keep_for_reader(STAFF_PREFIX + attempt.claim["staff_id"], message.sender, message.text, f"{reason} {step}",
                         f"{COURIER_RETRY}{attempt.claim['id']}:unconfirmed", staff.snapshot(), context=OrdinaryMessage.ORDINARY)
     return result._replace(not_arrived=reason)
