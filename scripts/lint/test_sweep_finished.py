@@ -1966,8 +1966,8 @@ class FinishedWorktreeTests(unittest.TestCase):
         landed = self.workspace / "proof/unit/landed"
         listed = f"kept for a manual removal list: {landed} (sweep, finished worktree)"
 
-        def check(phase: str, *, kept: bool) -> None:
-            _ = state.write_text(json.dumps({"open_phases": [{"id": phase}] if phase else []}))
+        def check(phase: str, *, kept: bool, others: tuple[str, ...] = ()) -> None:
+            _ = state.write_text(json.dumps({"open_phases": [{"id": name} for name in (*others, phase) if name]}))
             printed = self.sweep("report")
             self.assertEqual(f"kept {landed}: open phase {phase}\n" in printed, kept, printed)
             self.assertEqual(listed in printed, not kept, printed)
@@ -1977,6 +1977,8 @@ class FinishedWorktreeTests(unittest.TestCase):
                                   ("another phase", "l6307", False), ("closed phase", "", False)):
             with self.subTest(case=case):
                 check(phase, kept=kept)
+        with self.subTest(case="two phases in one run"):
+            check("landed", kept=True, others=("l6307",))
         for owner, kept in (("other", False), ("proof", False), ("impl", True)):
             with self.subTest(owner=owner):
                 self.move_run(run, owner)
@@ -1994,12 +1996,19 @@ class FinishedWorktreeTests(unittest.TestCase):
         _ = record.write_text(json.dumps({**fields, "branch": "Unit-L6307"}))
         with self.subTest(case="recorded branch"):
             check("l6307", kept=True)
-        record.unlink()
-        with self.subTest(case="no record and another HEAD branch"):
-            check("l6307", kept=False)
+        _ = record.write_text(json.dumps(fields))
         self.git(landed, "switch", "-q", "-c", "unit-l6307")
+        with self.subTest(case="record of another branch and the HEAD branch"):
+            check("l6307", kept=True)
+        record.unlink()
         with self.subTest(case="no record and the HEAD branch"):
             check("l6307", kept=True)
+        self.git(landed, "switch", "-q", "--detach")
+        with self.subTest(case="no record and a detached HEAD"):
+            check("l6307", kept=False)
+        self.git(landed, "switch", "-q", "landed")
+        with self.subTest(case="no record and another HEAD branch"):
+            check("l6307", kept=False)
 
     def test_a_phase_that_opens_after_the_list_keeps_the_worktree_with_its_name(self) -> None:
         state = self.unit_run()

@@ -193,24 +193,24 @@ def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable
 
 
 def phase_of_worktree(path: Path, unit: str, phases: tuple[OpenPhase, ...]) -> OpenPhase | None:
-    """Return the open phase of the unit that the short name or the branch of the worktree gives."""
+    """Return the open phase of the unit that the short name, the recorded branch or the HEAD branch gives."""
     from scripts.direct import phase_paths
 
     phases = tuple(phase for phase in phases if phase.unit == unit)
     if not phases:
         return None
-    short_name, branch = path.name, ""
+    short_name, branches = path.name, set[str]()
     record = worktree_records.checkout_record(path)
     if record is not None:
-        branch = record.branch
+        branches.add(record.branch.casefold())
         if isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
             short_name = record.layout.short_name
-    elif isinstance(head := git_files.head(git_files.at(path)), git_files.OnBranch):
-        branch = head.name
+    if isinstance(head := git_files.head(git_files.at(path)), git_files.OnBranch):
+        branches.add(head.name.casefold())
+    branches.add(worktrees.extra_unit_branch(unit, short_name).casefold())
     for phase in phases:
         name = phase_paths.phase_directory_name(phase.phase)
-        if (short_name.casefold() == name.casefold()
-                or branch.casefold() == worktrees.extra_unit_branch(unit, name).casefold()):
+        if worktrees.extra_unit_branch(unit, name).casefold() in branches:
             return phase
     return None
 
