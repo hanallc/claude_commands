@@ -990,6 +990,8 @@ The line has one of these forms:
 - `assigned <provider> <target>`, or `available <provider> <target>` while the attempt may start.
 
 A short passing reason (start spacing, ready) keeps the line of the wait, also a bare `waiting`.
+A `verify.sh` run that gets such a reason in its reply asks again after the short wait time, so its wait text does not keep the old reason.
+A direct command keeps the text of its last ask until the next ask.
 The service replaces a file only when its line changes, and removes the file of an ended request. A restart keeps the line of a wait.
 `SavedPlacementAssignment` retains assignment state, launch permission, exact provider reference, consumed holder identity, and retry decision.
 It also retains a terminal report intent until fresh provider evidence permits settlement.

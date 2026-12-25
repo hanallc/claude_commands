@@ -2890,6 +2890,9 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                                 local.test_width, local.fresh_test, local.token_back_at,
                                 memory_kill_retry=args.memory_kill_retry))
                         continue
+                    if args.once and isinstance(cause, records.PASSING_CAUSES):
+                        # The episode line does not show the end of this cause, so the caller must ask again soon.
+                        output.on_event("passing")
                 if args.once:
                     if answer.eligibility:
                         write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),

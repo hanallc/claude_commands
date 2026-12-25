@@ -2866,7 +2866,7 @@ def episode_wait_line(request: wire.PlacementRequest, reply: wire.PlacementWait)
     held = isinstance(wait.snapshot.decision.order_hold, records.HeldBehindHead)
     if isinstance(cause, records.EstimateExpired) or fresh and not held:
         return _ASK_AGAIN
-    if isinstance(cause, (records.StartSpacingWait, records.ReadyForAdmission)):
+    if isinstance(cause, records.PASSING_CAUSES):
         return ""
     return f"{_ASK_AGAIN} memory"
 

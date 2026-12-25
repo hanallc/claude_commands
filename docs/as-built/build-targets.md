@@ -751,7 +751,7 @@ Explicit task copy removal rechecks the task under the removal lock. A hold on a
   - A hold changed. The wait watches the holder directory and its files, not the release record: only the removal of a holder file ends a hold. `local_release_wait.py` runs one time at the start and one time for each change there, and decides if the change ends the wait.
   - The wait time passed.
 - The wait time follows one rule. `waiting <kind>` means that the service changes the line when the kind of the wait changes, or when the run must ask. The run then waits half of `estimate_refresh_seconds` (300 s). That ask sends a new estimate time, so the estimate does not expire in the wait. With each other line, and with no line, the run asks again after `BUILD_TARGETS_POLL_S` (15 s).
-- These waits also keep the 15 s: a token that the queue does not know yet, a leave hook, a Mac-only retry, an unsafe episode name, and macOS.
+- These waits also keep the 15 s: a reply with a short passing reason (start spacing, ready), a token that the queue does not know yet, a leave hook, a Mac-only retry, an unsafe episode name, and macOS.
 - A new target in the configuration does not change the line. It enters for a waiting run at the next ask of that run, at most half of `estimate_refresh_seconds` later.
 - Local wait poll of the other waits: 15 s (`BUILD_TARGETS_POLL_S`), with release events waking it sooner. Escalation: 2 h (`BUILD_TARGETS_ESCALATE_S`). Session lookup: three tries (`LOOKUP_TRIES`), one second apart (`LOOKUP_RETRY_S`).
 - While a holder file exists, a local compiling step checks the hold before and after its memory gate. With an empty holder directory, the shell check answers without starting Python.

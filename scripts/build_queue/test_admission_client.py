@@ -1489,6 +1489,31 @@ print("placement image", flush=True)
                 request.since, GIB, records.NeedsMemory(), route=submitted.route)
             self.assertEqual(routes.line(waiter), "Mac: no, full gate runs on natedev")
 
+    def test_a_start_spacing_reply_tells_the_shell_to_ask_again_soon(self) -> None:
+        from scripts.build_queue import placement
+
+        with AdmissionFixture() as fixture:
+            fixture.server.host_probe = lambda key: placement.FreshHostEvidence(
+                key, fixture.clock.now(), "", placement.AllowedHost())
+            request = fixture.request(step="check")
+            arguments = ["place-step", "--once", "--wait-events", "--needs", "linux-only",
+                "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
+                "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
+                "--", "cargo", "check"]
+            for spaced in (True, False):
+                with self.subTest(spaced=spaced), fixture.serving(), \
+                     mock.patch.object(step_estimator, "step_estimate",
+                        return_value=step_estimator.StepEstimate(request.profile, step_estimator.ReusableEstimate())), \
+                     redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+                    with fixture.loop_turn():
+                        fixture.free(64 * GIB if spaced else 0)
+                        fixture.server.spacing = (records.NextStartAt(fixture.clock.now() + 1000) if spaced
+                                                  else records.ReadyToStart())
+                    _ = fixture.run_pass()
+                    self.assertEqual(client.main(arguments), 78, errors.getvalue())
+                    self.assertEqual("passing" in output.getvalue().splitlines(), spaced,
+                                     output.getvalue() + errors.getvalue())
+
     def test_mac_only_build_offers_the_mac(self) -> None:
         from scripts.build_queue import placement
 

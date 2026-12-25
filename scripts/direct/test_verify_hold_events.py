@@ -383,6 +383,11 @@ class PlacementWaitModeTests(unittest.TestCase):
             self.assertEqual(self.run_route(on_ask=': > "$PLACEMENT_ASSIGNMENT_FILE.queued"', token=True),
                              (["ask", "ask", "check"], 90))
 
+    def test_a_passing_reason_in_the_reply_keeps_the_wait_short(self) -> None:
+        # The line stays "waiting memory" when start spacing ends, so only the next ask shows the memory reason.
+        starts, seconds = self.run_route(on_ask="if (( ASKS == 1 )); then echo passing; fi")
+        self.assertEqual((starts, seconds), (["ask", "check", "helper", "ask", "check"], 90))
+
     def test_the_handoff_child_gets_each_value_of_the_wait(self) -> None:
         # The child takes each function of the wait from its parent, so it also takes this private clock.
         source = (Path(__file__).resolve().parent / "verify.sh").read_text()

@@ -4893,6 +4893,8 @@ placement_once() {
         while IFS= read -r line; do
             case "$line" in
                 first|holder\ *|resource\ *|memory-seconds\ *|provider\ *|retry\ *|disk\ *|done|left) buildlog_memory_event "$line" ;;
+                # The run told its user a short reason, and no episode line reports its end.
+                passing) PLACEMENT_WAIT_SHORT=1 ;;
                 left\ *)
                     printf '%s\n' "${line#left }"
                     buildlog_memory_event left ;;

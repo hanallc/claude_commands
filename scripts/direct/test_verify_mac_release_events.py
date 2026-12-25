@@ -15,6 +15,7 @@ from unittest import mock
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import config_environment
 
 
 @final
@@ -44,7 +45,8 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
         from scripts.lib import conf
 
         root = self.root / "wait-log"
-        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
+        configuration = config_environment(self.root / "refresh-config")
+        with mock.patch.dict(os.environ, self.environment | configuration | {"BUILDLOG_DIR": str(root)}):
             seconds = conf.read("build_admission").whole("estimate_refresh_seconds")
             for episode, expected in (("step-1", [f"refresh {seconds // 2}"]), ("step:1", []), ("", [])):
                 with self.subTest(episode=episode):
