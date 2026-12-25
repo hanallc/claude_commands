@@ -8675,9 +8675,8 @@ done
 
         A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
         Other steps wait while that step holds an open assignment on the same resource. The same rule
-        holds for a Mac claim that its own refused attempt left. After a takeover that did not confirm
-        the cleanup, the steps wait until the claim goes. A check that gave no answer, for example after a lost link,
-        allows a new takeover.
+        holds for a Mac claim of an attempt that ended as unreachable, for example after a lost link.
+        After each other refusal the steps wait until the claim goes, because the Mac gave a real answer.
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
@@ -8702,10 +8701,6 @@ done
                 return claim.owner is placement.CleanupOwner.ENDED
             return destination.provider == "mac" and self._confirmed_local_holder_ended(claim.holder)
 
-        def takeover_failed(attempt: records.SavedPlacementAssignment, claim: placement.ProviderClaimReference) -> bool:
-            own = (attempt.assignment.episode, attempt.assignment.attempt) == (claim.episode, claim.attempt)
-            return not own and attempt.state != placement.ClosedAssignment("unreachable")
-
         def taker_open(claim: placement.ProviderClaimReference) -> bool:
             # The ended step that left the claim is not a taker when the probe shows no start for the claim (L3119).
             # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
@@ -8721,7 +8716,7 @@ done
                 continue
             if (not owner_ended(claim) or taker_open(claim.reference)
                     or self._observed_claim_process(evidence, claim.reference)
-                    or any(takeover_failed(attempt, claim.reference) for attempt in refused)):
+                    or any(attempt.state != placement.ClosedAssignment("unreachable") for attempt in refused)):
                 return placement.TemporaryExclusion("busy")
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")

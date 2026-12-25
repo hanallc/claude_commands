@@ -22,7 +22,6 @@ from contextlib import AbstractContextManager, ExitStack, chdir, closing, contex
 from dataclasses import fields, replace
 import io
 from pathlib import Path
-from types import SimpleNamespace
 from typing import IO, cast, final, override
 from unittest import mock
 from scripts.mac_test import command_capture
@@ -1773,6 +1772,27 @@ exit "$EXIT_STATUS"
                 self.assertEqual((hold / "ssh-reservation.identity").read_text(), "claim\tepisode\tattempt\tsession\n")
 
 
+@final
+class StandInHolder:
+    """A folder holder process. As with a real process, `returncode` holds no status before `wait` returns one."""
+
+    def __init__(self, stdin: IO[bytes], stdout: IO[bytes], *outcomes: int | subprocess.TimeoutExpired) -> None:
+        self.stdin = stdin
+        self.stdout = stdout
+        self.returncode: int | None = None
+        self.kill = mock.Mock()
+        self.outcomes = list(outcomes)
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        if self.returncode is None:
+            outcome = self.outcomes.pop(0)
+            if isinstance(outcome, subprocess.TimeoutExpired):
+                raise outcome
+            self.returncode = outcome
+        return self.returncode
+
+
 class FixedFolderRouteTests(unittest.TestCase):
     root: Path = Path()
     checkout: Path = Path()
@@ -1923,7 +1943,7 @@ if "scripts.mac_test.offload" in sys.modules:
                 with os.fdopen(read_descriptor, "rb") as replies:
                     with os.fdopen(write_descriptor, "wb") as writer:
                         _ = writer.write(b"build_folder=" + json.dumps(str(self.checkout)).encode() + b"\n" + confirmation)
-                    holder = SimpleNamespace(stdin=orders, stdout=replies, wait=mock.Mock(return_value=1), kill=mock.Mock())
+                    holder = StandInHolder(orders, replies, 1)
                     with (mock.patch.object(subprocess, "Popen", return_value=nullcontext(holder)) as start,
                           mock.patch.object(eligibility, "SERVER_ALIVE_INTERVAL_SECONDS", 0.001),
                           mock.patch.object(copies, "record_remote_holder"),
@@ -1956,8 +1976,7 @@ if "scripts.mac_test.offload" in sys.modules:
                     with os.fdopen(write_descriptor, "wb") as writer:
                         _ = writer.write(b"build_folder=" + json.dumps(str(self.checkout)).encode() + b"\n" + confirmation)
                     # The output ended, but the process did not end in the time limit.
-                    holder = SimpleNamespace(stdin=io.BytesIO(), stdout=replies, kill=mock.Mock(),
-                                             wait=mock.Mock(side_effect=[subprocess.TimeoutExpired("ssh", 1), 1]))
+                    holder = StandInHolder(io.BytesIO(), replies, subprocess.TimeoutExpired("ssh", 1), 1)
                     with (mock.patch.object(subprocess, "Popen", return_value=nullcontext(holder)),
                           self.assertRaisesRegex(failure, reason),
                           offload.remote_fixed_folder(controller, config, request, eligibility.KnownRepository("hana"))):
@@ -2254,9 +2273,7 @@ exec(program)
                 with os.fdopen(read_descriptor, "rb") as output:
                     with os.fdopen(write_descriptor, "wb") as writer:
                         _ = writer.write(initial + reply)
-                    wait = mock.Mock(side_effect=[status, 0] if status is timeout else [status])
-                    kill = mock.Mock()
-                    holder = SimpleNamespace(stdin=io.BytesIO(), stdout=output, wait=wait, kill=kill)
+                    holder = StandInHolder(io.BytesIO(), output, status, 0)
                     with (mock.patch.object(subprocess, "Popen", return_value=nullcontext(holder)),
                           mock.patch.object(copies, "record_remote_holder"),
                           mock.patch.object(copies, "unregister_remote"),
@@ -2271,9 +2288,9 @@ exec(program)
                     self.assertIsInstance(controller.pending, offload.PendingStartOperation)
                     self.assertEqual(controller.attempt_evidence.cleanup, "unconfirmed")
                 if status is timeout:
-                    kill.assert_called_once_with()
+                    holder.kill.assert_called_once_with()
                 else:
-                    kill.assert_not_called()
+                    holder.kill.assert_not_called()
 
     def test_clear_order_without_a_reply_is_a_lost_link(self) -> None:
         config = eligibility.read_config(self.root / "mac_test.conf")
@@ -2304,11 +2321,11 @@ exec(program)
                     writer.flush()
                     if not silent:
                         writer.close()
-                    holder = SimpleNamespace(stdin=io.BytesIO(), stdout=output, wait=mock.Mock(return_value=status))
+                    holder = StandInHolder(io.BytesIO(), output, status)
 
                     def start(*_arguments: object, stderr: IO[bytes], diagnostic: bytes = diagnostic,
-                              holder: SimpleNamespace = holder, **_options: object
-                              ) -> AbstractContextManager[SimpleNamespace]:
+                              holder: StandInHolder = holder, **_options: object
+                              ) -> AbstractContextManager[StandInHolder]:
                         _ = stderr.write(diagnostic)
                         return nullcontext(holder)
 
