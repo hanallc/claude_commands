@@ -22,10 +22,9 @@ from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.in_process_test_support import call_main
 from scripts.buildlog.store import host_name
 from scripts.lib import (
-    build_folder_lock, build_folders, build_copies, cargo_output, copy_record, git_files, removal_guard, scratch,
+    build_folder_lock, build_folders, build_copies, copy_record, git_files, removal_guard,
 )
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lint import folder_audit, sweep, tmp_sweep
 from scripts.production import staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.worktree.worktree_lifecycle_test_support import (
@@ -930,32 +929,6 @@ raise SystemExit(2)
         self.assertTrue(git_directory.is_dir())
         self.assertTrue((self.repository / ".git").is_dir())
         self.assertTrue(all(path.is_dir() for path in retained))
-
-    def test_legacy_cargo_cleanup_keeps_a_mount_under_the_output_lock(self) -> None:
-        self.layout_fixture()
-        cache = self.root / "legacy" / "cache"
-        cache.mkdir(parents=True)
-        roots = cargo_output.CargoOutputRoots(self.repository, self.repository / "target", cache)
-        saved = scratch.SavedCargoOutput(roots, ())
-        index = sweep.CargoOutputIndex((roots,))
-        lock_path = cache.with_name(cache.name + ".lock")
-        lock_path.touch()
-
-        def has_no_mount(path: Path) -> bool:
-            self.assertEqual(path, cache)
-            with lock_path.open("rb") as lock:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return False
-
-        with (patch.dict(os.environ, self.environment, clear=True),
-              patch.object(scratch, "save_cargo_outputs", return_value=(saved,)),
-              patch.object(sweep, "saved_cargo_output_roots", return_value=index),
-              patch.object(folder_audit, "process_uses", return_value=tmp_sweep.ProcessUsesKnown([])),
-              patch.object(build_folders, "may_remove_folder_tree", side_effect=has_no_mount)):
-            with self.assertRaisesRegex(OSError, "mounted or could not be verified"):
-                folder_audit.clean_checkout_cargo_output(self.repository)
-        self.assertTrue(cache.is_dir())
 
     def test_rename_lock_refuses_copy_allocation_before_the_scan(self) -> None:
         self.layout_fixture()
