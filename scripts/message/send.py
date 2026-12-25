@@ -7237,7 +7237,7 @@ def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | No
     timeout = operation_deadline.remaining(timeout)
     grace = kill_grace()
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          close_fds=True, text=True, errors="replace", env=env, cwd=cwd,
+                          close_fds=True, text=True, env=env, cwd=cwd,
                           start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1") as process:
         try:
             out, err = process.communicate(stdin, timeout=timeout)
@@ -16406,8 +16406,13 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
     # The release worker can have the Codex ID of the session that started it. That session did not write this message.
     environment = ({name: value for name, value in os.environ.items() if name != "CODEX_THREAD_ID"}
                    if options.kept_handoff else None)
-    returncode, stdout, stderr = run(command, "" if status else handoff["heading"] + message.text,
-                                     courier_send.time_limit(options.timeout), env=environment)
+    try:
+        returncode, stdout, stderr = run(command, "" if status else handoff["heading"] + message.text,
+                                         courier_send.time_limit(options.timeout), env=environment)
+    except UnicodeDecodeError:
+        # The program ran, so it can have sent the message.
+        return courier_send.CourierAnswer("pending", "cargo-courier printed bytes that are not text",
+                                          courier_send.unknown_report(handoff["id"]))
     if stderr:
         print(stderr.rstrip("\n"), file=sys.stderr)
     return courier_send.read_answer(returncode, stdout, handoff["id"])
