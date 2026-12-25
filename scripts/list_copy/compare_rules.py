@@ -135,8 +135,8 @@ class RunValues:
     """
     _new_ids: dict[str, str] = field(default_factory=dict, init=False)
     _approved_ids: dict[str, str] = field(default_factory=dict, init=False)
-    # Each part gives its new items the next numbers, so one distance is correct for all of them.
-    _distances: set[int] = field(default_factory=set, init=False)
+    # Each part gives its new items the next numbers, so the first distance is correct for all of them.
+    _distances: list[int] = field(default_factory=list, init=False)
 
     def same(self, approved: object, new: object) -> bool:
         """Compare one part of an operation, for example its records or its outbox."""
@@ -175,6 +175,8 @@ class RunValues:
         kind = str(approved.lastgroup)
         old, other = approved[kind], new[kind]
         if kind in ("titled", "found"):
-            self._distances.add(int(other) - int(old))
-            return len(self._distances) == 1
+            distance = int(other) - int(old)
+            if distance not in self._distances:
+                self._distances.append(distance)
+            return distance == self._distances[0]
         return self._new_ids.setdefault(old, other) == other and self._approved_ids.setdefault(other, old) == old
