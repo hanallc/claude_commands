@@ -16,7 +16,6 @@ from urllib.parse import quote
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import shown_time
-from scripts.list_copy.validation_list import OPERATIONS
 from scripts.list_copy.validation_result import NotBuilt
 from scripts.list_copy.validation_words import NAMED, failure_sentence, must_refuse, operation_sentence
 from scripts.production.footer_counts import plural
@@ -318,7 +317,7 @@ def _missing_measurements(full: FullRun) -> list[str]:
 def _unfinished(report: ListReport) -> list[str]:
     """Name each operation of the fixed list that has no result."""
     finished = {operation["name"] for operation in report["operations"]}
-    return [operation.name for operation in OPERATIONS
+    return [operation.name for operation in NAMED.values()
             if not isinstance(operation.action, NotBuilt) and operation.name not in finished]
 
 
@@ -331,7 +330,7 @@ def _progress(report: ListReport) -> tuple[int, int]:
     """Give the number of completed operations and the number of the list."""
     if "expected_count" in report:
         return report["count"] - _timed_out(report), report["expected_count"]
-    total = sum(not isinstance(operation.action, NotBuilt) for operation in OPERATIONS)
+    total = sum(not isinstance(operation.action, NotBuilt) for operation in NAMED.values())
     return total - len(_unfinished(report)) - _timed_out(report), total
 
 

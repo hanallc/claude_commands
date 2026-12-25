@@ -9,10 +9,10 @@ from scripts.list_copy.validation_actions import (
     AnswerQuestion, BrokenWrite, FailedSend, FileQuestion, MoveUp, OldStep, Press, Refusal, RestartPages,
     RestoreFile, Together, Tool, WriteFile,
 )
-from scripts.list_copy.validation_list import OPERATIONS, PARTS
+from scripts.list_copy.validation_list import PARTS
 from scripts.production.list_records import FoundWorkAnswer
 
-NAMED = {operation.name: operation for operation in OPERATIONS}
+NAMED = {operation.name: operation for part in PARTS for operation in part.operations}
 PART_NAMES = {part.name for part in PARTS}
 VERBS = {
     "add": "Add {item} with the type {type}.",
@@ -117,13 +117,13 @@ def _file_words(path: str) -> str:
 
 
 def must_refuse(action: object) -> bool:
-    """Tell if the List or its page must refuse the action, or one of two starts at the same moment."""
-    return isinstance(action, (Refusal, Together)) or isinstance(action, Press) and bool(action.refusal)
+    """Tell if the List must refuse the action, or one of two starts at the same moment."""
+    return isinstance(action, (Refusal, Together))
 
 
 def _action_words(action: object, items: tuple[str, ...]) -> str:
     """Give an empty text for an action that has no sentence."""
-    extra = f"The {'page' if isinstance(action, Press) else 'List'} must refuse this." if must_refuse(action) else ""
+    extra = "The List must refuse this." if must_refuse(action) else ""
     match action:
         case AnswerQuestion():
             words = f"Answer {_item(items[0])}, which is a question from you." if items else "Answer a question from you."
@@ -136,7 +136,7 @@ def _action_words(action: object, items: tuple[str, ...]) -> str:
         case MoveUp():
             words = f"Move {_item(items[0]) if items else 'an item'} up in the queue."
         case Together():
-            words, extra = _action_words(action.tool, items), "Do this two times at the same moment. The List must refuse one of them."
+            words, extra = _tool_words(action.tool, items), "Do this two times at the same moment. The List must refuse one of them."
         case FailedSend():
             words, extra = _action_words(action.action, items), "No message can go out during this."
         case BrokenWrite():

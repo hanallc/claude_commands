@@ -11,17 +11,16 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from typing import cast, override
 
-from scripts.list_copy.validation_list import OPERATIONS
 from scripts.list_copy.validation_report import (
     EMPTY_FULL_RUN, PARTS, FullRun, LostBlocked, OwnerMove, PartResult, Picture, StayingFault, StopStep, WatchedItem,
     write_page,
 )
 from scripts.list_copy.validation_result import NotBuilt, OperationResult, compare, write_report
-from scripts.list_copy.validation_words import operation_sentence, readable_name
+from scripts.list_copy.validation_words import NAMED, operation_sentence, readable_name
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 READY = "Ready for your Go: 0 failures, 0 missing results."
-BUILT = [operation.name for operation in OPERATIONS if not isinstance(operation.action, NotBuilt)]
+BUILT = [operation.name for operation in NAMED.values() if not isinstance(operation.action, NotBuilt)]
 REFUSED = "after.cycle"
 OTHERS = [name for name in BUILT if name != REFUSED]
 
@@ -97,11 +96,12 @@ class ReportPageTests(unittest.TestCase):
         self.assertIn("Do this two times at the same moment. The List must refuse one of them.", refusals)
         self.assertIn("<td>not taken</td>", refusals)
 
-    def test_answer_of_a_tool_is_not_an_expected_refusal(self) -> None:
-        page = self.page(full_run(), [OperationResult("rules.4", {}, [], {}, {}, refusal="not taken"),
-                                      *(passed(name) for name in BUILT if name != "rules.4")])
+    def test_error_of_a_planned_fault_is_not_an_expected_refusal(self) -> None:
+        error = "the_plan.py save ended with 1: stderr: the_plan: The file cannot be written."
+        page = self.page(full_run(), [OperationResult("rule12.11", {}, [], {}, {}, refusal=error),
+                                      *(passed(name) for name in BUILT if name != "rule12.11")])
         self.assertIn(READY, page)
-        self.assertIn("<p>Answer: not taken</p>", self.section(page, "The List operations"))
+        self.assertIn("<p>Answer: The file cannot be written.</p>", self.section(page, "The List operations"))
         self.assertNotIn("refused as expected", page)
         self.assertIn("There are no expected refusals.", self.section(page, "Expected refusals"))
 
@@ -347,6 +347,7 @@ class ReportPageTests(unittest.TestCase):
                             (f"{move}stdout: key-1 Old words", "key-1 Old words"),
                             ("pages.work.ready: The page is old.", "The page is old."),
                             ("pages.bug: The page is old.", "The page is old."),
+                            ("Before this operation: task changed: step.", "Before this operation: task changed: step."),
                             ("Item 5: the page is old.", "Item 5: the page is old.")):
             with self.subTest(text=text):
                 results = [OperationResult(OTHERS[0], {}, [], {}, {}, (text,)),
