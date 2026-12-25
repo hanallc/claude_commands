@@ -10,7 +10,7 @@ import platform
 import subprocess
 
 from scripts.buildlog.repository import checkout_git_environment, repository_git_timeout
-from scripts.lib import folder_publication, git_files, process_start
+from scripts.lib import equal_changes, folder_publication, git_files, process_start
 
 
 MAC_SCAN_SECONDS = 1
@@ -245,9 +245,14 @@ def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
 
 def checkout_keep_reason(path: Path, *,
                          read_directories: ProcessDirectoryScan = process_directories,
-                         generated: tuple[str, ...] = ()) -> WorktreeKeepReason | None:
-    """Keep a checkout when Git or the process scan cannot prove it safe to remove."""
-    result = inspect_checkout(path, read_directories=read_directories, generated=generated, retired=False)
+                         generated: tuple[str, ...] = (),
+                         accept_equal_changes: bool = False) -> WorktreeKeepReason | None:
+    """Keep a checkout when Git or the process scan cannot prove it safe to remove.
+
+    The end of a finished worktree also accepts a HEAD whose changes are on origin/main in other commits.
+    """
+    result = inspect_checkout(path, read_directories=read_directories, generated=generated, retired=False,
+                              accept_equal_changes=accept_equal_changes)
     return result if isinstance(result, WorktreeKeepReason) else None
 
 
@@ -259,7 +264,8 @@ class CheckedRetiredHead:
 
 
 def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, generated: tuple[str, ...],
-                     retired: bool) -> WorktreeKeepReason | CheckedRetiredHead | None:
+                     retired: bool, accept_equal_changes: bool = False,
+                     ) -> WorktreeKeepReason | CheckedRetiredHead | None:
     head = "HEAD"
     repository = path
     failure = WorktreeKeepReason.ANCESTRY_UNAVAILABLE
@@ -289,7 +295,11 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                           capture_output=True, timeout=timeout, check=False)
                 outside = ancestor.returncode == 1 and not ancestor.stderr
                 if outside and not retired:
-                    return WorktreeKeepReason.AWAITING_MAIN
+                    if not accept_equal_changes:
+                        return WorktreeKeepReason.AWAITING_MAIN
+                    head = read_head()
+                    if not equal_changes.on_main(path, head, "refs/remotes/origin/main"):
+                        return WorktreeKeepReason.AWAITING_MAIN
                 if not outside and (ancestor.returncode or ancestor.stderr):
                     return failure
                 failure = WorktreeKeepReason.STATUS_UNAVAILABLE
@@ -297,8 +307,9 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                          "--untracked-files=all", "--ignore-submodules=none"],
                                         cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                         capture_output=True, timeout=timeout, check=False)
-                if retired and read_head() != head:
-                    return WorktreeKeepReason.HEAD_CHANGED
+                if head != "HEAD" and read_head() != head:
+                    # The proof was for the old HEAD, so the new one counts as work outside main.
+                    return WorktreeKeepReason.HEAD_CHANGED if retired else WorktreeKeepReason.AWAITING_MAIN
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return failure
     if status.returncode or status.stderr:

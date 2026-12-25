@@ -1650,6 +1650,16 @@ process.stdout.write($("leftover-rows").innerHTML);
                     self.assertEqual((available.targets, available.off), ((), expected))
         self.assertEqual(machines.off_targets(), ["mac", "claude-aws", "aws"])
 
+    def test_a_mac_permission_with_no_effect_changes_only_the_reason(self) -> None:
+        # List 6427: the Mac is not in the names of the step, so it does not become a target or an off machine.
+        switches = {"natedev": limits_view.TargetSwitch("enabled", "off", True)}
+        excluded = {"natedev": "off", "mac": placement.MAC_PERMISSION_WITHOUT_PLACE}
+        off = memory_feed.WaitingMachines(switches, {}, ()).available(("natedev",), excluded)
+        self.assertEqual(off, memory_feed.RunsOn(
+            (), "natedev: the target is off · mac: " + placement.MAC_PERMISSION_WITHOUT_PLACE, ("natedev",)))
+        ready = memory_feed.WaitingMachines({}, {}, ()).available(("natedev",), {**excluded, "natedev": ""})
+        self.assertEqual((ready.targets, ready.off), (("natedev",), ()))
+
     def test_restored_candidates_count_named_and_unnamed_waits(self) -> None:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
