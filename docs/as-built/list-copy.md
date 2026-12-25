@@ -99,7 +99,7 @@ The proof stops before the first operation if either role is unavailable.
 Each role runs the agent tools with its own session and no model.
 
 `inside.PageServer` runs the real page server. It can stop and start again.
-After each restart, the cutover gives the servers and both pages one shared limit of `cutover_start_seconds`.
+After each restart, the cutover gives the page server and both pages one shared limit of `cutover_start_seconds`.
 The proof also uses this value for the start of its server. That start has its own limit, so the proof can pass with a slower server than the live cutover.
 The page server sends a failed message again on its timer. It sends the notice of an assignment again only when it starts.
 `inside.box_browser` opens a headless browser that reaches only the box.
