@@ -5095,6 +5095,8 @@ The Links box shows a video link without a thumbnail.
 The Links box shows one thumbnail for a picture or two side by side for a pair.
 The Links box and change cards use the same 280-pixel thumbnails and click-to-zoom viewer.
 The Links box shows one row per picture. The first link to that picture supplies the row.
+The picture record also links a picture to its item with `list_item`. A picture without a link in the item text gets its row from that record.
+These rows follow the other links, oldest picture first. Each Studio render reads the images folder one time for them.
 Relative Mockups links and absolute links to the configured console host and port can show pictures.
 The host match ignores letter case.
 Links to other servers stay plain links.
