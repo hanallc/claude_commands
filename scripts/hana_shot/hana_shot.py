@@ -517,6 +517,10 @@ class RemoteFile(NamedTuple):
     path: str
 
 
+class RemoteFolderPending(NamedTuple):
+    """No shot of this run has needed a folder on another machine."""
+
+
 class RemoteFolder(NamedTuple):
     """The folder of one run on another machine, and the SSH process whose end removes it there."""
 
@@ -976,7 +980,8 @@ class Session:
         self.remote: str | None = remote
         self.owner: str = owner
         self.remote_shots: int = 0
-        self.remote_folder: RemoteFolder | None = None
+        self.remote_folder: RemoteFolderPending | RemoteFolder = RemoteFolderPending()
+        self.capture_unanswered: bool = False
         # For a remote host, start_capture() checks the system.
         self.macos: bool = remote is None and sys.platform == "darwin"
         self.mac_lock_alert_sent: bool = False
@@ -1089,9 +1094,10 @@ class Session:
         """Retire the alert, restore the window and remove the shot folder on the remote host."""
         with ExitStack() as cleanup:
             _ = cleanup.callback(self.retire_mac_lock_alert)
-            if self.remote_folder is not None:
-                _ = cleanup.callback(end_held, self.remote_folder.holder, self.settings)
-                self.remote_folder = None
+            if isinstance(self.remote_folder, RemoteFolder):
+                _ = cleanup.callback(end_remote_folder, self.remote_folder, self.settings,
+                                     capture_unanswered=self.capture_unanswered)
+                self.remote_folder = RemoteFolderPending()
             self.restore_window_and_end_keep_awake()
 
     def restore_window_and_end_keep_awake(self) -> None:
@@ -1882,9 +1888,13 @@ def capture(session: Session, params: dict[str, object]) -> ShotReply:
     deadline = time.monotonic() + hana_shot_settings.number("resend_seconds")
     capture_timeout = hana_shot_settings.number("capture_timeout_seconds")
     while True:
+        session.capture_unanswered = True
         try:
-            return cast(ShotReply, session.brp.call("brp_extras/screenshot", params, timeout=capture_timeout))
+            reply = cast(ShotReply, session.brp.call("brp_extras/screenshot", params, timeout=capture_timeout))
+            session.capture_unanswered = False
+            return reply
         except BrpCallError as exc:
+            session.capture_unanswered = False
             if "already in progress" not in exc.message or time.monotonic() > deadline:
                 raise
             time.sleep(session.frame_seconds())
@@ -1911,10 +1921,12 @@ def remote_file(session: Session) -> RemoteFile | None:
     """A unique name on the remote host, for the same reason staging_path gives one."""
     if session.remote is None:
         return None
-    if session.remote_folder is None:
-        session.remote_folder = remote_folder(session.remote, session.settings)
+    folder = session.remote_folder
+    if isinstance(folder, RemoteFolderPending) or folder.holder.poll() is not None:
+        # A folder whose holder ended is gone there, so the run needs a new one.
+        folder = session.remote_folder = remote_folder(session.remote, session.settings)
     session.remote_shots += 1
-    return RemoteFile(session.remote, f"{session.remote_folder.path}/{session.remote_shots}.png")
+    return RemoteFile(session.remote, f"{folder.path}/{session.remote_shots}.png")
 
 
 def fetch(remote: RemoteFile, staging: Path, *,
@@ -1964,25 +1976,43 @@ def end_held(process: subprocess.Popen[bytes], settings: conf.ConfigRead) -> Non
         _ = process.wait()
 
 
-def remote_folder_command(root: str) -> str:
-    """Make a folder below the scratch root, print it, and remove it when stdin closes.
+def remote_folder_command(root: str, late_seconds: float) -> str:
+    """Make a folder below the scratch root, print it, and remove it at a line on stdin or when stdin closes.
 
     The end of the SSH connection closes stdin, so the folder also goes after a stop of this script.
+    No line came then, and Hana can still write a shot, so the removal waits `late_seconds`.
     """
     root = shlex.quote(root)
-    return (f'mkdir -p {root} && folder=$(mktemp -d {root}/hana-shot-XXXXXX) && echo "$folder" && cat > /dev/null; '
-            'rm -rf -- "$folder"')
+    return (f"trap '' HUP PIPE; folder=$(mkdir -p {root} && mktemp -d {root}/hana-shot-XXXXXX) || exit 1; "
+            f'echo "$folder"; read -r _ || sleep {late_seconds}; rm -rf -- "$folder"')
 
 
 def remote_folder(host: str, settings: conf.ConfigRead) -> RemoteFolder:
     """Make the shot folder of this run on the host. Session.close removes it."""
     root = conf.read("build_folders").text("roots.scratch")
-    holder, path = hold_remote(host, remote_folder_command(root), settings)
-    if not path.startswith(f"{root}/hana-shot-"):
+    command = remote_folder_command(root, settings.number("capture_timeout_seconds"))
+    holder, path = hold_remote(host, command, settings)
+    if re.fullmatch(re.escape(root) + "/hana-shot-[A-Za-z0-9]{6}", path) is None:
         holder.kill()
         _ = holder.wait()
         raise Failure(f"could not make a folder for the shots below {root} on {host} over ssh")
     return RemoteFolder(holder, path)
+
+
+def end_remote_folder(folder: RemoteFolder, settings: conf.ConfigRead, *, capture_unanswered: bool) -> None:
+    """Remove the folder on the host. After an unanswered capture the host removes it later, without this script."""
+    holder = folder.holder
+    if capture_unanswered:
+        holder.kill()
+        _ = holder.communicate()
+        return
+    try:
+        _ = holder.communicate(b"\n", timeout=settings.number("call_timeout_seconds"))
+    except subprocess.TimeoutExpired:
+        holder.kill()
+        _ = holder.wait()
+    if holder.returncode != 0:
+        print(f"hana_shot: could not confirm the removal of the remote folder {folder.path}", file=sys.stderr)
 
 
 def remote_system(host: str, *,
