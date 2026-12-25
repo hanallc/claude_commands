@@ -112,6 +112,10 @@ class Kept:
     reason: str
 
 
+class CleanupTipsUnread(Kept):
+    """Git could not read the tips of the branch, for example because origin gave no answer."""
+
+
 @dataclass(frozen=True)
 class NotOnMain:
     """Main lacks a branch tip; pushed tells if origin has the branch."""
@@ -1158,7 +1162,7 @@ def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHea
         except merged_branch.NotReached as error:
             return NotOnMain(path, f"{branch}: {error}", isinstance(evidence.push_tip, merged_branch.PresentTip))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
+        return CleanupTipsUnread(path, f"{branch}: {' '.join(str(error).splitlines())}")
     return run, evidence
 
 

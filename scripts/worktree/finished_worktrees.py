@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import cast
+from typing import Protocol, cast
 
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
@@ -417,23 +417,61 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     return CheckedFinish(snapshot)
 
 
-def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
-                    discard: bool = False) -> worktrees.Kept | None:
-    """Remove the checkout under its publication names; Git refuses a checkout with changes unless discard."""
+class RemovalRecheck(Protocol):
+    """The checks that a caller repeats inside the locks of the checkout removal. A text keeps the checkout."""
+
+    def before_lock(self) -> str:
+        """Check the worktree again under its publication names."""
+        ...
+
+    def under_lock(self) -> staff.StaffSnapshot | str:
+        """Check again under the checkout lock, and give the staff snapshot for the reservation release."""
+        ...
+
+
+class CheckoutRemovalFailed(worktrees.Kept):
+    """Every check passed, but Git did not remove the checkout."""
+
+
+def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked: CheckedFinish, *,
+                    discard: bool = False, recheck: RemovalRecheck | None = None) -> worktrees.Kept | None:
+    """Release the reservations and remove the checkout under its publication names and its lock.
+
+    Git refuses a checkout with changes unless discard.
+    """
+    from scripts.direct import phase_reservation
+
     names = worktrees.checkout_publication_names(path, record.layout)
-    with build_folders.hold_publication_names(names), worktrees.move_lock():
-        if reason := build_folders.publication_removal_use(names):
+    with build_folders.hold_publication_names(names):
+        if recheck is not None and (reason := recheck.before_lock()):
             return worktrees.Kept(path, reason)
-        try:
-            with hold_checkout_lock(path):
-                result = worktrees.git(Path(record.repo), "worktree", "remove", *(("--force",) if discard else ()),
-                                       str(path), check=False)
-        except BlockingIOError:
-            return worktrees.Kept(path, WorktreeKeepReason.LOCK_HELD.value)
-        if result.returncode:
-            return worktrees.Kept(path, "git worktree remove: " + removal_guard.single_line(
-                result.stderr or result.stdout or f"exit {result.returncode}"))
-    return None
+        with worktrees.move_lock():
+            if reason := build_folders.publication_removal_use(names):
+                return worktrees.Kept(path, reason)
+            try:
+                with hold_checkout_lock(path):
+                    snapshot = checked.snapshot if recheck is None else recheck.under_lock()
+                    if isinstance(snapshot, str):
+                        return worktrees.Kept(path, snapshot)
+                    _ = phase_reservation.release_before_removal(path, Path(record.repo), snapshot,
+                                                                 discard=checked.discard_line)
+                    return git_remove_checkout(path, Path(record.repo), discard=discard)
+            except phase_reservation.StateRefused as error:
+                return worktrees.Kept(path, removal_guard.single_line(error))
+            except BlockingIOError:
+                return worktrees.Kept(path, WorktreeKeepReason.LOCK_HELD.value)
+
+
+def git_remove_checkout(path: Path, repo: Path, *, discard: bool) -> CheckoutRemovalFailed | None:
+    try:
+        result = worktrees.git(repo, "worktree", "remove", *(("--force",) if discard else ()), str(path), check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = removal_guard.single_line(error)
+    else:
+        if not result.returncode:
+            return None
+        detail = removal_guard.single_line(result.stderr or result.stdout or f"exit {result.returncode}")
+    return CheckoutRemovalFailed(path, f"git worktree remove: {detail}")
 
 
 class CheckoutOutputWaitingForMove(worktrees.Kept):
@@ -454,15 +492,14 @@ class RemovedOutput:
     path: Path
 
 
-def finish(path: Path, *, discard: bool = False,
+def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None = None,
            ) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
+    A caller that no person started gives a recheck, which finish runs inside its locks.
     """
-    from scripts.direct import phase_reservation
-
     discard_line = ""
     requested = path
     path = path.resolve()
@@ -491,15 +528,10 @@ def finish(path: Path, *, discard: bool = False,
         if not isinstance(checked, CheckedFinish):
             return checked
         discard_line = checked.discard_line
-        try:
-            _ = phase_reservation.release_before_removal(path, Path(adopted.repo), checked.snapshot,
-                                                         discard=discard_line)
-        except phase_reservation.StateRefused as error:
-            return worktrees.Kept(path, removal_guard.single_line(error))
         if adopted != record:
             worktrees.write_record(adopted)
             revision = worktrees.worktree_record_revision(record_path)
-        if (kept := remove_checkout(path, adopted, discard=discard)) is not None:
+        if (kept := remove_checkout(path, adopted, checked, discard=discard, recheck=recheck)) is not None:
             if adopted != record and worktrees.worktree_record_revision(record_path) == revision:
                 worktrees.write_record(record)
             return kept

@@ -83,6 +83,7 @@ The command removes the pending file after all required steps succeed.
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
+The unused-folder sweep ends each finished worktree with the same function. [Build folders](build-folders.md) gives the rule and the approval.
 Before it removes the checkout, it checks these conditions.
 
 - the checkout has no uncommitted or untracked file;
@@ -104,7 +105,7 @@ In `lint.conf`, `disk_cleanup.lock_wait_seconds` sets one limit for the command.
 At the limit, the command reports `<path> kept: another worktree command held the move lock for 600 seconds`.
 If only the output removal is blocked, the reason starts with `the checkout is removed; its build output stays: `.
 
-Before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
+Under the checkout lock and before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
 This includes reservations that only the Berth board lists.
 A release error keeps the checkout and its branches. The refusal names the reservation and gives the Berth message.
 
