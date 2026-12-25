@@ -1169,19 +1169,22 @@ raise SystemExit(offload.main())
     def clear_events(self) -> None:
         (self.stub_directory / "events.jsonl").unlink(missing_ok=True)
 
-    def wire_result(self) -> WireResult:
+    def wire_result(self, *, fix: bool = False) -> WireResult:
+        """Read the result file. A run of the `mend-fix` verb also writes its fix."""
         lines = self.result_path.read_text(encoding="utf-8").splitlines()
         values = dict(line.split("=", 1) for line in lines)
         expected = {"mac", "reason", "seconds"}
         if values["mac"] == "declined" and values["reason"] == "busy":
             expected.add("holder")
+        if fix:
+            expected.add("fix")
         self.assertEqual(set(values), expected)
         self.assertEqual(len(lines), len(expected))
         _ = float(values["seconds"])
         return cast(WireResult, cast(object, values))
 
-    def assert_wire(self, mac: str, reason: str) -> None:
-        values = self.wire_result()
+    def assert_wire(self, mac: str, reason: str, *, fix: bool = False) -> None:
+        values = self.wire_result(fix=fix)
         self.assertEqual(values["mac"], mac)
         self.assertEqual(values["reason"], reason)
         self.assertGreaterEqual(float(values["seconds"]), 0.0)

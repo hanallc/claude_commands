@@ -122,6 +122,10 @@ class _QueueUnreachable(Exception):
     pass
 
 
+class PlacementStatusUnreachable(wire.AdmissionUnavailable):
+    """The service gave no answer about a placement. A refusal or an unusable answer is not this error."""
+
+
 # place-step --no-retry exits with this status in an outage; the caller's shell waits and calls again.
 PLACEMENT_OUTAGE_STATUS = 69
 
@@ -537,8 +541,9 @@ def placement_status(episode: str, attempt: str) -> status_wire.PlacementStatusR
 def _print_placement_permission(episode: str, attempt: str) -> int:
     """Read launch permission once within the query time limit.
 
-    The service accepts a settled refusal after consumption only with proof that nothing started,
-    so `not_started` leaves no Mac cleanup to confirm.
+    The service accepts a settled refusal after consumption only with proof that nothing of the step runs,
+    so `not_started` needs no confirmed Mac cleanup. An earlier command can have ended with success.
+    The claim watcher releases a kept claim. After `unreachable`, the next step for the Mac can also take it over.
     """
     reply = _query(status_wire.PlacementStatusRequest(episode, attempt, include_permission=True))
     if isinstance(reply, status_wire.PlacementStatusReply) and isinstance(reply.status, status_wire.KnownPlacementStatus):
@@ -560,7 +565,12 @@ def _print_placement_permission(episode: str, attempt: str) -> int:
 
 
 def _print_placement_status(episode: str, attempt: str) -> int:
-    status = placement_status(episode, attempt).status
+    try:
+        status = placement_status(episode, attempt).status
+    except PlacementStatusUnreachable:
+        # The Mac cargo gate reads this record as a lost link. A refusal prints no record.
+        print("unreachable\t-\t-\t-\t-\t-")
+        raise
     if isinstance(status, status_wire.UnknownPlacementStatus):
         print("unknown\t-\t-\t-\t-\t-")
         return 1
@@ -1144,6 +1154,8 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
     except _QueueLeft:
         return LeftQueue()
     except _QueueUnreachable as error:
+        if isinstance(request, status_wire.PlacementStatusRequest):
+            raise PlacementStatusUnreachable(str(error)) from error
         if not owns_retry:
             raise
         return refuse(str(error))
@@ -1341,6 +1353,8 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
         except OSError as error:
             if placement_control and isinstance(error, (FileNotFoundError, ConnectionRefusedError)):
                 reason = "no socket" if isinstance(error, FileNotFoundError) else "connect refused"
+                if isinstance(request, status_wire.PlacementStatusRequest):
+                    raise PlacementStatusUnreachable(reason) from error
                 raise wire.AdmissionUnavailable(reason) from error
             if retry.launch_without_wait:
                 return deadline_reply()

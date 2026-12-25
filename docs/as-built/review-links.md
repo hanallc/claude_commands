@@ -5737,7 +5737,6 @@ The feature-log and verdict calls run in the server process on the request's HTT
 They start no child Python process.
 They change no cwd, environment, `sys.argv`, stream or process umask, so other request threads are safe beside them.
 Each call takes its own `flock` on a new open file.
-`end_row_scratch` can still start `folder_audit.py` as a child process when a row's Cargo checkout has a build folder outside it.
 
 The all-list page returns JSON with status 200 after `change_review.save_verdict` writes the answer.
 Older selected-row pages retain their 303 response.
