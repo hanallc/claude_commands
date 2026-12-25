@@ -6351,6 +6351,9 @@ A press that is not in the table applies as if it were not late, for example wor
 This rule does not include each action that changes an item. For example, it does not include **Later** on a Review card (its park time), the choice of a mockup, and the order of the links.
 When the server refuses the newer press, or an Undo ends it, the older press applies.
 The server keeps this list as long as the hold file, `save.result_keep_days` after the confirmation.
+Two disk faults are outside this rule, and the older press can then apply last:
+- The server cannot read the hold file of the newer press at a restart, and the older press arrives before the next read.
+- The first write of the newer press fails, and its repeat runs at the same time as the older press.
 
 If the hold file of a save is incomplete or a read of it fails, the server answers 503. This is a failure.
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.

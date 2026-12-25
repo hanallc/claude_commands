@@ -1645,7 +1645,8 @@ class Holds:
                             or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])
                             or saved["state"] == "closing" and saved["closed_at"] < oldest):
                         path.unlink(missing_ok=True)
-                        _ = self._replaces.pop(path.stem, None)
+                        with self._lock:
+                            _ = self._replaces.pop(path.stem, None)
                 except (OSError, KeyError, TypeError) as error:
                     print(f"review-links send hold cleanup {path.name}: {error}", file=sys.stderr)
 
