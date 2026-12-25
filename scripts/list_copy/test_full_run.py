@@ -1,0 +1,139 @@
+"""Check the parts of the full run that need no box."""
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.lib.user_zone import shown_time
+from scripts.list_copy import box, full_run
+from scripts.list_copy.box import OUTBOX, REPORT, SealedCopy
+from scripts.list_copy.full_run import PlanEntry
+from scripts.list_copy.validation_list import FIRST, PRODUCER
+from scripts.list_copy.validation_report import EMPTY_FULL_RUN
+from scripts.production.followers import FOLLOW_SOURCE
+from scripts.production.list_records import FieldChange, ItemChange, ItemState
+from scripts.production.test_cutover_plan import BLOCKED, MOMENT
+from scripts.production.test_step_events import START, WORKING
+
+CUTOVER_REPORT = """# List cutover
+
+## Faults
+- box has a different revision.
+- L4 has no step.
+
+## Time
+- Drain | 1.250 s
+- Backup | 2.000 s
+- Change | Did not start
+- Switch and restart | 3.000 s
+- Read checks | 0.500 s
+- Total stop so far | 9.000 s
+"""
+
+
+def failed_reviews(_copy: SealedCopy) -> list[str]:
+    """Copy no file of the real owners."""
+    return ["The marks are missing."]
+
+
+class FullRunTests(unittest.TestCase):
+    def test_the_report_text_gives_the_times_and_faults(self) -> None:
+        steps = {row["step"]: row for row in full_run.stop_steps(CUTOVER_REPORT, 60)}
+        self.assertEqual(list(steps), [2, 3, 4, 5, 6, 7])
+        self.assertEqual((steps[2]["limit_seconds"], steps[2]["measured_seconds"]), (60, 1.25))
+        self.assertEqual((steps[6]["limit_seconds"], steps[6]["measured_seconds"]), (None, 3.5))
+        self.assertIsNone(steps[4]["measured_seconds"])
+        self.assertIsNone(steps[7]["measured_seconds"])
+        self.assertEqual(full_run.cutover_faults(CUTOVER_REPORT), ["box has a different revision.", "L4 has no step."])
+        self.assertEqual(full_run.cutover_faults("## Faults\nNone.\n\n## Programs\n"), [])
+
+    def test_the_plan_gives_the_items_that_lose_blocked(self) -> None:
+        blocked = replace(BLOCKED, next_step="Read the page.")
+        before = {8: blocked, 17: replace(WORKING, number=17)}
+        plan: list[PlanEntry] = [{"number": 8, "title": blocked.title, "reasons": ["LINK_MARK"]},
+                                 {"number": 17, "title": WORKING.title, "reasons": ["FIRST_STEP"]}]
+        self.assertEqual(full_run.lost_blocked(plan, before), [
+            {"number": 8, "title": blocked.title, "after": [17], "next_step": "Read the page."}])
+
+    def test_a_watched_item_gives_its_cause_in_plain_words(self) -> None:
+        done = ItemChange(START, FieldChange("Updated", {"state": ItemState.DELIVERED}), "happy")
+        started = ItemChange(MOMENT, "Scheduled run due 2026-12-23. Confirmed.", FOLLOW_SOURCE)
+        item = replace(BLOCKED, state=ItemState.WORKING, marks=frozenset(), log=(started,))
+        before = {8: item, 17: replace(WORKING, number=17, state=ItemState.DELIVERED, log=(done,))}
+        plan: list[PlanEntry] = [{"number": 8, "title": item.title, "reasons": ["FIRST_STEP"]}]
+        watched = full_run.watched_item(8, plan, before, before)
+        self.assertEqual(watched["result"], "The List shows its first work step. It was Working before the move to the new "
+                         + "work queue. It is Working after it.")
+        self.assertEqual(watched["cause"], f"It waited for item 17, which is done since {shown_time(START, labeled=True)}. "
+                         + f"The List started it at {shown_time(MOMENT, labeled=True)}.")
+        open_link = {8: item, 17: replace(WORKING, number=17)}
+        self.assertIn("It waits for item 17, which is Working.", full_run.watched_item(8, [], open_link, {})["cause"])
+        self.assertEqual(full_run.watched_item(9, plan, before, before)["result"], "The copy does not hold this item.")
+
+    def test_a_fault_that_stays_gives_its_title_and_time(self) -> None:
+        items = {1: replace(WORKING, eta=MOMENT), 2: replace(WORKING, number=2)}
+        self.assertEqual(full_run.staying_faults([1, 2, 3], items), [
+            {"number": 1, "title": WORKING.title, "time": shown_time(MOMENT, labeled=True)},
+            {"number": 2, "title": WORKING.title, "time": ""}, {"number": 3, "title": "", "time": ""}])
+
+    def test_a_test_role_item_or_clock_is_found(self) -> None:
+        clock = Path(self.enterContext(tempfile.TemporaryDirectory())) / "clock-offset"
+        self.assertEqual(full_run.find_test_records([WORKING], ["happy"], clock), [])
+        clock.touch()
+        found = full_run.find_test_records([replace(WORKING, title=full_run.ITEM_TITLE)], ["happy", FIRST], clock)
+        self.assertEqual(len(found), 3)
+        filed = replace(WORKING, log=(ItemChange(START, "Added", PRODUCER),))
+        found = full_run.find_test_records([filed], [], clock.with_name("absent"))
+        self.assertEqual(found, ["The copy holds the test item 1."])
+
+    def test_the_box_gets_a_file_outside_the_home(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        copy = SealedCopy(folder / "copy")
+        copy.folder.mkdir()
+        (copy.folder / "outside-home").touch()
+        document = folder / "next_items_pending.md"
+        _ = document.write_text("- Read the page.", encoding="utf-8")
+        full_run.copy_documents(copy, [document, folder / "absent.md"])
+        self.assertEqual(copy.path(document).read_text(encoding="utf-8"), "- Read the page.")
+        self.assertEqual((copy.folder / "outside-home").read_text(encoding="utf-8"), str(document))
+
+    def test_a_failed_second_copy_does_not_stop_the_other_parts(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        started: list[str] = []
+
+        def parts(_copy: SealedCopy, _folder: Path, revision: str, owner_failures: Sequence[str],
+                  stays: Sequence[int]) -> bool:
+            started.extend((revision, *owner_failures, *map(str, stays)))
+            return True
+
+        with (patch.object(subprocess, "check_output", return_value="abc\n"),
+              patch.object(full_run, "copy_owner_reviews", failed_reviews),
+              patch.object(box, "same_start", side_effect=RuntimeError("Git failed.")),
+              patch.object(full_run, "cutover_parts", parts)):
+            self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", cutover_only=False, stays=[7]), 1)
+        self.assertEqual(started, ["abc", "The marks are missing.", "7"])
+        self.assertTrue((folder / "report/report.html").is_file())
+
+    def test_a_time_limit_keeps_the_files_and_the_page(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        copy = SealedCopy(folder / "copy")
+        (copy.work / REPORT.name).mkdir(parents=True)
+        _ = (copy.work / REPORT.name / "full.json").write_text(json.dumps(EMPTY_FULL_RUN), encoding="utf-8")
+        (copy.work / OUTBOX.name).touch()
+        with (patch.object(subprocess, "check_output", return_value="abc\n"),
+              patch.object(full_run, "copy_owner_reviews", failed_reviews),
+              patch.object(SealedCopy, "command", return_value=["box"]),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("box", 1))):
+            self.assertEqual(full_run.full(copy, folder / "report", cutover_only=True, stays=[]), 1)
+        for name in ("full.json", OUTBOX.name, "report.html"):
+            self.assertTrue((folder / "report" / name).is_file(), name)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

@@ -26,7 +26,7 @@ It selects the newest base that another run holds with the same stores and patte
 `shared_copy.max_age_minutes` limits the age of a base when a run selects it.
 The run records, Git data and pictures can be older than the List by up to this limit.
 If no base qualifies, the run makes a record, takes the shared lock and copies the stores.
-`run`, `prove` and `validate` accept `--new-base` to copy the stores again.
+`run`, `prove`, `validate` and `full` accept `--new-base` to copy the stores again.
 Use `--new-base` only for the last sealed proof before a live stop.
 
 At the end, the run takes `bases.lock` exclusively again.
@@ -123,6 +123,55 @@ The folder gets `report.json`, the outbox, the server log and the pictures.
 
 A failed check of parts 2 to 4 is a leak. Stop each use of the copy until the cause is repaired.
 Run the proof again after a change to `scripts/list_copy/` or to the stores of the List.
+
+## The full run
+
+The full run tests the List cutover on a copy of the real records.
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py full --report <folder>`.
+2. Open `<folder>/report.html`.
+
+The command removes the files of an earlier full run from the folder.
+It makes one fresh copy. Before a program runs on it, `box.same_start` gives a second copy with the same start.
+The run removes the second copy after part (a).
+`--cutover-only` skips part (a) and makes no second copy. The page then shows part (a) as not run.
+`--stays <item number>` names an item for a known fault that the move does not repair. Use it one time for each item.
+The page shows the title and the ETA of each such item from the copy. It names a missing title or ETA as a missing result.
+The code is in `full_run.py`. The file `validation_report.py` writes the page.
+
+| Part | Copy | Content |
+| --- | --- | --- |
+| (a) | Second | The validation, with its own clock and test roles. |
+| (b) | First | The recovery rehearsal, then the cutover and its release. |
+| (c) | First | The owner move of the owner of item 1103 and of one more owner with queue entries. |
+| (d) | First | One Bug from New to Delivered, with the agent tools. |
+| (e) | First | The first run of the daily follow-up. |
+
+Parts (b) to (e) use the normal time.
+The page server starts and stops one time before the run reads the data of the stores for the comparison.
+The rehearsal checks that no test role, test item or validation clock is in the copy.
+It then does the cutover, restores the old List and compares the data of each store.
+The restore time comes only from this rehearsal.
+The cutover part does not run if the rehearsal does not give back the same data.
+Parts (c) to (e) do not run if the List does not use the new model or is stopped.
+A part that cannot run gives its reason. A failure of one part does not stop a later part that can run.
+
+The run copies the folder `~/.local/state/owner-move`, which holds the marks of the owners.
+It also copies each file that these marks name, and the add-on file of each open run, if the copy does not hold it.
+The box shows these files at their real paths. The run copies them after part (a), so the second copy does not have them.
+The run keeps each mark. It marks each other entry `keep` and counts it. An add-on also gets a recommendation.
+A failed copy of these files is a failure of part (c), but the owner move still runs.
+The owner of item 1103 can have no entry. The second owner then tests a move with entries.
+Part (c) fails if no moved owner had an entry.
+Other files of an owner can be missing in the copy. The `owner_mapping.py` output names them.
+
+The limit of step 2, "End the actions that run now", is `drain_limit_seconds`. No other step of the stop has a fixed limit. The run gives only the measured time of these steps.
+`full.json` holds the results of parts (b) to (e). The run writes it after each part.
+The folder also gets `report.json`, the cutover `report.md` and `plan.json`, the outbox, the pictures and the recording.
+The recording shows the item page of part (d) at each step. A failed picture or recording does not stop a part.
+`validation.limit_seconds` limits part (a) and, separately, parts (b) to (e).
+After a failure or the time limit, the run exports its files and writes the page.
+Exit 0 means that each operation and each part passed.
 
 ## Validate the List
 

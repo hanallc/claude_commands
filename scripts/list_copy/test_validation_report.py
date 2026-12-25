@@ -1,0 +1,413 @@
+"""Check the page that shows a full run on a sealed copy."""
+from __future__ import annotations
+
+import io
+import json
+import re
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import cast, override
+
+from scripts.list_copy.validation_list import OPERATIONS
+from scripts.list_copy.validation_report import (
+    EMPTY_FULL_RUN, PARTS, FullRun, LostBlocked, OwnerMove, PartResult, Picture, StayingFault, StopStep, WatchedItem,
+    write_page,
+)
+from scripts.list_copy.validation_result import NotBuilt, OperationResult, compare, write_report
+from scripts.list_copy.validation_words import operation_sentence
+
+REVISION = "0123456789abcdef0123456789abcdef01234567"
+READY = "Ready for your Go: 0 failures, 0 missing results."
+BUILT = [operation.name for operation in OPERATIONS if not isinstance(operation.action, NotBuilt)]
+
+
+def full_run() -> FullRun:
+    """Give a run in which each part passed."""
+    return {
+        **EMPTY_FULL_RUN,
+        "revision": REVISION, "started": "2026-12-24T03:00:00+00:00", "ended": "2026-12-24T03:50:00+00:00",
+        "parts": [PartResult(key=key, state="passed", seconds=61, failures=[]) for key in PARTS],
+        "stop": [StopStep(step=step, name=f"Stage {step}", limit_seconds=40 if step == 2 else None, measured_seconds=4)
+                 for step in range(2, 8)],
+        "change_counts": {"LINK_MARK": 0},
+        "watched": [WatchedItem(number=2592, title="Watched title", result="The List started it.", cause="Item 2591 was done.")],
+        "owner_moves": [OwnerMove(owner="unit-a", entries=5, kept=3, dropped=["Old words: the work is done"],
+                                  marked_by_run=1, made=[6301, 6302])],
+        "pictures": [Picture(file="studio.png", caption="The Studio page")],
+        "restore_seconds": 95, "recording": "recording.mp4", "outbox": "outbox.jsonl",
+    }
+
+
+def passed(name: str) -> OperationResult:
+    return OperationResult(name, {"task": {"title": "Changed"}}, [], {}, {})
+
+
+class ReportPageTests(unittest.TestCase):
+    folder: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("recording.mp4", "outbox.jsonl", "studio.png"):
+            (self.folder / name).touch()
+
+    def page(self, full: FullRun, results: list[OperationResult] | None = None) -> str:
+        write_report(self.folder, REVISION, [passed(name) for name in BUILT] if results is None else results)
+        _ = (self.folder / "full.json").write_text(json.dumps(full), encoding="utf-8")
+        return write_page(self.folder).read_text(encoding="utf-8")
+
+    def section(self, page: str, title: str) -> str:
+        return page.partition(f"<h2>{title}</h2>")[2].partition("</section>")[0]
+
+    def test_page_needs_only_the_report_folder(self) -> None:
+        page = self.page(full_run())
+        self.assertIn(READY, page)
+        self.assertIn(f"Revision {REVISION[:10]}<", page)
+        self.assertNotIn(REVISION, page)
+        self.assertIn(f"Completed operations: {len(BUILT)} of {len(BUILT)}.", page)
+        self.assertNotIn("<script", page)
+        self.assertEqual(re.findall(r'(?:src|href)="([^"]*)"', page), ["studio.png", "studio.png", "recording.mp4"])
+
+    def test_failures_come_before_refusals(self) -> None:
+        full = full_run()
+        full["parts"][2] = PartResult(key="owner_move", state="failed", seconds=3, failures=["The queue has no owner."])
+        results = [OperationResult(BUILT[0], {}, [], {}, {}, refusal="the exact refusal"),
+                   OperationResult(BUILT[1], {}, [], {}, {}, ("the page failed",)), *map(passed, BUILT[2:])]
+        page = self.page(full, results)
+        self.assertIn("Not ready for Go: 2 failures, 0 missing results.", page)
+        self.assertLess(page.index("<h2>Failures</h2>"), page.index("<h2>Go or No</h2>"))
+        self.assertLess(page.index("the page failed"), page.index("The queue has no owner."))
+        self.assertLess(page.index("The queue has no owner."), page.index("the exact refusal"))
+        self.assertIn(BUILT[0], self.section(page, "Expected refusals"))
+
+    def test_early_end_shows_the_completed_operations(self) -> None:
+        full = full_run()
+        full["ended"] = ""
+        page = self.page(full, [passed(name) for name in BUILT[:3]])
+        self.assertIn("missing results. The run ended early.", page.partition("<h2>")[0])
+        self.assertIn("The run ended early.", self.section(page, "The six parts"))
+        self.assertIn(f"Completed operations: 3 of {len(BUILT)}.", page)
+        self.assertIn(BUILT[3], self.section(page, "Failures"))
+
+    def test_expected_count_gives_the_size_of_the_list(self) -> None:
+        for count, state in ((2, "Failed"), (3, "Passed")):
+            with self.subTest(count=count):
+                write_report(self.folder, REVISION, [passed(name) for name in BUILT[:count]])
+                path = self.folder / "report.json"
+                report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                _ = path.write_text(json.dumps({**report, "expected_count": 3}), encoding="utf-8")
+                _ = (self.folder / "full.json").write_text(json.dumps(full_run()), encoding="utf-8")
+                page = write_page(self.folder).read_text(encoding="utf-8")
+                self.assertIn(f"Completed operations: {count} of 3.", page)
+                row = self.section(page, "The six parts").partition("The List operations")[2].partition("</tr>")[0]
+                self.assertIn(state, row)
+                self.assertEqual("2 of 3 operations completed." in self.section(page, "Failures"), count == 2)
+
+    def test_operation_that_passed_its_time_limit_is_one_failure_and_not_completed(self) -> None:
+        late = OperationResult(BUILT[0], {}, [], {}, {}, ("Operation exceeded 420 seconds.",))
+        page = self.page(full_run(), [late, *map(passed, BUILT[1:])])
+        self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
+        self.assertIn(f"Completed operations: {len(BUILT) - 1} of {len(BUILT)}.", page)
+        path = self.folder / "report.json"
+        report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        _ = path.write_text(json.dumps({**report, "expected_count": len(BUILT)}), encoding="utf-8")
+        page = write_page(self.folder).read_text(encoding="utf-8")
+        self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
+        self.assertIn(f"Completed operations: {len(BUILT) - 1} of {len(BUILT)}.", page)
+
+    def test_each_missing_result_prevents_all_is_good(self) -> None:
+        no_limit, no_time = full_run(), full_run()
+        no_limit["stop"][0]["limit_seconds"] = None
+        no_time["stop"][0]["measured_seconds"] = None
+        absent = [Picture(file="absent.png", caption="The Studio page")]
+        no_cause = [WatchedItem(number=2592, title="", result="The copy does not hold this item.", cause="")]
+        no_title = [StayingFault(number=6316, title="", time="Dec 28")]
+        no_day = [StayingFault(number=6316, title="A fault", time="")]
+        fault = "The title or the time of item 6316. The list of the faults that stay needs it."
+        cases: tuple[tuple[str, FullRun], ...] = (
+            (fault, {**full_run(), "stays": no_title}),
+            (fault, {**full_run(), "stays": no_day}),
+            ("The limit of step 1, Stage 2. The time of the stop needs it.", no_limit),
+            ("The time in this run of step 1, Stage 2. It shows how long the step took.", no_time),
+            ("The time to put the old List back. You need it if the new List fails after Go.", {**full_run(), "restore_seconds": None}),
+            ("The recording. It shows the pages after the move.", {**full_run(), "recording": "", "recording_failure": "ffmpeg ended with 1."}),
+            ("A part of the recording. It shows the pages after the move.", {**full_run(), "recording_failure": "A frame is missing."}),
+            ("The picture absent.png: The Studio page", {**full_run(), "pictures": absent}),
+            ("The pictures. They show the pages after the move.", {**full_run(), "pictures": []}),
+            ("The outbox of parts 2 to 6. It shows the messages that these parts would send.", {**full_run(), "outbox": "absent.jsonl"}),
+            ("The counts of the changes. They show how many items the move changes.", {**full_run(), "change_counts": {}}),
+            ("The watched items. They show what the move does with these items.", {**full_run(), "watched": []}),
+            ("The cause of the result of item 2592. It shows why the move gives this result.", {**full_run(), "watched": no_cause}),
+            ("The owner moves. They show which queue entries part 4 keeps and drops.", {**full_run(), "owner_moves": []}),
+        )
+        for missing, full in cases:
+            with self.subTest(missing=missing):
+                page = self.page(full)
+                self.assertNotIn(READY, page)
+                self.assertIn("Not ready for Go: 0 failures, 1 missing result.", page)
+                self.assertIn(f"<li>{missing}</li>", self.section(page, "Failures"))
+
+    def test_part_that_is_not_built_prevents_all_is_good(self) -> None:
+        results = [OperationResult(BUILT[0], {}, [], {}, {"task": {"step": NotBuilt("21")}}), *map(passed, BUILT[1:])]
+        page = self.page(full_run(), results)
+        self.assertNotIn(READY, page)
+        self.assertIn("1 result of the List operations.", self.section(page, "Failures"))
+        row = self.section(page, "The six parts").partition("The List operations")[2].partition("</tr>")[0]
+        self.assertIn("Not complete", row)
+
+    def test_incomplete_outbox_line_keeps_the_other_messages(self) -> None:
+        line = json.dumps({"program": "send", "arguments": [], "text": "Agent words", "answer": ""})
+        _ = (self.folder / "outbox.jsonl").write_text(line + '\n{"time": 1, "progr', encoding="utf-8")
+        page = self.page(full_run())
+        self.assertIn("A part of the outbox of parts 2 to 6.", self.section(page, "Failures"))
+        self.assertIn("Agent words", self.section(page, "The outbox"))
+
+    def test_watched_items_and_owner_moves_show_each_value(self) -> None:
+        page = self.page(full_run())
+        for title, values in (
+            ("Watched items", ("2592", "Watched title", "The List started it.", "Item 2591 was done.")),
+            ("Owner moves", ("unit-a", "5", "3", "1", "<ul><li>Old words: the work is done</li></ul>", "6301, 6302")),
+        ):
+            with self.subTest(title=title):
+                self.assertIn("".join(f"<td>{value}</td>" for value in values), self.section(page, title))
+
+    def test_move_without_a_result_does_not_say_that_no_item_loses_blocked(self) -> None:
+        page = self.page({**full_run(), "change_counts": {}})
+        self.assertNotIn("No item loses Blocked", page)
+        self.assertIn("There is no result for this list.", self.section(page, "Items that lose Blocked"))
+
+    def test_change_counts_use_plain_words(self) -> None:
+        full = full_run()
+        full["change_counts"] = {"FIRST_STEP": 12, "NEW_REASON": 4}
+        page = self.page(full)
+        changes = self.section(page, "What the move to the new work queue changes")
+        self.assertIn("<td>Items that get their first step</td><td>12</td>", changes)
+        self.assertIn("<td>NEW_REASON</td><td>4</td>", changes)
+        self.assertLess(page.index("<h2>What the move to the new work queue changes</h2>"),
+                        page.index("<h2>Items that lose Blocked</h2>"))
+
+    def test_parts_of_the_list_run_give_the_time_and_their_failures(self) -> None:
+        def show(first: tuple[int, int], *results: OperationResult, second: int = 0) -> str:
+            exit_code, lost = first
+            write_report(self.folder, REVISION, results)
+            path = self.folder / "report.json"
+            report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            half = len(BUILT) // 2
+            report.update(expected_count=len(BUILT), parts=[
+                {"name": "flow", "exit_code": exit_code, "count": half - lost, "expected_count": half, "seconds": 61},
+                {"name": "work", "exit_code": second, "count": len(BUILT) - half, "expected_count": len(BUILT) - half, "seconds": 95}])
+            _ = path.write_text(json.dumps(report), encoding="utf-8")
+            _ = (self.folder / "full.json").write_text(json.dumps(full_run()), encoding="utf-8")
+            return write_page(self.folder).read_text(encoding="utf-8")
+
+        half = len(BUILT) // 2
+        complete = [passed(name) for name in BUILT]
+        failed = OperationResult(BUILT[0], {}, [], {}, {}, ("The page failed.",))
+        page = show((0, 0), *complete)
+        self.assertIn(READY, page)
+        self.assertIn("<td>1 min 35 s</td>", self.section(page, "The six parts"))
+        for first, results, words in (
+            ((-9, 0), complete, f"{half} of {half} operations ended. The exit code is -9."),
+            ((9, 1), complete[1:], f"{half - 1} of {half} operations ended. The exit code is 9."),
+            ((1, 0), [failed, *complete[1:]], "The page failed."),
+        ):
+            with self.subTest(words=words):
+                page = show(first, *results)
+                self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
+                self.assertIn(words, self.section(page, "Failures"))
+                self.assertIn("Failed", self.section(page, "The six parts"))
+                self.assertEqual("part flow" in self.section(page, "Failures"), first[0] != 1)
+                self.assertEqual(f"No result: {BUILT[0]}" in self.section(page, "The six parts"), first[1] == 1)
+        with self.subTest("two parts end with 1"):
+            page = show((1, 0), failed, *complete[1:], second=1)
+            self.assertIn("Not ready for Go: 3 failures, 0 missing results.", page)
+            for words in ("The page failed.", "part flow", "part work"):
+                self.assertIn(words, self.section(page, "Failures"))
+        with self.subTest("no operation has a result"):
+            row = self.section(show((1, half)), "The six parts").partition("The List operations")[2].partition("</tr>")[0]
+            self.assertIn("Failed", row)
+
+    def test_work_rows_and_steps_of_both_forms_show(self) -> None:
+        old = {"item": "task", "state": "queued", "in_queue": True, "place": 1, "row": NotBuilt("23"), "reason": NotBuilt("23")}
+        new = {"item": "task", "state": "queued", "case": "waits", "visible": False, "place": "no place",
+               "reasons": ["The item waits for another item."], "may": "nothing"}
+        for row, step, words in ((old, NotBuilt("21"), ("in_queue", "not built, plan step 23", "not built, plan step 21")),
+                                 (new, "no step", ("waits", "<dt>visible</dt><dd>False</dd>", "no place",
+                                                   "The item waits for another item.", "no step"))):
+            with self.subTest(step=step):
+                results = [OperationResult(BUILT[0], {}, [], {"owner": [row]}, {"task": {"step": step}})]
+                operations = self.section(self.page(full_run(), results), "The List operations")
+                for word in words:
+                    self.assertIn(word, operations)
+
+    def test_failed_recording_and_missing_picture_show_the_cause(self) -> None:
+        full = full_run()
+        full.update(recording="", recording_failure="ffmpeg ended with 1.",
+                    pictures=[Picture(file="absent.png", caption="The Studio page")])
+        pictures = self.section(self.page(full), "Pictures and recording")
+        self.assertIn("ffmpeg ended with 1.", pictures)
+        self.assertIn("absent.png is missing", pictures)
+        self.assertNotIn("<img", pictures)
+        self.assertNotIn("<video", pictures)
+        pictures = self.section(self.page({**full_run(), "recording_failure": "A frame is missing."}), "Pictures and recording")
+        self.assertIn("The recording is not complete. A frame is missing.", pictures)
+        self.assertIn("<video", pictures)
+
+    def test_missing_files_give_a_page(self) -> None:
+        with self.subTest("no full.json"):
+            write_report(self.folder, REVISION, [passed(name) for name in BUILT])
+            page = write_page(self.folder).read_text(encoding="utf-8")
+            self.assertIn("The file full.json", page)
+            self.assertIn("This part did not run.", page)
+            self.assertNotIn(READY, page)
+        with self.subTest("no report.json"):
+            (self.folder / "report.json").unlink()
+            page = write_page(self.folder).read_text(encoding="utf-8")
+            self.assertIn("The file report.json", page)
+            self.assertIn(f"Completed operations: 0 of {len(BUILT)}.", page)
+
+    def test_items_that_lose_blocked_show_number_and_next_step(self) -> None:
+        full = full_run()
+        self.assertIn("No item loses Blocked", self.page(full))
+        full["lost_blocked"] = [LostBlocked(number=4101, title="Repair the queue", after=[4090, 4095], next_step="Read the log."),
+                                LostBlocked(number=4102, title="Check the page", after=[4090], next_step="Open the page.")]
+        items = self.section(self.page(full), "Items that lose Blocked")
+        self.assertIn("2 items lose Blocked", items)
+        for words in ("4101", "Repair the queue", "4090, 4095", "Read the log.", "4102", "Open the page."):
+            self.assertIn(words, items)
+
+    def test_go_numbers_are_separate_and_a_missing_time_gives_no_part_sum(self) -> None:
+        full = full_run()
+        numbers = '<p class="number">(.*?)</p>'
+        self.assertEqual(re.findall(numbers, self.page(full)), ["1 min", "1 min 35 s"])
+        self.assertIn("The List stops for about 1 min.", self.page(full))
+        missing = '<span class="warn">Missing</span>'
+        full["stop"][3]["measured_seconds"] = None
+        page = self.page(full)
+        self.assertEqual(re.findall(numbers, page), [missing, "1 min 35 s"])
+        self.assertIn("The time in this run of step 4, Stage 5", self.section(page, "Go or No"))
+        self.assertNotIn("56 s", self.section(page, "Go or No"))
+        full["stop"][3]["measured_seconds"] = 4
+        full["restore_seconds"] = None
+        page = self.page(full)
+        self.assertEqual(re.findall(numbers, page), ["1 min", missing])
+        self.assertIn("The time to put the old List back", self.section(page, "Go or No"))
+
+    def test_step_without_a_fixed_limit_uses_its_time(self) -> None:
+        steps = self.section(self.page(full_run()), "Go or No").partition("The steps of the stop")[2]
+        self.assertIn("<td>Stage 2</td><td>40 s</td><td>4 s</td>", steps)
+        self.assertIn("<td>Stage 3</td><td></td><td>4 s</td>", steps)
+
+    def test_faults_that_stay_come_after_go_or_no(self) -> None:
+        title = "Faults that stay after Go"
+        self.assertIn("<p>None.</p>", self.section(self.page(full_run()), title))
+        page = self.page({**full_run(), "stays": [StayingFault(number=6316, title="A fault", time="Dec 28 18:00 +07")]})
+        self.assertIn(READY, page)
+        self.assertIn("<td>6316</td><td>A fault</td><td>Dec 28 18:00 +07</td>", self.section(page, title))
+        self.assertEqual(re.findall("<h2>(.*?)</h2>", page)[1:3], ["Go or No", title])
+
+    def test_tool_part_is_not_in_the_main_line(self) -> None:
+        tool = "the_list.py update ended with 1: stderr: the_list: "
+        for text, plain in ((f"{tool}The items form a cycle.", "The items form a cycle."),
+                            (f"action: {tool}The items form a cycle.", "The items form a cycle."),
+                            ("unit-a: owner_transfer.py run ended with 1: stderr: The queue changed.", "The queue changed."),
+                            ("pages.bug: The page is old.", "The page is old."),
+                            ("Item 5: the page is old.", "Item 5: the page is old.")):
+            with self.subTest(text=text):
+                results = [OperationResult(BUILT[0], {}, [], {}, {}, (text,)),
+                           OperationResult(BUILT[1], {}, [], {}, {}, refusal=text), *map(passed, BUILT[2:])]
+                page = self.page(full_run(), results)
+                failures = self.section(page, "Failures")
+                self.assertIn(f'<h3 class="bad">{plain}</h3>', failures)
+                small = f"{BUILT[0]}: {text}" if text != plain else BUILT[0]
+                self.assertIn(f'<p class="step">{small}</p>', failures)
+                self.assertIn(f"<td>{plain}</td>", self.section(page, "Expected refusals"))
+
+    def test_background_alerts_are_not_failures(self) -> None:
+        alert = {"program": "send", "arguments": ["review_save_bug"], "text": "An old fault", "answer": "", "copied_fault": True}
+        results = [OperationResult(BUILT[0], {}, [alert], {}, {}), *map(passed, BUILT[1:])]
+        page = self.page(full_run(), results)
+        self.assertIn(READY, page)
+        self.assertNotIn("An old fault", self.section(page, "Failures"))
+        self.assertNotIn("An old fault", self.section(page, "The outbox"))
+        self.assertIn("An old fault", self.section(page, "Old Review fault alerts"))
+
+    def test_outbox_counts_messages_of_all_parts(self) -> None:
+        def line(program: str, text: str) -> dict[str, object]:
+            return {"program": program, "arguments": [], "text": text, "answer": ""}
+
+        _ = (self.folder / "outbox.jsonl").write_text(
+            json.dumps(line("pushover", "Phone words")) + "\n" + json.dumps(line("claude", "Check words")) + "\n",
+            encoding="utf-8")
+        results = [OperationResult(BUILT[0], {}, [line("send", "Agent words")], {}, {}), *map(passed, BUILT[1:])]
+        outbox = self.section(self.page(full_run(), results), "The outbox")
+        self.assertIn("2 messages", outbox)
+        for words in ("Messages to agents: 1", "Phone alerts: 1", "Requests to claude: 1", "Agent words", "Phone words"):
+            self.assertIn(words, outbox)
+
+    def test_operations_keep_unrelated_records_and_name_the_step_of_a_missing_part(self) -> None:
+        results = [OperationResult("rules.1", {"L41": {"title": "Not a test item"}}, [], {}, {"task": {"step": NotBuilt("21")}}),
+                   OperationResult("rules.4", (), [], {}, {}), OperationResult("rules.5", NotBuilt("18"), [], {}, {})]
+        operations = self.section(self.page(full_run(), results), "The List operations")
+        self.assertIn("Rules: 2 operations, 1 not built", operations)
+        self.assertLess(operations.index("rules.1"), operations.index("L41"))
+        self.assertLess(operations.index("L41"), operations.index("rules.4"))
+        self.assertIn("not built, plan step 21", operations)
+        self.assertIn("Part 1 cannot do these operations before plan step 18: rules.5", operations)
+
+    def test_each_operation_has_a_sentence(self) -> None:
+        for name in (operation.name for operation in OPERATIONS):
+            with self.subTest(name=name):
+                self.assertRegex(operation_sentence(name), r"\w.*\.$")
+        self.assertEqual(operation_sentence("marks.paused.set"), "Put the mark Paused on the task item.")
+        self.assertEqual(operation_sentence("buttons.not_fixed"), "Press the button Not fixed on the page of the bug item.")
+        page = self.page(full_run(), [OperationResult("new_table.a_row", {}, [], {}, {}, ("The page failed.",)), *map(passed, BUILT)])
+        self.assertIn('New table a row. <span class="step">new_table.a_row</span>', self.section(page, "The List operations"))
+        self.assertIn("New table a row. This failed.", self.section(page, "Failures"))
+
+    def test_groups_with_a_failure_are_open_and_come_first(self) -> None:
+        failed = OperationResult("rules.2", {}, [], {}, {}, ("The page failed.",))
+        results = [passed("marks.1"), passed("rules.1"), OperationResult("rules.4", NotBuilt("18"), [], {}, {}), failed,
+                   passed("rules.3"), passed("after.1")]
+        operations = self.section(self.page(full_run(), results), "The List operations")
+        self.assertEqual(re.findall(r"<details( open)?><summary><b>(.*?)</b>", operations), [
+            (" open", "Rules: 3 operations, 1 failed, 1 not built"), ("", "Marks: 1 operation"), ("", "After: 1 operation")])
+        self.assertEqual(re.findall(r'<summary>[^<]*<span class="step">(.*?)</span>', operations),
+                         ["rules.2", "rules.1", "rules.3", "marks.1", "after.1"])
+
+    def test_many_refusals_are_in_a_closed_fold(self) -> None:
+        for count in (10, 11):
+            with self.subTest(count=count):
+                results = [OperationResult(name, {}, [], {}, {}, refusal="The item is closed.") for name in BUILT[:count]]
+                refusals = self.section(self.page(full_run(), results), "Expected refusals")
+                self.assertEqual("<details><summary>11 refusals</summary>" in refusals, count == 11)
+
+    def test_text_is_escaped(self) -> None:
+        words = "<img src=x onerror=alert(1)>"
+        full = full_run()
+        full["watched"] = [WatchedItem(number=2592, title=words, result=words, cause=words)]
+        full["parts"][0]["failures"] = [words]
+        results = [OperationResult(BUILT[0], {words: {words: words}}, [], {}, {}, (words,), words)]
+        page = self.page(full, results)
+        self.assertNotIn(words, page)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
+
+    def test_refusals_change_the_comparison_and_background_alerts_do_not(self) -> None:
+        alert = {"program": "send", "arguments": ["review_save_bug"], "text": "An old fault", "copied_fault": True}
+        reports = {"approved": ("The items form a cycle.", ()), "refusal": ("The item is closed.", ()),
+                   "background": ("The items form a cycle.", (alert,))}
+        for name, (refusal, sent) in reports.items():
+            write_report(self.folder / name, REVISION, [OperationResult("after.cycle", {}, sent, {}, {}, refusal=refusal)])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(compare(self.folder / "approved", self.folder / "background"), 0)
+            self.assertEqual(compare(self.folder / "approved", self.folder / "refusal"), 1)
+        self.assertEqual(output.getvalue(), "after.cycle: refusal\n")
+        saved = cast(dict[str, object], json.loads((self.folder / "background/report.json").read_text(encoding="utf-8")))
+        self.assertTrue(saved["background"])
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

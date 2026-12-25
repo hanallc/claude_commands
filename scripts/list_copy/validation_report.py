@@ -1,0 +1,673 @@
+"""Write the page that shows a full run on a sealed copy before the move to the new work queue."""
+from __future__ import annotations
+
+import html
+import json
+import math
+import re
+import shlex
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import NotRequired, TypedDict, cast
+from urllib.parse import quote
+
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.user_zone import shown_time
+from scripts.list_copy.validation_list import OPERATIONS
+from scripts.list_copy.validation_result import NotBuilt
+from scripts.list_copy.validation_words import operation_sentence
+from scripts.production.footer_counts import plural
+from scripts.review_links import console_theme, page_frame
+
+
+class PartResult(TypedDict):
+    key: str                 # "cutover" (b), "recovery" (b), "owner_move" (c), "role" (d), "follow_up" (e)
+    state: str               # "passed", "failed" or "not run"
+    seconds: float | None
+    failures: list[str]
+
+
+class StopStep(TypedDict):
+    step: int                # cutover step 2 to 7
+    name: str
+    limit_seconds: float | None      # only step 2 has a fixed limit; None there: the measurement is missing
+    measured_seconds: float | None   # None: the measurement is missing
+
+
+class LostBlocked(TypedDict):
+    number: int
+    title: str
+    after: list[int]
+    next_step: str
+
+
+class OwnerMove(TypedDict):
+    owner: str
+    entries: int
+    kept: int
+    dropped: list[str]       # the words and the reason of each dropped entry
+    marked_by_run: int       # entries that the owner did not mark; the run marked them "keep"
+    made: list[int]          # numbers of the new items
+
+
+class StayingFault(TypedDict):
+    """A fault that the move does not repair."""
+    number: int
+    title: str
+    time: str                # the page shows it as it is
+
+
+class Picture(TypedDict):
+    file: str
+    caption: str
+
+
+class FullRun(TypedDict):
+    revision: str
+    started: str             # ISO time
+    ended: str               # empty: the run ended early
+    parts: list[PartResult]  # always the five keys, in this order
+    stop: list[StopStep]     # always steps 2 to 7
+    restore_seconds: float | None    # from the recovery rehearsal only
+    change_counts: dict[str, int]    # reason name of the cutover tool: count
+    lost_blocked: list[LostBlocked]
+    watched: list[WatchedItem]       # item 2592
+    owner_moves: list[OwnerMove]
+    stays: list[StayingFault]
+    pictures: list[Picture]
+    recording: str           # file name; empty: no recording
+    recording_failure: str
+    outbox: str              # file name of the outbox of parts b to e
+
+
+class WatchedItem(TypedDict):
+    number: int
+    title: str
+    result: str              # what the cutover did with the item, in plain words
+    cause: str               # the field values that caused it
+
+
+class SentMessage(TypedDict):
+    program: str
+    arguments: list[str]
+    text: str
+
+
+class ListOperation(TypedDict):
+    name: str
+    records: object
+    outbox: list[SentMessage]
+    work: object
+    pages: object
+    failures: list[str]
+    refusal: str
+
+
+class OperationFailure(TypedDict):
+    operation: str
+    detail: str
+
+
+class MissingPart(TypedDict):
+    operation: str
+    part: str                # "row": the full operation is not built
+    step: str
+
+
+class ListPart(TypedDict):
+    """One of the processes that run the List operations at the same time."""
+    name: str
+    exit_code: int
+    count: int
+    expected_count: int
+    seconds: float
+
+
+class ListReport(TypedDict):
+    revision: str
+    count: int                        # the operations with a result, also after a time limit
+    expected_count: NotRequired[int]  # the operations of the list; an old report does not have it
+    parts: NotRequired[list[ListPart]]  # an old report does not have it
+    operations: list[ListOperation]
+    failures: list[OperationFailure]
+    not_built: list[MissingPart]
+    background: list[SentMessage]
+
+
+@dataclass(frozen=True)
+class Problem:
+    fault: str               # the page removes the tool part from the main line
+    sentence: str            # what the run tried, or the counts
+    source: str
+
+
+# Part 1 is the List operations.
+PARTS = {
+    "cutover": (2, "The move to the new work queue"),
+    "recovery": (3, "The return to the old List"),
+    "owner_move": (4, "The owner review and the owner move"),
+    "role": (5, "One item from start to Delivered"),
+    "follow_up": (6, "The daily follow-up"),
+}
+TRIED = {
+    "cutover": "Move the List to the new work queue.",
+    "recovery": "Put the old List back.",
+    "owner_move": "Review the queue of each owner and move its entries.",
+    "role": "Take one item from start to Delivered.",
+    "follow_up": "Do the daily follow-up.",
+}
+CHANGES = {
+    "FIRST_STEP": "Items that get their first step",
+    "AFTER_RUN": "Scheduled items that go to the queue",
+    "LINK_MARK": "Items that lose Blocked",
+    "QUESTION_WORKING": "Questions to you that become Working",
+}
+# The part of the check, the program with its exit code, and the name of the tool.
+TOOL_PART = re.compile(r"(?:(?:pages(?:\.[\w-]+)?|records|outbox|action|work): )?"
+                       + r"(?:(?:[\w.-]+: )?\S+\.py \S+ ended with -?\d+: stderr: (?:[a-z_]+: )?)?")
+FIXED_LIMIT_STEP = 2
+MESSAGES = {"send": "Messages to agents", "pushover": "Phone alerts"}
+EMPTY_LIST_REPORT = ListReport(revision="", count=0, operations=[], failures=[], not_built=[], background=[])
+EMPTY_FULL_RUN = FullRun(
+    revision="", started="", ended="",
+    parts=[PartResult(key=key, state="not run", seconds=None, failures=[]) for key in PARTS],
+    stop=[StopStep(step=step, name="Name missing", limit_seconds=None, measured_seconds=None) for step in range(2, 8)],
+    restore_seconds=None, change_counts={}, lost_blocked=[], watched=[], owner_moves=[], stays=[], pictures=[],
+    recording="", recording_failure="", outbox="",
+)
+
+STYLE = """
+main{max-width:1124px}
+main,main *{overflow-wrap:anywhere}
+section{margin-top:32px}
+h2{font-size:20px;line-height:1.3;margin:0 0 12px}
+h3{font-size:15px;line-height:1.4;margin:0 0 8px}
+p{margin:0 0 8px}
+ul{margin:0;padding-left:20px}
+code,pre{font:13px/1.5 ui-monospace,monospace}
+pre{white-space:pre-wrap;margin:4px 0 0}
+.card{padding:16px}
+.card>:last-child{margin-bottom:0}
+.facts{color:var(--ink-2);font-size:14px}
+.verdict{font-size:18px;font-weight:600;margin-top:12px}
+.good{color:var(--room)}.bad{color:var(--error)}.warn{color:var(--warning)}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}
+.pair>.card{margin:0}
+.number{font-size:26px;font-weight:700;line-height:1.25}
+table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:14px}
+th,td{padding:8px 12px 8px 0;text-align:left;vertical-align:top;border-top:1px solid var(--line)}
+th{border-top:0;color:var(--ink-3);font-size:13px;font-weight:600}
+details{border-top:1px solid var(--line);padding:8px 0}
+summary{cursor:pointer}
+.card>details:only-child{border-top:0;padding:0}
+.step{color:var(--ink-3);font-size:13px}
+dl,dd{margin:0}
+dl{font-size:13px}
+dl>div{display:flex;gap:8px;padding:2px 0}
+dl>.nested{display:block}
+.nested>dd{padding-left:16px}
+dt{color:var(--ink-2);font-weight:600}
+dl>div:not(.nested)>dt{flex:0 1 auto;max-width:40%}
+dl>div:not(.nested)>dd{flex:1;min-width:0;white-space:pre-wrap}
+figure{margin:0}
+figure img,video{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px}
+figcaption{margin-top:8px;color:var(--ink-2);font-size:14px}
+"""
+
+
+def _load[Saved](path: Path, empty: Saved) -> Saved:
+    return cast(Saved, json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else empty
+
+
+def _section(title: str, *content: str) -> str:
+    return f"<section><h2>{html.escape(title)}</h2>{''.join(content)}</section>"
+
+
+def _card(*content: str) -> str:
+    return f'<div class="card">{"".join(content)}</div>'
+
+
+def _text(words: str, style: str = "") -> str:
+    return f'<p class="{style}">{html.escape(words)}</p>' if style else f"<p>{html.escape(words)}</p>"
+
+
+def _plain(words: str) -> str:
+    """Remove the tool part from the start of a fault or a refusal."""
+    return TOOL_PART.sub("", words, count=1) or words
+
+
+def _named(sentence: str, name: str) -> str:
+    return f'{html.escape(sentence)} <span class="step">{html.escape(name)}</span>'
+
+
+def _list(words: Iterable[str]) -> str:
+    return "<ul>" + "".join(f"<li>{html.escape(word)}</li>" for word in words) + "</ul>"
+
+
+def _table(widths: Mapping[str, int], rows: Iterable[Sequence[str]]) -> str:
+    """Render HTML cells below headings. Each width is a percentage."""
+    columns = "".join(f'<col style="width:{width}%">' for width in widths.values())
+    headings = "".join(f"<th>{html.escape(heading)}</th>" for heading in widths)
+    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    return f"<table><colgroup>{columns}</colgroup><thead><tr>{headings}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def _fold(summary: str, content: str, *, opened: bool = False) -> str:
+    return f"<details{' open' if opened else ''}><summary>{summary}</summary>{content}</details>"
+
+
+def _duration(seconds: float) -> str:
+    """Round up to a full second, so a limit is never too low."""
+    minutes, rest = divmod(math.ceil(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    parts = [f"{value} {unit}" for value, unit in ((hours, "h"), (minutes, "min"), (rest, "s")) if value]
+    return " ".join(parts) or "0 s"
+
+
+def _measurement(seconds: float | None) -> str:
+    return '<span class="warn">Missing</span>' if seconds is None else _duration(seconds)
+
+
+def _limit_missing(step: StopStep) -> bool:
+    return step["step"] == FIXED_LIMIT_STEP and step["limit_seconds"] is None
+
+
+def _stop_time(full: FullRun) -> float | None:
+    """Add the fixed limit and the time of each other step, as the page shows them. One missing value makes the sum missing."""
+    times = [step["limit_seconds"] if step["step"] == FIXED_LIMIT_STEP else step["measured_seconds"] for step in full["stop"]]
+    known = [math.ceil(time) for time in times if time is not None]
+    return sum(known) if times and len(known) == len(times) else None
+
+
+def _shown_step(step: StopStep) -> int:
+    """The page numbers the steps of the stop from 1."""
+    return step["step"] - 1
+
+
+def _missing_measurements(full: FullRun) -> list[str]:
+    missing = [f"The limit of step {_shown_step(step)}, {step['name']}. The time of the stop needs it."
+               for step in full["stop"] if _limit_missing(step)]
+    if full["restore_seconds"] is None:
+        missing.append("The time to put the old List back. You need it if the new List fails after Go.")
+    missing.extend(f"The time in this run of step {_shown_step(step)}, {step['name']}. It shows how long the step took."
+                   for step in full["stop"] if step["measured_seconds"] is None)
+    return missing
+
+
+def _unfinished(report: ListReport) -> list[str]:
+    """Name each operation of the fixed list that has no result."""
+    finished = {operation["name"] for operation in report["operations"]}
+    return [operation.name for operation in OPERATIONS
+            if not isinstance(operation.action, NotBuilt) and operation.name not in finished]
+
+
+def _timed_out(report: ListReport) -> int:
+    return sum(any(failure.startswith("Operation exceeded") for failure in operation["failures"])
+               for operation in report["operations"])
+
+
+def _progress(report: ListReport) -> tuple[int, int]:
+    """Give the number of completed operations and the number of the list."""
+    if "expected_count" in report:
+        return report["count"] - _timed_out(report), report["expected_count"]
+    total = sum(not isinstance(operation.action, NotBuilt) for operation in OPERATIONS)
+    return total - len(_unfinished(report)) - _timed_out(report), total
+
+
+def _short_parts(report: ListReport) -> list[ListPart]:
+    return [part for part in report.get("parts", []) if part["count"] < part["expected_count"]]
+
+
+def _list_problems(report: ListReport) -> list[Problem]:
+    problems = [Problem(failure["detail"], f"{operation_sentence(failure['operation'])} This failed.", failure["operation"])
+                for failure in report["failures"]]
+    short = _short_parts(report)
+    parts = report.get("parts", [])
+    # Exit code 1 means that an operation failed. With two such parts, a failure can belong to only one of them.
+    one_failed = bool(report["failures"]) and sum(part["exit_code"] == 1 for part in parts) == 1
+    for part in parts:
+        explained = part["exit_code"] == 0 or part["exit_code"] == 1 and one_failed
+        if part in short or not explained:
+            problems.append(Problem("One group of the List operations did not end correctly.",
+                                    f"{part['count']} of {part['expected_count']} operations ended. "
+                                    + f"The exit code is {part['exit_code']}.", f"part {part['name']}"))
+    completed, total = _progress(report)
+    if not short and completed + _timed_out(report) < total:
+        names = ", ".join(_unfinished(report))
+        problems.append(Problem("Some List operations have no result.",
+                                f"{completed} of {total} operations completed." + (f" No result: {names}" if names else ""),
+                                "The List operations"))
+    return problems
+
+
+def _problems(report: ListReport, full: FullRun) -> list[Problem]:
+    problems = _list_problems(report)
+    for part in full["parts"]:
+        tried, (number, name) = TRIED[part["key"]], PARTS[part["key"]]
+        source = f"part {number}, {name}"
+        problems.extend(Problem(detail, f"{tried} This failed.", source) for detail in part["failures"])
+        if not part["failures"] and part["state"] != "passed":
+            problems.append(Problem("This part did not run." if part["state"] == "not run"
+                                    else "This part failed and gave no reason.", tried, source))
+    return problems
+
+
+def _recording_exists(folder: Path, full: FullRun) -> bool:
+    return bool(full["recording"]) and (folder / full["recording"]).is_file()
+
+
+def _missing_files(folder: Path, full: FullRun) -> list[str]:
+    files = {"report.json": "The file report.json. It has the results of part 1.",
+             "full.json": "The file full.json. It has the results of parts 2 to 6."}
+    files.update((picture["file"], f"The picture {picture['file']}: {picture['caption']}") for picture in full["pictures"])
+    missing = [words for name, words in files.items() if not (folder / name).is_file()]
+    if not full["pictures"]:
+        missing.append("The pictures. They show the pages after the move.")
+    if not _recording_exists(folder, full):
+        missing.append("The recording. It shows the pages after the move.")
+    elif full["recording_failure"]:
+        missing.append("A part of the recording. It shows the pages after the move.")
+    return missing
+
+
+def _passed(full: FullRun, key: str) -> bool:
+    return any(part["key"] == key and part["state"] == "passed" for part in full["parts"])
+
+
+def _missing_results(report: ListReport, full: FullRun) -> list[str]:
+    """Name each empty result of a passed part and the count of the parts that are not built."""
+    missing: list[str] = []
+    if report["not_built"]:
+        missing.append(f"{plural(len(report['not_built']), 'result')} of the List operations. Part 1 cannot check this yet.")
+    if _passed(full, "cutover"):
+        if not full["change_counts"]:
+            missing.append("The counts of the changes. They show how many items the move changes.")
+        if not full["watched"]:
+            missing.append("The watched items. They show what the move does with these items.")
+        missing.extend(f"The cause of the result of item {item['number']}. It shows why the move gives this result."
+                       for item in full["watched"] if not item["cause"])
+    if _passed(full, "owner_move") and not full["owner_moves"]:
+        missing.append("The owner moves. They show which queue entries part 4 keeps and drops.")
+    missing.extend(f"The title or the time of item {fault['number']}. The list of the faults that stay needs it."
+                   for fault in full["stays"] if not fault["title"] or not fault["time"])
+    return missing
+
+
+def _time(moment: str) -> str:
+    return shown_time(datetime.fromisoformat(moment), labeled=True) if moment else "not known"
+
+
+def _heading(report: ListReport, full: FullRun, problems: Sequence[Problem], missing: Sequence[str]) -> str:
+    revision = full["revision"] or report["revision"]
+    ready = not problems and not missing and bool(full["ended"])
+    verdict = (f"{'Ready for your Go' if ready else 'Not ready for Go'}: {plural(len(problems), 'failure')}, "
+               + plural(len(missing), "missing result") + "." + ("" if full["ended"] else " The run ended early."))
+    style = "good" if ready else "warn" if not problems and full["ended"] else "bad"
+    shown = html.escape(revision[:10]) or "not known"
+    return ('<h1 class="page-title">The move to the new work queue: report before Go</h1>'
+            + _text(verdict, f"verdict {style}")
+            + f'<p class="facts">Revision {shown}</p>'
+            + _text(f"Start: {_time(full['started'])}. End: {_time(full['ended'])}.", "facts"))
+
+
+def _decision(full: FullRun) -> str:
+    limit = _stop_time(full)
+    stop = ("The List stops. The page cannot give the time, because a measurement is missing." if limit is None
+            else f"The List stops for about {_duration(limit)}.")
+    choices = (_card("<h3>If you say Go</h3>", _text(stop), _text("Then each item shows its step, and the new buttons work."),
+                     _text("Actions that wait during the stop apply when the List starts again."))
+               + _card("<h3>If you say No</h3>", _text("Nothing changes."), _text("The List continues as it is now.")))
+    steps = _table({"Step": 10, "Name": 46, "Limit": 22, "Time in this run": 22}, (
+        (str(_shown_step(step)), html.escape(step["name"]),
+         _measurement(step["limit_seconds"]) if step["limit_seconds"] is not None or _limit_missing(step) else "",
+         _measurement(step["measured_seconds"])) for step in full["stop"]))
+    numbers = (_card("<h3>The List stops for about</h3>", f'<p class="number">{_measurement(limit)}</p>',
+                     _text("Step 1 has a fixed limit. The other steps use their time in this run, "
+                           + "so the stop can be longer.", "facts"))
+               + _card("<h3>Time to put the old List back</h3>",
+                       f'<p class="number">{_measurement(full["restore_seconds"])}</p>',
+                       _text("Use it if the new List fails after Go."),
+                       _text("This time comes from a separate test. It is not part of the stop.", "facts")))
+    missing = _missing_measurements(full)
+    warning = _card('<h3 class="warn">Missing measurements</h3>', _list(missing)) if missing else ""
+    return _section("Go or No", _text("Tell simone Go or No in the simone tab."),
+                    f'<div class="pair">{choices}</div><div class="pair">{numbers}</div>', warning,
+                    _card("<h3>The steps of the stop</h3>", steps))
+
+
+def _failures(problems: Sequence[Problem], missing: Sequence[str]) -> str:
+    def card(problem: Problem) -> str:
+        plain = _plain(problem.fault)
+        tool = f": {problem.fault}" if plain != problem.fault else ""
+        return _card(f'<h3 class="bad">{html.escape(plain)}</h3>', _text(problem.sentence), _text(problem.source + tool, "step"))
+
+    content = "".join(map(card, problems)) or _card(_text("There are no failures."))
+    if missing:
+        content += _card('<h3 class="warn">Missing results</h3>', _list(missing))
+    return _section("Failures", content)
+
+
+def _stays(full: FullRun) -> str:
+    content = _table({"Item": 10, "Title": 60, "Time": 30}, (
+        (str(fault["number"]), html.escape(fault["title"]), html.escape(fault["time"])) for fault in full["stays"]
+    )) if full["stays"] else _text("None.")
+    return _section("Faults that stay after Go", _card(_text("The move does not repair these faults."), content))
+
+
+def _parts(report: ListReport, full: FullRun) -> str:
+    completed, total = _progress(report)
+    state = ("not run" if not report["operations"] and not report.get("parts") else
+             "failed" if _list_problems(report) else
+             "not complete" if report["not_built"] else "passed")
+    styles = {"passed": "good", "failed": "bad", "not run": "warn", "not complete": "warn"}
+
+    def row(number: int, name: str, state: str, duration: str) -> tuple[str, str, str, str]:
+        return str(number), html.escape(name), f'<span class="{styles[state]}">{state.capitalize()}</span>', duration
+
+    seconds = [part["seconds"] for part in report.get("parts", [])]
+    rows = [row(1, "The List operations", state, _duration(max(seconds)) if seconds else "Not recorded")]
+    rows.extend(row(*PARTS[part["key"]], part["state"],
+                    "Not recorded" if part["seconds"] is None else _duration(part["seconds"])) for part in full["parts"])
+    early = "" if full["ended"] else _text("The run ended early.", "bad")
+    unfinished = _text(f"No result: {', '.join(_unfinished(report))}") if _short_parts(report) and _unfinished(report) else ""
+    return _section("The six parts", _card(
+        early, _text(f"Completed operations: {completed} of {total}."), unfinished,
+        _table({"Part": 10, "Name": 46, "Result": 22, "Time": 22}, rows)))
+
+
+def _refusals(report: ListReport) -> str:
+    refused = [operation for operation in report["operations"] if operation["refusal"]]
+    content = _table({"Operation": 40, "Reason": 60}, (
+        (_named(operation_sentence(operation["name"]), operation["name"]), html.escape(_plain(operation["refusal"])))
+        for operation in refused))
+    if len(refused) > 10:
+        content = _fold(plural(len(refused), "refusal"), content)
+    return _section("Expected refusals", _card(
+        _text("The List must refuse these actions."), content) if refused else _card(_text("There are no expected refusals.")))
+
+
+def _incomplete(full: FullRun, key: str) -> str:
+    """Warn that the facts of a part can be incomplete."""
+    return "" if _passed(full, key) else _text("This part did not pass, so these facts can be incomplete.", "warn")
+
+
+def _numbers(numbers: Iterable[int]) -> str:
+    return ", ".join(map(str, numbers)) or "None"
+
+
+def _changes(full: FullRun) -> str:
+    content = _table({"Change": 78, "Count": 22}, (
+        (html.escape(CHANGES.get(reason, reason)), str(count)) for reason, count in full["change_counts"].items()
+    )) if full["change_counts"] else _text("There are no counts of changes.")
+    return _section("What the move to the new work queue changes", _card(_incomplete(full, "cutover"), content))
+
+
+def _lost_blocked(full: FullRun) -> str:
+    items = full["lost_blocked"]
+    count = ("There is no result for this list." if not items and not full["change_counts"] else
+             "No item loses Blocked in this run." if not items else
+             f"{plural(len(items), 'item')} {'loses' if len(items) == 1 else 'lose'} Blocked in the move.")
+    content = _table({"Item": 10, "Title": 36, "Waited for items": 16, "Next step": 38}, (
+        (str(item["number"]), html.escape(item["title"]), _numbers(item["after"]), html.escape(item["next_step"]))
+        for item in items)) if items else ""
+    return _section("Items that lose Blocked", _card(
+        _incomplete(full, "cutover"), _text(count), content))
+
+
+def _watched(full: FullRun) -> str:
+    content = _table({"Item": 10, "Title": 30, "Result": 30, "Cause": 30}, (
+        (str(item["number"]), html.escape(item["title"]), html.escape(item["result"]), html.escape(item["cause"]))
+        for item in full["watched"])) if full["watched"] else _text("There is no result for a watched item.")
+    note = _text("These items gave a surprising result in an earlier test of the move. "
+                 + "The report shows what the move does with each one.")
+    return _section("Watched items", _card(note, _incomplete(full, "cutover"), content))
+
+
+def _owner_moves(full: FullRun) -> str:
+    content = _table({"Owner": 16, "Entries": 9, "Kept": 9, "Kept by the run": 14, "Dropped": 34, "New items": 18}, (
+        (html.escape(move["owner"]), str(move["entries"]), str(move["kept"]), str(move["marked_by_run"]),
+         _list(move["dropped"]) if move["dropped"] else "None", _numbers(move["made"]))
+        for move in full["owner_moves"])) if full["owner_moves"] else _text("There is no owner move.")
+    note = _text("The run kept each entry that its owner did not mark.") if full["owner_moves"] else ""
+    return _section("Owner moves", _card(_incomplete(full, "owner_move"), note, content))
+
+
+def _value(value: object) -> str:
+    if isinstance(value, dict):
+        fields = cast(dict[str, object], value)
+        if fields.get("value") == "not built":
+            return f'<span class="step">not built, plan step {html.escape(str(fields["step"]))}</span>'
+        rows = ""
+        for key, part in fields.items():
+            shown = _value(part)
+            style = ' class="nested"' if shown.startswith(("<dl>", "<ul>")) else ""
+            rows += f"<div{style}><dt>{html.escape(key)}</dt><dd>{shown}</dd></div>"
+        return f"<dl>{rows}</dl>" if rows else "Nothing"
+    if isinstance(value, list):
+        rows = "".join(f"<li>{_value(part)}</li>" for part in cast(list[object], value))
+        return f"<ul>{rows}</ul>" if rows else "Nothing"
+    return html.escape(str(value)) if value not in (None, "") else "Empty"
+
+
+def _operation(operation: ListOperation) -> str:
+    result = (' <span class="bad">failed</span>' if operation["failures"] else
+              ' <span class="warn">refused as expected</span>' if operation["refusal"] else "")
+    parts = {"Records": operation["records"], "Pages": operation["pages"], "Work": operation["work"],
+             "Outbox": operation["outbox"]}
+    return _fold(_named(operation_sentence(operation["name"]), operation["name"]) + result, _value(parts))
+
+
+def _operations(report: ListReport) -> str:
+    absent = {part["operation"]: part["step"] for part in report["not_built"] if part["part"] == "row"}
+    groups: dict[str, list[ListOperation]] = {}
+    for operation in report["operations"]:
+        groups.setdefault(operation["name"].partition(".")[0], []).append(operation)
+
+    def failed(operations: Iterable[ListOperation]) -> int:
+        return sum(bool(operation["failures"]) for operation in operations)
+
+    cards: list[str] = []
+    for table, operations in sorted(groups.items(), key=lambda group: not failed(group[1])):
+        built = sorted((operation for operation in operations if operation["name"] not in absent),
+                       key=lambda operation: not operation["failures"])
+        failures = failed(operations)
+        steps: dict[str, list[str]] = {}
+        for operation in operations:
+            if step := absent.get(operation["name"]):
+                steps.setdefault(step, []).append(operation["name"])
+        missing = "".join(_text(f"Part 1 cannot do these operations before plan step {step}: {', '.join(names)}", "step")
+                          for step, names in steps.items())
+        counts = plural(len(built), "operation")
+        if failures:
+            counts += f", {failures} failed"
+        if len(built) < len(operations):
+            counts += f", {len(operations) - len(built)} not built"
+        cards.append(_card(_fold(f"<b>{html.escape(table.replace('_', ' ').capitalize())}: {counts}</b>",
+                                 "".join(map(_operation, built)) + missing, opened=bool(failures))))
+    return _section("The List operations", "".join(cards) or _card(_text("No operation has a result.")))
+
+
+def _pictures(folder: Path, full: FullRun) -> str:
+    figures: list[str] = []
+    for picture in full["pictures"]:
+        address = quote(picture["file"], safe="")
+        caption = html.escape(picture["caption"])
+        image = (f'<a href="{address}"><img src="{address}" alt="{caption}"></a>' if (folder / picture["file"]).is_file()
+                 else _text(f"The picture {picture['file']} is missing.", "warn"))
+        figures.append(_card(f"<figure>{image}<figcaption>{caption}</figcaption></figure>"))
+    recording = ""
+    exists = _recording_exists(folder, full)
+    if full["recording_failure"]:
+        recording = _text(f"The recording {'is not complete' if exists else 'failed'}. {full['recording_failure']}",
+                          "warn" if exists else "bad")
+    if exists:
+        recording += f'<video controls preload="metadata" src="{quote(full["recording"], safe="")}"></video>'
+    elif full["recording"]:
+        recording += _text(f"The recording {full['recording']} is missing.", "warn")
+    return _section("Pictures and recording",
+                    f'<div class="pair">{"".join(figures)}</div>' if figures else _card(_text("There are no pictures.")),
+                    _card("<h3>Recording</h3>", recording or _text("There is no recording.", "warn")))
+
+
+def _messages(messages: Sequence[SentMessage]) -> str:
+    return "<ul>" + "".join(
+        f"<li><code>{html.escape(shlex.join([message['program'], *message['arguments']]))}</code>"
+        + (f"<pre>{html.escape(message['text'])}</pre>" if message["text"] else "") + "</li>" for message in messages) + "</ul>"
+
+
+def _read_outbox(path: Path) -> tuple[list[SentMessage], list[str]]:
+    """Read the messages of parts 2 to 6 and name what is missing. A stopped run can leave an incomplete line."""
+    if not path.is_file():
+        return [], ["The outbox of parts 2 to 6. It shows the messages that these parts would send."]
+    messages: list[SentMessage] = []
+    missing: list[str] = []
+    for line in path.read_bytes().splitlines():
+        try:
+            messages.append(cast(SentMessage, json.loads(line)))
+        except ValueError:
+            missing = ["A part of the outbox of parts 2 to 6. It shows the messages that these parts would send."]
+    return messages, missing
+
+
+def _outbox(report: ListReport, sent: Sequence[SentMessage], missing: Sequence[str]) -> str:
+    messages = [message for operation in report["operations"] for message in operation["outbox"]]
+    messages.extend(sent)
+    warning = _text("The outbox of parts 2 to 6 is missing or incomplete, so the counts can be too low.",
+                    "warn") if missing else ""
+    counts = Counter(message["program"] for message in messages)
+    total = sum(counts[program] for program in MESSAGES)
+    folds = "".join(_fold(f"{html.escape(MESSAGES.get(program, f'Requests to {program}'))}: {count}",
+                          _messages([message for message in messages if message["program"] == program]))
+                    for program, count in counts.items())
+    return _section("The outbox", _card(
+        warning, _text(f"The copy sent nothing. Outside a copy, it would send {plural(total, 'message')}."), folds))
+
+
+def _background(report: ListReport) -> str:
+    alerts = report["background"]
+    return _section("Old Review fault alerts", _card(
+        _text("These alerts are old. They do not come from this run."),
+        _fold(plural(len(alerts), "alert"), _messages(alerts)) if alerts else _text("There are no old alerts.")))
+
+
+def write_page(folder: Path) -> Path:
+    """Write report.html from the files in the folder. Show each missing result on the page."""
+    report = _load(folder / "report.json", EMPTY_LIST_REPORT)
+    full = _load(folder / "full.json", EMPTY_FULL_RUN)
+    problems = _problems(report, full)
+    sent, missing_outbox = _read_outbox(folder / full["outbox"])
+    missing = [*_missing_files(folder, full), *missing_outbox, *_missing_results(report, full), *_missing_measurements(full)]
+    content = "".join((
+        _heading(report, full, problems, missing), _failures(problems, missing), _decision(full), _stays(full),
+        _parts(report, full), _refusals(report), _changes(full), _lost_blocked(full), _watched(full), _owner_moves(full),
+        _operations(report), _pictures(folder, full), _outbox(report, sent, missing_outbox), _background(report),
+    ))
+    page = folder / "report.html"
+    write_text_atomic(page, '<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8">'
+                      + '<meta name="viewport" content="width=device-width"><title>The move to the new work queue</title>'
+                      + f"<style>{console_theme.CSS}{page_frame.STYLE}{STYLE}</style></head>"
+                      + f"<body><main>{content}</main></body></html>\n")
+    return page
