@@ -7,6 +7,7 @@ import time
 import unittest
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, redirect_stderr
+from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
 from typing import cast
@@ -197,7 +198,13 @@ class PlanActionTests(unittest.TestCase):
             self.assertIsInstance(delivery, change_page.NoMessageDelivery)
             list_page.deliver(delivery)
             self.assertEqual(attempts, [])
-            self.assertEqual(saved_items(), before)
+            # The press reads the shown update of the plan (List 6338). It changes nothing else.
+            saved = saved_items()
+            read = saved[plan.number]
+            self.assertIs(read.unread_at, list_records.NoTimestamp.UNSET)
+            self.assertEqual([entry.what for entry in read.log[len(plan.log):]], [list_records.MarkedRead()])
+            before[plan.number] = replace(before[plan.number], unread_since=read.unread_since, log=read.log)
+            self.assertEqual(saved, before)
 
     def test_the_old_model_pauses_an_open_approval_until_the_new_model_returns(self) -> None:
         with private_plan() as plan, deliveries() as attempts:

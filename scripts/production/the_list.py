@@ -1810,8 +1810,9 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 12
+_LIST_PROJECTION_VERSION = 13
 _TEAM_TURN = "nate_waits_for_team"
+_TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1864,7 +1865,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1878,7 +1879,11 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 revision = hashlib.sha256(content).hexdigest()
                 # A saved unread mark must agree with the Studio unread time.
                 unread = data["fields"]["unread_since"]
-                if (allowed and turn_known and revision == data["studio_facts"]["revision"]
+                # Version 13 reads an answer by its time and names a Tell that waits for the producer.
+                reply_can_change = older and (bool(data["studio_facts"]["replies"])
+                                              or data["fields"]["state"] != ItemState.CLOSED.value and b'"feedback"' in content)
+                if (allowed and turn_known and not reply_can_change
+                        and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
                         and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], content))):
@@ -1913,6 +1918,8 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
 
 def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
+    if version >= 12:
+        return True
     # Version 12 names the waiting questions of nate. Only a question item has them.
     if b"\nquestion_registration:" in content:
         return False
@@ -2058,7 +2065,8 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
     return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
                    waiting_question_ids=tuple(cast(list[str], json.loads(fields.get("waiting_question_ids", "[]")))),
                    marks=read_marks(cast(object, json.loads(fields["marks"]))),
-                   published_team_turn=cast(bool, json.loads(fields[_TEAM_TURN])) if _TEAM_TURN in fields else None)
+                   published_team_turn=cast(bool, json.loads(fields[_TEAM_TURN])) if _TEAM_TURN in fields else None,
+                   published_tell_waits=_TELL_WAITS in fields)
 
 
 
@@ -2210,6 +2218,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
         fields["waiting_question_ids"] = json.dumps([waiting.question.question_id for waiting in native])
     if (team_turn := nate_waits_for_team(item)) or _question_of_nate_waits(fields):
         fields[_TEAM_TURN] = json.dumps(team_turn)
+    if tell_waits(item):
+        fields[_TELL_WAITS] = json.dumps(True)
     return fields
 
 
@@ -12599,6 +12609,12 @@ def question_read_updates(item: ListItem) -> tuple[UnreadUpdate | NoUnreadUpdate
     return tuple(dict.fromkeys((unread_update(item), *(seen for _, seen in _question_ask_or_park_updates(item)))))
 
 
+def published_unread_update(facts: StudioRowFacts) -> UnreadUpdate | NoUnreadUpdate:
+    """Read the unread update of a published row. Its display item has no log."""
+    fingerprint = facts["question_read_updates"][0]
+    return NoUnreadUpdate.ABSENT if fingerprint == NoUnreadUpdate.ABSENT.value else UnreadUpdate(fingerprint)
+
+
 def _ends_kept_question_updates(event: LogContent) -> bool:
     return (isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened")
             or isinstance(event, FieldChange) and event.action == "Closed")
@@ -12673,23 +12689,42 @@ def feedback_recipient(item: ListItem) -> staff.StaffId:
     return item.producer
 
 
-def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem) -> ListItem | None:
+def _is_page_change(change: ItemChange) -> bool:
+    """Tell if nate made the change on the page. A title or description save keeps the source `nate`."""
+    return is_page_source(change.source) or (change.source == "nate" and isinstance(change.what, FieldChange)
+                                             and change.what.fields.keys() <= {"title", "description"})
+
+
+def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem,
+                           prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None) -> ListItem | None:
     """Mark the answers and changes that the page showed as read after an action of nate.
 
     `shown` is the item as the page showed it. The question state does not move.
     An answer or change that the page did not show keeps the item unread.
+    `prepare_reply_read` gives the receipts of the linked Changes. They are saved with the List write lock held.
     """
-    current = list_records.load(keeper, identity)
-    if not (isinstance(current.unread_at, datetime) or unread_reply_times(current)
-            or ItemMark.NEW_ANSWER in current.marks):
+    def unread(item: ListItem) -> bool:
+        return isinstance(item.unread_at, datetime) or bool(unread_reply_times(item)) or ItemMark.NEW_ANSWER in item.marks
+
+    if prepare_reply_read is None and not unread(list_records.load(keeper, identity)):
         return None
     seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET)
     cutoff: Timestamp = NoTimestamp.UNSET
 
     def edit(item: ListItem, _moment: datetime) -> ListItem:
         nonlocal cutoff
+        if prepare_reply_read is not None:
+            prepared = prepare_reply_read(item)
+            prepared.save_changes()
+            edited = prepared.with_receipts(item)
+            if edited != item:
+                # The receipts are in the item. This write reads only the replies that the page showed.
+                cutoff = prepared.cutoff
+                item = edited
+        if not unread(item):
+            return item
         if set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
-                change not in shown.log and not is_page_source(change.source) for change in unread_changes(item)):
+                change not in shown.log and not _is_page_change(change) for change in unread_changes(item)):
             return item
         cutoff = seen
         return with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
@@ -13036,8 +13071,11 @@ def separate_needs_me_sentence(item: ListItem, members: staff.StaffSnapshot) -> 
     return sentence
 
 
-def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, source: str, answer: str = "") -> ListEdit:
+def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, source: str, answer: str = "",
+            seen: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT) -> ListEdit:
     """Close the ask and keep the mark while parking is active or another question or answerable ask remains.
+
+    The Go also reads the unread update `seen` that the page showed.
 
     A choice answer also keeps the mark for a separate sentence.
     A plain Go clears the sentence with the mark. Clearing the mark requests the next step from the producer.
@@ -13063,7 +13101,12 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
     def event(changed: ListItem) -> GoGiven:
         return GoGiven(_item_ask(changed, ask_id))
 
+    def reads_update() -> bool:
+        return isinstance(seen, UnreadUpdate) and unread_update(before[-1]) == seen
+
     def stays_unread(changed: ListItem) -> bool:
+        if reads_update():
+            return False
         # Another open ask or an unread change other than an ask or a Go keeps the item unread.
         if unread_reply_times(changed):
             return True
@@ -13071,12 +13114,11 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
             not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged, GoReturned)) for change in unread_changes(changed))
 
     def working(item: ListItem, changed: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
-        if not _cleared_needs_me(item, changed):
-            return ()
-        if answer and staff.snapshot().by_id(changed.producer) is None:
-            return ()
         # As with Mark read, the read comes after the state change, so a later unread walk stops before it.
         read = () if stays_unread(changed) else (ItemChange(moment, MarkedRead(), PAGE_SOURCE),)
+        if (not _cleared_needs_me(item, changed)
+                or answer and staff.snapshot().by_id(changed.producer) is None):
+            return read if reads_update() else ()
         action = "nate answered the question on" if answer else "nate gave the Go on"
         notice = _next_step_notice(keeper, go_next_step_request(go_id), action, changed)
         return (*read, ItemChange(moment, notice, PAGE_SOURCE))
@@ -13084,7 +13126,8 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
     def save(item: ListItem, moment: datetime) -> ListItem:
         before.append(item)
-        return edit(item, moment)
+        changed = edit(item, moment)
+        return with_marks(changed, changed.marks - {ItemMark.NEW_ANSWER}) if reads_update() else changed
     try:
         return _change(keeper, identity, save, event, source, unread=stays_unread, follow=working)
     except AtomicDurabilityUnconfirmed:
@@ -13100,8 +13143,14 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
 def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *, expected: GoState,
                transition: Callable[[Ask, datetime], AskStatus],
-               follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None) -> Ask:
+               follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
+               seen: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT) -> Ask:
+    """Change the state of a Go. The change also reads the unread update `seen` that the page showed."""
+    reads = False
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        nonlocal reads
+        reads = isinstance(seen, UnreadUpdate) and unread_update(item) == seen
         if expected is GoState.OPEN:
             _open(item)
         ask = _item_ask(item, ask_id)
@@ -13112,15 +13161,20 @@ def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *
         if ask.state is not expected:
             raise ActionChanged(f"{ask_id} is {ask.state}; this change requires {expected}")
         changed = replace(ask, status=transition(ask, moment))
-        return _close_ask(item, changed, moment) if ask.is_open else _replace_ask(item, changed)
+        saved = _close_ask(item, changed, moment) if ask.is_open else _replace_ask(item, changed)
+        return with_marks(saved, saved.marks - {ItemMark.NEW_ANSWER}) if reads else saved
 
     def event(item: ListItem) -> GoStateChanged:
         return GoStateChanged(_item_ask(item, ask_id))
 
     def unread(item: ListItem) -> bool:
-        return _item_ask(item, ask_id).is_open or isinstance(item.unread_since, datetime)
+        return _item_ask(item, ask_id).is_open or not reads and isinstance(item.unread_since, datetime)
 
-    saved = _change(keeper, identity, edit, event, source, unread=unread, follow=follow)
+    def entries(before: ListItem, item: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        read = (ItemChange(moment, MarkedRead(), PAGE_SOURCE),) if reads else ()
+        return (*read, *(follow(before, item, moment) if follow is not None else ()))
+
+    saved = _change(keeper, identity, edit, event, source, unread=unread, follow=entries)
     return _item_ask(saved.item, ask_id)
 
 
@@ -13213,8 +13267,9 @@ def close_go_in_tab(keeper: staff.StaffId, identity: str, ask_id: str, *, caller
     return _change_go(keeper, identity, ask_id, caller.name, expected=GoState.OPEN, transition=close)
 
 
-def close_go_no(keeper: staff.StaffId, identity: str, ask_id: str, *, source: str) -> Ask:
-    """Close the request and save the notice for the team in one write."""
+def close_go_no(keeper: staff.StaffId, identity: str, ask_id: str, *, source: str,
+                seen: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT) -> Ask:
+    """Close the request and save the notice for the team in one write. Also read the update `seen` that the page showed."""
     def notify(_before: ListItem, item: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         ask = _item_ask(item, ask_id)
         team = ask.target if isinstance(ask.team, NoGoDetails) else ask.team
@@ -13224,7 +13279,7 @@ def close_go_no(keeper: staff.StaffId, identity: str, ask_id: str, *, source: st
         return (ItemChange(moment, notice, PAGE_SOURCE),)
 
     return _change_go(keeper, identity, ask_id, source, expected=GoState.OPEN,
-                      transition=lambda _ask, moment: GoClosedNo(moment), follow=notify)
+                      transition=lambda _ask, moment: GoClosedNo(moment), follow=notify, seen=seen)
 
 
 def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recipient: staff.StaffId) -> ListItem:
@@ -13525,14 +13580,16 @@ class StudioRequestItem:
     keeper: staff.StaffId
     item: ListItem
     asked_after_park: bool
+    unread_update: UnreadUpdate | NoUnreadUpdate
 
 
 def studio_request_items(failures: record_store.RecordReadFailures, *,
                          aliases: dict[Path, list[staff.StaffId]] | None = None) -> list[StudioRequestItem]:
     """Read current rows and decode only records without a usable row."""
     return display_projected_list_records(
-        lambda row: StudioRequestItem(row.summary.keeper, row.studio.display, row.studio.facts["asked_after_park"]),
-        lambda keeper, item, _: StudioRequestItem(keeper, settled_item(item), asked_after_park(item)),
+        lambda row: StudioRequestItem(row.summary.keeper, row.studio.display, row.studio.facts["asked_after_park"],
+                                      published_unread_update(row.studio.facts)),
+        lambda keeper, item, _: StudioRequestItem(keeper, settled_item(item), asked_after_park(item), unread_update(item)),
         sources=failures, aliases=aliases)
 
 
@@ -14381,6 +14438,25 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
     return NoTimestamp.UNSET
 
 
+def waiting_tell(item: ListItem) -> list_records.ItemChange | None:
+    """Find the latest saved Tell, until a writer other than a page adds a log entry."""
+    if item.state is ItemState.CLOSED:
+        return None
+    for entry in reversed(item.log):
+        if list_records.is_change_history(entry):
+            continue
+        if not is_page_source(entry.source):
+            return None
+        if isinstance(entry.what, PageFeedback) and entry.what.action == "tell":
+            return entry
+    return None
+
+
+def tell_waits(item: ListItem) -> bool:
+    """Tell if saved words of nate wait for the producer."""
+    return item.published_tell_waits if item.published_tell_waits is not None else waiting_tell(item) is not None
+
+
 @dataclass(frozen=True)
 class DeliveredTell:
     """List 680: nate's Tell words reached their recipient at this time."""
@@ -14390,20 +14466,12 @@ class DeliveredTell:
 
 
 def delivered_tell(item: ListItem) -> DeliveredTell | None:
-    """Find the latest Tell that reached its recipient, until a writer other than a page adds a log entry."""
-    if item.state is ItemState.CLOSED:
+    """Find the waiting Tell when it reached its recipient."""
+    entry = waiting_tell(item)
+    if entry is None or not isinstance(entry.what, PageFeedback) or entry.what.state != "sent":
         return None
-    for entry in reversed(item.log):
-        if list_records.is_change_history(entry):
-            continue
-        if not is_page_source(entry.source):
-            return None
-        if isinstance(entry.what, PageFeedback) and entry.what.action == "tell":
-            if entry.what.state != "sent":
-                return None
-            delivered = entry.what.delivered_at
-            return DeliveredTell(entry.what, delivered if isinstance(delivered, datetime) else entry.time)
-    return None
+    delivered = entry.what.delivered_at
+    return DeliveredTell(entry.what, delivered if isinstance(delivered, datetime) else entry.time)
 
 
 def order(item: ListItem | ListSummary) -> tuple[bool, bool, float, int]:
