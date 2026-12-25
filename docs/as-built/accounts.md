@@ -604,7 +604,7 @@ An account move ends an open switch between Claude and Codex before it moves the
   - When the new program does not start, the old session returns and the row gets the old settings from the journal.
   - A switch that already failed ends with the reason in its journal. The move reports that reason, or continues when its target uses the old program.
   - The journal keeps the settings that the start of the old session uses. While that session runs, a later move checks it against these settings, also when the row changed again.
-  - When the old session did not start, a later move starts it with the present settings of the model row, if the row names the old program. The journal then keeps these settings.
+  - When the old session is proved stopped, a later move starts it with the present settings of the model row, if the row names the old program. The journal then keeps these settings.
   - A switch with no journal and no work file (`.work.json`) did not change the worker. The move clears it. When only the journal is missing, the move refuses.
 - A switch that reserved a pane cannot continue until its account has quota.
 
