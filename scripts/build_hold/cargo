@@ -345,7 +345,8 @@ cargo_refresh_stamp() {
 
 # Hold the shared lock of the assigned output and refresh its mark. Cargo and its child processes inherit the lock. A
 # call in a build scope first makes what is missing. The sweep holds the exclusive lock while it examines or removes the
-# output. Such a call then makes nothing, but it refreshes the mark, so that the sweep sees the use and keeps the output.
+# output. Such a call then makes nothing, but it refreshes the mark. The sweep reads the mark again directly before it
+# renames the output, and keeps an output with a new use. Only a use after that read comes too late.
 cargo_hold_output() {
     local checkout=$1 output=$2 lock="$2.lock"
     # The text is the lock mark of build_folder_lock.py.
