@@ -1935,6 +1935,7 @@ For a live worker, the window does not show **When** and does not say "now" in t
 - The selection has no change or is not ready.
 - The preview fails, or the worker cannot move.
 - The server cannot read the worker.
+- The worker is paused or exited.
 - The selection changes the program while a different move of the worker is open.
 - The selection changes the account while a program change of the worker is open.
 

@@ -139,7 +139,7 @@ It first takes a free worker of this phase, then a free worker whose last phase 
 If no worker is free and a worker that it counts is busy, the assign refuses with `workers unavailable`.
 It makes a new worker only when it counts no worker, or when each worker is idle and an open pass or a run holds it.
 It does not count a paused or exited worker, so it can make a new worker when only such workers remain.
-`worker.py add` without a name selects the same way, but it makes a new worker when no worker is free.
+`worker.py add` without a name takes the first free worker in role-number order. It makes a new worker when no worker is free.
 Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 A repair with `--role fix` is such work: use `--to` with the name of the worker that wrote the code.
 Keep every busy or unknown worker unchanged.

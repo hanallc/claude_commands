@@ -1362,7 +1362,7 @@ In the mode, `style_plan.py next-phase --session-dir` restores the run and phase
 `worker.restore` and account moves keep work that started before the mode, so a Claude worker with an open pass resumes.
 `agents restart`, the restart of a director, `agents resume` and unit recovery all restore workers through `worker.restore`.
 A skipped worker leaves the restart record. After the mode ends, the next assignment starts it.
-If the worker is paused or exited, an assignment refuses. Only `agents resume <worker>` starts it.
+If the worker is paused or exited, no assignment starts it. Only `agents resume <worker>` starts it.
 `stop_resume` refuses a Codex worker row with `no-worker mode keeps Codex workers stopped`, before it opens a pane.
 `resume_message.worker_mode()` gives `WorkersHeld` in no-worker mode.
 The resume, restart and relaunch messages of an active director then carry the `no_worker_mode_on` text from `config/accounts.conf`.

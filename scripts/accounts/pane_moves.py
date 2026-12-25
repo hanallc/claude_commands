@@ -658,7 +658,11 @@ class ChangeStart(StrEnum):
 
 
 def change_start(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves.ProfileMemberResult, account: str) -> ChangeStart:
-    """A worker with no open task takes a model or effort change at once in its open pane. Its other changes wait."""
+    """A worker with no open task takes a model or effort change at once in its open pane. Its other changes wait.
+
+    No task and no account move starts a paused or exited worker, so the preview promises no start."""
+    if staff.must_stay_stopped(row):
+        return ChangeStart.NOT_KNOWN
     program_change = member["actual_profile"]["family"] != member["profile"]["family"]
     account_change = bool(account) and account != member.get("actual_account")
     if (program_change or account_change) and open_move_blocks(row, program_change=program_change):
@@ -669,8 +673,7 @@ def change_start(row: staff.StaffRow, record: staff.StaffSnapshot, member: moves
         return ChangeStart.NEXT_TASK
     run = run_for_worker(row, record)
     if account_change:
-        waits = isinstance(preview_worker(row, record, account, "account move by hand", run),
-                           (accounts.IdleWorkerPaneClose, accounts.KeepWorkerStopped))
+        waits = isinstance(preview_worker(row, record, account, "account move by hand", run), accounts.IdleWorkerPaneClose)
     else:
         move = _worker_move(row, record, account, "model change by hand", run)
         waits = (isinstance(move, WorkerMove)

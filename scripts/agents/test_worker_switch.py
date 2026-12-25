@@ -2667,13 +2667,17 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             _ = self.fixture.dispatch(row, status="active")
             self.assertFalse(waits("open-task", program))
 
-    def test_the_accounts_preview_does_not_tell_that_a_held_worker_starts_now(self) -> None:
-        row = self.worker("claude", open_task=False)
-        for hold in HOLDS:
-            with self.subTest(hold=hold), self.connected(row):
-                _ = staff.set_hold(row.id, hold)
-                start = self.change_start(row, f"held-{type(hold).__name__.lower()}", moves.ProfileMoveTarget("", "", "claude2"))
-                self.assertEqual(start, pane_moves.ChangeStart.NEXT_TASK)
+    def test_the_accounts_preview_gives_no_start_for_a_held_worker(self) -> None:
+        row = self.worker("claude")
+        account = moves.ProfileMoveTarget("", "", "claude2")
+        for status in ("active", "completed"):
+            if status == "completed":
+                self.fixture.dispatch(row, status=status)
+            for hold in HOLDS:
+                with self.subTest(status=status, hold=hold), self.connected(row):
+                    _ = staff.set_hold(row.id, hold)
+                    start = self.change_start(row, f"held-{status}-{type(hold).__name__.lower()}", account)
+                    self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
 
     def test_the_accounts_preview_gives_no_start_for_a_worker_that_it_cannot_read(self) -> None:
         row = self.worker("claude", open_task=False)

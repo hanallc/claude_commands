@@ -5895,7 +5895,7 @@ class StopResumeTests(unittest.TestCase):
         ready = accounts.PickReason("codex1", accounts.NoWindow(), accounts.NoWindow(), "ready")
         find = cast(Callable[[staff.StaffRow, None], object], getattr(stop_resume, "_open_profile_move"))
         saved = models_registry.LaunchSettings("claude", "opus", "high", "")
-        with (world.connected(), redirect_stdout(io.StringIO()), patch.object(set_model, "_refuse_codex_production"),
+        with (world.connected(), redirect_stdout(io.StringIO()),
               patch.object(member_launch, "saved_launch_settings", return_value=saved),
               patch.object(accounts, "profile_account_capacity",
                            return_value=accounts.ProfileAccountCapacity("codex1", (ready,)))):
