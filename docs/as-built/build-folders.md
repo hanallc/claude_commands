@@ -111,7 +111,6 @@ An older clone directly in `/build` has the owner in its name (`clone-<owner>.<w
 `copies.py run` puts its source folder beside the `test-runs` folder of the main output.
 It waits up to `locks.probe_wait_seconds` while another program holds the main output name. A checkout change waits with the same limit.
 Each `r*` test run folder lives in `test-runs` in the checkout's build output, for example `/build/claude/main/test-runs` for `~/.claude` on natedev; a checkout without a model output uses `$TMPDIR/test-runs` (see `merge-gate-and-test-speed.md`).
-A style test with a repository or ledger fixture also makes one `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm` (`scripts/style/fixture_storage_test_support.py`).
 
 The unit word names the unit. Use a unit word for only one active unit. A new unit can reuse a retired unit's word. The folder rules reserve `main` and `ci`.
 
@@ -409,6 +408,9 @@ A pause or exit does not retire a unit.
 The sweep lists retired unit folders under a separate rule at any age.
 The approval text reads "build folders of retired units, with a hidden copy of commits that are not on main".
 Removal needs remove mode, proof from three lists and nate's approval of the rule.
+The listing reads the outputs of the staff homes, the process paths and the runner uses one time for all folders (`finished_output.RetiredOutputFacts`).
+If one of these reads fails, each folder that needs it stays with that reason.
+The removal reads each fact again for its folder under the locks.
 
 The sweep checks the name again under the removal locks.
 The sweep holds the staff lock only to check and delete a retirement record.
@@ -572,16 +574,20 @@ A lint copy can hold source text that is in no other place. `fix_return.copy_par
 For a worktree or a numbered copy, `finished_output.checkout_lint_copy_keep` looks from the checkout and from its real `target` folder.
 Such an output stays with the reason `the folder holds a lint copy`. If the check cannot read one of these folders, the output stays also.
 The hand check and the Mac rows use the same check. A person removes the lint copy first, with its own yes ([Removal by hand](removal-by-hand.md)). Then the output can go.
-The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree` and `idle-copy`, and to each target folder part (`old-unit` included).
+The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree`, `finished-worktree-equal` and `idle-copy`, and to each target folder part (`old-unit` included).
 A finished worktree stays with its output when the copy is in the output or in the worktree itself.
 The check runs when the sweep makes the list and again before the removal. For a whole output, the last check comes after the last walk, immediately before the rename.
 A numbered copy gets the check with its Git checks, at the list and before the rename. A started delete continues.
 
-The sweep assesses the unused outputs of open worktrees and of Verify last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in a random order and removes each one before it assesses the next one.
+The sweep assesses the unused outputs of open worktrees and of Verify last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in the order of their paths and removes each one before it assesses the next one.
+Each sweep starts after the last output that a full sweep assessed, and continues at the first path after the last one. So the outputs that waited longest come first.
+The file `last-unused-output` in the lint sweep state folder names that output (`judged_outputs.in_turn`). A missing or bad file means a start at the first path.
+Only a full sweep writes the file, also when it stops at its limit. A dry run, a sweep of one repository and a sweep that stops before the first output do not write it. If the write fails, the sweep prints one line.
+If a stop ends the walk of an output, the next sweep starts with that output. If it was the first output of the sweep, the next sweep starts after it, so one slow output cannot use the time of each sweep.
 The rows go on the one list of the sweep, which the sweep publishes again. At a stop request, the sweep prints the number of outputs that it did not assess. The rows on the list stay valid.
 
 The scan prints the processes that it cannot read. They keep no folder.
-On the Mac, an unused output of an open worktree gets the Git checks of the finished-worktree rule (`checkout_safety.checkout_keep_reason`) and goes on the manual list.
+On the Mac, an unused output of an open worktree gets the Git checks of `checkout_safety.checkout_keep_reason` without equal changes and goes on the manual list.
 If the sweep stops during a removal, the next sweep completes it. A stage of the kind `cargo-berth-output` first waits for its approval and its proof record.
 After a removal, the `target` link of the worktree names no folder. The Cargo wrapper and `verify_temp.py restore-output` make the folder again before a build.
 `IdleOutputProofTests` in `scripts/lint/test_idle_output_bwrap.py` proves this rule in bubblewrap. `ExpiredFolderProofTests` proves both modes with a numbered copy in use.
@@ -631,7 +637,7 @@ The record is in `judged-outputs.json` in the lint sweep state folder. It names 
 - A missing, damaged or older record means a full judgment. A failed read, a held Cargo lock, a stop signal or a listed part makes no record.
 - A build that writes only into a unit that exists can stay hidden from the folder times. The daily sweep (`--all-machines`, which runs `--unused-folders --judge-all`) ignores the records and writes them new. Such a change waits for the next daily sweep that starts outside a natedev build hold.
 - A full sweep keeps only the records of its outputs. `--dry-run` reads and writes no record.
-- The line `sweep parts: N of M outputs have no change since their last judgment` gives the count.
+- The line `sweep parts: N of M outputs have no change since their last judgment; K outputs have no Cargo folder` gives the counts. An output with no Cargo profile folder has no folder times and gets no record, so M does not include it. If K is 0, the line ends after `judgment`.
 
 An output whose owner is not the sweep user is not judged; its line is `sweep parts of <output>: not judged, owned by <user>`.
 The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner user owns them, and the sweep user can only read them.
@@ -714,7 +720,8 @@ A checkout gives its name only when it is the main worktree of its repository an
 The origin lookup clears inherited Git variables and uses the configured Git timeout.
 The guard applies the same build forms to `claude` as to other repositories.
 The `<unit>` part accepts current and former names from unit rows.
-The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`.
+`worktrees.py finish` alone also accepts the unit name of the one exact folder that the record of its worktree names. [Finish](worktrees.md#finish) gives the rule.
+The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`. A worktree record approves no reserved name and no machine name.
 The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
 
 1. The folder or a child holds a build folder lease.
@@ -733,8 +740,9 @@ Its numbered copy test in bubblewrap uses the real process check.
 `removal_guard.remove_list` checks the path template of a build row before it opens a folder. `scripts/lint/test_removal_bwrap.py` proves the refusal of a hash-valid row in `/build` and under `~/rust`.
 
 In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
-Numbered copies use the same Git and process checks as finished worktrees before listing and under the removal claim.
+Numbered copies use the Git and process checks of `checkout_safety` before listing and under the removal claim.
 The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
+It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
 A saved removal can come from the hand command or the unit release, which make no Git check.
@@ -748,7 +756,7 @@ The sweep checks a saved checkout at its staging path if the checkout still exis
 The sweep checks expiry again under the claim and records each removal with the cause `copy release`.
 
 The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
-`finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.
+with `finished_worktrees.assess_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.
 A worktree is finished when all of these are true:
 
 1. It is not a unit home in staff, and it belongs to the unit.
@@ -757,6 +765,7 @@ A worktree is finished when all of these are true:
    No ref under `refs/checkpoint-groups` points at its HEAD: such a checkout is on a merge tip. A ref check that fails keeps the worktree.
    No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
+   The sweep only: a HEAD outside `origin/main` passes when main has [equal changes](worktrees.md#equal-changes-on-main) for each of its commits.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
    The sweep only: an unchanged copy of the [settings template](worktrees.md#settings-template-copy) does not keep it.
 3. No process has its working folder in it.
@@ -777,17 +786,28 @@ A worktree is finished when all of these are true:
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+When only equal changes prove HEAD, the reason is `finished worktree, its changes are on main in other commits` and the kind is `finished-worktree-equal`.
+This kind has its own approval and its own proof record `finished-worktree-equal-removal-proof.json` (`sweep.FINISHED_WORKTREE_EQUAL_RULE`). The approval of `finished-worktree` does not cover it.
+Each check before the removal finds the kind again. If it is not the kind of the row, the worktree stays with `it is now of the kind <kind>`.
+A worktree that gets no check has the line `kept '<path>': <reason>`:
+
+- A repository folder with no usable main checkout has one line for all worktrees in it.
+- A folder with content whose name is no unit in the staff record has one line. The sweep does not judge it as a unit folder. A worktree in it that a different unit claims still gets its check.
+- A worktree that Git cannot read, or whose Git data belongs to a different repository, has a line.
+- A worktree in a unit folder has a line if its record cannot be read, or if its record names a unit that the sweep does not judge for this repository.
+
+If there is no staff record, one line says that every finished worktree stays.
 In `remove` mode, the sweep ends each one with `finished_worktrees.finish`, the function of `worktrees.py finish`. It never uses `--discard`.
 Four parts go, in this order: the checkout, the build folder, the branch on origin and the local branch. The worktree record goes last.
-All checks of [Finish](worktrees.md#finish) apply, for example a free build folder and each branch tip on `origin/main`. A failed check before the checkout removal keeps all four parts.
+All checks of [Finish](worktrees.md#finish) apply, for example a free build folder and each branch tip on `origin/main`. For `finished-worktree-equal`, a tip can also have equal changes there. If HEAD is on main and another tip has only equal changes, the sweep keeps the worktree. `worktrees.py finish` by hand can end it. A failed check before the checkout removal keeps all four parts.
 A worktree without a record from `worktrees.py make` stays, and the sweep prints the reason.
 The sweep ends only the branch that the record names. A worktree with a detached HEAD, or with HEAD on another branch, stays with the reason.
-`worktrees.py finish` by hand can end a clean checkout on another branch when the tips of that branch are on main. It refuses a detached HEAD.
+`worktrees.py finish` by hand can end a clean checkout on another branch when the tips of that branch are on main or have equal changes there. It refuses a detached HEAD.
 A worktree outside the publication roots stays.
 Each Git command that reads origin for the sweep has the time limit `git_timeout_seconds` in `copies.conf`. The deletion on origin has a limit of 30 seconds.
 A read that reaches the limit is an origin that gives no answer. The sweep then prints one line for each other finished worktree of that repository, and leaves it for the next sweep.
 This rule also covers the marked ends. Another failed read stops only its own worktree.
-The check of another machine reads only the home worktree of a unit. A second worktree on that machine does not keep the branch on origin. Its pushed commits are on main, so no pushed commit is lost.
+The check of another machine reads only the home worktree of a unit. A second worktree on that machine does not keep the branch on origin. Its pushed commits or their equal changes are on main, so no pushed change is lost.
 Both modes print `kept <worktree>: <reason>` for each worktree that stays, for example a merge checkpoint's gate checkout.
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 The sweep checks the rule above again before `finish` reads origin, and again under the publication names of the checkout (`sweep.WorktreeEndCheck`).
@@ -798,8 +818,9 @@ The sweep holds the worktree lock through the removal.
 If a process takes that lock after the check, the sweep keeps the worktree.
 A checkout with no lock file gets one, so a process that opens the lock later waits for the removal.
 `worktrees.py finish` uses the same gate checkout and lock checks, and it holds the lock through its removal.
-Before the checkout goes, the sweep writes a marker with its path in `worktree-ends` in the lint sweep state folder.
-If a stop or a failure leaves the build folder or a branch, the next sweep reads the marker and ends the parts that are left.
+Before the checkout goes, the sweep writes a marker with its path and its removal kind in `worktree-ends` in the lint sweep state folder.
+If a stop or a failure leaves the build folder or a branch, the next sweep reads the marker and ends the parts that are left, with the approval and the proof record of that kind.
+A marker without a kind is of the kind `finished-worktree`.
 When all parts are gone, the sweep removes the marker. An absent checkout without a marker does not continue by the sweep.
 A sweep removes the marker of a checkout that Git still registers. A `--dry-run` keeps each marker.
 If Git removed only a part of a checkout, the marker stays. Each sweep prints the reason and records a failure, so the second one sends a notice. A person removes the rest, and the next sweep ends the other parts.
@@ -899,6 +920,7 @@ writes `session-removal-proof.json` in the sweep state folder. It names the thre
 `sweep.py prove build-output <list> <list> <list>` writes `build-output-removal-proof.json` the same way. Each list must hold a `build-output` row.
 `sweep.py prove idle-worktree-output <list> <list> <list>` writes `idle-worktree-output-removal-proof.json` the same way. Each list must hold an `idle-worktree-output` row.
 `sweep.py prove cargo-berth-output <list> <list> <list>` writes `cargo-berth-output-removal-proof.json` the same way. Each list must hold a `cargo-berth-output` row.
+`sweep.py prove finished-worktree <list> <list> <list>` and `sweep.py prove finished-worktree-equal <list> <list> <list>` write the records of these kinds the same way. Each list must hold a row of the kind.
 `sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
 A run was successful when its line in `~/.local/state/lint-sweep/tmp-sweep-summary.jsonl` has an end time and no `failed` entry.
@@ -1010,23 +1032,26 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
 The root record is a lock that no agent can open: an agent has no sudo, so an agent cannot write it.
 Without a valid approval, remove mode keeps each row of the kind and prints `<kind> (<words>) waits for nate's approval: <path> is missing or not valid`.
 The path is the root record. For a yes record that does not count, the text also gives the path of the yes record and the reason.
-The sweep reads the approval again before each row.
+The sweep reads the approval of the kind of the row again before each row. When the approval of one kind ends, the rows of the other kinds continue.
 The worktree, session and Mac sweeps print `... sweep: report only. <that text>.` and remove nothing of the kind.
 Inside a user namespace root cannot be checked. There the root record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and does not read them.
 `sweep.py first-run <kind>` prints the rows of one kind from the removal list of the newest full sweep that judged the session folders: path, size and reason, the total, and `first_run_sha256`.
 The sweep does not measure each row. Such a row has size 0 in the list, and `first-run` prints `not measured`.
 `sweep.UNMEASURED_ZERO_REASONS` holds the reasons of these rows. For each other reason, 0 is a measured size, for example of an empty scratch folder.
-For `finished-worktree`, it also prints the build folder with its size and the branch below each checkout, or the reason that the worktree stays.
-Only this kind measures at `first-run`: it measures the build folder of each worktree that goes. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
-The sweep checks each worktree again before the removal and can keep it.
+For `finished-worktree` and `finished-worktree-equal`, it also prints the build folder with its size and the branch below each checkout, or the reason that the worktree stays.
+For a checkout that exists, `first-run` runs the check that the sweep runs before the removal (`sweep.WorktreeEndCheck.keep_reason`).
+For a checkout that is gone, `first-run` reads the marker of the started end. Without a marker of the kind of the row, the worktree stays.
+A worktree that is now of the other kind, or that is no longer finished, gets the line `stays: <reason>`. It does not count in the worktrees that go or in the size.
+Only these two kinds measure at `first-run`: they measure the build folder of each worktree that goes. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
+The sweep checks each worktree again before the removal and can keep it. It then also checks the branch here and on origin, and that no process uses the build output.
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
 `A yes also covers later rows of this kind.` and `<kind words>: <total> (<kind> <first 12 characters of the digest>)`.
@@ -1035,7 +1060,7 @@ The text in brackets is the list mark. The `total:` line has the same `<total>`,
 - Each row is measured: `<n> rows, <x.xx> GiB`.
 - Some rows are measured: `<n> rows, <x.xx> GiB, <m> rows not measured`.
 - No row is measured: `<n> rows, size not measured`.
-- `finished-worktree`: `<n> rows, <g> go now and <s> stay, <x.xx> GiB of build folders`. It counts only the build folders of the rows that go. `, <m> rows not measured` can follow. Without a measured size, the end is `size not measured`. If no row that goes has a build folder, it is `no build folders to remove`.
+- `finished-worktree` and `finished-worktree-equal`: `<n> rows, <g> go now and <s> stay, <x.xx> GiB of build folders`. It counts only the build folders of the rows that go. `, <m> rows not measured` can follow. Without a measured size, the end is `size not measured`. If no row that goes has a build folder, it is `no build folders to remove`.
 
 `outside` has no report yet.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.

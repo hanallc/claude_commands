@@ -985,7 +985,8 @@ def queued_step_use(path: Path, steps: QueuedOutputs) -> str:
 
 
 def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
-                    uses: Mapping[str, TargetUse] | None = None, *,
+                    uses: Mapping[str, TargetUse] | str | None = None, *,
+                    process_paths: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable | str | None = None,
                     platform: str = sys.platform,
                     process_paths_checked: bool = False,
                     check_hold: Callable[[str], bool] = whole_folder_build_held,
@@ -997,6 +998,8 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
 
     The batch checks process paths and Mac process arguments before this call.
     On Linux it supplies runner use.
+    A listing can supply the process paths and the runner use that it read one time. A text is a failed read, and it
+    keeps the folder. Without them, this call reads each one now.
     """
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
@@ -1025,14 +1028,20 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
         return use
     if not process_paths_checked:
         root = path.resolve()
-        paths = tmp_sweep.removal_process_paths(str(root))
+        paths = tmp_sweep.removal_process_paths(str(root)) if process_paths is None else process_paths
+        if isinstance(paths, str):
+            return paths
         if failure := _build_process_scan_failure(paths, ignore_unreadable=_containing_form(root, guard.root) is not None):
             return removal_guard.single_line(failure)
         assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
         for name, pid, how in paths.paths:
             if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
                 return f"pid {pid} {how} {name}"
-    if use := (read_linux_uses([target]) if uses is None else uses).get(target):
+    if uses is None:
+        uses = read_linux_uses([target])
+    if isinstance(uses, str):
+        return uses
+    if use := uses.get(target):
         return f"pid {use.pid} {use.how}"
     return ""
 
@@ -1264,7 +1273,15 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Removed(stamp_error)
 
 
+class UnitNameApproval(Enum):
+    """What approves the unit name of one finished worktree output."""
+
+    STAFF = "a staff unit has or had the name"
+    WORKTREE_RECORD = "the record of the worktree that ends names this exact folder"
+
+
 def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
+                           approval: UnitNameApproval = UnitNameApproval.STAFF,
                            ) -> removal_guard.Removed | removal_guard.Kept:
     """Assess one finished worktree output and apply its removal row."""
     form = build_folders.parse_resolved_form(path, build_folders.build_root().resolve())
@@ -1278,6 +1295,9 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
     plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
     try:
         guard = removal_guard.read()
+        if approval is UnitNameApproval.WORKTREE_RECORD:
+            guard = replace(guard, recorded_output=path)
+
         def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
             protected = _protected_outputs(guard.root, staff_folders.local_folder_sources(), HomeOutputRule.OUTPUT_STAYS)
             return _protected_output_use((path,), protected) or form_folder_use(path, guard)
@@ -1561,6 +1581,19 @@ def _protected_output_use(paths: tuple[Path, ...], protected: ProtectedOutputs) 
             if any(output.is_relative_to(path) or path.is_relative_to(output) for output in outputs):
                 return reason
     return ""
+
+
+def _listed_output_use(path: Path, protected: ProtectedOutputs | str) -> str:
+    """Give the reason that the facts of one listing keep an output. A failed read keeps each output."""
+    return protected if isinstance(protected, str) else _protected_output_use((path.resolve(),), protected)
+
+
+def _read_fact[Fact](read: Callable[[], Fact]) -> Fact | str:
+    """Read one fact, or give the reason that the read failed. The reason is never empty, because an empty one means no use."""
+    try:
+        return read()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        return removal_guard.single_line(error) or type(error).__name__
 
 
 def _authority_output_use(paths: tuple[Path, ...], root: Path,
@@ -2009,17 +2042,12 @@ class UnusedOutputAssessment:
     @classmethod
     def read(cls, root: Path, guard: removal_guard.RemovalGuard, cutoff: float,
              runner_uses: Mapping[str, TargetUse]) -> UnusedOutputAssessment:
-        try:
-            protected = _protected_outputs(
-                root.resolve(), staff_folders.local_folder_sources(), HomeOutputRule.OLD_OUTPUT_GOES)
-        except (OSError, RuntimeError, ValueError) as error:
-            protected = removal_guard.single_line(error)
+        protected = _read_fact(lambda: _protected_outputs(
+            root.resolve(), staff_folders.local_folder_sources(), HomeOutputRule.OLD_OUTPUT_GOES))
         return cls(root, guard, cutoff, building_programs(), protected, queued_outputs(), runner_uses)
 
     def staff_use(self, path: Path) -> str:
-        if isinstance(self.protected, str):
-            return self.protected
-        return _protected_output_use((path.resolve(),), self.protected)
+        return _listed_output_use(path, self.protected)
 
     def assess(self, path: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
                on_failure: Callable[[Path, SweepFailure], None]) -> None:
@@ -2052,6 +2080,37 @@ class UnusedOutputAssessment:
         print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
         if isinstance(plan, removal_guard.RemovalList):
             _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
+
+
+@dataclass(frozen=True)
+class RetiredOutputFacts:
+    """What one listing of retired outputs reads one time. The removal reads each fact again under the locks."""
+
+    root: Path
+    protected: ProtectedOutputs | str
+    process_paths: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable | str
+    runner_uses: Mapping[str, TargetUse] | str
+    read_directories: checkout_safety.ProcessDirectoryScan
+
+    @classmethod
+    def read(cls, root: Path, folders: Sequence[Path],
+             read_runner_uses: Callable[[Sequence[str]], Mapping[str, TargetUse]]) -> RetiredOutputFacts:
+        from scripts.lint import tmp_sweep
+
+        resolved = root.resolve()
+        return cls(
+            root,
+            _read_fact(lambda: _protected_outputs(
+                resolved, staff_folders.authority_published_folders(), HomeOutputRule.OUTPUT_STAYS)),
+            _read_fact(lambda: tmp_sweep.removal_process_paths(str(resolved))),
+            _read_fact(lambda: read_runner_uses([str(folder) for folder in folders])),
+            cache(checkout_safety.process_directories),
+        )
+
+    def staff_use(self, path: Path) -> str:
+        name = build_folders.PublicationName(self.root.resolve(), path.resolve())
+        return (_read_fact(lambda: build_folders.publication_removal_use((name,)))
+                or _listed_output_use(path, self.protected))
 
 
 def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:

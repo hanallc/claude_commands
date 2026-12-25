@@ -88,7 +88,7 @@ On the Mac:
   - for a word with no slash, each file with that name in a folder of the program `PATH` is in a system folder or is a compiled Mac file (Mach-O or universal). This counts each file, also a file with no execute bit: a wrapper goes on to a later match when a start fails, and bash opens a script on `PATH` with no execute bit;
   - a later word names no folder with a `__main__` entry of any suffix, such as `__main__.py` or `__main__.pyc`, and no folder that cannot be listed.
 - The Mac shell expands no word that starts with `=`.
-- The system folders are `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `/run/current-system/sw/bin` and `/nix/var/nix/profiles/default/bin`. The program `PATH` is the system folders, then `~/.cargo/bin`. A first word with no slash starts only from the program `PATH`.
+- The system folders are `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `/run/current-system/sw/bin` and `/nix/var/nix/profiles/default/bin`. The program `PATH` is `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `~/.cargo/bin`, `/run/current-system/sw/bin` and `/nix/var/nix/profiles/default/bin`, in this order. No file in `~/.cargo/bin` replaces a macOS program, and `cargo` finds a tool such as `cargo-nextest` in `~/.cargo/bin` first. A file in `~/.cargo/bin` replaces a Nix program of the same name. The check does not read a program that a started program finds on `PATH`, so such a file can also be a script. A first word with no slash starts only from the program `PATH`.
 - The program gets the Mac values of the natedev variable list below, the program `PATH`, and `MAC_PLACEMENT`. It gets no other variable.
 - The log and you get the Mac stderr with the stdout.
 - A Mac block of another session stops the Mac run before it starts, as for each other Mac kind.

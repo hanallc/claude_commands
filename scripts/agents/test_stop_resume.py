@@ -50,6 +50,7 @@ from scripts.lib import (agent_program, agent_scope, atomic_file, autocompact, b
                          models_registry, operation_deadline, process_start, process_stop, session_folder, unit_runs)
 from scripts.lib.agent_scope_test_support import fake_current_scope, run_scope_preamble, split_scope_preamble
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS, write_session_retries_fixture
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -3770,6 +3771,7 @@ class StopResumeTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         configuration = self.root / "configuration"
         profile_switch = self.id().rsplit(".", 1)[-1] in PROFILE_SWITCH_TESTS
         if self.configuration is not None:

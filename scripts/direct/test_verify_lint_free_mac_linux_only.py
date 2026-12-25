@@ -32,6 +32,9 @@ class VerifyLintFreeMacTests(VerifyLintFreeMacFixture):
         self.release_memory()
         output = self.finish_lint(process)
         self.assertIn("another machine is free after", output)
+        for step in ("mend", "clippy"):
+            self.assertEqual(output.count(
+                f"verify.sh: {step} passed on the Mac; natedev now runs it for the Linux-only code.\n"), 1, output)
         self.assertEqual(self.mac_verbs(), ["mend-check", "clippy"])
         self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fail-on-warn"]])
         self.assertEqual(sum(row["args"][:1] == ["clippy"] for row in self.cargo_events()), 1)
