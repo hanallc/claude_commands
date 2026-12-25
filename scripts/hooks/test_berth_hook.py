@@ -1430,7 +1430,7 @@ class BerthHookTests(unittest.TestCase):
         command = holders.show_holders([self.repo])
         self.assertEqual(notice, f"Another unit also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
                          + f"Continue your work. Tell your unit director. {command}")
-        self.assertLessEqual(len(notice), 800)
+        self.assertLessEqual(len(notice), holders.notice_limit())
         code, output, errors = self.holders_command(notice.split("`")[1])
         self.assertEqual(code, 0, errors)
         lines = output.splitlines()
@@ -1452,7 +1452,7 @@ class BerthHookTests(unittest.TestCase):
         added = output["permissionDecisionReason"].partition("reservation product-1. ")[2].partition(" Do not retry")[0]
         self.assertEqual(added, f"Another unit also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
                          + holders.show_holders([self.repo]))
-        self.assertLessEqual(len(added), 800)
+        self.assertLessEqual(len(added), holders.notice_limit())
 
     def test_the_shell_notice_of_many_holders_is_short_beside_a_long_refusal(self) -> None:
         blocked = self.blocked_and_free_file()
@@ -1464,7 +1464,7 @@ class BerthHookTests(unittest.TestCase):
         self.answer(envelope("reservation_limit_reached", "The limit is 192. " * 200))
         answer = cast(dict[str, object], json.loads(self.shell_hook().stdout))
         notice = str(answer["systemMessage"])
-        self.assertLessEqual(len(notice), 800)
+        self.assertLessEqual(len(notice), holders.notice_limit())
         for text in ("Another unit holds files that this worktree changed: ", "crates/hana/src/tool/geometry.rs (20 holders)",
                      "The check of src/lib.rs was not clear: reservation_limit_reached: The limit is 192. The limit",
                      "... Continue your work. Both changes stay in the files. No claim and no order was recorded for these "
@@ -1484,18 +1484,19 @@ class BerthHookTests(unittest.TestCase):
             f"unit other-unit (branch b{number}, reservation 01a25692-9bbe-7182-b112-{number:012d})"
             for number in range(count))), recorded) for path, count in held]
 
-    def test_a_notice_of_800_characters_is_complete_and_a_longer_one_is_short(self) -> None:
+    def test_a_notice_at_the_limit_is_complete_and_a_longer_one_is_short(self) -> None:
+        limit = holders.notice_limit()
         first = holders.RecordedOrder.FIRST_READY
-        room = 800 - len(holders.default_order_notice(self.order(first, ("a", 1)))) + 1
+        room = limit - len(holders.default_order_notice(self.order(first, ("a", 1)))) + 1
         complete = holders.default_order_notice(self.order(first, ("a" * room, 1)))
-        self.assertEqual(len(complete), 800)
+        self.assertEqual(len(complete), limit)
         self.assertIn(f"these files. {'a' * room}: held by unit other-unit", complete)
         short = holders.default_order_notice(self.order(first, ("a" * (room + 1), 1)))
-        self.assertLessEqual(len(short), 800)
+        self.assertLessEqual(len(short), limit)
         self.assertIn("Another unit also holds these files: ", short)
         prefixed = holders.default_order_notice(self.order(first, ("a" * room, 1)), prefix="phase reservation:")
         self.assertTrue(prefixed.startswith("phase reservation: Another unit also holds these files: "))
-        self.assertLessEqual(len(prefixed), 800)
+        self.assertLessEqual(len(prefixed), limit)
 
     def test_a_short_notice_counts_the_files_that_do_not_fit(self) -> None:
         first, after = holders.RecordedOrder
@@ -1516,7 +1517,7 @@ class BerthHookTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 text = holders.default_order_notice(orders, prefix="phase reservation:")
                 self.assertIn(expected, text)
-                self.assertLessEqual(len(text), 800)
+                self.assertLessEqual(len(text), holders.notice_limit())
                 self.assertTrue(text.endswith(f"Continue your work. Tell your unit director. {holders.show_holders([self.repo])}"))
 
     def test_the_command_shows_the_holders_of_the_files_and_the_folders_of_a_worktree(self) -> None:

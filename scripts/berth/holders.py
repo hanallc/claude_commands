@@ -149,12 +149,17 @@ def show_holders(roots: Iterable[Path]) -> str:
     return f"Show all holders: `{HOLDERS_COMMAND}{''.join(f' --repo {shlex.quote(str(root))}' for root in roots)}`."
 
 
+def notice_limit() -> int:
+    """Read the maximum number of characters in a notice."""
+    return conf.read_or_repository("production", missing_keys_from_repository=True).whole("berth_notice_max_chars")
+
+
 def notice_in_limit(complete: str, short: Sequence[ShortPart]) -> str:
     """Return the complete notice, or its short form when the complete one is longer than `berth_notice_max_chars`.
 
     The short form names the files of its sentences in turn while they fit. It never cuts a `str` part.
     """
-    limit = conf.read_or_repository("production", missing_keys_from_repository=True).whole("berth_notice_max_chars")
+    limit = notice_limit()
     if len(complete) <= limit:
         return complete
     named: list[list[str]] = [[] for _ in short]

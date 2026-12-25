@@ -509,7 +509,7 @@ class WorktreeAttributionTests(unittest.TestCase):
             + "The claim recorded that this work merges after these holders. Continue your work. Decide the order if this is "
             + "wrong. Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder. "
             + holders.show_holders([self.first])))
-        self.assertLessEqual(len(notice), 800)
+        self.assertLessEqual(len(notice), holders.notice_limit())
 
     def test_record_active_names_the_order_of_a_default_answer(self) -> None:
         from scripts.lib import berth_board
