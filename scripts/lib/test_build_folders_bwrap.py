@@ -670,6 +670,21 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         self.assertIn(f"kept {str(empty)!r}: the stage has an empty lease", result.stdout)
         self.assertEqual(inventory(root), before)
 
+    def test_sweep_removes_a_stage_in_the_main_tools_output_and_none_in_a_unit_folder(self) -> None:
+        sandbox = self.sandbox()
+        source = self.make_stage(sandbox, sandbox.build / "claude/main", 0, "ready")
+        kept = [self.make_stage(sandbox, sandbox.build / name, index, "ready")
+                for index, name in enumerate(("origin/alpha", "claude/alpha", "origin/main"), 1)]
+        held = self.make_stage(sandbox, sandbox.build / "claude/main", 9, "held")
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        self.assertIn(f"removed {str(source)!r}", result.stdout)
+        self.assertFalse(sandbox.host_path(source).exists())
+        self.assertIn(f"kept {str(held)!r}: a program holds the lock of the stage", result.stdout)
+        for stage in (held, *kept):
+            self.assertTrue(sandbox.host_path(stage).is_dir())
+            self.assertTrue(build_folders.lease_path(sandbox.host_path(stage)).is_file())
+
     def test_output_scan_skips_unreadable_and_disappearing_stages(self) -> None:
         sandbox = self.sandbox()
         output = sandbox.build / "proof" / "main"
