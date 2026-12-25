@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import io
 import os
+import pwd
 import shutil
 import signal
 import socket
@@ -21,7 +22,7 @@ from scripts.lib import peer_reach
 from scripts.lib.process_group import signal_descendant
 from scripts.agents import remote
 from scripts.mac_test.mac_ssh_test_support import answer, printed
-from scripts.production import staff
+from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
 copy_to_mac = cast(Callable[..., None], getattr(staff, "_copy_to_mac"))
@@ -116,6 +117,7 @@ class MacCopyTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.runner = CopyRunner()
+        _ = self.enterContext(mock.patch.object(courier_index, "refresh"))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", self.runner.launch))
         _ = self.enterContext(mock.patch.object(subprocess, "run", self.runner.send))
 
@@ -213,11 +215,15 @@ class MacCopyTests(StaffTestCase):
         record = home / ".local/state/staff/staff.json"
         record.parent.mkdir(parents=True)
         _ = record.write_text('{"rows": []}\n')
+        # A cargo-courier of this machine must not run. The system folders have the tools of the command.
+        login = pwd.getpwuid(os.getuid()).pw_dir
+        path = os.pathsep.join(folder for folder in os.get_exec_path() if not Path(folder).is_relative_to(login))
+        self.assertIsNone(shutil.which("cargo-courier", path=path))
 
         def receive(payload: str) -> subprocess.CompletedProcess[str]:
             with mock.patch.object(subprocess, "Popen", START_PROCESS):
                 return START_RUN(["sh", "-c", command], input=payload, capture_output=True, text=True, check=False,
-                                 env={**os.environ, "HOME": str(home)})
+                                 env={**os.environ, "HOME": str(home), "PATH": path})
 
         cut = receive('{"rows": [{"kind": "showrunner", "na')
         self.assertEqual(cut.stdout, printed(1))
@@ -227,6 +233,16 @@ class MacCopyTests(StaffTestCase):
         whole = receive('{"rows": [{"kind": "showrunner"}]}\n')
         self.assertEqual(whole.stdout, printed(0), whole.stderr)
         self.assertEqual(record.read_text(), '{"rows": [{"kind": "showrunner"}]}\n')
+        courier = home / ".cargo/bin/cargo-courier"
+        courier.parent.mkdir(parents=True)
+        for code, errors in ((0, ""), (2, "the Mac has the new record, but no new cargo-courier index\n")):
+            with self.subTest(code=code):
+                _ = courier.write_text(f'#!/bin/sh\necho "$@" > "$HOME/arguments"\nexit {code}\n')
+                courier.chmod(0o700)
+                indexed = receive(f'{{"rows": [], "code": {code}}}\n')
+                self.assertEqual((indexed.stdout, indexed.stderr), (printed(1 if code else 0), errors))
+                self.assertEqual((home / "arguments").read_text(), f"staff-index build --staff {record}\n")
+                self.assertEqual(record.read_text(), f'{{"rows": [], "code": {code}}}\n')
 
 
 class MacCopyOrderTests(StaffTestCase):

@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import cast, override
@@ -21,7 +22,7 @@ from unittest.mock import patch
 
 from scripts.agents import remote
 from scripts.direct import plan_sequence
-from scripts.lib import conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.list_stop import admission, list_stop
@@ -29,8 +30,8 @@ from scripts.production import (
     list_records, list_settings, owner_mapping, owner_transfer, owner_work, plan_document, queue_order, staff,
     the_list, unit_queue, unit_queue_map,
 )
-from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
-from scripts.production.owner_mapping import Action, AddOnKeep, Answer, Drop, Keep, Review, Source
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, PlanApproved
+from scripts.production.owner_mapping import Action, AddOnKeep, Answer, Drop, Keep, NateApproval, Review, Source
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 from scripts.production.unit_queue_map import MadeItem, NamedItem, NotMoved, QueueRow
 from scripts.style import style_item
@@ -145,7 +146,8 @@ class OwnerTransferTests(unittest.TestCase):
         after = f"{self.unit.name}/3"
         _ = self.queue.write_text(json.dumps([{"text": named, "after": "old/release"},
                                               {"text": "Notify readers", "after": after}, "Old task",
-                                              {"text": task.id, "after": phase.id}, "Should we publish?"]))
+                                              {"text": task.id, "after": phase.id}, "Should we publish?",
+                                              "Design the page"]))
         plan = self.plans / "mail.md"
         _ = plan.write_text("# Mail\n\nSend the report.\n\n### Phase 1 — Draft  · status: done\nOld text.\n\n"
                             + "### Phase 2 — Prepare mail  · status: todo\n**Goal:** Check the address.\n\n"
@@ -179,9 +181,8 @@ class OwnerTransferTests(unittest.TestCase):
         for row in report.entries:
             if row.made:
                 made.extend(row.items)
-                if not isinstance(row.result, owner_mapping.NewProposal):
-                    for number in row.items:
-                        self.assertEqual(self.item(number).requested_by, self.unit.id)
+                for number in row.items:
+                    self.assertEqual(self.item(number).requested_by, self.unit.id)
         for saved in (phase, proof, task, unplaced):
             self.assertEqual(self.item(saved.number).requested_by, saved.requested_by)
         self.assertCountEqual(made, [item.number for item in the_list.records(self.keeper)
@@ -202,6 +203,8 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertIn("Add a date", line.description)
         self.assertEqual(rows["Add a date"].items, (line.number,))
         self.assertEqual((proposal.item_type, proposal.state, proposal.owner), (ItemType.PROPOSAL, ItemState.NEW, self.unit.id))
+        titled = self.item(rows["Design the page"].items[0])
+        self.assertEqual((titled.item_type, titled.state), (ItemType.PROPOSAL, ItemState.QUEUED))
         self.assertEqual(the_list.after_numbers(queued), (line.number,))
         self.assertIn(ItemMark.NEEDS_ME, queued.marks)
         self.assertEqual(queued.needs_me_sentence, approval)
@@ -228,7 +231,7 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertEqual(the_list.after_numbers(waiting), ())
         publish = self.item(rows["Should we publish?"].items[0])
         self.assertIs(publish.item_type, ItemType.ENHANCEMENT)
-        order = (phase.id, unplaced.id, line.id, queued.id, publish.id)
+        order = (phase.id, unplaced.id, line.id, queued.id, publish.id, titled.id)
         self.assertEqual(queue_order.read(self.unit.id), order)
         self.assertEqual(tuple(row.item.id for row in owner_work.read(self.unit.id) if isinstance(row.place, int)), order)
         self.assertEqual(unit_queue_map.read(self.unit.id), (
@@ -236,7 +239,8 @@ class OwnerTransferTests(unittest.TestCase):
             QueueRow(2, "Notify readers", after, MadeItem(queued.number)),
             QueueRow(3, "Old task", "", NotMoved.DROPPED),
             QueueRow(4, task.id, phase.id, NamedItem(task.number)),
-            QueueRow(5, publish.title, "", MadeItem(publish.number))))
+            QueueRow(5, publish.title, "", MadeItem(publish.number)),
+            QueueRow(6, titled.title, "", MadeItem(titled.number))))
         document = self.plans / "mail-list.md"
         self.assertEqual(report.documents, (document,))
         self.assertEqual(plan_document.document(container), document)
@@ -284,10 +288,10 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertEqual((converted.item_type, converted.state), (ItemType.PLAN, ItemState.QUEUED))
         self.assertIs(self.item(second.number).state, ItemState.WORKING)
         working = self.item(rows["Design labels"].items[0])
-        self.assertEqual((working.part_of, working.state, working.eta),
-                         (second.number, ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET))
+        self.assertEqual((working.item_type, working.part_of, working.state, working.eta),
+                         (ItemType.ENHANCEMENT, second.number, ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET))
         added = self.item(rows[words].items[0])
-        self.assertEqual(added.part_of, first.number)
+        self.assertEqual((added.item_type, added.part_of), (ItemType.ENHANCEMENT, first.number))
         line, = plan_sequence.read((self.plans / "letters-list.md").read_text()).lines
         self.assertEqual(line.title, added.title)
         self.assertIn(words, line.body)
@@ -296,6 +300,196 @@ class OwnerTransferTests(unittest.TestCase):
         removal, = converted.agent_questions
         self.assertEqual(removal.question_id, rows["Remove the draft"].question)
         self.assertIsInstance(removal.subject, list_records.ContinuingWork)
+
+    def join(self, name: str, container: int, approved: NateApproval | None) -> owner_transfer.MoveReport:
+        """Move a unit with one plan to the container. The caller ends the stop."""
+        self.unit = fixture_member("unit", name=name, parent=self.parent.id)
+        plan = self.plans / f"{name}.md"
+        _ = plan.write_text(f"# {name}\n\n### Phase 1 — Write {name}  · status: todo\n**Goal:** Write {name}.\n")
+        _ = self.review(plans=(plan,), marks={name: Keep(item=container, approved=approved)})
+        return self.move()
+
+    def test_units_share_one_plan(self) -> None:
+        project = the_list.add(self.keeper, "Mail project", owner=self.parent.id, source="nate",
+                               changes={"item_type": ItemType.ENHANCEMENT, "state": ItemState.WORKING,
+                                        "eta": list_records.EtaStatus.NO_ETA_YET})
+        yes = NateApproval('Yes.\n"Go" — both', datetime(2026, 12, 25, 10, 12, tzinfo=UTC))
+
+        def answers() -> list[tuple[str, str]]:
+            """Read the answers of nate. The move records no press of a button."""
+            log = self.item(project.number).log
+            self.assertFalse(any(isinstance(change.what, PlanApproved) for change in log))
+            return [(change.source, change.what) for change in log
+                    if isinstance(change.what, str) and change.what.startswith("nate answered")]
+
+        def waits() -> bool:
+            return plan_document.awaits_press(self.item(project.number), plan_sequence.read(document.read_text()).revision)
+
+        def lines() -> tuple[int, ...]:
+            sequence = plan_sequence.read(document.read_text())
+            self.assertEqual((sequence.unread_lines, plan_sequence.order_problems(sequence)), ((), ()))
+            parts = {item.number for item in the_list.records(self.keeper) if item.part_of == project.number}
+            self.assertEqual(set(sequence.numbers), parts)
+            return sequence.numbers
+
+        document = self.plans / "letters-list.md"
+        first = self.join("letters", project.number, yes)
+        self.end("release")
+        plan = self.item(project.number)
+        self.assertEqual((first.documents, plan_document.document(plan), len(lines())), ((document,), document, 1))
+        said = "nate answered the check of the plan of {} at 2026-12-25T10:12:00+00:00: " + json.dumps(yes.words, ensure_ascii=False)
+        self.assertEqual((answers(), waits()), ([(owner_transfer.SOURCE, said.format("letters"))], False))
+        # The move is not an action of nate.
+        moved = plan.log[len(project.log):]
+        notice, = the_list.feedback_requests(plan).values()
+        self.assertEqual(notice.recipient, self.parent.id)
+        self.assertEqual(notice.words, f"The owner move changed {plan.id} to a Plan. You no longer own this item.")
+        self.assertEqual([change.what for change in moved if list_records.is_page_source(change.source)], [notice])
+
+        before = self.snapshot()
+        second = self.join("labels", project.number, yes)
+        self.assertEqual((second.documents, len(lines())), ((document,), 2))
+        self.assertFalse((self.plans / "labels-list.md").exists())
+        self.end("restore")
+        after = self.snapshot()
+        self.assertEqual(after, before | {path: after[path] for path in after.keys() - before.keys()})
+        self.assertEqual(plan_document.document(self.item(project.number)), document)
+
+        _ = self.join("stamps", project.number, yes)
+        self.end("release")
+        self.assertEqual((len(answers()), waits()), (2, False))
+        _ = self.join("covers", project.number, None)
+        self.end("release")
+        self.assertEqual((len(answers()), waits()), (2, False))
+        # A move must not hide a change that nate did not see.
+        _ = document.write_text(document.read_text() + "\nSend each letter two times.\n")
+        self.assertTrue(waits())
+        _ = self.join("cards", project.number, yes)
+        self.end("release")
+        self.assertEqual((len(answers()), waits(), len(lines())), (3, True, 4))
+        self.assertEqual(plan_document.document(self.item(project.number)), document)
+
+        _ = document.write_text("# Letters\n\n### Phase 1 — Old draft  · status: todo\n")
+        self.unit = fixture_member("unit", name="maps", parent=self.parent.id)
+        plan_file = self.plans / "maps.md"
+        _ = plan_file.write_text("# maps\n\n### Phase 1 — Draw maps  · status: todo\n")
+        _ = self.review(plans=(plan_file,), marks={"maps": Keep(item=project.number)})
+        refused = owner_transfer.run(self.unit)
+        assert isinstance(refused, owner_transfer.NeedsReview)
+        self.assertIn(f"Correct the document of {plan.id}.", refused.entries[0][1])
+        self.assertFalse(admission.is_stopped())
+
+    def add_work(self, title: str, kind: ItemType = ItemType.ENHANCEMENT) -> ListItem:
+        return the_list.add(self.keeper, title, owner=self.parent.id, source="nate",
+                            changes={"item_type": kind, "state": ItemState.QUEUED})
+
+    def test_a_document_that_cannot_take_a_line_needs_review(self) -> None:
+        project = self.add_work("Mail project", ItemType.PLAN)
+        stamps, covers = self.add_work("Buy stamps"), self.add_work("Print covers")
+        _ = self.join("letters", project.number, None)
+        self.end("release")
+        document = self.plans / "letters-list.md"
+        text = document.read_text()
+        line, = plan_sequence.read(text).lines
+        assert line.number is not None
+
+        self.unit = fixture_member("unit", name="labels", parent=self.parent.id)
+        first, second = self.plans / "labels.md", self.plans / "boxes.md"
+        _ = first.write_text("# Labels\n\n### Phase 1 — Draw labels  · status: todo\n")
+        _ = second.write_text("# Boxes\n\n### Phase 1 — Fold boxes  · status: todo\n")
+
+        def refusals(labels: Keep, boxes: Keep) -> dict[str, str]:
+            _ = self.review(plans=(first, second), marks={
+                "Labels": Keep(item=project.number), "Boxes": Keep(item=project.number),
+                "Draw labels": labels, "Fold boxes": boxes})
+            before = self.snapshot()
+            with patch.object(list_stop.ListStop, "back_up", side_effect=AssertionError("The backup started.")):
+                result = owner_transfer.run(self.unit)
+            assert isinstance(result, owner_transfer.NeedsReview), result
+            self.assertFalse(admission.is_stopped())
+            self.assertEqual(self.snapshot(), before)
+            return {entry.words: reason for entry, reason in result.entries}
+
+        repeated = refusals(Keep(item=line.number), Keep())
+        self.assertEqual(repeated.keys(), {"Draw labels"})
+        self.assertIn(f"L{line.number} is already a line of {document}.", repeated["Draw labels"])
+        self.assertEqual(refusals(Keep(item=stamps.number), Keep(item=stamps.number)).keys(), {"Fold boxes"})
+
+        _ = document.write_text(text.replace("**After:** none", f"**After:** item {stamps.number}"))
+        early = refusals(Keep(), Keep(item=stamps.number))
+        self.assertEqual(early.keys(), {"Fold boxes"})
+        self.assertIn(f'The line "{line.title}" waits for this work', early["Fold boxes"])
+        _ = document.write_text(text)
+
+        _ = the_list.wait_after(self.keeper, covers.id, (stamps.number,), "", source="nate")
+        self.assertEqual(refusals(Keep(item=covers.number), Keep(item=stamps.number)).keys(), {"Fold boxes"})
+        _ = self.review(marks={"Labels": Keep(item=project.number), "Boxes": Keep(item=project.number),
+                               "Draw labels": Keep(item=stamps.number), "Fold boxes": Keep(item=covers.number)})
+        _ = self.move()
+        self.end("release")
+        self.assertEqual(plan_sequence.read(document.read_text()).numbers, (line.number, stamps.number, covers.number))
+
+    def test_a_restore_keeps_a_later_edit(self) -> None:
+        project = self.add_work("Mail project", ItemType.PLAN)
+        _ = self.join("letters", project.number, None)
+        self.end("release")
+        document = self.plans / "letters-list.md"
+        before = document.read_bytes()
+        _ = self.join("labels", project.number, None)
+        edited = document.read_bytes() + b"\nSend each letter two times.\n"
+        _ = document.write_bytes(edited)
+
+        with (patch.object(atomic_file, "write_bytes_atomic", side_effect=OSError("The disk is full.")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(owner_transfer.main(["restore", self.unit.id]), 1)
+        self.assertIn("The disk is full.", errors.getvalue())
+        self.assertEqual(document.read_bytes(), edited)
+        record = admission.read()
+        assert record is not None
+        self.assertIs(record.state, admission.StopState.SWITCHED)
+
+        with redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(owner_transfer.main(["restore", self.unit.id]), 0)
+        self.assertEqual(document.read_bytes(), before)
+        copy, = self.kept_documents()
+        self.assertEqual(copy.read_bytes(), edited)
+        self.assertIn(str(copy), printed.getvalue())
+
+        _ = self.join("stamps", project.number, None)
+        self.end("restore")
+        self.assertEqual(self.kept_documents(), (copy,))
+
+    def kept_documents(self) -> tuple[Path, ...]:
+        """Find the copies that a restore made beside the move reports."""
+        return tuple((self.root / "maps").glob("*-list-*.md"))
+
+    def test_a_replaced_document_keeps_its_wait(self) -> None:
+        other = "a" * 64
+
+        def press(plan: ListItem, revision: str) -> None:
+            _ = the_list.record_plan_approval(self.keeper, plan.id, PlanApproved(revision, "Add to queue"))
+
+        def moved(plan: ListItem, revision: str) -> None:
+            _ = the_list.record_plan_move(self.keeper, plan.id, revision, the_list.NotRecorded.NO_ANSWER,
+                                          source=owner_transfer.SOURCE)
+
+        cases = (("letters", None, False, False), ("labels", press, False, False), ("stamps", press, True, True),
+                 ("covers", moved, False, False), ("cards", moved, True, True))
+        for name, settle, changed, waits in cases:
+            with self.subTest(settled=settle and settle.__name__, changed=changed):
+                plan = self.add_work(f"Plan {name}", ItemType.PLAN)
+                source = self.plans / f"{name}.md"
+                _ = plan_document.save_document(self.keeper, plan.id, source, "")
+                if settle is not None:
+                    text = f"# {name}\n\n### Phase 1 — Write {name}  · status: todo\n**Goal:** Write {name}.\n"
+                    settle(plan, other if changed else plan_sequence.read(text).revision)
+                _ = self.join(name, plan.number, None)
+                self.end("release")
+                item = self.item(plan.number)
+                document = self.plans / f"{name}-list.md"
+                self.assertEqual(plan_document.document(item), document)
+                revision = plan_sequence.read(document.read_text()).revision
+                self.assertEqual(plan_document.awaits_press(item, revision), waits)
 
     def transfer_sources(self, phase: Keep | None = None) -> None:
         plan = self.plans / "mail.md"
@@ -358,8 +552,11 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         assert record is not None
         self.assertIs(record.state, admission.StopState.CHANGING)
         self.assertNotEqual(self.snapshot(), before)
+        written = (self.plans / "mail-list.md").read_bytes()
         self.end("restore")
         self.assertEqual(self.snapshot(), before)
+        # The dead tool saved no report, so the restore cannot tell if a person changed the text.
+        self.assertEqual([path.read_bytes() for path in self.kept_documents()], [written])
 
     def test_an_entry_without_review_writes_nothing(self) -> None:
         _ = self.queue.write_text('["Send mail", "Write draft"]\n')

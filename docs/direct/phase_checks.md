@@ -35,8 +35,9 @@ On doc failure, repair through <FixDispatch/>, stage, and run `doc` again.
 
 Open every finding in the phase's findings ledger and send it to the phase's
 workers through <FixDispatch/> repair rounds. After a repair changes the tree,
-its worker runs `verify.sh lint` once more if the phase has a lint run. Never
-rerun `lint` on an unchanged tree.
+its worker runs `verify.sh lint` once more if the phase has a lint run. When
+lint changed files of a clean commit, commit the repaired files, then run lint
+again. Never rerun `lint` on an unchanged tree.
 
 A `cargo mend --fix` rollback is a hard stop: stop and keep the tree for
 inspection; do not continue checks or repairs past it.

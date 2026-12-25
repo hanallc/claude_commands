@@ -110,11 +110,11 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     *(
         ReaderException(path, (file.rsplit("/", 1)[-1],), f"Read {file} as data.", ExceptionLifetime.PERMANENT)
         for path, file in (
+            ("scripts/disks/cleanup_old_folders.py", "config/rust_roots.txt"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
             ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
             ("scripts/lib/names.py", "config/names.toml"),
-            ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
             ("scripts/orphans/orphans.py", "config/orphans_expected.json"),
         )
@@ -145,6 +145,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/production/fast_track.py", "CHECK_LIMIT_STATUS",
         "The check-gate child and its fast-track parent share this exit status for the time limit.",
+    ),
+    InternalLiteral(
+        "scripts/lib/code_pin.py", "NEW_START_LIMIT",
+        "Bound the new starts of one command. The module loads before the config reader.",
     ),
     InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
@@ -254,6 +258,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/direct/phase_reservation.py", "CHECK_REQUEST_BYTES",
         "cargo-berth refuses a request above 16 KiB; the scopes of one check stay below that.",
     ),
+    ExternalLiteral(
+        "scripts/herdr/herdr.py", "_ARGUMENT_BYTES",
+        "Linux refuses one command argument of 128 KiB.",
+    ),
+    ExternalLiteral(
+        "scripts/herdr/herdr.py", "_SOCKET_TEXT_BYTES",
+        "Herdr refuses a socket request of 1 MiB; the text leaves 4 KiB for the other fields.",
+    ),
     InternalLiteral(
         "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
         "Limit the search for the nearest Claude process to six processes.",
@@ -290,6 +302,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/message/send.py", "CLAUDE_RELAY_MAX_BYTES",
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
+    InternalLiteral(
+        "scripts/message/send.py", "POSITION_TAIL_BYTES",
+        "Bound the end of a line that identifies a saved transcript position.",
+    ),
     ExternalLiteral(
         "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
         "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
@@ -307,6 +323,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Git pkt-line sets the payload limit after the four-byte header.",
     ),
     InternalLiteral(
+        "scripts/lint/scratch_references.py", "BLOCK_BYTES",
+        "Read notes in fixed blocks, so a large file does not fill the memory.",
+    ),
+    InternalLiteral(
+        "scripts/lint/scratch_references.py", "REACH_BYTES",
+        "The path pattern reads this many bytes before and after an id, and the overlap of two blocks follows it.",
+    ),
+    InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
         "Copy command output in fixed chunks.",
     ),
@@ -317,10 +341,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/production/merge_group_record.py", "_DONE_LIMIT",
         "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
-    ),
-    InternalLiteral(
-        "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
-        "Bound a List page request; the CLI keeps each saved description editable within it.",
     ),
     InternalLiteral(
         "scripts/review_links/capture_profile.py", "MEMORY_FREE_BYTES",
@@ -341,6 +361,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/review_links/reply_tokens.py", "KEY_BYTES",
         "Reply tokens use a fixed 32-byte key.",
+    ),
+    InternalLiteral(
+        "scripts/review_links/serve.py", "FALLBACK_SAVE_BYTES",
+        "Bound a save when the page server starts and cannot read the settings file.",
     ),
     InternalLiteral(
         "scripts/review_links/studio_page.py", "MAX_AVATAR_BYTES",

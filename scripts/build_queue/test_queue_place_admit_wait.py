@@ -108,6 +108,23 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(output.getvalue(), "queue place: the queue is closed\n")
             self.assertFalse(place.exists())
 
+    def test_a_refused_replace_ends_with_status_2_and_no_second_line(self) -> None:
+        with AdmissionFixture() as fixture, TemporaryDirectory() as folder:
+            place = Path(folder) / "place"
+            place.mkdir()
+            files = queue.admit_wait_files(place)
+            request, _ = local_grant(fixture)
+            _ = queue.placement_wait_command(files, request, "the step left", "finish")
+            # The client prints the reason of the service, and the service has no request to cancel.
+            refusal = client.ReplacementRefused("--replace 11:22 names no waiting run of unit queue")
+            with (mock.patch.object(client, "acquire_placement", side_effect=refusal),
+                  mock.patch.object(client, "cancel_placement", side_effect=AssertionError("no placement to cancel"))):
+                self.assertEqual(queue.place_once(files, "the step left"), queue.PLACE_ONCE_REFUSED)
+            with (mock.patch.dict(os.environ, {"WAIT_END": f"step {queue.PLACE_ONCE_REFUSED}"}),
+                  redirect_stderr(io.StringIO()) as output):
+                status = queue.main([queue.ADMIT_WAIT_RESUME, str(place), "--", "cargo", "build"])
+            self.assertEqual((status, output.getvalue()), (2, ""))
+
     def test_a_grant_runs_the_program_and_closes_the_grant_with_its_status(self) -> None:
         with AdmissionFixture() as fixture, TemporaryDirectory() as folder:
             place = Path(folder) / "place"

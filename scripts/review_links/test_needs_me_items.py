@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import runpy
 from contextlib import redirect_stderr, redirect_stdout
 import re
@@ -14,9 +15,13 @@ from typing import cast
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode
 
+from scripts.lib import conf
+from scripts.lib.fsync_test_support import fsync_skipped
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_destination, list_exchange, list_records, list_settings, staff, the_list
 from scripts.review_links import change_page, go_ledger, list_page, needs_me_items, staff_names
 from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.list_page_test_support import DWIGHT, ListPageFixture, MORTY, NOW, OTHER, OWNER
 
 
@@ -847,7 +852,8 @@ window.loadPage=()=>{
  document.querySelectorAll('.go-failure').forEach(line=>line.remove());
  unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();
 };
-window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
+window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;window.bindWords=bindActionWordsRetries;
+window.showNotice=answerNotice;
 })();"""
         with patch.object(list_page, "SCRIPT", script):
             self.browser_action_sequence(r"""
@@ -970,7 +976,7 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  check(!kept() && !page().includes('Not sent: '),'Both texts end when the server has them: '+kept());
 
  // An item that waits for an answer can have no words field.
- goItemClosed=()=>false;
+ goItemClosed=()=>false;goItemField=()=>false;
  const waiting=document.querySelector('tbody[data-number="1"]');
  const composer=recordDetails(waiting).querySelector('[data-feedback-form] textarea[name="words"]');
  composer.replaceWith(Object.assign(document.createElement('input'),{type:'hidden',name:'words'}));
@@ -981,6 +987,46 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  check(unsent().includes('Question words.'),'A card without a words field sends the words.');
  finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
  check(!kept(),'The server has the words of the card without a field.');
+
+ // The page can have an old card after the item gets a words field.
+ goItemField=()=>true;
+ keepWords(goWords(waiting,'Old card words.'));
+ states={'Old card words.':'unsaved'};
+ await load();
+ await read();
+ check(!unsent().includes('Old card words.') && kept()==='Old card words.','The words stay with nate: '+unsent());
+ check(page().includes('You wrote: “Old card words.”'),'The notice shows the words until the new card loads.');
+ const renewed=document.querySelector('tbody[data-number="1"]');
+ recordDetails(renewed).querySelector('[data-feedback-form] input[name="words"]').replaceWith(composer);
+ refreshMarkup=listSnapshot();
+ // The new card binds its field before the next read of the Go words.
+ bindWords(renewed);
+ check(composer.isConnected && composer.value==='Old card words.','The words return to the field of the new card.');
+ check(page().includes('Not sent: The Go could not be saved. Try again.') && !page().includes('You wrote: '),
+  'The notice keeps only the reason.');
+ await read();
+ check(!kept() && !unsent().includes('Old card words.'),'The page does not send words that the field has.');
+
+ // A later answer of the same ask can succeed before the field takes the words.
+ const first=()=>document.querySelector('tbody[data-number="1"]');
+ const wordsInput=()=>recordDetails(first()).querySelector('[data-feedback-form] [name="words"]');
+ const box=wordsInput();
+ box.value='';box.dispatchEvent(new Event('input'));
+ box.replaceWith(Object.assign(document.createElement('input'),{type:'hidden',name:'words'}));
+ // The page of the server has no notice line, so remove the old lines before the copy.
+ loadPage();
+ refreshMarkup=listSnapshot();
+ keepWords(goWords(first(),'Earlier words.'));
+ states={'Earlier words.':'unsaved'};
+ await load();
+ check(page().includes('You wrote: “Earlier words.”'),'The notice shows the earlier words.');
+ showNotice(first(),'You answered 800.',false,'A1');
+ wordsInput().replaceWith(box);
+ bindWords(first());
+ check(box.value==='Earlier words.' && !kept(),'The field takes the earlier words.');
+ const notices=()=>[...document.querySelectorAll('.go-failure,[data-answer-notice]')].map(line=>line.textContent).join(' | ');
+ check(page().includes('You answered 800.'),'The notice of the later answer stays: '+notices());
+ check(!page().includes('Not sent: '),'The older failure does not return: '+notices());
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the Go words of an open item.")
@@ -991,7 +1037,7 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
 window.readWords=checkGoWords;window.keepWords=keepGoWords;window.pendingRows=pendingStudioRows;
 window.loadWords=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
 window.openDialogCard=item=>{activeDialogCard=item && {kind:'list',item};};
-window.placeNotice=placeAnswerNotice;
+window.placeNotice=placeAnswerNotice;window.goAddress=goPath;
 })();"""
         with patch.object(list_page, "SCRIPT", script):
             self.browser_action_sequence(r"""
@@ -1053,6 +1099,22 @@ window.placeNotice=placeAnswerNotice;
  detail.replaceChildren(...body);
  await read();
  check(unsent()===1 && field().value==='Closed words.' && !kept(),'The item is open again, so its words return to the field.');
+ clear();
+ // The page closes a card before its row goes away. An open card keeps the words out of the notice.
+ await toggle();
+ check(!recordIsOpen(second),'The card is closed before its row goes away.');
+
+ second.replaceWith(place);
+ const press={path:new URL(goAddress,location.href).pathname,
+  body:new URLSearchParams({keeper,id,ask:'A1',token:'signed',page:'',words:'Sent words.'}).toString()};
+ saveOutbox.active.set('press',press);
+ await start('Sent words.');
+ check(!page().includes('Sent words.'),'The outbox still sends the Go, so no notice shows.');
+ press.confirmed=true;
+ await read();
+ check(page().includes('You wrote: “Sent words.”'),'A confirmed press that waits for its pictures does not hide the notice.');
+ saveOutbox.active.delete('press');
+ returnRow();
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")
@@ -1170,6 +1232,11 @@ window.reloadRetries=async row=>{
  release({complete:true,words_retries:[restored]});await late;
  check(!field.value && !retryDraft(row.dataset.key),'Clear the original Tell restored during delivery.');
  check(!field.form.querySelector('[data-words-retry]'),'Ignore a late list after confirmation.');
+ const pictured='Saved words\\nImage: /old/pasted/00000000000000000000.png';
+ readback=()=>({complete:false,words_retries:[{...restored,preview:{...restored.preview,words:pictured,failed:['Sam']}}]});
+ await reloadRetries(row);
+ const retryWords=field.form.querySelector('[data-words-retry-text]')?.textContent;
+ check(retryWords==='Saved words\\nPicture','Retry words: '+retryWords);
  readback=()=>({complete:false,words_retries:[{...restored,preview:{...restored.preview,failed:['Sam']}}]});
  await reloadRetries(row);
  check(field.form.querySelector('[data-words-retry]')?.innerText.includes('Saved words'),'Show the readable Tell.');
@@ -1255,6 +1322,11 @@ window.reloadRetries=async row=>{
  check(reads===1 && lostPosts().length===4,'Read the status again when the record is back.');
  check(recordDetails(current).querySelector('[data-action-words-retries] button')?.textContent==='Retry answer delivery',
   'Let nate send the answer again when the record is back.');
+ recordDetails(current).querySelector('[data-action-words-retries] button').click();
+ check(recordDetails(current).innerText.includes('Saved. Delivery is pending.') &&
+  !recordDetails(current).querySelector('[data-action-words-retries] button'),'Show the pending text after the refused send of the words.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(recordDetails(current).innerText.includes('Sent the saved words.'),'Show the end of the Retry.');
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');
@@ -1345,7 +1417,7 @@ window.reloadRetries=async row=>{
         names = staff_names.StaffNames(staff.snapshot())
         decision, = needs_me_items.decisions(MORTY.id, row.studio.display, names)
         self.assertIsInstance(decision, needs_me_items.MissingQuestionText)
-        _, markup = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
+        _, markup, _asks = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
             owner_name=str, text=list_page.item_text_html)
         words = " ".join(re.sub(r"<[^>]+>", " ", markup).split())
         self.assertIn("This item has no question text. Open it to read it. Open Ask a question", words)
@@ -1498,6 +1570,247 @@ window.reloadRetries=async row=>{
  check(order===window.firstOrder,'Restore All after the refresh. '+order+' vs '+window.firstOrder);
 """)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the way of a question from its row.")
+    def test_question_leaves_needs_me_until_its_answer(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions")}))
+        _ = self.enterContext(fsync_skipped())
+        items = {number: self.add(title, number=number) for number, title in ((1, "Publish the report"), (2, "Start the report"))}
+        with patch.object(the_list, "now", return_value=NOW-timedelta(days=1)):
+            _ = self.request(1)
+            _ = the_list.add_ask(MORTY.id, "L2", kind=list_records.AskKind.GO, target=OWNER.id, what="Start the report.",
+                                 why="The meeting needs it.", config=False, requester=MORTY.id, source=MORTY.name)
+        helpers = r"""
+ window.shown=node=>Boolean(node?.getClientRects().length);
+ window.needsMeCount=()=>Number(document.querySelector('#filter-show-needs-me').dataset.filterCount);
+ window.place=NUMBER===1 ? ()=>row(1).querySelector('.wait-item') :
+  ()=>document.querySelector('[data-stops-now] article:has([data-go-box-form])');
+ window.askLink=()=>[...place()?.querySelectorAll('a') ?? []].find(link=>link.textContent==='Ask a question');
+ window.askWords=()=>document.querySelector('[data-list-review-dialog]').querySelector('textarea:is([name=words],[name=feedback])');
+ window.boxReady=()=>dialog.open && shown(askWords()) && document.activeElement===askWords() &&
+  document.querySelector('#list-review-title').offsetHeight>1;
+ window.undoButton=()=>document.querySelector('[data-send-undo] button');
+ window.sendQuestion=()=>[...dialog.querySelectorAll('button')].find(button=>shown(button) && button.textContent==='Ask question').click();
+ document.querySelector('#filter-show-needs-me').click();
+"""
+        open_box = "askLink().scrollIntoView({block:'center'});window.linkArea=askLink().getBoundingClientRect();window.rowTop=askLink().closest('.wait-item,[data-action]').getBoundingClientRect().top;askLink().click();"
+        leaves = r"""
+ sendQuestion();
+ check(!dialog.open,'The press closes the box.');
+ check(!shown(place()),'The press takes the row away.');
+ check(needsMeCount()===START-1,'The press changes the count: '+needsMeCount());
+"""
+        refuse_next_save = r"""
+ const send=window.fetch;
+ window.fetch=(url,options)=>{
+  if(options?.method!=='POST') return send(url,options);
+  window.fetch=send;
+  return Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
+ };
+"""
+        # A read that started before the answer can still run. Ask again until the answer shows.
+        refresh = r"""
+ setInterval(()=>{
+  dispatchEvent(new Event('focus'));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ },500);
+"""
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            for number, item in items.items():
+                with self.subTest(number=number):
+                    _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(helpers.replace("NUMBER", str(number)))
+                    start = len(items)
+                    # The Go row and its count arrive in a later read.
+                    self.studio_wait(f"shown(askLink()) && needsMeCount()==={start}")
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady()")
+                    self.studio_review_check(r"""
+ const visible=dialog.innerText.trim().split(/\s*\n\s*/).join();
+ check(visible===['Publish the report','Start the report.'][NUMBER-1]+',Cancel,Ask question','Show only the question box: '+visible);
+ const area=dialog.getBoundingClientRect();
+ const gap=Math.min(Math.abs(area.top-linkArea.bottom),Math.abs(rowTop-area.bottom));
+ check(gap<24 && area.height<260,'Show the box at its row: '+JSON.stringify([linkArea,rowTop,area]));
+ askWords().value='Which totals?';askWords().dispatchEvent(new Event('input',{bubbles:true}));
+ askWords().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ check(!dialog.open && shown(place()),'Escape closes the box and keeps the row.');
+ check(document.activeElement===askLink(),'Escape returns the focus to the button.');
+""".replace("NUMBER", str(number)))
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady() && askWords().value==='Which totals?'")
+                    self.studio_review_check(leaves.replace("START", str(start)))
+                    self.studio_wait("undoButton()")
+                    self.studio_review_check("undoButton().click();")
+                    self.studio_wait(f"shown(place()) && needsMeCount()==={start} && !document.querySelector('[data-send-undo]')")
+                    self.assertEqual(list_records.load(MORTY.id, item.id).questions, ())
+                    _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady() && askWords().value==='Which totals?'")
+                    self.studio_review_check(refuse_next_save + leaves.replace("START", str(start)))
+                    self.studio_wait(f"shown(place()) && needsMeCount()==={start} && document.body.innerText.includes('Disk full.')")
+                    self.assertEqual(self.studio_evaluate("[document.body.innerText.split('Disk full.').length-1,shown(askWords()),document.sendActive()]"), [1, False, False])
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady() && askWords().value==='Which totals?'")
+                    self.studio_review_check(leaves.replace("START", str(start)))
+                    self.studio_wait("!document.sendActive() && !document.querySelector('[data-send-undo]')")
+                    asked, = list_records.load(MORTY.id, item.id).questions
+                    self.assertEqual((asked.words, asked.answer), ("Which totals?", None))
+                    self.assertEqual(len(the_list.open_asks(list_records.load(MORTY.id, item.id))), 1)
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(helpers.replace("NUMBER", str(number)))
+                    self.assertEqual(self.studio_evaluate("[needsMeCount(),shown(place())]"), [start-1, False])
+                    self.answer_studio_question(item)
+                    self.studio_review_check(refresh)
+                    self.studio_wait(f"shown(place()) && needsMeCount()==={start}")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome replaces the detail under the question box.")
+    def test_question_box_keeps_its_words_when_the_current_detail_replaces_a_copy(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        _ = self.enterContext(fsync_skipped())
+        helpers = r"""
+ window.place=()=>row(NUMBER).querySelector('.wait-item');
+ window.askLink=()=>[...place()?.querySelectorAll('a') ?? []].find(link=>link.textContent==='Ask a question');
+ window.box=()=>dialog.querySelector('textarea[data-ask-keep]');
+ window.old=()=>dialog.querySelector('[data-old-detail]');
+ window.posts=0;
+ const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
+ const released=new Promise(resolve=>{window.release=resolve;});
+ window.fetch=async(url,options)=>{
+  if(options?.method==='POST' && url===location.pathname) posts++;
+  if(query(url).get('detail')!=='1' || query(url).has('copy')) return read(url,options);
+  await released;
+  return read(url,options);
+ };
+ document.querySelector('#filter-show-needs-me').click();
+"""
+        question = self.studio_team_question()
+        _ = self.add("Publish the report", number=2)
+        _ = self.request(2)
+        items = {2: "words", question.number: "feedback"}
+        self.assertEqual(question.number, 1)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            for number, field in items.items():
+                with self.subTest(field=field):
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(f"await openRow(row({number}));")
+                    if field == "words":
+                        _ = the_list.update(MORTY.id, "L2", {"next_step": "The second step."}, source="morty")
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(helpers.replace("NUMBER", str(number)))
+                    self.studio_wait("askLink()?.getClientRects().length")
+                    self.studio_review_check("askLink().click();")
+                    self.studio_wait(f"old() && box()?.name==='{field}' && document.activeElement===box()")
+                    self.studio_review_check(r"""
+ window.first=box();
+ first.value='Which totals?';first.dispatchEvent(new Event('input',{bubbles:true}));first.setSelectionRange(5,5);
+""")
+                    if field == "feedback":
+                        # An answer from a different device takes the question card away.
+                        self.file_team_answer(question)
+                    self.studio_review_check("release();")
+                    self.studio_wait("!old() && box() && box()!==first && document.activeElement===box()")
+                    self.assertEqual(self.studio_evaluate(
+                        "[box().name,box().value,box().selectionStart,box().selectionEnd,document.querySelector('[data-list-review-dialog]').dataset.askBox]"),
+                        ["words", "Which totals?", 5, 5, "ready"])
+                    self.studio_review_check(r"""
+ dialog.querySelector('button[data-ask-keep]').click();
+ check(!dialog.open,'The press closes the box.');
+""")
+                    self.studio_wait("!document.sendActive() && !document.querySelector('[data-send-undo]')")
+                    self.assertEqual(self.studio_evaluate("posts"), 1)
+            for identity in ("L2", question.id):
+                self.assertEqual([asked.words for asked in list_records.load(MORTY.id, identity).questions], ["Which totals?"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome opens the item again from the same page text.")
+    def test_two_questions_from_the_same_page_text_both_save(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        _ = self.enterContext(fsync_skipped())
+        questions = ["Which report?", "Which totals?"]
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            item = self.add("Publish the report", number=1)
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const read=window.fetch.bind(window);
+ window.posts=0;
+ // Each new form has the number and the token of the first form.
+ const first={};
+ window.fetch=async(url,options)=>{
+  if(options?.method==='POST' && url===location.pathname) posts++;
+  const response=await read(url,options);
+  if(![200,202].includes(response.status)) return response;
+  const text=(await response.text()).replace(/(name=\\?"(request|token)\\?" value=\\?")([^"\\]*)/g,(_,start,name,value)=>start+(first[name]??=value));
+  return new Response(text,{status:response.status,headers:response.headers});
+ };
+""")
+            for sent, words in enumerate(questions, start=1):
+                with self.subTest(words=words):
+                    self.studio_review_check(f"""
+ await openRow(row(1));
+ const form=document.querySelector('[data-feedback-form]:has(button[value="question"])');
+ form.elements.words.value='{words}';form.elements.words.dispatchEvent(new Event('input',{{bubbles:true}}));
+ // The button stays disabled until the page completes the send before it.
+ const ask=()=>document.querySelector('[data-feedback-form] button[value="question"]:enabled');await until(ask);ask().click();
+""")
+                    self.studio_wait(f"posts>={sent} && !document.sendActive() && !document.querySelector('[data-send-undo],[data-feedback-form][data-sending]')")
+            self.assertEqual([asked.words for asked in list_records.load(MORTY.id, item.id).questions], questions)
+            self.assertEqual(self.studio_evaluate("posts"), len(questions))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_go_changes_the_count_at_the_press_in_all(self) -> None:
+        _ = self.add("Report 1", number=1)
+        _ = self.request(1)
+        _ = self.request(1)
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const buttons=()=>[...row.querySelectorAll('[data-go-form] button[type=submit]')].filter(button=>button.isConnected);
+ const asks=()=>[...new Set(buttons().map(button=>button.form.elements.ask.value))];
+ const press=ask=>{
+  buttons().find(button=>button.form.elements.ask.value===ask).click();
+  return finishPost;
+ };
+ show('all');
+ const [first,second]=asks(),one=press(first);
+ check(!row.hidden && count()==='1','The item stays in Needs me for its second request.');
+ const two=press(second);
+ check(!row.hidden && count()==='0','The last Go changes the count at the press.');
+ one({needs_me:'true',open_ask:'true'});await flush();
+ check(count()==='0','The reply of the first Go does not return the count.');
+ two({reason:'Disk full.'});
+ await waitForAction(()=>asks().length===1);
+ check(count()==='1' && row.innerText.includes('Disk full.'),'A refused Go returns the count with the reason.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_go_in_the_item_window_keeps_the_new_count(self) -> None:
+        source = self.add("Open the related item", number=1)
+        report = self.add("Report 2", number=2)
+        _ = self.request(2)
+        _ = the_list.update(MORTY.id, report.id, {"marks": frozenset({list_records.ItemMark.PAUSED,
+                                                                     list_records.ItemMark.NEEDS_ME})}, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ show('all');
+ await waitForAction(()=>recordDetails(row).querySelector('[data-list-linked-card]'));
+ recordDetails(row).querySelector('[data-list-linked-card]').click();
+ await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+ const box=overlay.querySelector('[data-feedback-form]');
+ box.requestSubmit(box.querySelector('[value="unpause"]'));
+ finishPost({item_state:'Working',item_marks:'["Needs me"]',needs_me:'true',open_ask:'true',unread:'false'});
+ await waitForAction(()=>!box.dataset.sending);
+ check(count()==='1','The item waits for the Go.');
+ overlay.querySelector('[data-go-form] button[type=submit]').click();
+ check(requests.length===2 && count()==='0','The Go in the window changes the count at the press: '+count());
+ finishPost({needs_me:'false',open_ask:'false'});
+ await flush();
+ check(count()==='0','The saved Go keeps the count.');
+""", add_item=False, reduced_motion=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks simultaneous approvals.")
     def test_approval_forms_share_pending_and_saved_answers(self) -> None:
         for number in range(1, 4):
@@ -1573,6 +1886,25 @@ window.reloadRetries=async row=>{
  await flush();await flush();
  check(!document.querySelector('tbody[data-number="2"]') &&
   failuresAbove().filter(line=>line.innerText.includes('(item 2)')).length===1,'Keep one failure after removal.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the notice in the item dialog.")
+    def test_item_dialog_shows_only_the_last_refusal_of_an_open_card(self) -> None:
+        _ = self.add("Review totals", number=1)
+        _ = self.request(1)
+        self.mark(1)
+        self.browser_action_sequence(r"""
+ show('needs-me');
+ const refuse=async(detail,reason)=>{
+  detail.querySelector('[data-ask] [data-go-form] button').click();
+  finishPost({reason});await flush();
+  return [...detail.querySelectorAll('.go-failure,[data-answer-notice]')].map(line=>line.textContent).join(' | ');
+ };
+ const first=await refuse(recordDetails(row),'First refusal.');
+ check(recordIsOpen(row) && first==='Not sent: First refusal.','The open card does not show the first refusal. It shows: '+first);
+ row.querySelector('[data-wait-answer]').click();await flush();
+ const last=await refuse(document.querySelector('[data-list-linked-overlay]'),'Second refusal.');
+ check(last==='Not sent: Second refusal.','The dialog does not show only the second refusal. It shows: '+last);
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the order and the visible controls.")

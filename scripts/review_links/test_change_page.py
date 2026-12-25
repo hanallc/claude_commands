@@ -40,12 +40,14 @@ from uuid import uuid4
 
 from scripts.review_links.browser_test_support import (
     UNDO_ACTION_SCRIPT, source_retry_results, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    outage_view_script,
 )
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urgency
-from scripts.message import review_hold, roster, send, send_result, sessions
+from scripts.message import review_hold, roster, send, send_result, session_send, sessions
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
@@ -2068,8 +2070,7 @@ class ChangePageTests(unittest.TestCase):
     def test_bare_command_prints_the_console_link_and_old_changes_address_redirects(self) -> None:
         configuration = self.temporary / "config"
         _ = write_config_fixture(configuration / "console.conf",
-            "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
-            + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
+            "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
         _ = (configuration / "memory_feed.conf").write_text(f"output_folder={self.root / 'builds'}\n")
         result = self.command(change_page, change_page.main, [])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2078,7 +2079,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(self.command(change_page, change_page.main, []).stdout, result.stdout)
         console = self.request(url.path, {})
         self.assertEqual(console.status, 200)
-        self.assertIn('data-url="/console/review.html" data-title="Review"', console.body)
+        self.assertNotIn('data-page="review"', console.body)
         self.assertIn('data-url="/console/rebuilds.html" data-title="Rebuilds needed"', console.body)
         manifest = self.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST
         token = manifest.read_bytes()
@@ -2830,7 +2831,7 @@ class ChangePageTests(unittest.TestCase):
                     change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
                     change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
                 command = cast(list[str], run.call_args_list[0].args[0])
-                self.assertIn(f"session:{recipient.current_session}", command)
+                self.assertIn(f"staff:{recipient.id}", command)
                 failure = status.failed_delivery(delivery.page, delivery.row)
                 if wait:
                     self.assertIsInstance(failure, change_page.NoFailedDelivery)
@@ -2882,7 +2883,7 @@ class ChangePageTests(unittest.TestCase):
                     outcome = change_page.deliver_with_outcome(delivery, status)
                     change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
                 command = cast(list[str], run.call_args_list[0].args[0])
-                self.assertIn(f"session:{recipient.current_session}", command)
+                self.assertIn(f"staff:{recipient.id}", command)
                 if code in (0, 1):
                     self.assertEqual(outcome, change_page.DeliveryUnconfirmed(held=True, kept=True))
                     run.assert_called_once()
@@ -2896,6 +2897,22 @@ class ChangePageTests(unittest.TestCase):
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
             outcome, _ = change_page.console_words_outcome("session:fixture", "fixture", "Words", "review:test", "person")
         self.assertIsInstance(outcome, change_page.UnprovedDelivery)
+
+    def test_an_accepted_message_without_proof_is_unconfirmed_and_gets_no_second_send(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        status = change_page.DeliveryStatus(self.root)
+        for accepted in (SAVED, SUBMITTED):
+            result = subprocess.CompletedProcess([], accepted.exit_code, accepted.text, "")
+            with (self.subTest(text=accepted.text), patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                  patch.object(subprocess, "run", return_value=result) as run):
+                attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
+                delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt, (runner.id,))
+                self.assertEqual(change_page.deliver_with_outcome(delivery, status),
+                                 change_page.DeliveryUnconfirmed(held=True, kept=True))
+                run.assert_called_once()
+                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
+            self.assert_record_cleared()
 
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         from scripts.review_links import delivery_stops
@@ -3098,7 +3115,7 @@ class ChangePageTests(unittest.TestCase):
               patch.object(change_page, "send_message") as wire):
             self.assertIsInstance(change_page.send_to_staff(live.id, "fixture", "Saved words.", key="saved-action"),
                                   change_page.DeliveryConfirmed)
-            wire.assert_called_once_with(f"session:{live.current_session}", "fixture", "Saved words.",
+            wire.assert_called_once_with(f"staff:{live.id}", "fixture", "Saved words.",
                                          key="saved-action", recipient_key=live.id)
             authority.assert_not_called()
 
@@ -3325,7 +3342,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn("verdict:</dt><dd>works", content)
                 self.assert_no_delivery_controls(content)
 
-    def test_every_message_kind_resolves_a_unit_staff_id_to_its_short_live_session(self) -> None:
+    def test_every_message_kind_goes_to_the_staff_member_after_a_session_change(self) -> None:
         previous_session = staff.native_id(fixture_runtime_id("resources-previous"))
         new_session = staff.native_id(fixture_runtime_id("resources"))
         runner = fixture_member("showrunner", name="resources-unit", runtime_id=str(previous_session))
@@ -3340,18 +3357,18 @@ class ChangePageTests(unittest.TestCase):
                 delivery = change_page.submit(page, urlencode(self.answer(row, outcome, feedback)), status)
                 _ = staff.update_current_session(previous_session, new_session)
                 change_page.deliver(delivery, status)
-        self.assertEqual(sum(recipient == f"session:{new_session}" for recipient, _, _ in self.raw_messages), 3)
+        self.assertEqual(sum(recipient == f"staff:{runner.id}" for recipient, _, _ in self.raw_messages), 3)
         for detail in ("not works", "validate this", "user asks a question"):
             self.assertEqual(sum(detail in message for target, _, message in self.raw_messages
-                                 if target == f"session:{new_session}"), 1)
+                                 if target == f"staff:{runner.id}"), 1)
         self.assertTrue(all(target != "resources-unit" and target != "session:resources-unit"
                             for target, _, _ in self.raw_messages))
 
     def recipient_name(self, recipient: str) -> str:
-        if recipient.startswith("session:"):
-            member = staff.snapshot().by_current_session(recipient.removeprefix("session:"))
+        if recipient.startswith("staff:"):
+            member = staff.snapshot().by_id(staff.StaffId(recipient.removeprefix("staff:")))
             if member is None:
-                raise AssertionError("the recipient must name a current staff session")
+                raise AssertionError("the recipient must name a staff member")
             return member.name
         return recipient
 
@@ -4019,7 +4036,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
             send.return_value = None
             status.recover_deferred_alerts()
-        send.assert_called_once_with(f"session:{showrunner.current_session}", change_page.SENDER, alert["message"],
+        send.assert_called_once_with(f"staff:{showrunner.id}", change_page.SENDER, alert["message"],
                                      key=alert["key"], recipient_key=showrunner.id, purpose="alert")
         self.assertIn(f"no staff record for {showrunner.id}", errors.getvalue())
         self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
@@ -4413,7 +4430,7 @@ class ChangePageTests(unittest.TestCase):
         _ = staff.rename(self.unit.id, "x")
         current = staff.update_current_session(self.unit.id, staff.native_id(fixture_runtime_id("session-x")))
         self.assertEqual(self.request(self.page_path, self.answer(outcome="not works")).status, 303)
-        self.assertEqual(self.raw_messages[0][0], f"session:{current.current_session}")
+        self.assertEqual(self.raw_messages[0][0], f"staff:{current.id}")
         self.assertEqual(self.messages[0][0], "x")
 
     def test_a_delivery_resolves_the_staff_session_after_an_account_move(self) -> None:
@@ -4427,7 +4444,7 @@ class ChangePageTests(unittest.TestCase):
         validation = cast(dict[str, object], record["validation"])
         self.assertEqual(validation["recipients"], [owner.id])
         change_page.deliver(delivery, status)
-        self.assertEqual(self.raw_messages[-1][0], f"session:{moved.current_session}")
+        self.assertEqual(self.raw_messages[-1][0], f"staff:{moved.id}")
 
     def test_tabs_with_waiting_changes_keep_their_order_before_empty_tabs(self) -> None:
         other = self.temporary / "change-review - zeta.md"
@@ -5295,7 +5312,7 @@ class ChangePageTests(unittest.TestCase):
             for render in renderers:
                 with self.subTest(height=height, render=render), patch.object(conf, "read", wraps=conf.read) as read:
                     content = render().decode()
-                    self.assertRegex(content, rf'<textarea (?:data-[a-z-]+ )*id="feedback-C1" name="feedback" rows="{height}">\n</textarea>')
+                    self.assertRegex(content, rf'<textarea (?:data-[a-z-]+(?:="[^"]*")? )*id="feedback-C1" name="feedback" rows="{height}">\n</textarea>')
                     self.assertIn('label,textarea{display:block}', content)
                     self.assertIn('resize:vertical', content)
                     self.assertEqual(sum(call.args == ("review_links",) for call in read.call_args_list), 1)
@@ -5667,7 +5684,7 @@ class ChangePageTests(unittest.TestCase):
                 wire = Mock(side_effect=[first_result, stopped, sent])
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(change_page, "alert_delivery_failures") as alert,
-                      patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+                      patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
                     change_page.deliver(delivery, status)
                     self.assertTrue(change_page.has_unsent_questions(status))
                     if case in ("answered", "closed"):
@@ -5740,7 +5757,7 @@ class ChangePageTests(unittest.TestCase):
         assert isinstance(delivery, change_page.MessageDelivery)
         wire = Mock(side_effect=[subprocess.CompletedProcess([], 2, "", "The recipient is offline."), subprocess.TimeoutExpired("send.py", 55)])
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE), redirect_stderr(StringIO()),
-              patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
+              patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired))):
             change_page.deliver(delivery, status)
         self.assertEqual([cast(float, call.kwargs["timeout"]) for call in wire.call_args_list], [55, 55])
         self.assertTrue(change_page.has_unsent_questions(status))
@@ -6439,6 +6456,81 @@ class ChangePageTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
                 self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_answer_stays_in_view_until_the_reply_when_the_browser_cannot_store_it(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ try{
+  const row=current,form=row.querySelector('form'),field=form.elements.feedback;
+  field.value='Keep my words.';
+  let reply;
+  window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
+   new Promise(resolve=>{reply=resolve;});
+  const saving=save(row,form,'feedback');
+  await motion.settled();
+  const open=()=>!field.readOnly && [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled);
+  if(current!==row || form.hidden || field.value!=='Keep my words.') failures.push('The words left before the reply.');
+  if(!field.readOnly || open() || [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled))
+   failures.push('The answer can change before the reply.');
+  reply(Response.json({reason:'The server refused it.'},{status:409}));
+  await saving;
+  if(current!==row || form.hidden || field.value!=='Keep my words.' || !open()) failures.push('The refusal did not open the box again.');
+  const again=save(row,form,'feedback');
+  await motion.settled();
+  reply(Response.json({answer:''}));
+  await again;
+  if(current===row || waiting().includes(row)) failures.push('The answer did not advance after the reply.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = self.browser("changes")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
+        probe = "<script>" + outage_view_script() + r"""
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ const until=async(ready,reason)=>{
+  for(const end=performance.now()+8000;!ready();await new Promise(resolve=>setTimeout(resolve,10)))
+   if(performance.now()>end) throw new Error(reason);
+ };
+ Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ try{
+  const row=current,form=row.querySelector('form'),field=form.elements.feedback,sent=[];
+  const buttons=()=>[...form.querySelectorAll('button[name=outcome]')];
+  field.value='Keep my words.';
+  let reply;
+  window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+   sent.push(new Headers(options.headers).get('X-Undo-Request'));
+   return consoleDown ? Promise.reject(new TypeError('The connection broke.')) : new Promise(resolve=>{reply=resolve;});
+  };
+  const saving=save(row,form,'feedback');
+  await until(shownPress,'The outage page does not name the press.');
+  if(!/^Send feedback on “.+”, with your words, at \d\d:\d\d \+07\.\s+This browser keeps it and sends it when the console is back\.$/.test(shownPress()))
+   failures.push(shownPress());
+  const waits=()=>current===row && !form.hidden && field.readOnly && field.value==='Keep my words.' && buttons().every(button=>button.disabled);
+  if(!waits()) failures.push('The box does not wait with its words.');
+  consoleDown=false;
+  await until(()=>reply && !document.getElementById('console-down').open,'The page did not send the answer again.');
+  if(!waits()) failures.push('The box does not wait for the reply.');
+  if(!sent[0] || new Set(sent).size!==1) failures.push('A repeat has a different request number.');
+  reply(Response.json({reason:'The server refused it.'},{status:409}));
+  await saving;
+  if(current!==row || form.hidden || field.readOnly || field.value!=='Keep my words.' || buttons().every(button=>button.disabled))
+   failures.push('The box did not open again with the same words.');
+  if(saveOutbox.lastPress()) failures.push('A press with a reply is still the last press.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = self.browser("changes")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:

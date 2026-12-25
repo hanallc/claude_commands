@@ -12,7 +12,7 @@ from functools import partial
 import argparse
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as local_time, timezone
 from difflib import get_close_matches
@@ -2837,6 +2837,16 @@ def check_saved_scene_kept(log: Path, port: int) -> None:
         raise Failure(f"Hana did not keep the saved scene: line {number} shows '{marker}': {line.strip()} (log kept at {kept})")
 
 
+def held_copy_locks(root: Path) -> tuple[int, ...]:
+    """Pass on the caller's lock only when it holds root, or nix_env refuses that numbered copy as busy."""
+    lock = os.environ.get(build_folders.NUMBERED_COPY_LOCK_ENV, "")
+    if lock.isdecimal():
+        with suppress(OSError, OverflowError):
+            if os.path.samestat(os.fstat(int(lock)), root.with_name(root.name + ".lock").stat()):
+                return (int(lock),)
+    return ()
+
+
 def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -2881,14 +2891,14 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             saved.copy_into(config)
         log = launch_folder / "hana.log"
         command = [
-            "env", f"XDG_CONFIG_HOME={config}", *([f"HOME={launch_folder}"] if saved is not None else []),
+            "/usr/bin/env", f"XDG_CONFIG_HOME={config}", *([f"HOME={launch_folder}"] if saved is not None else []),
             f"BRP_EXTRAS_PORT={port}",
             f"HANA_TEST_PURPOSE={purpose.strip()}", f"HANA_TEST_OWNER={owner}",
             f"BEVY_ASSET_ROOT={root / 'crates' / 'hana'}", str(executable),
         ]
-        direnv = shutil.which("direnv")
-        if direnv is not None and (root / ".envrc").exists():
-            command = [direnv, "exec", str(root), *command]
+        if shutil.which("direnv") is not None and (root / ".envrc").exists():
+            library = Path(__file__).resolve().parents[1] / "lib"
+            command = [str(library / "py"), str(library / "nix_env.py"), "exec", *command]
         if sys.platform == "darwin":
             print("hana_shot: macOS ignores XDG_CONFIG_HOME; this Hana reads your real config", file=sys.stderr)
         process: subprocess.Popen[bytes] | None = None
@@ -2896,7 +2906,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             with log.open("wb") as handle:
                 process = subprocess.Popen(
                     command, cwd=root, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
-                    start_new_session=True,
+                    start_new_session=True, pass_fds=held_copy_locks(root),
                 )
             state: LaunchState = {
                 "pid": process.pid,
@@ -2934,7 +2944,8 @@ def wait_ready(brp: Brp, process: subprocess.Popen[bytes], log: Path) -> None:
     deadline = time.monotonic() + ready_seconds
     while True:
         if process.poll() is not None:
-            lines = panic_lines(log, hana_shot_settings=hana_shot_settings)
+            lines = (panic_lines(log, hana_shot_settings=hana_shot_settings)
+                     or log.read_text(errors="replace").strip().splitlines()[-1:])
             detail = ("; " + " | ".join(lines)) if lines else ""
             raise Failure(f"Hana exited with {process.returncode} during startup{detail}")
         if READY_LOG_LINE in log.read_text(errors="replace"):
@@ -2966,7 +2977,7 @@ def process_alive(pid: int) -> bool:
 def same_binary(pid: int, binary: str) -> bool:
     """Whether one argument of pid is the recorded binary; a process that exits during the read does not count.
 
-    A wrapper (direnv, env) counts: its arguments name the binary before it execs into it.
+    A wrapper (nix_env, env) counts: its arguments name the binary before it execs into it.
     """
     if sys.platform == "darwin":
         listing = subprocess.run(

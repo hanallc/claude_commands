@@ -35,6 +35,8 @@ from scripts.review_links.review_events import ReviewLog
 from scripts.production.record_store import state_root as state_root
 
 ANSWER_SECTION = record_store.section("Answer")
+# Each report key of an investigation starts with this text.
+KEY_START = "investigation/"
 
 
 class InvestigationState(StrEnum):
@@ -312,8 +314,8 @@ def list_paths_by_owner(*, sources: list[Path] | None = None) -> dict[staff.Staf
     paths: dict[staff.StaffId, list[Path]] = {}
     if not list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources):
         return paths
-    for row in list_records.scan_list_records():
-        report = row.item.report
+    for row in list_records.scan_list_records(naming=(KEY_START,)):
+        report = list_records.ask_report(row.item)
         if not isinstance(report, list_records.ListReport) or report.evidence_key not in row.item.record_details:
             continue
         family, _, value = report.evidence_key.partition("/")
@@ -334,7 +336,8 @@ def find_submission(owner: staff.StaffId, kind: InvestigationKind, request_id: s
         if f"investigation/{owner}/{item.id}" not in item.record_details:
             continue
         scope = new_item_dialog.submission_key(new_item_dialog.SubmissionKind(kind.value), owner, item.id, request_id)
-        if isinstance(item.report, list_records.ListReport) and item.report.submission_scope == scope:
+        report = list_records.ask_report(item)
+        if isinstance(report, list_records.ListReport) and report.submission_scope == scope:
             path = list_records.item_store(row.keeper).path(item.id)
             return path, read_investigation(path)
     return NoListSubmission.ABSENT
@@ -343,7 +346,7 @@ def find_submission(owner: staff.StaffId, kind: InvestigationKind, request_id: s
 def read_investigation(path: Path, sources: list[Path] | None = None) -> Investigation:
     keeper = staff.StaffId(path.parent.parent.name)
     item = list_records.load(keeper, path.stem, sources=sources)
-    report = item.report
+    report = list_records.ask_report(item)
     if not isinstance(report, list_records.ListReport) or report.evidence_key not in item.record_details:
         raise InvestigationError(f"{item.id}: no investigation for owner {item.owner}")
     key = report.evidence_key

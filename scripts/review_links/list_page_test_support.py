@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
+from xml.etree import ElementTree
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
@@ -34,14 +35,15 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production.question_test_support import legacy_question_store
 from scripts.review_links.test_page_question import question_outcome
-from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
+from scripts.production import (change_review, delivery_state, investigation, item_changes, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
-from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
+from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
@@ -146,9 +148,10 @@ AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The item form did not load.'));},6000);
  function ready(){
   const form=recordDetails(row).querySelector('[data-feedback-form]');
-  if(form){observer.disconnect();clearTimeout(timer);resolve(form);}
+  // The current detail replaces an old one.
+  if(form && !recordDetails(row).querySelector('[data-old-detail]')){observer.disconnect();clearTimeout(timer);resolve(form);}
  }
- observer.observe(row,{childList:true,subtree:true});ready();
+ observer.observe(row,{childList:true,subtree:true,attributeFilter:['data-old-detail']});ready();
 }))"""
 
 
@@ -298,6 +301,25 @@ def closes_idle_chrome[**P](test: Callable[P, None]) -> Callable[P, None]:
     _RUNS_LAST.add(test.__name__)
     return test
 
+
+WAIT_FOR_LIST_CHANGE = r"""
+ const changed=test=>new Promise(resolve=>{
+  const observer=new MutationObserver(ready);
+  function ready(){if(test()){observer.disconnect();resolve();}}
+  observer.observe(document.body,{attributes:true,childList:true,subtree:true,characterData:true});
+  ready();
+ });
+"""
+
+
+def sequence_section(markup: str) -> ElementTree.Element:
+    body = markup.split('<section class="item-sequence"', 1)[1].split('</section>', 1)[0]
+    return ElementTree.fromstring(re.sub(r' (data-[a-z-]+|hidden)(?=[ >])', r' \1=""', f'<section{body}</section>'))
+
+
+def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
+    return [[int(box.attrib["data-sequence-number"]) for box in column.findall("ol/li")]
+            for column in section.findall(".//ol[@class='sequence-line']/li")]
 
 
 class ListPageFixture(unittest.TestCase):
@@ -570,14 +592,15 @@ class ListPageFixture(unittest.TestCase):
         class Handler(serve.ReviewLinksHandler):
             @override
             def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
-                                request_started: float, *, conditional: bool, seen: str) -> None:
+                                request_started: float, *, conditional: bool, seen: str,
+                                waiting: tuple[waiting_presses.WaitingPress, ...]) -> None:
                 page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen)
+                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen, waiting=waiting)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -934,6 +957,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
             "clickCount": 0 if kind == "mouseMoved" else 1,
         }, browser.session)
+
+    def render_sequence_detail(self, item: list_records.ListItem) -> str:
+        root = self.root / "reviews"
+        return list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                           status=change_page.DeliveryStatus(root), review_records={}).decode()
 
     def add_after(self, item: list_records.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
         """Make an item come After the named items, as the Order choice saves it."""
@@ -1539,9 +1567,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         members = staff.StaffSnapshot((MORTY, owner))
         with (patch.object(staff, "snapshot", return_value=members),
               patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})):
-            sent = review_submissions.submit(new_item_dialog.NewItemRequest(
-                f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
-                'Which layout should I use?', new_item_dialog.NoEvidence()))
+            with legacy_question_store():
+                sent = review_submissions.submit(new_item_dialog.NewItemRequest(
+                    f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
+                    'Which layout should I use?', new_item_dialog.NoEvidence()))
             with patch.object(answer_sources, 'file_saved_submission'):
                 self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
             item = self.add("Check the linked Response")
@@ -1718,7 +1747,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   return readyDetail(item);
  }
  async function readyDetail(item){
-  await until(()=>recordDetails(item)?.querySelector('.list-panel'));
+  // The current detail replaces an old one.
+  await until(()=>recordDetails(item)?.querySelector('.list-panel') && !recordDetails(item).querySelector('[data-old-detail]'));
   return recordDetails(item);
  }
  async function open(link){
@@ -1738,6 +1768,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         self.assertNotIn("exceptionDetails", result, result)
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
+
+    @staticmethod
+    def clear_list_memory() -> None:
+        """Clear the List items, the rows and the changes that the process keeps, as a restart does."""
+        for module, name in ((the_list, "_after_indexes"), (the_list, "_decoded_projections"), (list_records, "_kept_items"),
+                             (list_records, "_decoded_items"), (item_changes, "_kept_changes")):
+            cast(dict[object, object], getattr(module, name)).clear()
 
     def linked_change_records(self, item: list_records.ListItem | None = None) -> tuple[
             list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
@@ -1903,7 +1940,8 @@ window.fixtureRefreshList=async()=>{
   let item;
   await ready(()=>{
    item=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
-   return dialog.open && recordDetails(item)?.querySelector('.list-panel');
+   const detail=item && recordDetails(item);
+   return dialog.open && detail?.querySelector('.list-panel') && !detail.querySelector('[data-old-detail]');
   },'the loaded detail of the linked item');
   return item;
  };
@@ -2387,7 +2425,7 @@ window.fixtureRefreshList=async()=>{
   'Both retries use the original signed request.');
 """)
 
-    def studio_team_question(self) -> list_records.ListItem:
+    def studio_team_question(self, *, refusal: update_registration.RefusalCard | None = None) -> list_records.ListItem:
         members = staff.snapshot()
         parts = update_registration.QuestionParts(
             ask="Which layout should the Review page use?",
@@ -2397,6 +2435,9 @@ window.fixtureRefreshList=async()=>{
         )
         question = update_registration.OutstandingItem(since=NOW.strftime("%Y-%m-%dT%H:%M"), text=parts["ask"],
             question=update_registration.question_text(parts), asked_by=DWIGHT.id, parts=parts)
+        if refusal is not None:
+            question["permission_refusals"] = ["refusal-1"]
+            question["refusal_card"] = refusal.fields()
         folder = record_store.default_question_folder(MORTY.id)
         folder.mkdir(parents=True, exist_ok=True)
         record = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-layout.md",
@@ -2408,6 +2449,12 @@ window.fixtureRefreshList=async()=>{
 
     def answered_team_question(self) -> list_records.ListItem:
         item = self.studio_team_question()
+        self.file_team_answer(item)
+        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
+        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
+        return answered
+
+    def file_team_answer(self, item: list_records.ListItem) -> None:
         prompt, = the_list.question_item_exchanges(item)
         prompt = replace(prompt, answer=list_exchange.ExchangeAnswer(
             "Use the wide layout.", NOW - timedelta(minutes=10), list_exchange.AnswerRead.NOT_TRACKED))
@@ -2420,9 +2467,6 @@ window.fixtureRefreshList=async()=>{
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt,), item.title, linked=destination, owner=OWNER.id, members=members)
             _ = the_list.file_exchanges(source, (prompt, reply), item.title, linked=destination, owner=OWNER.id, members=members)
-        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
-        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
-        return answered
 
     def render_item_links_panel(self, entry: list_page.ListRecord, sections: str, today: datetime,
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
@@ -2802,7 +2846,8 @@ window.fixtureRefreshList=async()=>{
 
     def studio_wait(self, condition: str) -> None:
         result = self.studio_evaluate("""(async()=>{
- const end=performance.now()+8000;
+ // A save can be slow on a busy machine. The limit is below the 20 s limit of the browser command.
+ const end=performance.now()+18000;
  while(!(CONDITION)){
   if(performance.now()>end) return false;
   await new Promise(resolve=>requestAnimationFrame(resolve));
@@ -2828,20 +2873,25 @@ window.fixtureRefreshList=async()=>{
 })()""".replace("NUMBERS", json.dumps(numbers)))
 
     def answer_studio_question(self, item: list_records.ListItem) -> None:
-        question, = list_records.load(MORTY.id, item.id).questions
+        question = list_records.load(MORTY.id, item.id).questions[-1]
         recipient = staff.snapshot().by_id(question.recipient_id(MORTY.id))
         assert recipient is not None
         with (patch.object(staff, "caller_identity", return_value=recipient.current_session),
               redirect_stdout(io.StringIO())):
-            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--keeper", MORTY.id,
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id, "--keeper", MORTY.id,
                                             "--text", "The check passed."]), 0)
 
     def answered_item(self, title: str) -> list_records.ListItem:
-        item = self.add(title)
+        return self.answer_question_on(self.add(title))
+
+    def ask_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(list_page.submit(self.root / "reviews", urlencode(self.fields(item, "question", words="Is it ready?"))))
-        self.answer_studio_question(item)
+        return list_records.load(MORTY.id, item.id)
+
+    def answer_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
+        self.answer_studio_question(self.ask_question_on(item))
         return list_records.load(MORTY.id, item.id)
 
     def held_action_steps(self, item: list_records.ListItem, action: str, words: str, before: str, show: str) -> list[str]:
@@ -3005,6 +3055,8 @@ window.fixtureRefreshList=async()=>{
  const loseHoldResult=LOSE_HOLD_RESULT,tellAfterFailure=TELL_AFTER_FAILURE,holdReads=[];
  const expectedDraft=tellAfterFailure ? '' : 'A separate edit for later.';
  const check=(ok,message)=>{if(!ok) failures.push(message);};
+ // The click below reads each reply of the page. A request of this test is not a reply of the page.
+ const testFetch=window.fetch.bind(window);
  const until=async(test,message)=>{
   const end=performance.now()+10000;
   while(!test()){
@@ -3018,7 +3070,8 @@ window.fixtureRefreshList=async()=>{
  const form=()=>win().recordDetails(row())?.querySelector('[data-feedback-form]');
  const open=async()=>{
   if(!win().recordIsOpen(row())) row().querySelector('.list-toggle').click();
-  await until(form,'The item did not load its feedback form.');
+  await until(()=>form() && !win().recordDetails(row()).querySelector('[data-old-detail]'),
+   'The item did not load its feedback form.');
  };
  const words=()=>form().elements.words;
  const edit=value=>{words().value=value;words().dispatchEvent(new (win().Event)('input'));};
@@ -3080,7 +3133,7 @@ window.fixtureRefreshList=async()=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resuming=click();
-  if(saveFails) await fetch('/let-saves-work',{method:'POST'});
+  if(saveFails) await testFetch('/let-saves-work',{method:'POST'});
   const resumed=await resuming;
   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
    'The original request confirms delivery after reload.');
@@ -3240,7 +3293,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
         markup = re.sub(r'data-park-retry-seconds="[^"]+"', 'data-park-retry-seconds="0"', markup, count=1)
         setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
 const requests=[],wordsStatusRequests=[],goWordsReads=[],itemSnapshots=new Map();
-let goWordsState=()=>undefined,goItemClosed=()=>false;
+let goWordsState=()=>undefined,goItemClosed=()=>false,goItemField=()=>true;
 const initialCards=new Map();
 let replies=0,results=0;
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
@@ -3290,7 +3343,8 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
  if(path===''' + json.dumps(go_ledger.GO_WORDS_PATH) + '''){
   const asked=options.body.getAll('go-words').map(text=>new URLSearchParams(text));
   goWordsReads.push(asked);
-  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState),closed:asked.map(goItemClosed)})};
+  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState),closed:asked.map(goItemClosed),
+   words_field:asked.map(goItemField)})};
  }
  const hold=new Headers(options.headers).get('X-Undo-Request');
  if(lostHold && hold===lostHold && !options.keepalive){
@@ -3327,6 +3381,13 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   return {id:request.get('request'),token:request.get('token')};
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ // A question closes the item at the press, so a later step opens it again.
+ const openItem=async()=>{
+  const current=document.querySelector('[data-number="OPEN_NUMBER"]');
+  if(!recordIsOpen(current)) current.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(current).querySelector('[data-feedback-form]'));
+  return form=recordDetails(current).querySelector('[data-feedback-form]');
+ };
  const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
  // The page gets a reply after the outbox reads all its bytes.
  const flush=async()=>{

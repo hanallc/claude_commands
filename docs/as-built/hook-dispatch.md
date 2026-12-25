@@ -70,8 +70,10 @@ holds a conversation file. Reads and memory files stay allowed. The check reads 
 text, so a script that builds the path at run time gets past it.
 A `>` inside a quoted word before a conversation file also counts as a redirection, because a program can run that word
 as code. Only a known reader is excepted (`is_reader`): `grep`, `rg`, `jq`, and `python -c` code that only reads, also behind
-`env -C`. Such code imports only `READER_MODULES`, opens files only in a literal read mode, and starts no program
-(`python_only_reads`). An unknown program or module keeps the refusal.
+`env -C`. Such code imports only `READER_MODULES` and opens files only in a literal read mode (`python_only_reads`).
+If its text also holds a word of a run or a write, as code or as data, it passes only when each attribute, from-import
+and built-in is a known reading name (`READER_NAMES`, `READER_BUILTINS`). An unknown program, module or name keeps the refusal.
+The check finds the known forms of a write from Python. It does not find every form.
 Known limits: the full text of `eval`, `ssh` and a shell behind `timeout`, `xargs` or `env -C` is not read as shell code,
 and `echo x >| <conversation file>` passes.
 The refusal names `send.py received NAME HH:MM` to print a read message again. It names no `cp`: Claude Code
@@ -160,6 +162,9 @@ that turns it on again.
   `SystemExit` supplies the exit code. Hook files can still run directly as scripts.
 - The dispatcher enforces each deadline. It kills and reaps a child that exceeds its budget.
   The dispatcher discards that child's output and continues with the next hook.
+- The basedpyright hook runs its check in a separate process group.
+  It starts to stop the complete group after 10 seconds, and also when SIGTERM, SIGINT or SIGHUP ends the hook.
+  SIGKILL of the hook does not stop the group.
 - The dispatcher uses no signal handler. Each hook runs with its own signal state.
 - A separate worker has 10 seconds to preload the shared libraries and report readiness.
   If the worker misses the deadline, the dispatcher kills and reaps it. The dispatcher then runs the hooks without shared imports.

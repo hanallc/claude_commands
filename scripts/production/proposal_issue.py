@@ -62,6 +62,8 @@ NUMBER = re.compile(r"P(\d+)")
 # The vault keeps closed issues under archive/ beside the issues folder; their numbers stay taken.
 ARCHIVE = "archive"
 STYLE_AREA = "style"
+# Each report key of a proposal starts with this text.
+KEY_START = "proposal/"
 
 
 class Refusal(ValueError):
@@ -733,10 +735,13 @@ def list_proposals(owner: staff.StaffId | None = None, identity: str = "") -> It
 
 def proposal_sources(identity: str = "", *, naming: tuple[str, ...] = ()
                      ) -> Iterator[tuple[Issue, new_records.ProposalDetails, Path]]:
-    """Return each List proposal with the file that holds its state. With naming, read only the rows that hold a key."""
+    """Return each List proposal with the file that holds its state. With naming, read only the rows that hold a key.
+
+    Without naming, decode only the rows that hold a proposal key.
+    """
     members = staff.snapshot()
     only_items = frozenset((identity,)) if identity else list_records.AllItems.INCLUDED
-    rows = list_records.scan_list_records(only_items=only_items, naming=naming)
+    rows = list_records.scan_list_records(only_items=only_items, naming=naming or (KEY_START,))
     for row in rows:
         path = list_records.item_store(row.keeper).path(row.item.id)
         for report in list_records.item_reports(row.item):
@@ -753,6 +758,7 @@ class NewProposal:
     title: str
     words: str
     details: new_records.ProposalDetails
+    item_type: list_records.ItemType
     route: new_records.ListFilingRoute | None = None
     submission: new_item_dialog.ReviewSubmission | None = None
     before_write: Callable[[str, Path], None] = lambda _id, _path: None
@@ -792,7 +798,8 @@ def _publish_list_draft(path: Path, draft_file: Path, selected_text: str, today:
         fields = proposal_details(draft.text)
         fields["requested_path"] = str(path)
         fields["draft_digest"] = digest
-        return NewProposal(draft.owner, " ".join(path.stem.split()), body, fields).file().value(NUMBER_FIELD)
+        return NewProposal(draft.owner, " ".join(path.stem.split()), body, fields,
+                           list_records.ItemType.PROPOSAL).file().value(NUMBER_FIELD)
 
 
 def _file_list_report(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId) -> None:
@@ -908,7 +915,8 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                     return saved
             facts: new_records.ProposalDetails = {"fields": {"proposed_by": [recipient]}, "waiting_why": why,
                                                    "review_submission": new_item_dialog.stored_submission(details)}
-            return NewProposal(recipient, title, words, facts, route, details, before_write).file()
+            return NewProposal(recipient, title, words, facts, list_records.ItemType.PROPOSAL,
+                               route, details, before_write).file()
     with _folder_lock(folder), proposal_numbers() as numbers:
         folders = _proposal_folders(folder, recipient, strict=True, require_existing_document=True)
         names = {path.name for path in record_store.stored_paths(folders, strict=True)}
@@ -1750,7 +1758,7 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             words = draft[len(header.opening) + sum(map(len, header.lines)) + len(header.closing):]
             approved = header.decoded_fields().get("stage") == [IN_PROGRESS_STAGE]
             saved = NewProposal(decision_owner, " ".join(path.stem.split()), words, proposal_details(draft),
-                                result_file=result_file, approved=approved).file()
+                                list_records.ItemType.ENHANCEMENT, result_file=result_file, approved=approved).file()
             filed_at(saved.path)
             return True
         names = {record.name for record in records}

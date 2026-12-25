@@ -58,7 +58,7 @@ except FileNotFoundError:
     pass
 
 from scripts.build_queue import execution_identity
-from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue import admission_code, pending_replacement, placement, snapshot_codec
 from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
@@ -122,6 +122,10 @@ class _QueueUnreachable(Exception):
     pass
 
 
+class PlacementStatusUnreachable(wire.AdmissionUnavailable):
+    """The service gave no answer about a placement. A refusal or an unusable answer is not this error."""
+
+
 # place-step --no-retry exits with this status in an outage; the caller's shell waits and calls again.
 PLACEMENT_OUTAGE_STATUS = 69
 
@@ -159,7 +163,9 @@ def _outage_last_line() -> float | None:
 
 @contextmanager
 def outage_hand_off(since: float | None, noticed: float | None) -> Generator[None]:
-    """A placement call in this scope raises OutageHandOff in an outage, so no Python process waits it out (List 2710).
+    """A placement, build history or token report call in this scope raises OutageHandOff in an outage.
+
+    So no Python process waits out the outage (List 2710).
 
     since and noticed continue an outage that an earlier call handed off; None starts a new one.
     """
@@ -535,8 +541,9 @@ def placement_status(episode: str, attempt: str) -> status_wire.PlacementStatusR
 def _print_placement_permission(episode: str, attempt: str) -> int:
     """Read launch permission once within the query time limit.
 
-    The service accepts a settled refusal after consumption only with proof that nothing started,
-    so `not_started` leaves no Mac cleanup to confirm.
+    The service accepts a settled refusal after consumption only with proof that nothing of the step runs,
+    so `not_started` needs no confirmed Mac cleanup. An earlier command can have ended with success.
+    The claim watcher releases a kept claim. After `unreachable`, the next step for the Mac can also take it over.
     """
     reply = _query(status_wire.PlacementStatusRequest(episode, attempt, include_permission=True))
     if isinstance(reply, status_wire.PlacementStatusReply) and isinstance(reply.status, status_wire.KnownPlacementStatus):
@@ -558,7 +565,12 @@ def _print_placement_permission(episode: str, attempt: str) -> int:
 
 
 def _print_placement_status(episode: str, attempt: str) -> int:
-    status = placement_status(episode, attempt).status
+    try:
+        status = placement_status(episode, attempt).status
+    except PlacementStatusUnreachable:
+        # The Mac cargo gate reads this record as a lost link. A refusal prints no record.
+        print("unreachable\t-\t-\t-\t-\t-")
+        raise
     if isinstance(status, status_wire.UnknownPlacementStatus):
         print("unknown\t-\t-\t-\t-\t-")
         return 1
@@ -592,8 +604,8 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
             raise RunReplaced(line)
         if reply.reason.startswith(NAMED_MACHINES_RULE):
             raise NamedMachinesRefused(reply.reason)
-        if reply.reason.startswith("--replace "):
-            raise PlacementRefused(reply.reason)
+        if replacement_refused(reply.reason):
+            raise ReplacementRefused(reply.reason)
         raise wire.AdmissionUnavailable(reply.reason)
     if isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted, wire.PlacementWait, wire.DispatchStatus)):
         return reply
@@ -602,9 +614,13 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
 
 def acquire_placement(request: wire.PlacementRequest
                       ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | LeftQueue:
+    return or_left_queue(lambda: request_placement(request))
+
+
+def or_left_queue[Answer](ask: Callable[[], Answer]) -> Answer | LeftQueue:
     """Return cancellation as an outcome for callers outside the command parser."""
     try:
-        return request_placement(request)
+        return ask()
     except _QueueLeft:
         return LeftQueue()
 
@@ -618,8 +634,8 @@ def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", rep
     if isinstance(reply, wire.Refused):
         if (line := replaced_line(reply.reason, unit)) is not None:
             raise RunReplaced(line)
-        if reply.reason.startswith("--replace "):
-            raise PlacementRefused(reply.reason)
+        if replacement_refused(reply.reason):
+            raise ReplacementRefused(reply.reason)
         if not report_refusal:
             raise wire.AdmissionUnavailable(reply.reason)
     raise wire.AdmissionUnavailable("invalid prerequisite answer")
@@ -919,6 +935,10 @@ class NamedMachinesRefused(PlacementRefused):
     """The queue refused the named machines of a caller that is not a showrunner (List 845)."""
 
 
+class ReplacementRefused(PlacementRefused):
+    """The service refused the --replace run ids, so the run never entered the line (List 590)."""
+
+
 def replaced_line(reason: str, unit: str) -> str | None:
     """Give the line for a refusal that ends a replaced or withdrawn run, or None for another refusal."""
     if reason == WITHDRAWN_REASON:
@@ -926,6 +946,11 @@ def replaced_line(reason: str, unit: str) -> str | None:
     if reason == REPLACED_REASON:
         return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
     return None
+
+
+def replacement_refused(reason: str) -> bool:
+    """True for the service's refusal of the --replace run ids."""
+    return reason.startswith("--replace ")
 
 
 def _refused(reason: str, *, checker: bool = False) -> wire.Refused:
@@ -1117,6 +1142,9 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
             reply = _run_admission(request, on_wait, refresh, attempt, retry, resolved, refuse)
         else:
             reply = _control_reply(request, retry, resolved, refuse)
+        if (isinstance(request, (wire.AdmitRequest, wire.PlacementRequest))
+                and isinstance(reply, (wire.Admitted, wire.Assignment, wire.LocalPlacementGranted))):
+            pending_replacement.end_pending(request.run)
         if (isinstance(request, wire.PlacementRequest) and isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted))
                 and reply.item is None and request.identity.item is not None):
             reply = replace(reply, item=request.identity.item)
@@ -1126,6 +1154,8 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
     except _QueueLeft:
         return LeftQueue()
     except _QueueUnreachable as error:
+        if isinstance(request, status_wire.PlacementStatusRequest):
+            raise PlacementStatusUnreachable(str(error)) from error
         if not owns_retry:
             raise
         return refuse(str(error))
@@ -1323,6 +1353,8 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
         except OSError as error:
             if placement_control and isinstance(error, (FileNotFoundError, ConnectionRefusedError)):
                 reason = "no socket" if isinstance(error, FileNotFoundError) else "connect refused"
+                if isinstance(request, status_wire.PlacementStatusRequest):
+                    raise PlacementStatusUnreachable(reason) from error
                 raise wire.AdmissionUnavailable(reason) from error
             if retry.launch_without_wait:
                 return deadline_reply()
@@ -1334,7 +1366,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
             if restarted:
                 continue
             outage: _NoRetry | None = _no_retry
-            if (outage is not None and bound_outage and isinstance(request, wire.PlacementRequest)
+            if (outage is not None and bound_outage
                     and not isinstance(configuration, wire.CleanupTiming)):
                 since: float = outage.since if outage.since is not None else time.time()
                 if time.time() - since >= configuration.unreachable_limit_seconds:
@@ -1988,6 +2020,7 @@ class PlacementWaitNotice:
     sampled_at: float | None = None
     episode: str = ""
     exclusion_line: str = ""
+    named_wait: str = ""
 
 
 def first_hana_image_notice() -> bool:
@@ -2099,6 +2132,8 @@ class WaitOutput:
     held: bool = False
     last_reasons: tuple[str, ...] = ()
     exclusion_line: str = ""
+    # The last wait for one machine that has its own words; a different line ends it.
+    named_wait: str = ""
     last_position: int = 0
     last_holder: records.WaitHolder | UnseenWaitHolder = field(default_factory=UnseenWaitHolder)
     on_event: Callable[[str], None] = field(default=lambda _event: None)
@@ -2110,8 +2145,17 @@ class WaitOutput:
     announced_hana_image_stale: bool = False
     status_open: bool = False
     local_reason: str = field(default_factory=lambda: os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
+    # The last reply says that the run's Mac permission has no effect (List 6427).
+    permission_text: str = ""
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
+
+    def place_text(self) -> str:
+        """Say why the run waits for natedev or does not use its permission, or nothing."""
+        local = f"runs on natedev: {self.local_reason}" if self.local_reason else ""
+        # The exclusion line can name the permission already.
+        permission = "" if self.permission_text in self.exclusion_line else self.permission_text
+        return "; ".join(text for text in (local, permission) if text)
 
     def terminal_stream(self, stream: TextIO) -> TextIO:
         """Keep the stream interface and close the status line before writes."""
@@ -2165,14 +2209,21 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
+            without_place = placement.FixedExclusion(placement.MAC_PERMISSION_WITHOUT_PLACE)
+            self.permission_text = (without_place.reason if any(candidate.eligibility == without_place
+                                                                for candidate in reply.eligibility) else "")
             # The spending check ends in seconds, so the line before it stays the reason.
             if not any(isinstance(candidate.eligibility, placement.TemporaryExclusion)
                        and candidate.eligibility.reason == placement.AWS_SPENDING_CHECK_WAIT
                        for candidate in reply.eligibility):
                 excluded = placement.all_targets_excluded(reply.eligibility, name_full_cloud_slots=True)
-                line = f"queue: {excluded.text()}" if excluded else ""
+                # The wait for one machine has its own line.
+                named = isinstance(reply.wait, wire.PlacementResourceWait) and placement.machine_wait_text(
+                    reply.wait.resource, reply.wait.reason)
+                line = f"queue: {excluded.text()}" if excluded and not named else ""
                 if line and line != self.exclusion_line:
                     self.status(line)
+                    self.named_wait = ""
                 self.exclusion_line = line
         elif (isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted)) and reply.hana_image_stale
               and not self.announced_hana_image_stale):
@@ -2192,7 +2243,10 @@ class WaitOutput:
                 self.elapsed_memory_seconds += CLOCK.monotonic() - self.started
             self.on_event("done")
             self.held = False
-        if not self.held or previous != reply:
+        words = placement.machine_wait_text(reply.resource, reply.reason)
+        named_wait = f"{reply.resource}: {words}" if words else ""
+        named_before = bool(words) and named_wait == self.named_wait
+        if not self.held or previous != reply or words and not named_before:
             holder = ({"kind": "session", "session_id": reply.holder.session_id, "session_name": ""}
                       if isinstance(reply.holder, placement.ResourceHolderSession) else
                       {"kind": "unit", "unit": reply.holder.unit}
@@ -2201,14 +2255,14 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             aws = aws_gate_state_text(reply.aws_gate_refusal)
             aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
-            if not self.exclusion_line and (self.local_reason or aws or aws_changed
+            if not self.exclusion_line and not named_before and (self.place_text() or aws or aws_changed or words
                   or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
-                parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
-                         f"runs on natedev: {self.local_reason}" if self.local_reason else "")
+                parts = (f"waiting for {reply.resource}: {words or reply.reason}", aws, self.place_text())
                 self.status("; ".join(part for part in parts if part))
         self.held = True
         self.last_resource = reply
+        self.named_wait = named_wait
 
     def status(self, text: str) -> None:
         """Print one wait status line; on a terminal, write it over the last status line."""
@@ -2232,6 +2286,7 @@ class WaitOutput:
             self.on_event("done")
             self.held = False
             self.last_resource = wire.PlacementEvidenceWait()
+            self.named_wait = ""
             self.started = CLOCK.monotonic()
         first = not self.held
         if isinstance(reply.reason, wire.CloudSlotWait):
@@ -2299,7 +2354,7 @@ class WaitOutput:
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
                  f"{snapshot.available / records.GIB:.1f} GiB free", reason, head, aws,
-                 f"runs on natedev: {self.local_reason}" if self.local_reason else "",
+                 self.place_text(),
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
         if first and not self.team_shown:
@@ -2350,7 +2405,7 @@ def resume_wait_output(output: WaitOutput, saved: PlacementWaitNotice) -> None:
     output.last_position = saved.last_position
     output.elapsed_memory_seconds = saved.elapsed_memory_seconds
     output.last_provider_diagnostics = saved.provider_diagnostics
-    output.exclusion_line = saved.exclusion_line
+    output.exclusion_line, output.named_wait = saved.exclusion_line, saved.named_wait
     if isinstance(saved.last_reply, wire.Wait):
         output.last_holder = saved.last_reply.snapshot.holder
     else:
@@ -2363,7 +2418,8 @@ def save_wait_notice(path: Path, output: WaitOutput,
                      sampled_at: float, episode: str) -> None:
     notice = PlacementWaitNotice(output.started, output.last_reasons, output.last_position, last_wait,
                                  output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                                 sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line)
+                                 sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line,
+                                 named_wait=output.named_wait)
     write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
 
 
@@ -2504,7 +2560,8 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     run_kind = (placement.merge_test_run(os.environ) if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
                 else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
-                       verify=verify, item=recorded_item, run_kind=run_kind)
+                       verify=verify, item=recorded_item, run_kind=run_kind,
+                       replaces=pending_replacement.runs_to_replace(run))
     if isinstance(estimate.profile, records.ProgramProfile):
         identity = replace(identity, folder=estimate.profile.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,
@@ -2800,7 +2857,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
         registry = conf.read("build_targets") if mac_only else None
         identity = replace(local.identity, what=assignment_what(args.assignment_file), facts=step_facts(args),
-                           replaces=tuple(args.replaces))
+                           replaces=(*local.identity.replaces, *args.replaces))
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(target_config.macos_target(registry)) if registry is not None
                      else step_selection.ROUTED)
@@ -2884,6 +2941,9 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                                 local.test_width, local.fresh_test, local.token_back_at,
                                 memory_kill_retry=args.memory_kill_retry))
                         continue
+                    if args.once and isinstance(cause, records.PASSING_CAUSES):
+                        # The episode line does not show the end of this cause, so the caller must ask again soon.
+                        output.on_event("passing")
                 if args.once:
                     if answer.eligibility:
                         write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
@@ -3101,6 +3161,9 @@ def main(argv: list[str] | None = None) -> int:
             reason = error.reason
             if isinstance(error, PlacementRefused) and not args.pinned_refusals:
                 # The refusal handler already printed this line.
+                if isinstance(error, NamedMachinesRefused) and target_config.StepFact.MACOS in args.needs:
+                    # The caller must know a refusal of the Mac from a refusal of its replacement.
+                    return _print_placement_refusal(reason)
                 return 2
         elif isinstance(error, wire.AdmissionUnavailable):
             reason = f"admission service unavailable: {error.reason}"

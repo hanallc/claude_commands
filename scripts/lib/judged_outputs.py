@@ -4,20 +4,23 @@ A record can only skip an output. It names no part and permits no removal.
 An output is skipped only while its folder times are the ones of the judgment and no waiting part is old enough now.
 A missing, damaged or older record means a full judgment. The daily cleanup starts with no records and writes them new,
 so a change that the folder times do not show waits for the daily cleanup at most.
+
+A second record names the unused output that the last cleanup assessed. It only sets the order of the next cleanup.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 from typing import cast
 
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.cargo_output import sweep_state_dir
 
-# Give this a new number when a rule of target_leftovers or the form of folder_times changes.
+# Give this a new number when a rule of target_leftovers or target_units, or the form of folder_times, changes.
 RULE_VERSION = 1
 NANOSECONDS = 1_000_000_000
 
@@ -38,12 +41,32 @@ def record_path() -> Path:
     return sweep_state_dir() / "judged-outputs.json"
 
 
+def turn_path() -> Path:
+    return sweep_state_dir() / "last-unused-output"
+
+
+def in_turn(outputs: Iterable[Path]) -> list[Path]:
+    """Sort the outputs, and start after the saved one. Without a usable record, start at the first path."""
+    ordered = sorted(outputs)
+    try:
+        last = Path(os.fsdecode(turn_path().read_bytes()))
+    except OSError:
+        return ordered
+    return sorted(ordered, key=lambda path: path <= last)
+
+
+def save_turn(last: Path) -> None:
+    write_bytes_atomic(turn_path(), os.fsencode(last), mode=0o600)
+
+
 @dataclass
 class JudgedOutputs:
     """The records of one sweep. An empty one makes each judgment a full one."""
 
     records: dict[Path, Record] = field(default_factory=dict)
     skipped: int = 0
+    # The outputs with no Cargo profile folder. They have no folder times, so they get no record.
+    no_cargo: int = 0
 
     @staticmethod
     def read() -> JudgedOutputs:

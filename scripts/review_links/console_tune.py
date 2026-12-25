@@ -10,7 +10,6 @@ if __name__ == "__main__":
 import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
 from decimal import Decimal
 from enum import IntEnum
 from fractions import Fraction
@@ -23,7 +22,8 @@ import sys
 import time
 
 from scripts.build_queue import limits_view
-from scripts.lib import conf, live_settings, main_publish, ssh_command, tune, user_zone
+from scripts.build_targets import target_config
+from scripts.lib import conf, live_settings, main_publish, ssh_command, tune
 from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/tune"
@@ -36,7 +36,7 @@ CHANGED_LIMIT = "The limit changed. Check the current value and try again."
 
 
 class BuildSaveExit(IntEnum):
-    """Exit codes for the Builds Save command."""
+    """Exit codes for the Save command of a lane limit or a target switch."""
 
     SAVED = 0
     REFUSED = 2
@@ -91,7 +91,8 @@ class TunableSetting:
 
 
 SETTINGS_PAGE = "settings"
-BUILDS_PAGE = "builds"
+MACHINES_PAGE = "machines"
+
 SETTINGS: dict[tuple[str, str], TunableSetting] = {
     (SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY): TunableSetting("accounts", "Settings", Decimal(1), Decimal(90), Decimal(1)),
 }
@@ -108,13 +109,13 @@ class TuneOutcome:
 
 def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutcome:
     """Check the registered setting, publish it, and read its live value."""
-    if page == BUILDS_PAGE:
-        return _save_build_limit(key, value, shown_value)
+    if page == MACHINES_PAGE and key.startswith(("lanes.", "enabled.")):
+        return save_lane(key, value, shown_value)
     if (setting := SETTINGS.get((page, key))) is None:
         reason = "This page cannot change that setting."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
     checked = setting.validate(value)
-    result: Saved | Refused | SaveFailed = checked if isinstance(checked, Refused) else publish_setting(
+    result = checked if isinstance(checked, Refused) else publish_setting(
         setting.document, key, format(checked, "f"),
         why=f"The user confirmed the change with Go on the {setting.page_title} page.",
         user_words=f"{key} set to {checked:f} with Go on the {setting.page_title} page")
@@ -124,7 +125,7 @@ def save(page: str, key: str, value: str, *, shown_value: str = "") -> TuneOutco
     return TuneOutcome(result, live)
 
 
-def _save_build_limit(key: str, value: str, shown_value: str) -> TuneOutcome:
+def save_lane(key: str, value: str, shown_value: str) -> TuneOutcome:
     """Validate the form and report the result of the journal Save."""
     document = limits_view.LANE_SETTINGS_DOCUMENT
     read_at = time.time()
@@ -137,14 +138,13 @@ def _save_build_limit(key: str, value: str, shown_value: str) -> TuneOutcome:
     try:
         _ = convert(shown_value)
     except ValueError:
-        return TuneOutcome(Refused("Send the limit shown on the Builds page."), live, read_at)
+        return TuneOutcome(Refused("Send the limit shown on the Machines page."), live, read_at)
     try:
         value = convert(value)
         _ = live_settings.editable_setting(document, key, value)
-        local_time = datetime.now(user_zone.user_zone()).strftime("%H:%M %Z")
     except (OSError, ValueError) as error:
         return TuneOutcome(Refused(str(error)), live, read_at)
-    result = publish_build_limit(key, value, shown_value, local_time)
+    result = publish_build_limit(key, value, shown_value)
     if isinstance(result, BuildLimitChanged):
         return TuneOutcome(SaveConflict(CHANGED_LIMIT), conf.UsableLiveValue(result.value), result.read_at)
     read_at = time.time()
@@ -154,13 +154,44 @@ def _save_build_limit(key: str, value: str, shown_value: str) -> TuneOutcome:
     return TuneOutcome(result, current, read_at)
 
 
+def editable_lanes(config: conf.ConfigRead) -> dict[str, str]:
+    lanes = limits_view.lane_settings(config)
+    entries = config.settings
+    if isinstance(entries, dict):
+        for usage in aws_uses(config):
+            key = f"lanes.{usage}"
+            if key in entries and conf.host_override(entries, key) is None:
+                live = config.origin(key, limits_view.editable_lane_count)
+                if isinstance(live, conf.UsableLiveValue):
+                    lanes[key] = live.value
+    return lanes
+
+
+def aws_uses(config: conf.ConfigRead) -> tuple[str, ...]:
+    """Include AWS uses even when the target is off or only available by name."""
+    entries = config.values()
+    return tuple(key.removeprefix("cap.") for key in entries
+                 if key.startswith("cap.") and "lanes." + key[4:] in entries)
+
+
 def build_setting_value(config: conf.ConfigRead, key: str) -> str | None:
-    """Return the live value of a setting the Builds page can save."""
+    """Return the live value of a setting the page can save."""
     if key.startswith("enabled."):
-        switch = limits_view.target_switches(config).get(key.removeprefix("enabled."))
+        target = key.removeprefix("enabled.")
+        targets = (*target_config.machine_names(config), *(use.partition(".")[0] for use in aws_uses(config)))
+        switch = limits_view.target_switches(config, targets).get(target)
         return switch.value if switch is not None and switch.editable else None
-    cells = limits_view.lane_settings(config)
-    return next((setting.value for rows in cells.values() for setting in rows.values() if setting.key == key), None)
+    return editable_lanes(config).get(key)
+
+
+def publish_machine_setting(document: str, key: str, value: str, words: str) -> Saved | Refused | SaveFailed:
+    """Check the live range before submitting a machine change to the journal."""
+    try:
+        conf.check(document, key, value)
+    except ValueError as error:
+        return Refused(str(error))
+    return publish_setting(document, key, value, why="The user changed this setting on Machines.",
+                           user_words=f"{words} on the Machines page")
 
 
 def build_value_reader(key: str) -> Callable[[str], str]:
@@ -176,10 +207,12 @@ class BuildLimitChanged(Exception):
         self.read_at: float = read_at
 
 
-def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -> None:
+def stage_build_limit(key: str, value: str, shown_value: str) -> None:
     """Compare the displayed value at the journal and publish the accepted change."""
     document = limits_view.LANE_SETTINGS_DOCUMENT
     convert = build_value_reader(key)
+
+    value = convert(value)
 
     def check_displayed(current: str) -> None:
         observed, displayed = convert(current), convert(shown_value)
@@ -189,9 +222,11 @@ def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -
     def describe(current: str) -> str:
         # The journal calls this before it records a change, while it holds the lock.
         check_displayed(current)
+        action = (f"Switch {key.removeprefix('enabled.')} {value}" if key.startswith("enabled.")
+                  else f"Set the {key.removeprefix('lanes.')} lane limit to {value}")
         return (f"{tune.SUBJECT}{document}): {key} {current} -> {value}\n\n"
-                f"The user changed {key} on the Builds page.\n\n"
-                f"User-Approved: Save on the Builds page, {local_time}, {key} {current} to {value}\n"
+                "The user changed this setting on Machines.\n\n"
+                f"User-Approved: {action} on the Machines page\n"
                 f"Changed-By: {tune.ON_THE_CONSOLE}")
 
     saved = live_settings.stage_save(live_settings.WaitingChange(document, key, value, ""), describe=describe)
@@ -203,9 +238,8 @@ def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -
     _ = live_settings.write_mac(document, key, value, order=saved.order)
 
 
-def publish_build_limit(key: str, value: str, shown_value: str,
-                        local_time: str) -> Saved | SaveFailed | BuildLimitChanged:
-    command = (*CONSOLE_TUNE, "--build-limit", "--", key, value, shown_value, local_time)
+def publish_build_limit(key: str, value: str, shown_value: str) -> Saved | SaveFailed | BuildLimitChanged:
+    command = (*CONSOLE_TUNE, "--build-limit", "--", key, value, shown_value)
     try:
         done = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as error:
@@ -291,13 +325,12 @@ def main(arguments: list[str] | None = None) -> int:
 
 
 def build_limit_main(argv: list[str]) -> int:
-    """Publish a Builds limit on the machine that owns the journal."""
+    """Publish a lane limit on the machine that owns the journal."""
     parser = argparse.ArgumentParser(description=build_limit_main.__doc__)
     _ = parser.add_argument("--build-limit", action="store_true", required=True)
     _ = parser.add_argument("key")
     _ = parser.add_argument("value")
     _ = parser.add_argument("shown_value")
-    _ = parser.add_argument("local_time")
     try:
         args = parser.parse_args(argv, namespace=BuildLimitArguments())
         if build_setting_value(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), args.key) is None:
@@ -305,12 +338,10 @@ def build_limit_main(argv: list[str]) -> int:
         convert = build_value_reader(args.key)
         for value in (args.value, args.shown_value):
             _ = convert(value)
-        if not args.local_time.strip() or len(args.local_time.splitlines()) != 1:
-            raise conf.Unusable("The local time must fit on one line.")
         if platform.system() == "Darwin":
             return ssh_command.forward("review_links/console_tune.py", argv, label="tune",
                                        ssh_program=os.environ.get("ZONE_SSH") or "ssh")
-        stage_build_limit(args.key, args.value, args.shown_value, args.local_time)
+        stage_build_limit(args.key, args.value, args.shown_value)
         return BuildSaveExit.SAVED
     except BuildLimitChanged as conflict:
         print(conflict.value, conflict.read_at)
@@ -327,7 +358,6 @@ class BuildLimitArguments(argparse.Namespace):
     key: str = ""
     value: str = ""
     shown_value: str = ""
-    local_time: str = ""
 
 
 if __name__ == "__main__":

@@ -739,6 +739,50 @@ def _has_no_conversation(row: staff.StaffRow) -> bool:
     return not has_conversation(row.current_session)
 
 
+def _replaced_brief_record(request: UnitLaunch) -> Path:
+    """Name the file with the brief conversation that the start of the plan replaces. It lets a retry replace it."""
+    return _unit_state_folder(request.production, "add-unit-replaced-briefs", request.unit_kind) / f"{request.unit_id}.session"
+
+
+def _holds_replaced_brief(request: UnitLaunch, row: staff.StaffRow) -> bool:
+    """Tell whether this staff row still names the brief conversation that the plan replaced."""
+    record = _replaced_brief_record(request)
+    return record.exists() and record.read_text(encoding="utf-8").strip() == row.current_session
+
+
+def _gives_row_to_start(request: UnitLaunch, row: staff.StaffRow) -> bool:
+    """Tell whether a new start takes this staff row: its session has no conversation, or its brief became a plan."""
+    return _holds_replaced_brief(request, row) or _has_no_conversation(row)
+
+
+def _running_brief(unit: str) -> Refusal:
+    return Refusal(f"{unit} still runs its brief. Run {shlex.join(['agents', 'stop', unit])}, then repeat this start.")
+
+
+def _require_stopped_brief(row: staff.StaffRow) -> None:
+    """Refuse to replace a brief conversation that can still run."""
+    if models_registry.conversation_family(row) == "codex":
+        observed = herdr.read_conversation(row.current_session, "codex")
+        running = isinstance(observed, herdr.LiveConversation) and len(observed.pids) == 1
+        if not running:
+            require_stopped_codex_unit(row.name, row)
+    else:
+        running = not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
+    if running:
+        raise _running_brief(row.name)
+
+
+def require_no_stopped_conversation(row: staff.StaffRow) -> None:
+    """Refuse a new session for a stopped unit. Its staff row keeps the earlier conversation."""
+    if models_registry.conversation_family(row) == "codex":
+        stopped = isinstance(herdr.read_conversation(row.current_session, "codex"), herdr.StoppedConversation)
+    else:
+        stopped = (isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)
+                   and has_conversation(row.current_session))
+    if stopped:
+        raise Refusal(f"{row.name} is stopped and keeps its conversation. Run {shlex.join(['agents', 'resume', row.name])}.")
+
+
 def replace_start_session(row: staff.StaffRow, native: staff.StaffId, family: member_launch.Family, home: Path) -> staff.StaffRow:
     """Give the staff row of a start without a conversation the session of the new start."""
     if not isinstance(row.ownership, staff.RecordedOwnership):
@@ -1966,9 +2010,10 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
         check_process()
     started = staff.native_id(transcript.session_id)
     member = _unit_member(request.production, request.unit_id, staff.initial_snapshot(), "")
-    if member is not None and member.current_session != started and _has_no_conversation(member):
+    if member is not None and member.current_session != started and _gives_row_to_start(request, member):
         family = intent.account.tool if isinstance(intent, member_launch.UnitLaunchIntent) else "claude"
         _ = replace_start_session(member, started, family, transcript.config_dir)
+    _replaced_brief_record(request).unlink(missing_ok=True)
     row = ensure_staff_unit(request.production, request.unit_id,
         worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
         runtime_id=transcript.session_id, unit_type=unit_type, **admission)
@@ -2446,7 +2491,7 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     record = staff.authority_snapshot()
     owner = unit_profile_owner(request.production, request.unit_id, record, intent.intent_id)
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
-    if enrolled is not None and _has_no_conversation(enrolled):
+    if enrolled is not None and _gives_row_to_start(request, enrolled):
         enrolled = None
     live = not development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record))
     pane_gone = True
@@ -3123,6 +3168,10 @@ def publish_unit(ready: ReadyToLaunch, *,
             and git(request.production, "-C", str(request.worktree), "rev-parse", "HEAD").stdout.strip() == before):
         write_text_atomic(pending, before + "\n")
     write_stub(request)
+    if isinstance(ready.plan_transition, BriefToPlanTransition):
+        brief = _unit_member(request.production, request.unit_id, staff.initial_snapshot(), "")
+        if brief is not None:
+            write_text_atomic(_replaced_brief_record(request), brief.current_session + "\n")
     commit_unit(request, ready.plan_transition)
     # A retry can create the first commit that identifies the owner of the old base.
     if request.unit_kind is not None and development_roles.is_test_kind(request.unit_kind):
@@ -3486,7 +3535,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     unit_account = account_for_launch(request, target_account, target_dir,
                                                       source_fallback=source_fallback, test_role=test_role)
                 problems = accounts.check(unit_account.label)
-                if problems and not (preview and unit_account in accounts.checked_named_accounts(allow_shared_repair=True)):
+                if problems and not (preview and unit_account in accounts.checked_named_accounts()):
                     raise Refusal(f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts")
                 if preparation is not None:
                     login = accounts.claude_login(unit_account.dir)
@@ -3551,6 +3600,16 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
                 ready = preflight(request, unit_account, record=identity_record, director=ready.director)
+            # A saved Codex start continues in recover_codex_unit.
+            continues = (bool(read_opening(request.opening)) if isinstance(unit_account, accounts.CodexWorkersAccount)
+                         else kept is not None or isinstance(_pending_launch(request), LivePendingOpening))
+            member = _unit_member(production, unit, identity_record, "") if isinstance(request.session, NewSession) else None
+            replaced = (member if member is not None and not continues
+                        and (isinstance(ready.plan_transition, BriefToPlanTransition) or _holds_replaced_brief(ready.launch, member)) else None)
+            if member is not None and not continues and replaced is None:
+                require_no_stopped_conversation(member)
+            if replaced is not None and isinstance(unit_account, accounts.CodexWorkersAccount):
+                _require_stopped_brief(replaced)
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
             if isinstance(source_cast, UnitCast) and source_cast.saved:
                 if identity_record.by_current_session(native) is None:
@@ -3630,7 +3689,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
             labeled_session = launched_unit(request)
             stopped_tab: LabeledSessionFound | NoLabeledSession = NoLabeledSession()
             if (
-                (isinstance(request.session, ResumedSession) or kept is not None)
+                (isinstance(request.session, ResumedSession) or kept is not None or replaced is not None)
                 and isinstance(labeled_session, LabeledSessionFound)
             ):
                 unit = labeled_session.unit
@@ -3650,8 +3709,9 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     raise Refusal(f"unit {request.identity.unit} already runs in session {labeled_session.unit.place.session} "
                                   + f"but has no .unit.toml; end that session, then run {retry}")
                 if isinstance(ready.plan_transition, BriefToPlanTransition):
-                    raise Refusal(f"unit {request.identity.unit} runs its brief in session {labeled_session.unit.place.session}; "
-                                  + f"end that session, then run {retry}")
+                    raise _running_brief(request.identity.unit)
+            if replaced is not None:
+                _require_stopped_brief(replaced)
             reservation = reserve_admission(request, identity_record, publication_scope)
             publish(ready, identity_record)
             if isinstance(stopped_tab, LabeledSessionFound):

@@ -14,7 +14,6 @@ import tempfile
 from dataclasses import dataclass
 from collections.abc import Generator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
@@ -260,17 +259,7 @@ def read_lock() -> Generator[None]:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-READ_INTERVAL_SECONDS: ContextVar[float] = ContextVar("usage_read_interval_seconds", default=90)
-
-
-@contextmanager
-def read_cadence(interval_seconds: float) -> Generator[None]:
-    """Use this pass's cadence in its tasks and worker threads, then restore it."""
-    token = READ_INTERVAL_SECONDS.set(interval_seconds)
-    try:
-        yield
-    finally:
-        READ_INTERVAL_SECONDS.reset(token)
+READ_INTERVAL_SECONDS = 90
 
 
 def claim_read(login: str, now: datetime) -> UsageReadClaim | UsageReadHeld:
@@ -287,7 +276,7 @@ def claim_read(login: str, now: datetime) -> UsageReadClaim | UsageReadHeld:
             outcome = usage.get("attempt_outcome")
             if age < 600 and outcome == UsageReadOutcome.RATE_LIMITED_429:
                 return UsageReadHeld()
-            if age < READ_INTERVAL_SECONDS.get() and not (
+            if age < READ_INTERVAL_SECONDS and not (
                     outcome is not None and "weekly" in usage
                     and weekly_reset_passed(usage["weekly"], at.timestamp(), now.timestamp())):
                 return UsageReadHeld()

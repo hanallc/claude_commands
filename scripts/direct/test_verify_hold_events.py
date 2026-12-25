@@ -9,11 +9,12 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
-from typing import cast
+from typing import Final, cast
 from unittest import mock
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
@@ -218,6 +219,262 @@ class PlacementWaitModeTests(unittest.TestCase):
         calls, seconds = self.run_wait_loop("resource", 2, change=False)
         self.assertEqual(calls, ["assignment"])
         self.assertGreaterEqual(seconds, 1)
+
+    def run_line_wait(self, seen: str, line: str, on_tick: str = ":", *, short: int = 0,
+                      refresh_seconds: int = 300) -> tuple[int, int]:
+        """Run one wait on a clock that each sleep moves by one second; return the checks and the seconds.
+
+        `on_tick` is shell text that runs after each second. `publish LINE` writes the episode line as the service does.
+        """
+        source = (Path(__file__).resolve().parent / "verify.sh").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            episodes = root / "episodes"
+            episodes.mkdir()
+            calls = root / "calls"
+            for name in ("calls", "holds", "queue.json", "state.json"):
+                (root / name).touch()
+            if line:
+                _ = (episodes / "one").write_text(line + "\n")
+            script = "\n".join((
+                "set -euo pipefail",
+                "TICK=0",
+                "check_fixture() {",
+                '    printf "check\\n" >> calls',
+                '    printf "watch holds\\n"; placement_wait_stamp holds',
+                f'    printf "refresh {refresh_seconds}\\n"',
+                "    return 3",
+                "}",
+                'publish() { printf "%s\\n" "$1" > "episodes/${2:-one}.new"; mv -f "episodes/${2:-one}.new" "episodes/${2:-one}"; }',
+                f"on_tick() {{ {on_tick}; }}",
+                "placement_wait_clock() { PLACEMENT_WAIT_NOW=$((TICK * 1000000)); }",
+                "placement_wait_sleep() { TICK=$((TICK + 1)); on_tick; }",
+                "PY=check_fixture LOCAL_RELEASE_WAIT_SCRIPT=wait BUILDLOG_CALL_ID=call PLACEMENT_EPISODE=one",
+                "HOLD_WAITER_PID='' BUILD_TARGETS_POLL_S=15 TREE_WATCH_DIR=. VERIFY_HELPER_LOCK=helper",
+                f'PLACEMENT_EPISODE_FILE=episodes/one PLACEMENT_SEEN_LINE="$SEEN" PLACEMENT_WAIT_SHORT={short}',
+                *(shell_function(source, name) for name in
+                  ("wait_for_placement", "placement_wait_stamp", "wait_placement_step")),
+                "wait_for_placement resource assignment",
+                'printf "%s\\n" "$TICK"',
+            ))
+            result = subprocess.run(["bash", "-c", script], cwd=root, env={**verify_test_environment(), "SEEN": seen},
+                                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return len(calls.read_text().splitlines()), int(result.stdout)
+
+    # Each second changes the queue files and the lines of other runs.
+    QUEUE_CHANGES: Final = """
+            printf '%s\n' "$TICK" > queue.json.new; mv -f queue.json.new queue.json
+            printf '%s\n' "$TICK" > state.json.new; mv -f state.json.new state.json
+            publish "waiting memory" "other-$TICK"; rm -f "admission/episodes/other-$((TICK - 2))"
+            if (( TICK == 40 )); then publish 'available local natedev' head-one; fi
+            if (( TICK == 45 )); then rm admission/episodes/head-one; publish 'waiting memory' head-two; fi
+            publish 'waiting memory'"""
+
+    # Each second one stopped program registers its wait, as build_hold.save_cycle writes it.
+    RELEASE_RECORD_CHANGES: Final = """
+            printf '%s\n' "$TICK" > release/cycle/cycle.tmp; mv -f release/cycle/cycle.tmp release/cycle/cycle.json"""
+
+    def run_route(self, on_tick: str = ":", on_ask: str = ":", *, refresh_seconds: int = 300,
+                  hold: bool = False, token: bool = False) -> tuple[list[str], int]:
+        """Run the placement loop of one run whose line is "waiting memory" for 90 seconds of a private clock.
+
+        Return each program start of the loop (ask, helper or check) and the seconds. `on_tick` runs after each second.
+        `on_ask` runs in each ask, with its number in ASKS. A status other than 0 ends the run.
+        `hold` starts with a build hold and runs the real check program. Each pass in a hold also asks the helper.
+        """
+        scripts = Path(__file__).resolve().parent
+        source = (scripts / "verify.sh").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            episodes = root / "admission/episodes"
+            episodes.mkdir(parents=True)
+            for name in ("starts", "holds", "queue.json", "state.json"):
+                (root / name).touch()
+            _ = (episodes / "call-step-1").write_text("waiting memory\n")
+            (root / "holders").mkdir()
+            (root / "release/cycle").mkdir(parents=True)
+            _ = (root / "release/current").write_text("cycle")
+            if hold:
+                _ = (root / "holders/owner").write_text("2026-01-01T00:00:00Z hold fixture\n")
+            check = ('"$TEST_PYTHON" "$@"' if hold else "printf 'watch holds\\n'; placement_wait_stamp holds; return 3")
+            script = "\n".join((
+                "set -euo pipefail",
+                "TICK=0",
+                "trap 'printf \"%s\\n\" \"$TICK\"' EXIT",
+                "check_fixture() {",
+                '    printf "check\\n" >> starts',
+                "    local status=0",
+                f"    ( {check} ) || status=$?",
+                f'    printf "refresh {refresh_seconds}\\n"',
+                '    return "$status"',
+                "}",
+                "publish() {",
+                "    local file=admission/episodes/${2:-call-step-1}",
+                '    printf "%s\\n" "$1" > "$file.new"; mv -f "$file.new" "$file"',
+                "}",
+                f"on_tick() {{ {on_tick}; }}",
+                f"on_ask() {{ {on_ask}; }}",
+                "placement_wait_clock() { PLACEMENT_WAIT_NOW=$((TICK * 1000000)); }",
+                "placement_wait_sleep() { TICK=$((TICK + 1)); on_tick; (( TICK < 90 )) || exit 0; }",
+                "verify_helper() {",
+                '    if [[ "$1" == --start ]]; then printf "helper\\n" >> starts; return 0; fi',
+                '    printf "ask\\n" >> starts',
+                '    local ASKS; ASKS=$(grep -c "^ask$" starts)',
+                "    on_ask || return $?",
+                "    return 78",
+                "}",
+                "stop_verify_helper() { :; }",
+                "release_token() { :; }",
+                'check_routing_hold() { [[ -e holders/owner ]] || return 0; printf "ask\\n" >> starts; return 10; }',
+                "announce_routing_hold_wait() { :; }",
+                "start_routing_wait() { :; }",
+                "build_hold_nothing_held() { [[ ! -e holders/owner ]]; }",
+                f"TOKEN_USED={int(token)}",
+                "PY=check_fixture BUILDLOG_CALL_ID=call BUILD_TARGETS_POLL_S=15",
+                "HOLD_WAIT_DIR=. DOC_REPO_TOP=. DOC_SOURCE_KEY=key DOC_TREE=tree PKG=sample CMD=test",
+                "PLACEMENT_EPISODE='' PLACEMENT_STEP_NUMBER=0 PLACEMENT_COMMAND=(cargo test) PLACEMENT_SESSION=''",
+                "PLACEMENT_WAIT_MEMORY=1 PLACEMENT_EVIDENCE_EPISODE='' PHASE_RESOURCE_WAIT='' HOLD_WAITER_PID=''",
+                "BUILDLOG_MEM_ADMIT_SCRIPT=admit BUILD_TARGETS_SCRIPT=targets LINT_LEFT_QUEUE_STATUS=75",
+                "STEP_TARGET_TABLE='' PINNED_TARGET='' LOCAL_ONLY=0 MAC_ONLY=0 VERIFY_HELPER_PID=1 VERIFY_HELPER_LOCK=helper",
+                *(shell_function(source, name) for name in
+                  ("route_test", "placement_once", "placement_failed", "wait_for_placement", "placement_wait_stamp",
+                   "wait_placement_step")),
+                "route_test",
+            ))
+            environment = verify_test_environment() | {
+                "TEST_PYTHON": sys.executable, "BUILDLOG_DIR": directory, "STAFF_FILE": str(root / "staff.json"),
+                "LOCAL_RELEASE_WAIT_SCRIPT": str(scripts / "local_release_wait.py"),
+                "BUILD_HOLD_DIR": str(root / "holders"), "BUILD_HOLD_RELEASE_DIR": str(root / "release")}
+            for name in ("BUILDLOG_RUN", "BUILDLOG_PEAK", "BUILDLOG_ITEM_SOURCE"):
+                _ = environment.pop(name, None)
+            result = subprocess.run(["bash", "-c", script], cwd=root, env=environment,
+                                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            self.assertIn(result.returncode, (0, 74), result.stderr)
+            return (root / "starts").read_text().splitlines(), int(result.stdout)
+
+    def test_changes_of_the_queue_for_other_runs_start_no_program(self) -> None:
+        # 90 seconds are six short poll times.
+        self.assertEqual(self.run_route(self.QUEUE_CHANGES), (["ask", "check"], 90))
+
+    def test_17_waiting_runs_start_fewer_than_100_python_programs_in_a_minute(self) -> None:
+        # The count starts at second 30 and ends at second 90. The run renews its estimate at second 60.
+        # In a hold, each second also changes the release record.
+        count_from_30 = self.QUEUE_CHANGES + self.RELEASE_RECORD_CHANGES + "\n            if (( TICK == 30 )); then : > starts; fi"
+        for hold in (False, True):
+            with self.subTest(hold=hold):
+                starts, seconds = self.run_route(count_from_30, refresh_seconds=60, hold=hold)
+                self.assertEqual(seconds, 90)
+                checks, helpers, asks = (starts.count(name) for name in ("check", "helper", "ask"))
+                self.assertGreater(asks, 0, "the minute must include a renewal")
+                self.assertLess(17 * (checks + helpers + asks), 100,
+                                f"one run in one minute: {checks} checks, {helpers} helper starts, {asks} asks")
+
+    def test_a_removed_holder_file_ends_the_wait_at_once(self) -> None:
+        starts, seconds = self.run_route("if (( TICK == 5 )); then rm holders/owner; fi",
+                                         "[[ -e holders/owner ]] || return 74", hold=True)
+        self.assertEqual((starts, seconds), (["ask", "ask", "check", "check", "helper", "ask"], 5))
+
+    def test_a_token_that_the_queue_does_not_know_keeps_the_wait_short(self) -> None:
+        # The first ask does not report the token, so a second ask comes before the first wait.
+        short = ["ask", "ask", "check"] + ["helper", "ask", "check"] * 5
+        self.assertEqual(self.run_route(token=True), (short, 90))
+        with self.subTest("the queue knows the token"):
+            self.assertEqual(self.run_route(on_ask=': > "$PLACEMENT_ASSIGNMENT_FILE.queued"', token=True),
+                             (["ask", "ask", "check"], 90))
+
+    def test_a_passing_reason_in_the_reply_keeps_the_wait_short(self) -> None:
+        # The line stays "waiting memory" when start spacing ends, so only the next ask shows the memory reason.
+        starts, seconds = self.run_route(on_ask="if (( ASKS == 1 )); then echo passing; fi")
+        self.assertEqual((starts, seconds), (["ask", "check", "helper", "ask", "check"], 90))
+
+    def test_the_handoff_child_gets_each_value_of_the_wait(self) -> None:
+        # The child takes each function of the wait from its parent, so it also takes this private clock.
+        source = (Path(__file__).resolve().parent / "verify.sh").read_text()
+        for name, change, short, seconds in (
+                ("a changed line", "echo 'available local natedev' > episodes/one", 0, 3),
+                ("a changed tree", "echo 1 > state.tree_changed", 0, 3),
+                ("a new signal", "echo 2 > helper.signal", 0, 3),
+                ("a short wait", ":", 1, 15)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "it's a run"
+                (root / "episodes").mkdir(parents=True)
+                _ = (root / "episodes/one").write_text("waiting memory\n")
+                _ = (root / "helper.signal").write_text("1\n")
+                _ = (root / "check.sh").write_text("echo check >> starts\necho 'refresh 300'\nexit 3\n")
+                script = "\n".join((
+                    "set -euo pipefail",
+                    'verify_helper() { [[ "${2:-}" != create-fifo ]] || mkfifo "$3"; }',
+                    "exec_verify_wait() { return 1; }",
+                    "placement_wait_clock() { PLACEMENT_WAIT_NOW=$((${TICK:-0} * 1000000)); }",
+                    "placement_wait_sleep() {",
+                    "    TICK=$((${TICK:-0} + 1)); echo second >> starts",
+                    f"    if (( TICK == 3 )); then {change}; fi",
+                    "}",
+                    'HOLD_WAIT_DIR=$PWD PLACEMENT_CALL_NUMBER=1 PLACEMENT_EPISODE=one VERIFY_EXIT_STDERR_FD=""',
+                    'PY=/bin/sh LOCAL_RELEASE_WAIT_SCRIPT="$PWD/check.sh" BUILDLOG_CALL_ID=call BUILD_TARGETS_POLL_S=15',
+                    'PLACEMENT_EPISODE_FILE="$PWD/episodes/one" PLACEMENT_SEEN_LINE="waiting memory"',
+                    f'PLACEMENT_WAIT_SHORT={short} TREE_WATCH_DIR=$PWD VERIFY_HELPER_LOCK="$PWD/helper"',
+                    "PLACEMENT_SIGNAL_SENT=1",
+                    *(shell_function(source, function) for function in
+                      ("first_free_fd", "open_verify_wait_gate", "release_verify_wait_gate",
+                       "collect_placement_release_status", "wait_for_placement", "placement_wait_stamp",
+                       "wait_placement_step", "wait_for_verify_placement_release")),
+                    "wait_for_verify_placement_release resource assignment",
+                ))
+                environment = {**verify_test_environment(), "VERIFY_START_DIR": str(Path(__file__).resolve().parent)}
+                result = subprocess.run(["bash", "-c", script], cwd=root, env=environment, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((root / "starts").read_text().splitlines(), ["check"] + ["second"] * seconds)
+
+    def test_a_line_that_changes_in_the_ask_ends_the_wait_at_once(self) -> None:
+        starts, seconds = self.run_route(on_ask="""
+            if (( ASKS == 2 )); then return 74; fi
+            publish 'available local natedev'""")
+        self.assertEqual((starts, seconds), (["ask", "helper", "ask"], 0))
+
+    def test_a_signal_that_the_run_ignores_wakes_it_one_time(self) -> None:
+        starts, seconds = self.run_route("""
+            if (( TICK == 5 )); then trap '' HUP; echo 1 > helper.signal; fi""")
+        self.assertEqual((starts, seconds), (["ask", "check", "helper", "ask", "check"], 90))
+
+    def test_each_change_of_the_line_wakes_the_wait_at_once(self) -> None:
+        for name, change in (("grant", "publish 'available local natedev'"), ("remote start", "publish 'assigned mac mac'"),
+                             ("only an ask helps", "publish waiting"), ("other kind", "publish 'waiting mac'"),
+                             ("withdrawn", "rm episodes/one")):
+            with self.subTest(name):
+                self.assertEqual(self.run_line_wait("waiting memory", "waiting memory",
+                                                    f"if (( TICK == 3 )); then {change}; fi"), (1, 3))
+        with self.subTest("the first store"):
+            self.assertEqual(self.run_line_wait("", "", "if (( TICK == 3 )); then publish waiting; fi"), (1, 3))
+
+    def test_a_change_before_the_first_look_wakes_the_wait(self) -> None:
+        for seen, line in (("waiting memory", "available local natedev"), ("waiting memory", ""), ("", "waiting")):
+            with self.subTest(seen=seen, line=line):
+                self.assertEqual(self.run_line_wait(seen, line), (0, 0))
+
+    def test_the_same_line_again_wakes_nobody_before_the_refresh_time(self) -> None:
+        for line in ("waiting memory", "waiting mac"):
+            with self.subTest(line=line):
+                self.assertEqual(self.run_line_wait(line, line, f"publish '{line}'", refresh_seconds=40), (1, 40))
+
+    def test_a_wait_that_only_an_ask_moves_keeps_the_short_time(self) -> None:
+        for line, short in (("", 0), ("waiting", 0), ("assigned mac mac", 0), ("available mac mac", 0),
+                            ("waiting memory", 1)):
+            with self.subTest(line=line, short=short):
+                self.assertEqual(self.run_line_wait(line, line, short=short), (1, 15))
+
+    def test_a_changed_tree_and_a_recorded_signal_wake_the_wait(self) -> None:
+        for name in ("state.tree_changed", "helper.signal"):
+            with self.subTest(name):
+                self.assertEqual(self.run_line_wait("waiting memory", "waiting memory",
+                                                    f"if (( TICK == 2 )); then echo 1 > {name}; fi"), (1, 2))
+
+    def test_only_a_hold_change_starts_another_check(self) -> None:
+        self.assertEqual(self.run_line_wait("waiting memory", "waiting memory", """
+            if (( TICK == 5 )); then touch -d @1000000000 holds; fi
+            if (( TICK == 9 )); then publish waiting; fi"""), (2, 9))
 
     def assert_missing_fixture_ends_wait(self, script: str) -> str:
         with tempfile.TemporaryDirectory() as directory:

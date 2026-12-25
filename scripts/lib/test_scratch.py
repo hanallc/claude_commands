@@ -1588,7 +1588,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
             checkout = copies.clone(source, "gate:hana-view", "camera")
         initialize.assert_called_once_with(checkout, source.resolve())
 
-        self.assertEqual(checkout.parent, self.base / "build")
+        self.assertEqual(checkout.parent, self.base / "build/clones/.clone")
         self.assertEqual((checkout / "asset").read_text(), "saved source")
         self.assertTrue((checkout / ".git").is_dir())
         self.assertFalse((checkout / scratch.BUSY).exists())
@@ -1603,7 +1603,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         debug = target / "debug"
         debug.mkdir()
         self.assertTrue(copy_record.in_build_clone(debug))
-        self.assertEqual(sweep.mac_repository_build_outputs(checkout, checkout.parent), [])
+        self.assertEqual(sweep.mac_repository_build_outputs(self.base / "build/clones", self.base / "build"), [])
         self.assertFalse(scratch.protected_build_path(checkout))
         self.assertEqual([entry.path for entry in scratch.end("gate:hana-view")], [checkout])
         self.assertTrue(checkout.is_dir())
@@ -1652,7 +1652,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                       mock.patch.object(accounts, "set_claude_folder_trust") as trust):
                     checkout = (self.legacy_session_clone(source, session, task, state) if state == "legacy"
                                 else copies.clone(source, task, state))
-                    self.assertEqual(checkout.parent, session if state == "legacy" else self.base / "build")
+                    self.assertEqual(checkout.parent, session if state == "legacy" else self.base / "build/clones/.clone")
                     self.assertEqual(copy_record.record_path(checkout), checkout / copy_record.RECORD)
                     self.assertEqual(scratch.holds()[str(checkout)]["task"], task)
                     sidecars = [checkout.with_name(checkout.name + suffix) for suffix in (".lease.json", ".lock")]
@@ -1681,6 +1681,20 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                         self.assertEqual(ended.fields["ended_task"], task)
                     self.assertEqual(trust.call_args_list, [mock.call(checkout, trusted=True)])
                     self.assertEqual(other.read_text(), "keep this file")
+
+    def test_an_interrupted_clone_removal_finishes_in_a_unit_folder(self) -> None:
+        source = self.base / "source"
+        source.mkdir()
+        self.git(source, "init", "-q")
+        self.git(source, "commit", "--allow-empty", "-qm", "source")
+        clone = copies.clone(source, "gate:interrupted")
+        self.assertEqual(clone.parent, self.base / "build/clones/.clone")
+        with mock.patch.object(scratch, "finish_removal", side_effect=OSError("stopped before completion")):
+            self.assertIsInstance(self.removal_attempt(clone, "gate:interrupted"), scratch.KeptFolder)
+        self.assertFalse(clone.exists())
+        self.assertTrue(scratch.removal_mark(clone).is_file())
+        self.assertEqual(self.removal_attempt(clone, "gate:interrupted"), scratch.RemovedCopy())
+        self.assertFalse(scratch.removal_mark(clone).exists())
 
     def test_removal_keeps_the_sidecars_of_a_borrowed_source(self) -> None:
         source = self.base / "source"
@@ -3243,12 +3257,13 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
         def restore_during_lock(
             path: Path, parent: int, stack: ExitStack, layout: build_folders.FixedFolderRemovalLayout, *,
             wait: bool, repair_access: bool = False, legacy_stage: bool = True, probe_fds: list[int] | None = None,
+            inspect: Callable[[Path, set[str], set[str]], None] | None = None,
         ) -> build_folders.RefusedRemovalLease | None:
             if path == staged:
                 (missing / "info").mkdir(parents=True)
                 _ = (missing / "info/alternates").write_text(f"{source / '.git/objects'}\n")
             return hold(path, parent, stack, layout, wait=wait, repair_access=repair_access,
-                        legacy_stage=legacy_stage, probe_fds=probe_fds)
+                        legacy_stage=legacy_stage, probe_fds=probe_fds, inspect=inspect)
 
         with (mock.patch.object(build_folders, "hold_child_leases_at", restore_during_lock),
               self.assertRaisesRegex(scratch.ScratchError, f"borrowed: {borrower}")):
@@ -4064,6 +4079,16 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                         peer_paths.append(path)
                         _ = (path / "peer.txt").write_text("peer output")
             kept = peer_paths[0]
+            session_folder.configured_root().mkdir()
+            in_session: list[Path] = []
+            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": worker.current_session}):
+                folder = session_folder.caller_folder()
+                assert folder is not None
+                for temporary, expected in ((parent, session_folder.temp_folder(folder)), (folder / "run/tmp", folder / "run/tmp")):
+                    with self.subTest(temporary=temporary), mock.patch.dict(os.environ, {"TMPDIR": str(temporary)}):
+                        path = scratch.new_worker()
+                        self.assertEqual(path.parent, expected)
+                        in_session.append(path)
             # Task end uses the recorded paths after TMPDIR changes.
             task = scratch.worker_task(worker.id)
             output, report = io.StringIO(), io.StringIO()
@@ -4072,7 +4097,7 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                 self.assertEqual(scratch.main(["end", "--task", task]), 0)
             self.assertEqual(output.getvalue(), "")
             self.assertCountEqual(report.getvalue().splitlines(), [
-                f"kept for a manual removal list: {path} (scratch, task {task} ended)" for path in made
+                f"kept for a manual removal list: {path} (scratch, task {task} ended)" for path in (*made, *in_session)
             ])
             self.assertCountEqual(parent.iterdir(), [kept, *made])
             holds = scratch.holds()

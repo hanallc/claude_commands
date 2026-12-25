@@ -43,6 +43,7 @@ class ActionChanged(ListError, question_record.AnswerRefused):
 
 
 AFTER_CONDITION = "Delivered"
+REQUEST_USED_REFUSAL = "this request already has a different action or words"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -474,6 +475,12 @@ class PageFeedback:
         return self.typed_words or self.carries_action_words
 
     @property
+    def start_message(self) -> bool:
+        """Tell if Start now of the owner queue wrote this message. It holds no words of nate (List 6313)."""
+        return (self.action == "action-words" and self.origin is PageNoticeOrigin.STUDIO
+                and not self.has_user_words and not self.form_words)
+
+    @property
     def goes_to_producer(self) -> bool:
         """Tell if the message holds words of nate that the producer gets when a recipient left the staff."""
         return self.has_user_words or self.action in ("tell", "not-applied", "moved-form", "scheduled-assignee")
@@ -481,7 +488,7 @@ class PageFeedback:
     @property
     def retry_after_alert(self) -> bool:
         # A record without saved failures is older than the automatic retry.
-        return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)
+        return self.typed_words or self.studio_save_notice or self.start_message or bool(self.failed_recipients)
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -974,7 +981,7 @@ class RunDelivery:
     notices: tuple[ScheduledNotice, ...]
 
     def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
-        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        """Settle the instruction and drop a held message that the producer did not get yet."""
         return replace(self, notices=tuple(
             replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
             if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
@@ -1164,6 +1171,12 @@ class ListItem:
     proofs: tuple[ListProof, ...] = ()
     agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
+    # A display row has no messages. It names the questions of nate that wait in its conversation here.
+    waiting_question_ids: tuple[str, ...] = data_field(default=(), compare=False, repr=False)
+    # A published row has no log, so it carries the result of the_list.nate_waits_for_team.
+    published_team_turn: bool | None = data_field(default=None, compare=False, repr=False)
+    # A published row also carries the result of the_list.tell_waits.
+    published_tell_waits: bool | None = data_field(default=None, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
 
@@ -1189,7 +1202,11 @@ class ListItem:
         if isinstance(self.native_question, NativeQuestionItem) and next(_unread_question_replies(self), None) is not None:
             return
         # A Closed item can have an unread answer after its last close.
-        for entry in reversed(self.log):
+        late = _late_answers(self)
+        for index in range(len(self.log) - 1, -1, -1):
+            entry = self.log[index]
+            if index in late:
+                continue
             if isinstance(entry.what, (QuestionAnswered, ReturnedAnswer)):
                 if entry.time == self.unread_since:
                     return
@@ -1227,7 +1244,7 @@ class ListItem:
     def repair_revision(self) -> RepairRevision | NoRepairRevision:
         bug = item_type(self) is ItemType.BUG
         if self.state is ItemState.CLOSED or (
-                not bug and (not isinstance(self.report, ListReport) or self.state is not ItemState.DELIVERED)):
+                not bug and (not isinstance(ask_report(self), ListReport) or self.state is not ItemState.DELIVERED)):
             return NoRepairRevision.ABSENT
         facts = (str(self.state_entered), self.next_step, self.owner, self.producer)
         if bug:
@@ -2211,7 +2228,7 @@ def validate_item_text(item: ListItem) -> None:
         validate_one_line(item.needs_me_sentence, "Needs me sentence")
     if item.state is ItemState.CLOSED:
         validate_closing_words(item.closing_words)
-    if item.state is ItemState.DELIVERED and isinstance(item.report, ListReport):
+    if item.state is ItemState.DELIVERED and isinstance(ask_report(item), ListReport):
         validate_one_line(item.next_step, "how to try the repair")
     for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
                         ("evidence", item.evidence), ("done_when", item.done_when)):
@@ -2407,8 +2424,8 @@ def recorded_item_type(item: ListItem) -> ItemType | NoItemType:
     """Read the type from the saved choice, report or native question."""
     if isinstance(item.item_type, ItemType):
         return item.item_type
-    if isinstance(item.report, ListReport):
-        return TYPE_BY_REPORT[item.report.kind]
+    if isinstance(report := ask_report(item), ListReport):
+        return TYPE_BY_REPORT[report.kind]
     if item.question_kind is not NoQuestionItem.ORDINARY:
         return ItemType.QUESTION
     return NoItemType.ABSENT
@@ -2462,6 +2479,25 @@ def read_tags(value: object) -> tuple[Tag, ...]:
 
 def item_reports(item: ListItem) -> tuple[ListReport, ...]:
     return (item.report, *item.later_reports) if isinstance(item.report, ListReport) else ()
+
+
+def _published_change(item: ListItem, report: ListReport) -> bool:
+    return report.kind is ReportKind.CHANGE and report.evidence_key in item.record_details
+
+
+def held_change_keys(item: ListItem) -> tuple[str, ...]:
+    """Give the key of each published change that this item holds."""
+    return tuple(report.evidence_key for report in item_reports(item) if _published_change(item, report))
+
+
+def ask_reports(item: ListItem) -> tuple[ListReport, ...]:
+    """Give each report that is not a published change."""
+    return tuple(report for report in item_reports(item) if not _published_change(item, report))
+
+
+def ask_report(item: ListItem) -> ListReport | NoListReport:
+    """Give the report that this item answers. A published change is not that report."""
+    return next(iter(ask_reports(item)), NoListReport.ABSENT)
 
 
 def report_with_key(item: ListItem, key: str, scope: str = "") -> ListReport | NoListReport:
@@ -3127,6 +3163,12 @@ def held_list_items() -> Generator[None]:
 
 _kept_items: dict[str, _HeldItem] = {}
 _kept_items_lock = threading.Lock()
+_kept_items_complete = False
+
+
+def full_list_kept() -> bool:
+    """Say if this process keeps the items of a complete read. The first read fills the items one by one."""
+    return _kept_items_complete and bool(_kept_items)
 
 
 def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
@@ -3136,6 +3178,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
     read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
     item uses the kept item too.
     """
+    global _kept_items_complete
     if _held_items.get() is not None:
         return read()
     with _kept_items_lock:
@@ -3148,6 +3191,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
             present = {id(row.item) for row in rows.values()}
             for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
                 del _kept_items[path]
+        _kept_items_complete = True
         return rows
 
 
@@ -3571,7 +3615,7 @@ _WRITTEN_HEADER = re.compile(
 _LINK_FIELDS = ("reviews", "filed_exchanges", "later_reports")
 
 
-def _links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
+def links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
     """Check the header and the link fields of a row. Decode the full header only when it is not as written here."""
     try:
         text = saved.decode()
@@ -3601,14 +3645,15 @@ def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
                       naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
-                      skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
+                      skip_recursive_rows: bool = True,
+                      stopping: Callable[[], bool] = lambda: False) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
     With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
     the decode of each row. A key that JSON or the record header can escape selects every row.
     A row with damaged links can have lost a key, so the scan reads it too and reports its damage.
 
-    A missing root is an incomplete scan when the caller requires the root.
+    A missing root is an incomplete scan when the caller requires the root. A stop also gives an incomplete scan.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
@@ -3642,12 +3687,14 @@ def scan_list_records(*, require_root: bool = False,
                         or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
                 location = f"{keeper}/{stem}"
+                if stopping():
+                    raise IncompleteListScan("the scan stopped")
                 if wanted:
                     row = path / name
                     # The read below reports a row that this read cannot open.
                     with suppress(OSError):
                         saved = row.read_bytes()
-                        if not any(key in saved for key in wanted) and _links_are_whole(store, stem, saved):
+                        if not any(key in saved for key in wanted) and links_are_whole(store, stem, saved):
                             continue
                 try:
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
@@ -3699,7 +3746,7 @@ WORKING_CHANGE = FieldChange("Updated", {"state": ItemState.WORKING})
 
 
 def is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
-    """Find a state or mark change saved with Tell feedback."""
+    """Find a state or mark change saved with Tell feedback or the start message of Start now."""
     event = log[index].what
     if index + 1 == len(log) or not (
             event == WORKING_CHANGE or isinstance(event, FieldChange) and "marks" in event.fields
@@ -3707,7 +3754,8 @@ def is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
         return False
     feedback = log[index + 1]
     return (is_page_source(feedback.source) and feedback.time == log[index].time
-            and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
+            and isinstance(feedback.what, PageFeedback)
+            and (feedback.what.action == "tell" or feedback.what.start_message))
 
 
 def staff_field_update(event: LogContent, source: str) -> bool:
@@ -3751,18 +3799,41 @@ def _kept_question_changes(log: tuple[ItemChange, ...], start: int, end: int) ->
             yield log[index]
 
 
+def _late_answers(item: ListItem) -> frozenset[int]:
+    """Find the log indexes of answers from before the close of a Closed item.
+
+    The answer line comes after the close in the log, but the answer time is before it.
+    At equal times the log order decides, so the answer is not late.
+    A read of the item or of a linked change does not count, because nate did not see the answer then.
+    An item that is open again shows such an answer as unread.
+    """
+    if item.state is not ItemState.CLOSED:
+        return frozenset()
+    late: set[int] = set()
+    closed: Timestamp = NoTimestamp.UNSET
+    for index, change in enumerate(item.log):
+        content = change.what
+        if isinstance(content, FieldChange) and content.action == "Closed" and not is_change_history(change):
+            closed = change.time if not isinstance(closed, datetime) else max(closed, change.time)
+        elif (isinstance(content, (QuestionAnswered, ReturnedAnswer)) and isinstance(closed, datetime)
+              and change.time < closed):
+            late.add(index)
+    return frozenset(late)
+
+
 def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
-    """Give unread changes in reverse order. Exclude page feedback and its Tell state change.
+    """Give unread changes in reverse order. Exclude page feedback and the state or mark change saved with it.
 
     A read or a close ends the walk. A reopen is the last change that the walk gives.
     """
     if not isinstance(item.unread_since, datetime):
         return
     question = is_question_type(item)
+    late = _late_answers(item)
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if isinstance(content, FormatEvent) or is_change_history(change):
+        if index in late or isinstance(content, FormatEvent) or is_change_history(change):
             continue
         if question and isinstance(content, MarkedReadKeepingUpdates):
             yield from _kept_question_changes(item.log, content.first_unseen, index)
@@ -3784,7 +3855,9 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
-    return _question_reply_changes(reversed(item.log), item.legacy_read_replies, _nate_answer_times(item))
+    late = _late_answers(item)
+    log = (item.log[index] for index in range(len(item.log) - 1, -1, -1) if index not in late)
+    return _question_reply_changes(log, item.legacy_read_replies, _nate_answer_times(item))
 
 
 def _nate_answer_times(item: ListItem) -> tuple[datetime, ...]:

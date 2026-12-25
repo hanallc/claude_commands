@@ -55,7 +55,7 @@ class ListQueue:
         reserved = the_list.reserve_numbers(self.route.keeper, 1)[0]
         added = (*finished, QueueRow(row_number, words, after, MadeItem(reserved.number, pending=True)))
         unit_queue_map.save(self.owner.id, added)
-        _ = make_item(self.owner, self.route, words, reserved.number, wait, ItemState.QUEUED,
+        _ = make_item(self.owner, self.route, words, reserved.number, wait, ItemState.QUEUED, approved=False,
                       source=self.source, changes={})
         return self.finish_pending(added)
 
@@ -66,7 +66,7 @@ class ListQueue:
                 continue
             if not _exists(self.route.keeper, row.item.number):
                 wait = after_work(self.owner, self.route.keeper, row.after)
-                _ = make_item(self.owner, self.route, row.words, row.item.number, wait, ItemState.QUEUED,
+                _ = make_item(self.owner, self.route, row.words, row.item.number, wait, ItemState.QUEUED, approved=False,
                               source=self.source, changes={})
             self._place(f"L{row.item.number}")
             rows = (*rows[:index], replace(row, item=replace(row.item, pending=False)), *rows[index + 1:])
@@ -120,13 +120,13 @@ class ListQueue:
 
 
 def make_item(owner: staff.StaffRow, route: the_list.ReportRoute, words: str, number: int, wait: AfterWork,
-              state: ItemState, *, source: str, changes: the_list.ItemChanges) -> list_records.ListItem:
+              state: ItemState, *, approved: bool, source: str, changes: the_list.ItemChanges) -> list_records.ListItem:
     limit = conf.read_or_repository("the_list", missing_keys_from_repository=True).whole("max_chars.title")
     title = words if len(words) <= limit else words[:limit - 1].rstrip() + "…"
-    kind = the_list.likely_type(title)
-    # A unit requests its own work. The work read omits Questions.
+    kind = the_list.approved_type(title) if approved else the_list.likely_type(title)
+    # The work read omits Questions.
     fields: the_list.ItemChanges = {
-        "item_type": ItemType.ENHANCEMENT if kind in (ItemType.PROPOSAL, ItemType.QUESTION) else kind,
+        "item_type": ItemType.ENHANCEMENT if kind is ItemType.QUESTION else kind,
         "state": state, "producer": route.producer, "unit": route.unit,
         "blocked_by": tuple(ItemDependency(before, the_list.AFTER_CONDITION) for before in wait.items)}
     if title != words:

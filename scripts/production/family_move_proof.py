@@ -825,7 +825,7 @@ def _close_change(plan: family_move.Plan, proof: Proof, server: serve.ReviewLink
     def close() -> bool:
         result = request(server, list_page.PAGE_PATH, fields, {})
         if check := result.get("delivery"):
-            server.await_item_delivery(str(check))
+            _ = server.await_item_delivery(str(check))
         return result.get("state") == "sent"
 
     sent = close()
@@ -1009,7 +1009,8 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
         button = "not works" if changes else "answer"
         address = list_page.STUDIO_CARD_PATH if changes else review_page.PAGE_PATH
         studio = {"revision": forms[key].studio, "studio_item": f"{plan.keeper}/{linked['item']}",
-                  "receiver": forms[key].studio_receiver} if changes else {}
+                  "receiver": forms[key].studio_receiver,
+                  "fault_recipients": " ".join(forms[key].studio_recipients)} if changes else {}
         cancelled = send_hold.new_hold_id()
         removed = "Undo the change proof layout."
         if changes:

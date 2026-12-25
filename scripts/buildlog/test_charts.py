@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -222,6 +223,63 @@ class PageDataTests(ChartFixture):
                     saved = page.steps
                 else:
                     self.assertIs(page.steps, saved)
+
+    def test_window_keeps_edge_context_rows_with_and_without_its_covering_indexes(self) -> None:
+        self.fixture.connection(
+            fixtures.build("earlier", -7200, session="worker"),
+            fixtures.build("prior", -3600, session="worker"),
+            fixtures.build("prior-elsewhere", -1800, session="worker", target="mac"),
+            fixtures.build("running-at-start", -30),
+            fixtures.build("ended-before-start", -90),
+            fixtures.build("first", 0, session="worker", status=1, tests=[
+                {"binary": "hana", "test": name, "status": status}
+                for name, status in (("a", "failed"), ("b", "timed_out"), ("c", "passed"))]),
+            fixtures.build("last", 3 * 86400 - 1),
+            fixtures.build("waited-before-end", 3 * 86400, mem_wait_s=10),
+            fixtures.build("no-wait-after-end", 3 * 86400),
+        ).close()
+        queries = ("SELECT * FROM steps ORDER BY id", "SELECT * FROM tests ORDER BY test")
+
+        def window_rows() -> list[list[tuple[object, ...]]]:
+            with closing(charts.PageIndex(index.read_only())) as page:
+                database = page.window(fixtures.START, fixtures.END)
+                return [cast(list[tuple[object, ...]], database.execute(query).fetchall()) for query in queries]
+
+        covered = window_rows()
+        id_column = index.COST_STEP_COLUMNS.index("id")
+        self.assertEqual([row[id_column] for row in covered[0]],
+                         ["first", "last", "prior", "running-at-start", "waited-before-end"])
+        self.assertEqual(covered[1], [("first", "failed", "a"), ("first", "timed_out", "b")])
+        with closing(sqlite3.connect(index.index_path())) as connection:
+            for name in ("steps_cost_window", "steps_first_event", "calls_first_event", "tests_failed",
+                         "gate_runs_cloud_files"):
+                connection.execute(f"DROP INDEX {name}").close()
+        self.assertEqual(window_rows(), covered)
+
+    def test_window_gives_a_prior_run_in_the_start_millisecond_one_time(self) -> None:
+        self.fixture.connection(
+            fixtures.build("prior", 0.0005, session="worker"),
+            fixtures.build("later", 10, session="worker"),
+        ).close()
+        with closing(charts.PageIndex(index.read_only())) as page:
+            database = page.window(fixtures.START + timedelta(microseconds=700), fixtures.END)
+            self.assertEqual(database.execute("SELECT id FROM steps ORDER BY id").fetchall(), [("later",), ("prior",)])
+
+    def test_window_reads_steps_and_failed_tests_from_covering_indexes(self) -> None:
+        with (closing(self.fixture.connection(fixtures.build("failure", 10, status=1))),
+              closing(charts.PageIndex(index.read_only())) as page):
+            queries: list[str] = []
+            page.connection.set_trace_callback(queries.append)
+            _ = page.window(fixtures.START, fixtures.END)
+            page.connection.set_trace_callback(None)
+            plan = [row[3] for query in queries if not query.startswith("PRAGMA")
+                    for row in cast(list[tuple[int, int, int, str]],
+                                    page.connection.execute("EXPLAIN QUERY PLAN " + query).fetchall())]
+        # The query searches the window for its keys and for its fields.
+        for search, times in (("started_at>? AND started_at<?", 2), ("started_at=? AND id=?", 1)):
+            with self.subTest(search=search):
+                self.assertEqual(plan.count(f"SEARCH steps USING COVERING INDEX steps_cost_window ({search})"), times, plan)
+        self.assertIn("SEARCH tests USING COVERING INDEX tests_failed (step_id=? AND status=?)", plan)
 
     def test_window_lengths_come_from_config(self) -> None:
         self.configure("top_cost_recent_days", "1")

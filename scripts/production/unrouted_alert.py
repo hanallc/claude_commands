@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -103,7 +104,6 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
     """Only a List send supplies a limit when the caller omits one."""
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
-    command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
     limit = timeout
     if limit is None:
         remaining = operation_deadline.remaining()
@@ -112,8 +112,8 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
             remaining = min(remaining, settings.number("delivery_timeout") + settings.number("caller_margin_seconds"))
         limit = None if math.isinf(remaining) else remaining
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=limit,
-                                env=session_send.notice_environment())
+        result = session_send.send_words(message, "--to", recipient, "--from", sender, *arguments, urgent=urgent,
+                                         timeout=limit, environment=session_send.notice_environment())
     except subprocess.TimeoutExpired:
         if timeout is not None or not _list_send.get():
             raise
@@ -129,19 +129,27 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
 UNROUTED_ALERT = 42
 
 
+class ConfiguredDuty(Enum):
+    """The review_links.conf setting that names the duty for an alert."""
+
+    UNROUTED_ALERT_RECIPIENT = "unrouted_alert_recipient"
+
+
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,
-           still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str = "") -> None:
+           still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str = "",
+           duty: staff.Duty | ConfiguredDuty = ConfiguredDuty.UNROUTED_ALERT_RECIPIENT) -> None:
     """Try one alert without waiting for another render's lock. A switched-off alert sends nothing."""
     if not switch.allowed(UNROUTED_ALERT):
         return
     try:
-        _notify(root, listing, row, reason, candidates, still_unrouted, instruction)
+        _notify(root, listing, row, reason, candidates, still_unrouted, instruction, duty)
     except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable) as error:
         print("review-links unrouted alert: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
 def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...],
-            still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str) -> None:
+            still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str,
+            duty: staff.Duty | ConfiguredDuty) -> None:
     key = hashlib.sha256(json.dumps([listing, row["#"], reason]).encode()).hexdigest()
     folder = root / ".review-link-unrouted"
     folder.mkdir(parents=True, exist_ok=True)
@@ -176,6 +184,7 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
             message += "\n" + instruction
         record = route if isinstance(route, staff.StaffSnapshot) else None
         with conf.diagnostics(report=False):
-            recipient = duty_alert.configured(settings, "unrouted_alert_recipient", record)
+            recipient = (duty_alert.configured(settings, duty.value, record) if isinstance(duty, ConfiguredDuty)
+                         else duty_alert.recipient(duty, record))
         send_message(recipient.address, Path(__file__).stem, recipient.message(message))
         atomic_file.write_text_atomic(path, json.dumps({"last_try": now, "sent": True}) + "\n")

@@ -272,7 +272,7 @@ class WakeTests(unittest.TestCase):
             self.assertEqual(args[args.index("--to") + 1], RUNNER.id)
             self.assertEqual(args[args.index("--key") + 1], f"not-before:{item.number}:{DUE.isoformat()}")
             self.assertIn("--once-per-key", args)
-            self.assertIn(f"Item {item.number} can start", args[args.index("--text") + 1])
+            self.assertIn(f"Item {item.number} can start", cast(str, row["text"]))
 
 
 # The installed scripts in the box cannot import test fixtures.

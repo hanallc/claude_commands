@@ -75,17 +75,21 @@ class CopySettings:
 
 @dataclass(frozen=True)
 class ProofSettings:
-    """The places the box must not reach and the time limits for the proof."""
+    """The places the box must not reach and the time limit for the proof."""
     ssh_target: str
     internet_address: str
-    wait_seconds: float
     limit_seconds: float
 
 
 def read_proof() -> ProofSettings:
     settings = conf.read(CONFIG)
     return ProofSettings(settings.text("proof_ssh_target"), settings.text("proof_internet_address"),
-                         settings.number("proof_wait_seconds"), settings.number("proof_limit_seconds"))
+                         settings.number("proof_limit_seconds"))
+
+
+def wait_seconds() -> float:
+    """Read only the time limit of one wait. A machine without the proof settings also waits."""
+    return conf.read(CONFIG).number("proof_wait_seconds")
 
 
 def read_stores(settings: conf.ConfigRead) -> tuple[Store, ...]:

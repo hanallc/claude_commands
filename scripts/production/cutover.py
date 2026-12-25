@@ -7,7 +7,6 @@ import html
 import json
 import os
 import re
-import shlex
 import subprocess
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -19,16 +18,15 @@ from http.client import HTTPConnection
 from pathlib import Path
 from typing import Protocol, cast
 
-from scripts.lib import conf, machines, ssh_command
+from scripts.lib import conf, machines
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.list_copy import manifest
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.list_stop import ListStop, list_stop, saved_stop
-from scripts.mac_test import mac_transport
 from scripts.production import cutover_plan, list_records, list_settings, owner_work, record_store, staff, the_list
 from scripts.production.cutover_plan import ChangeReason, PlannedChange
 from scripts.production.list_records import ItemState, ListItem, UnassignedOwner
-from scripts.review_links import go_check, page_frame
+from scripts.review_links import go_check, page_frame, review_link
 
 _TOOL = "~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover.py"
 _STATUS = "~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/list_stop.py status"
@@ -44,46 +42,84 @@ class MachineFacts:
     open_files: tuple[str, ...] = ()
 
 
+class PageNotReadyError(ConnectionError):
+    """The address read failed, or the server gave a timeout or HTTP 503. A later read can pass."""
+
+
 class Programs(Protocol):
     def restart(self) -> None: ...
-    def facts(self) -> Sequence[MachineFacts]: ...
-    def check_pages(self) -> str: ...
+    def facts(self, deadline: float) -> Sequence[MachineFacts]: ...
+    def check_pages(self, deadline: float) -> str: ...
 
 
 def _start_deadline() -> float:
-    return time.monotonic() + conf.read(manifest.CONFIG).number("server_start_seconds")
+    return time.monotonic() + conf.read(manifest.CONFIG).number("cutover_start_seconds")
 
 
-def check_pages(page: Callable[[str], bytes]) -> str:
-    deadline = _start_deadline()
+def _wait_for_page(page: Callable[[str, float], bytes], path: str, deadline: float) -> str:
     while True:
-        body = page(page_frame.STUDIO_PAGE_PATH).decode()
+        try:
+            return page(path, deadline - time.monotonic()).decode()
+        except PageNotReadyError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
+def check_pages(page: Callable[[str, float], bytes], deadline: float) -> str:
+    while True:
+        body = _wait_for_page(page, page_frame.STUDIO_PAGE_PATH, deadline)
         match = re.search(r"<p data-list-source-failure[^>]*>([^<]*)", body)
         if not match or time.monotonic() >= deadline:
             break
         time.sleep(0.2)
-    _ = page(page_frame.STUDIO_PAGE_PATH + "?org-chart=1")
+    _ = _wait_for_page(page, page_frame.STUDIO_PAGE_PATH + "?org-chart=1", deadline)
     return html.unescape(match.group(1)).strip() if match else ""
 
 
-def _page(path: str) -> bytes:
-    host, port = go_check.server_address()
-    connection = HTTPConnection(host, port, timeout=conf.read("review_links").whole("page_request_timeout_seconds"))
+def _page(path: str, remaining: float) -> bytes:
+    try:
+        address = go_check.server_address()
+    except OSError as error:
+        raise PageNotReadyError(f"Cannot read {path}. {error}") from error
+    return read_page(address, path, remaining)
+
+
+def read_page(address: tuple[str, int], path: str, remaining: float = 0) -> bytes:
+    """Wait for the remaining time, but at least for the usual request limit."""
+    host, port = address
+    timeout = max(remaining, conf.read("review_links").whole("page_request_timeout_seconds"))
+    connection = HTTPConnection(host, port, timeout=timeout)
     try:
         connection.request("GET", path)
         response = connection.getresponse()
         body = response.read()
-        if response.status == 503:
-            raise ConnectionError(f"{host}{path} returned HTTP 503.")
-        if response.status != 200 or not body:
-            raise RuntimeError(f"{host}{path} returned HTTP {response.status} and {len(body)} bytes.")
-        return body
+    except OSError as error:
+        kind = PageNotReadyError if isinstance(error, TimeoutError) else ConnectionError
+        raise kind(f"Cannot read {host}{path}. {error}") from error
     finally:
         connection.close()
+    if response.status == 503:
+        raise PageNotReadyError(f"{host}{path} returned HTTP 503.")
+    if response.status != 200 or not body:
+        raise RuntimeError(f"{host}{path} returned HTTP {response.status} and {len(body)} bytes.")
+    return body
 
 
 def _command(*args: str) -> str:
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def _checkout() -> str:
+    return str(Path.home() / ".claude")
+
+
+def _same_programs(revision: str, other: str) -> bool:
+    """A saved setting is live before its commit, so a commit of only config files changes no program."""
+    if other == revision:
+        return True
+    return subprocess.run(("git", "-C", _checkout(), "diff", "--quiet", "--end-of-options", revision, other,
+                           "--", ".", ":(exclude)config"), check=False).returncode == 0
 
 
 def _open_files() -> tuple[str, ...]:
@@ -107,57 +143,33 @@ def _open_files() -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def local_facts(machine: str) -> MachineFacts:
-    checkout = _command("git", "-C", str(Path.home() / ".claude"), "rev-parse", "HEAD")
-    deadline = _start_deadline()
+def local_facts(machine: str, deadline: float) -> MachineFacts:
+    """Read the checkout and the page server of this machine."""
+    port = conf.read("review_links").whole("server_port")
+    checkout = _command("git", "-C", _checkout(), "rev-parse", "HEAD")
     while True:
         try:
-            data = list_records.json_fields(cast(object, json.loads(_page("/console/loaded-revision"))))
+            server = review_link.tailscale_ip(), port
+            data = list_records.json_fields(cast(object, json.loads(read_page(server, "/console/loaded-revision"))))
             break
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
     return MachineFacts(machine, checkout, str(data["revision"] or data["reason"]), str(data["started"]))
 
 
-def _mac(command: str) -> str:
-    """Run the command on the Mac. SSH to the Mac ends with 0 also after a failure, so the Mac prints the exit code."""
-    result = mac_transport.run_mac_command(
-        (), command, lambda argv: ssh_command.run(argv[-1], host="mac", ssh_program="ssh"), final_marker=True)
-    if isinstance(result, str):
-        raise RuntimeError(result)
-    if isinstance(result, mac_transport.MacCommandUnconfirmed):
-        raise RuntimeError(f"The Mac gave no exit code. {result.stderr.strip()}".strip())
-    if result.status:
-        raise RuntimeError(f"Mac command failed with exit code {result.status}. {result.stderr.strip()}".strip())
-    return result.output
-
-
 class LivePrograms:
+    """The programs on natedev. The Mac can be off, so no step contacts it."""
+
     def restart(self) -> None:
-        failures: list[str] = []
-        try:
-            _ = _command("systemctl", "--user", "restart", "review-links")
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            failures.append(f"Local restart failed. {error}")
-        try:
-            _ = _mac("launchctl kickstart -k gui/$(id -u)/org.nixos.review-links")
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            failures.append(f"Mac restart failed. {error}")
-        if failures:
-            raise RuntimeError(" ".join(failures))
+        _ = _command("systemctl", "--user", "restart", "review-links")
 
-    def facts(self) -> Sequence[MachineFacts]:
-        local = replace(local_facts(machines.this_machine()), open_files=_open_files())
-        code = ("import json, dataclasses; from scripts.production.cutover import local_facts; "
-                "print(json.dumps(dataclasses.asdict(local_facts('Mac'))))")
-        remote = _mac("cd ~/.claude && scripts/lib/py -c " + shlex.quote(code))
-        data = cast(dict[str, str], json.loads(remote))
-        return local, MachineFacts("Mac", data["checkout"], data["loaded"], data["started"])
+    def facts(self, deadline: float) -> Sequence[MachineFacts]:
+        return (replace(local_facts(machines.this_machine(), deadline), open_files=_open_files()),)
 
-    def check_pages(self) -> str:
-        return check_pages(_page)
+    def check_pages(self, deadline: float) -> str:
+        return check_pages(_page, deadline)
 
 
 def _value(value: object) -> object:
@@ -255,13 +267,13 @@ def _scan() -> tuple[list_records.ScannedListRow, ...]:
     return list_records.scan_list_records(require_root=True, skip_unreadable=unreadable)
 
 
-def _read_checks(before: Sequence[ListItem], report: Report, programs: Programs) -> None:
+def _read_checks(before: Sequence[ListItem], report: Report, programs: Programs, deadline: float) -> None:
     owners = {item.owner for item in before if item.state not in (ItemState.CLOSED, ItemState.DELIVERED)
               and not isinstance(item.owner, UnassignedOwner)}
     for owner, result in owner_work.read_many(owners).by_owner.items():
         if isinstance(result, owner_work.UnreadableOrder):
             raise ValueError(f"Cannot read the queue order for {owner}. {result.error}") from result.error
-    report.notice = programs.check_pages()
+    report.notice = programs.check_pages(deadline)
     actual = {row.item.number: row.item.state for row in _scan()}
     expected = {item.number: item.state for item in before if item.state in (ItemState.WORKING, ItemState.QUEUED)}
     for change in report.changes:
@@ -300,12 +312,13 @@ def _change(stop: ListStop, report: Report, programs: Programs) -> None:
         list_settings.write_model(list_records.folder(staff.list_keeper_id()), list_settings.Model.NEW)
         stop.switch()
         programs.restart()
-        report.facts = programs.facts()
+        deadline = _start_deadline()
+        report.facts = programs.facts(deadline)
         for machine in report.facts:
-            if machine.checkout != report.revision or machine.loaded != report.revision:
+            if not all(_same_programs(report.revision, found) for found in (machine.checkout, machine.loaded)):
                 raise ValueError(f"{machine.machine} has a different revision.")
     with report.measure("Read checks"):
-        _read_checks(before, report, programs)
+        _read_checks(before, report, programs, deadline)
 
 
 def _recover(stop: ListStop, report: Report, programs: Programs, *, restart: bool) -> None:
@@ -314,7 +327,7 @@ def _recover(stop: ListStop, report: Report, programs: Programs, *, restart: boo
     if restart:
         with report.measure("Restart after restore"):
             programs.restart()
-            report.restored = programs.facts()
+            report.restored = programs.facts(_start_deadline())
 
 
 def run(revision: str, report: Path, programs: Programs) -> int:

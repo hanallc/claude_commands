@@ -680,7 +680,6 @@ The AWS upload currently supplies times for test modules only.
 If the AWS box cannot install the checker, natedev runs the type check after the tests pass.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
-The AWS limit of the Builds page counts these slots.
 The route checks the cloud gate switch and lane before it reads deployment state.
 The worker checks both values again before it sends a launch request.
 
@@ -1044,8 +1043,16 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
+`ended_booking_summary` in the history file saves the number of ended bookings, the highest booking number and the longest box time.
+A close writes the booking and this summary in one SQLite transaction.
+SQLite triggers remove the summary after any other change of a booking row.
+A cost check uses the summary to make sure that no ended booking is missing.
+If the summary is absent, damaged or does not match the start record, the check counts all ended bookings.
+The check also counts them if one of these triggers is absent.
+A saved bill read, a refused reservation and a refused recheck read the account and the open bookings, and use the same check.
 The reader selects the ended bookings since the first day without a complete bill.
 A cost floor above its bill adds only the bookings of its own period.
+The longest box time limits how far after that period the reader searches.
 The reader fetches ended bookings in groups.
 The pricing code selects launch terms in groups and applies bill corrections after the last group.
 It adds charges in the version 2 order to preserve the same Decimal rounding.
@@ -1140,7 +1147,10 @@ The controller packs the candidate commit and the captured `origin/main` commit 
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
 A lock in the build-targets state folder permits one source pack upload per host at a time.
-Other inputs upload in parallel with their usual timeout.
+The cargo-style pack and the small inputs upload in parallel without this lock.
+The upload timeout of the cargo-style pack is the remaining launch time. The upload does not start without remaining time.
+For a public clone run without an assignment, this timeout is the time to the request expiry.
+Each small input has the usual timeout.
 The scaler excludes variants that the placement history rules out.
 It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
 If the lock wait expires, the scaler reads the current result margin again.
@@ -1937,7 +1947,13 @@ Settled bills supply the charges for counted gates that have no reserve or recon
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
 The regular publish, Read now, and quota Save use these reads.
-The AWS page can update the existing launch index. Other reports read it without writing to the state directory.
+The AWS page can update the existing launch index.
+The cost report of the Builds page can create or update the index.
+Other reports read it without writing to the state directory.
+The `report_rows` table in the index stores the fields of each journal row that the cost report uses.
+The cost report reads only missing or damaged rows from the journal and saves them in this table.
+It skips the save if the index lock is busy or the journal changed during the read.
+It reads the full journal if the index cannot supply the rows.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
@@ -2608,3 +2624,72 @@ The queue gets a settled refusal only after the exact claim is free.
 A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 A pinned call prints the refusal reason and exits with status 2.
 
+
+## cargo-style for Python tests
+
+Each revision selects a cargo-liner commit in `config/style_reader.conf` with `cargo_style_commit`.
+Older controllers still skip the cargo-style tests. A new controller refuses a changed revision without the key.
+Before AWS placement, the first Python gate for a commit builds cargo-style and its ticket extension through the natedev queue.
+A gate that can use AWS prepares the pack even when AWS is off.
+If preparation fails while AWS is off, the gate can still run locally.
+A CPU trial prepares only the changed pin before it sets the expiry time.
+A paired trial prepares both pins. An older base without the key runs without cargo-style.
+The scratch task expires if the build stops.
+A lock protects the build until the controller publishes the compressed pack under `cargo-style/` in the AWS target state folder.
+The controller refuses a new Python launch without the pin or its pack.
+Only a saved launch can continue without the pin.
+The pack includes the Nix closure for both files.
+
+The controller uploads one pack per distinct commit under the attempt's source prefix.
+For an assigned run, a failed or late upload of the pack gives the status `fallback`, and the queue tries another machine.
+A missing pack or a failed installation on the box ends the run as a failure.
+The box downloads each pack while it prepares the guest.
+Root checks the SHA-256 digest and imports the closure before the test user starts.
+Only the Python tests receive the tool folder on PATH.
+Only test modules in `scripts/style/` with a pack receive `STYLE_READER_BINARY` and `STYLE_TEST_FINDING_BINARY` set to the cargo-style program.
+Each side of a paired trial uses its own selection.
+Cargo and Hana boxes receive no pack.
+
+## Machines page
+
+Open `/machines` to edit the live build settings. The console uses the settings journal for each change.
+
+- **AWS usage** reads the matching `lanes.*` and `cap.*` keys in `build_targets.conf`.
+  Merge runs use `claude-aws.claude_commands`. Cargo runs use `cargo-aws.cargo-liner`.
+  Both Hana rows share `enabled.hana-gpu`.
+  The CPU row sets `lanes.hana-gpu.hana` for all Hana runs.
+  GPU tests also use `lanes.hana-gpu.hana.gpu_tests`. Each row has its own hourly cap.
+  The Trial cap uses `cap.trial` in `cloud_gate.conf`.
+- **Local lanes** shows the configured repositories and their limits on each local machine.
+  A lane count of zero stops new work. A positive whole number limits concurrent runs.
+  Each target switch writes `enabled.<target>` in `build_targets.conf` and keeps the placement order.
+  The page dims the lane controls when the target is off.
+  The console checks the displayed switch or lane value before each save.
+  The journal stores lane counts without leading zeros.
+- **machines** and **test_machines** show the ordered lists in `cloud_gate.conf`, including types that are off.
+  Each row shows the lowest current Spot price and its zone in the configured regions.
+  Only enabled types can start runs. Remove refuses a type that a running machine uses or a pending launch can select.
+  A pending gate can select another offer of the same kind. A size trial reserves one specific type.
+  Hana ignores CPU caps for types outside both lists.
+  Select a row and press minus to remove it. Switch the last row off to keep the list valid.
+- **Real Hana limits** come from `hana_lane_caps` in `hana_placement_adapter.py`. Placement uses the same function.
+  `hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` in `cloud_gate.conf` map types to caps.
+  The lower of the lane cap and the type cap applies.
+  When a type that the lane can use has a lower cap, the cap row shows **Real limit** below the lane cap.
+  The line names the types when one cap does not apply to all of them. The page reads the line again after each save that can change it.
+  When a map is present, Hana uses only the types in the map. If no enabled type is in the map, Hana refuses the run.
+  Only an absent map applies the lane cap to all types.
+  A machine that is on and outside the map shows **Hana does not use this machine**.
+- Press plus to search the AWS instance catalog. The search refreshes `instance_catalog.json` at most once a day.
+  A failed refresh keeps the previous results. Add CPU types to `machines` and GPU types to `test_machines`.
+  Hana GPU tests require at least eight vCPUs and a supported size in the g4dn, g5, g6 or g6e family.
+  Search shows why a type cannot join the list. The switch checks the same rule.
+- Add keeps the new type off. The deployment records the grants in `gate-deployment.json`.
+  The `instance_types` field grants all listed CPU types from both lists.
+  The `gpu_instance_types` field grants all listed GPU types from `test_machines`.
+  A type without its required grant shows **Needs deploy** and a disabled switch.
+  Add creates a Task for bob when the type needs a grant. Retries use the draft ID and List number in `deploy_items.json`.
+  If the Task closes before deployment, select **File task** to request another Task.
+- The page shows each edit immediately. It saves changes in order.
+  If a save fails, the page restores the saved value and shows the reason beside the item.
+  The server also keeps this order after a restart: a newer change waits for the retry of an older one.

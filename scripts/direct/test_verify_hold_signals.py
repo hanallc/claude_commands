@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.lib.process_supervisor import launch as launch_process
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
 import json
 import fcntl
@@ -23,17 +23,40 @@ from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.build_queue.admission_test_support import caller_admission
+from scripts.direct.test_verify_admission_signals import PLACEMENT_WAIT
 from scripts.direct.verify_token_wait_test_support import VERIFY
 from scripts.direct.wait_for_test_state import wait_for_file, wait_for_pid
 from scripts.direct.verify_hold_wait_test_support import (
     VerifyHoldWaitFixture,
     WaitObservation,
+    install_release_check,
     read_cycle_file,
+    wait_for_hold,
 )
 
 
 INVOKE = VERIFY.parent.parent / "lint/invoke.sh"
 SIGNAL_EXIT_SECONDS = 5
+# After the test names the waiting episode, the private placement client keeps one request of it open until a signal
+# comes. It holds only in the Verify helper, whose handler for SIGTERM lets the request continue.
+REQUEST_START = "    _release_placement_startup_lock()\n    _no_retry = "
+REQUEST_HOLD = '''    episode, ready = Path(os.environ["TEST_WAIT_EPISODE"]), Path(os.environ["TEST_WAIT_READY"])
+    if episode.exists() and episode.read_text() == args.episode and not ready.exists():
+        import signal
+        in_helper = getattr(signal.getsignal(signal.SIGTERM), "__name__", "") == "record_group_signal"
+        # The pipe also keeps a signal that comes between the ready file and the read.
+        reader, writer = os.pipe()
+        os.set_blocking(writer, False)
+        previous = signal.set_wakeup_fd(writer)
+        _ = ready.with_name("request-pid").write_text(f"{os.getpid()} {in_helper}")
+        ready.touch()
+        if in_helper:
+            _ = os.read(reader, 1)
+        _ = signal.set_wakeup_fd(previous)
+        os.close(reader)
+        os.close(writer)
+'''
 
 
 @contextmanager
@@ -50,8 +73,36 @@ def full_output_pipe() -> Generator[int]:
 
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
+    def install_release_check(self, source: str) -> None:
+        install_release_check(self.fixture.environment, self.fixture.root / "release-check.py",
+                              self.fixture.runner_state, source)
+
+    def install_request_hold(self) -> None:
+        """Add the hold to the private placement client. Call this before verify.sh starts."""
+        client = self.fixture.verify_script.parent.parent / "build_queue" / "admission_client.py"
+        source = client.read_text()
+        self.assertEqual(source.count(REQUEST_START), 1)
+        _ = client.write_text(source.replace(REQUEST_START, REQUEST_HOLD + REQUEST_START))
+        # An empty check ends each wait between two requests at once, so the next request always comes.
+        self.install_release_check("")
+
+    def wait_for_hold(self, process: ManagedProcess[str]) -> None:
+        admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
+        wait_for_hold(admission, self.fixture.environment, process, process.pid)
+
+    def hold_request(self, process: ManagedProcess[str]) -> int:
+        """Hold a placement request in the Verify helper. Return the PID of the helper."""
+        self.wait_for_hold(process)
+        pid, in_helper = (self.fixture.runner_state / "request-pid").read_text().split()
+        self.assertEqual(in_helper, "True",
+                         "The placement request did not run in the Verify helper with its SIGTERM handler. "
+                         + f"Process {pid} made the request. The verify.sh shell is process {process.pid}.")
+        return int(pid)
+
     def assert_group_stop_clears_memory_wait(self, signum: signal.Signals) -> None:
+        self.install_release_check(PLACEMENT_WAIT)
         process = self.start_memory_queued_lint()
+        self.wait_for_hold(process)
         queued = self.memory_queue_pids()
         self.assertTrue(queued, "the admission service must register the waiting step")
         self.assertEqual(queued, {process.pid},
@@ -143,7 +194,9 @@ fi
         # A new Python start per cleanup step made this exit pass the limit on slow hosts.
         trace = self.fixture.root / "python-starts.tsv"
         self.fixture.environment["VERIFY_PY_TRACE"] = str(trace)
+        self.install_request_hold()
         process = self.start_memory_queued_lint()
+        _ = self.hold_request(process)
         before = len(trace.read_text().splitlines()) if trace.exists() else 0
         started = time.monotonic()
         send_process_group(process.pid, signal.SIGTERM)
@@ -153,7 +206,7 @@ fi
         starts = [row.split("\t")[0] for row in trace.read_text().splitlines()[before:]]
         self.assertEqual(survivors, set(), output)
         self.assertEqual(code, 128 + signal.SIGTERM, output)
-        # The shell watcher ends with the signal. One new Python helper handles cleanup.
+        # The count of one is for a stop during a placement request. One new Python helper handles cleanup.
         self.assertEqual(starts, ["verify_helper.py"], output)
         self.assertLessEqual(elapsed, SIGNAL_EXIT_SECONDS, output)
         self.assertEqual(self.fixture.last_call()["outcome"], "interrupted", output)
@@ -324,8 +377,10 @@ read -r command
     def test_interrupted_verification_removes_its_registered_call(self) -> None:
         self.hold()
         observation = self.observe_waits()
+        self.install_release_check(PLACEMENT_WAIT)
         process = self.start("test", "sample", "--local", "local admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)
+        self.wait_for_hold(process)
         send_process_group(process.pid, signal.SIGTERM)
         code, output = self.finish(process)
         self.assertEqual(code, 143, output)
@@ -363,8 +418,10 @@ read -r command
         history = self.record_phase()
         self.hold_after_first_step()
         observation = self.observe_waits()
+        self.install_release_check(PLACEMENT_WAIT)
         process = self.start("final")
         _ = self.wait_for_call(process)
+        self.wait_for_hold(process)
         send_process_group(process.pid, signal.SIGTERM)
         code, output = self.finish(process)
         self.assertEqual(code, 143, output)
@@ -385,9 +442,10 @@ read -r command
         # Bash 5.3 can drop a trapped group TERM. A TERM to the helper alone is that case: only the
         # helper records it, and the next placement pass sends it to the shell again.
         self.hold_after_first_step()
+        self.install_request_hold()
         process = self.start("final")
         _ = self.wait_for_call(process)
-        descriptor = open_descendant_pidfd(verify_helper_pid(process.pid))
+        descriptor = open_descendant_pidfd(self.hold_request(process))
         try:
             signal.pidfd_send_signal(descriptor, signal.SIGTERM)
         finally:
@@ -396,15 +454,6 @@ read -r command
         self.assertEqual(code, 143, output)
         self.assertEqual(self.fixture.local_runs(), [])
         self.assertEqual(read_cycle_file(self.cycle_file)["entries"], [])
-
-
-def verify_helper_pid(shell: int) -> int:
-    """Return the pid of the verify_helper.py coprocess of a verify.sh shell."""
-    for child in Path(f"/proc/{shell}/task/{shell}/children").read_text().split():
-        with suppress(OSError):
-            if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():
-                return int(child)
-    raise AssertionError(f"verify.sh {shell} has no helper process")
 
 
 class VerifyExitTests(unittest.TestCase):

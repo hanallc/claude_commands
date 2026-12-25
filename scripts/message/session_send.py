@@ -3,14 +3,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 from scripts.lib import conf
 from scripts.lib.conf import UseConfiguredValue
+
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 
 SEND_SCRIPT: Path = Path(__file__).resolve().with_name("send.py")
@@ -18,7 +23,13 @@ PYTHON_LAUNCHER: Path = Path(__file__).resolve().parents[1] / "lib/py"
 # The options that `cargo-courier send` accepts. It refuses each other option of send.py.
 COURIER_VALUE_OPTIONS = frozenset({"--file", "--from", "--machine", "--summary", "--text", "--timeout", "--to"})
 COURIER_FLAGS = frozenset({"--here", "--human", "--urgent"})
-REFUSE = "--refuse"
+
+
+class Refusal(StrEnum):
+    """The cause of a refused send. The value is the option of refused_send.py that names the cause."""
+
+    UNKNOWN_MAILBOX = "--refuse-unknown-mailbox"
+    MISSING_PROGRAM = "--refuse-missing-program"
 
 
 def _test_environment(environment: Mapping[str, str]) -> bool:
@@ -102,6 +113,17 @@ def _courier_form(arguments: Sequence[str]) -> CourierForm | PythonSenderOnly:
     return CourierForm(recipients[0], tuple(others)) if len(recipients) == 1 else PythonSenderOnly.REQUIRED
 
 
+def courier_command(program: str, action: str, member: str, *options: str) -> list[str]:
+    """Build a command of cargo-courier for one staff member."""
+    return [program, action, "--to", f"staff:{member}", *options]
+
+
+def _refusal_command(python: list[str], refusal: Refusal, member: staff.StaffRow, fault: str) -> list[str]:
+    """Build the command that refuses the send, so each caller sees the refusal as the result of its sender."""
+    program = Path(__file__).resolve().with_name("refused_send.py")
+    return [python[0], str(program), refusal, member.id, f"{member.name} ({member.id}): {fault}"]
+
+
 def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
     """Select the program that owns the mailbox of the recipient.
 
@@ -123,11 +145,17 @@ def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
         case staff.MailboxOwner.SEND_PY:
             return [*python, *arguments]
         case staff.MailboxOwner.CARGO_COURIER:
-            program = conf.read("send").value("courier.program", str, default="cargo-courier")
-            return [program, "send", "--to", f"staff:{member.id}", *form.others]
-        case staff.UnknownMailboxOwner(value):
-            return [python[0], str(Path(__file__).resolve()), REFUSE,
-                    f"{member.name} ({member.id}): the staff row names an unknown mailbox owner: {value!r}"]
+            from scripts.production import courier_index
+
+            try:
+                program = courier_index.find_courier()
+            except courier_index.CourierAbsent as error:
+                return _refusal_command(python, Refusal.MISSING_PROGRAM, member, str(error))
+            return courier_command(program, "send", member.id, *form.others)
+        case staff.UnknownMailboxOwner() as owner:
+            from scripts.message import mailbox_guard
+
+            return _refusal_command(python, Refusal.UNKNOWN_MAILBOX, member, mailbox_guard.owner_fault(owner))
 
 
 def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -139,35 +167,42 @@ def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredVa
     return [str(python_interpreter), str(send_script), *selected]
 
 
+def send_words(words: str, *arguments: str, urgent: bool, timeout: float | None = None,
+               environment: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run the sender and give it the words on stdin. One command argument cannot hold 128 KiB."""
+    return subprocess.run(send_argv(*arguments, urgent=urgent), input=words, capture_output=True, text=True,
+                          errors="replace", check=False, timeout=timeout, env=environment)
+
+
 def installed_sender_command(*arguments: str, urgent: bool) -> str:
     """Build the remote shell command for the installed sender."""
     options = shlex.join(send_arguments(*arguments, urgent=urgent))
     return '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" ' + options
 
 
-def session_send_argv(to: str, *,
+def session_send_argv(to: str, *options: str,
     urgent: bool,
     sender: str = "disk_floor",
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     once_key: str = "",
 ) -> list[str]:
-    """Build the session message command. Read the message text from stdin."""
+    """Build the session message command. Read the message text from stdin.
+
+    Give each more option here. An option that a caller adds to the command can go to a program that refuses it.
+    """
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    command = send_argv("--to", to, "--from", sender,
-                        "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", urgent=urgent)
+    key: tuple[str, ...] = ()
     if once_key:
         # send.py refuses --once-per-key with --urgent (List 2893), so an urgent send keeps a plain key.
-        command.extend(("--key", once_key) if urgent else ("--key", once_key, "--once-per-key"))
-    return command
+        key = ("--key", once_key) if urgent else ("--key", once_key, "--once-per-key")
+    return send_argv("--to", to, "--from", sender,
+                     "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", *options, *key, urgent=urgent)
 
 
 def main() -> None:
     """Run the sender with the urgency selected by a shell caller."""
     arguments = sys.argv[1:]
-    if len(arguments) == 2 and arguments[0] == REFUSE:
-        print(f"REFUSED: {arguments[1]}")
-        raise SystemExit(2)
     if not arguments or arguments[0] not in {"--routine", "--urgent"}:
         raise SystemExit("usage: session_send {--routine|--urgent} SENDER_ARGUMENTS...")
     command = send_argv(*arguments[1:], urgent=arguments[0] == "--urgent", python_interpreter=PYTHON_LAUNCHER)

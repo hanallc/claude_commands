@@ -445,6 +445,8 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
             return intent.launch()
         if (isinstance(intent, UnitLaunchIntent) and row.kind == "unit" and row.name == intent.name
                 and row.parent == staff.ReportsTo(staff.StaffId(intent.parent_id))):
+            # The intent has its family already. This is only the check of the duty.
+            _ = duty_family(row, intent.account.tool)
             return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
@@ -462,6 +464,16 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
 
 
+def duty_family(row: staff.StaffRow, family: Family | Literal["assigned"]) -> Family | Literal["assigned"]:
+    """Keep the holder of a delivery duty on the family of the duty, also when its model row names the other family."""
+    for lock in staff.delivery_locks(row):
+        kept = staff.DELIVERY_FAMILY[lock.duty]
+        if family not in ("assigned", kept):
+            raise LaunchConfigurationRefused(lock.refusal)
+        family = kept
+    return family
+
+
 def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           configuration: models_registry.LaunchModelConfiguration, *,
                           worker_family: Family | Literal["assigned"] = "assigned",
@@ -469,6 +481,7 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           saved_settings: models_registry.LaunchSettings | NoSavedSettings | SavedLaunchOf | SavedLaunchRead =
                           SavedLaunchRead.CURRENT) -> models_registry.LaunchSettings:
     """Use the saved launch when a unit or a showrunner has no model for the program of its conversation."""
+    resume_family = duty_family(row, resume_family)
     try:
         return _configured_settings(row, record, configuration, worker_family=worker_family, resume_family=resume_family)
     except models_registry.MissingRoleModel:

@@ -27,10 +27,11 @@ def _usage() -> str:
   agents resume PRODUCER --resend-opening-prompt
   agents resume --production SHOWRUNNER
   agents clone NAME NEW_NAME
-  agents retire NAME [--to PRODUCER] [--duty-to STAFF]
+  agents retire NAME [--to PRODUCER] [--duty-to STAFF | --duty-to DUTY=STAFF ...]
   agents prune-test-state
   agents duty list
   agents duty move DUTY --to STAFF
+  agents delivery check
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
@@ -199,7 +200,8 @@ class CommandLine(argparse.Namespace):
     batch: str = ""
     account: str | None = None
     to: str | None = None
-    duty_to: str | None = None
+    # argparse copies this list before it appends a value.
+    duty_to: list[str] = []
     duty_action: str = ""
     duty: str = ""
     why: str = "resumed by name"
@@ -1054,6 +1056,8 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
         else:
             _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
+        for lock in staff.delivery_locks(held) if isinstance(held.exited, staff.Exited) else ():
+            print(lock.exited)
     return code
 
 
@@ -1148,7 +1152,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = commands.add_parser("retire")
     _ = command.add_argument("session")
     _ = command.add_argument("--to")
-    _ = command.add_argument("--duty-to", metavar="STAFF")
+    _ = command.add_argument("--duty-to", metavar="[DUTY=]STAFF", action="append", default=[])
     _ = commands.add_parser("prune-test-state", help="Finish test showrunner retirements and remove unused test overrides and pins.")
     command = commands.add_parser("duty")
     duty_commands = command.add_subparsers(dest="duty_action", required=True)
@@ -1156,6 +1160,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = duty_commands.add_parser("move", help="Assign a duty to a staff member.")
     _ = command.add_argument("duty", metavar="DUTY", choices=tuple(staff.Duty))
     _ = command.add_argument("--to", required=True, metavar="STAFF", dest="target")
+    delivery_commands = commands.add_parser("delivery").add_subparsers(required=True)
+    _ = delivery_commands.add_parser("check", help="Check the holder of each delivery duty and, for Claude, its listener.")
     command = commands.add_parser("rename")
     _ = command.add_argument("old")
     _ = command.add_argument("new")
@@ -1164,7 +1170,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     # A self-rename continues in a detached process, which writes its output to --log.
     _ = command.add_argument("--log", type=Path, help=argparse.SUPPRESS)
     _ = command.add_argument("--requester", default="", help=argparse.SUPPRESS)
-    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.",
+    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>, or a Codex worker to <codexN>.",
                                   epilog="Use agents move ROLE ROLE to swap the accounts of two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
     _ = command.add_argument("target", metavar="ACCOUNT")
@@ -1465,7 +1471,7 @@ def main(argv: list[str] | None = None) -> int:
     if _director_command(arguments):
         return _run_director_command(arguments)
     if arguments == ["_retry-director-groups"]:
-        return scan_director_group_recovery()
+        return retry_waiting_mail()
     if len(arguments) in (2, 3) and arguments[0] == "_pilot-intent-active":
         try:
             _, key, *profile = arguments
@@ -1626,6 +1632,10 @@ def main(argv: list[str] | None = None) -> int:
             previous, destination = staff.move_duty(duty, options.target)
             print(f"{duty}: {previous} -> {destination}")
             return 0
+        if options.command == "delivery":
+            from scripts.agents import delivery_check
+
+            return delivery_check.check()
         if options.command in ("pause", "exit", "resume"):
             with _pause_tree_lock(options):
                 return _lifecycle(options)
@@ -2608,11 +2618,33 @@ def retirement_release_reservations(unit: unit_retirement.RetiringUnit, *, setti
             print(f"When the work is on {reservation.target.removeprefix('refs/heads/')}, end it on {remote.local_machine()} with: {command}")
 
 
+BERTH_COMMAND = r"`(?:cargo-berth|git) [^`]*`"
+# These sentences tell a person to do work in the checkout.
+BERTH_ACTION = re.compile(r"(?:\d+\. )?(?:Abandon|Compare|Confirm|Correct|Create|Install|Integrate|On a new branch|"
+                          + r"Put|Register|Restore|Run|Separate)\b")
+# This text and the rest of its line only introduce the numbered commands on the next lines.
+BERTH_STEPS_INTRODUCTION = re.compile(r"\bRun the commands\b.*")
+# A period inside a command or a file name does not end a sentence. A step number belongs to its step.
+BERTH_SENTENCE = re.compile(rf"(?:\d+\. )?(?=\S)(?:{BERTH_COMMAND}|.)+?(?:(?<=\.)(?=\s)|$)", re.MULTILINE)
+BERTH_COMMAND_NOTE = re.compile(r"(?:This|That|The) command\b|.*\bthe command\.$")
+
+
 def retirement_open_reason(result: subprocess.CompletedProcess[str]) -> str:
-    """Berth's reason without its next step: that step needs the checkout that the retire removes."""
+    """Berth's reason without its next steps: they need the checkout that the retire removes.
+
+    Drop each sentence that gives a command or an action, the next sentence when it only explains that command,
+    and the introduction of numbered commands."""
     message = berth_release.read_reply(result.stdout).get("message")
     reason = message if isinstance(message, str) and message else unit_retirement.retirement_failure(result)
-    return " ".join(re.sub(r"(?:Restore access|Run `[^`]*`)[^.`]*\.", "", reason).split())
+    kept: list[str] = []
+    after_command = False
+    for sentence in cast(list[str], BERTH_SENTENCE.findall(BERTH_STEPS_INTRODUCTION.sub("", reason))):
+        gives_command = re.search(BERTH_COMMAND, sentence) is not None
+        if not (gives_command or BERTH_ACTION.match(sentence)
+                or after_command and BERTH_COMMAND_NOTE.match(sentence)):
+            kept.append(sentence)
+        after_command = gives_command
+    return " ".join(" ".join(kept).split())
 
 
 def retirement_resolve_command(folder: Path, reservation: berth_board.Reservation, *, settings: conf.ConfigRead) -> str:
@@ -3855,7 +3887,7 @@ def report_unowned_group(target: str, receipt: str, reason: str, saved: Path, re
     key = f"missing-recipient:owner:director-group:{target}:{receipt}"
     if send.once_accepted(key):
         return
-    reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+    reader = send.message_notice_holder(record)
     _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
                                  f"Check the saved group in {saved} and restore its delivery route.")
     print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)
@@ -3919,6 +3951,18 @@ def report_missing_journal(identity: staff.StaffId, record: staff.StaffSnapshot)
                              send.queue_path(target), record)
         return 1
     return pending
+
+
+def retry_waiting_mail() -> int:
+    """Do the cargo-courier work first, then scan the director groups. The time limit of the groups starts with their scan."""
+    courier_failed = False
+    try:
+        staff.check_courier_work()
+    except Exception as error:
+        # A cargo-courier fault must not stop the director groups.
+        courier_failed = True
+        print(f"cargo-courier scan: {error}", file=sys.stderr, flush=True)
+    return scan_director_group_recovery() or int(courier_failed)
 
 
 def scan_director_group_recovery() -> int:
@@ -4564,7 +4608,7 @@ def showrunner_retirement_machine(row: staff.StaffRow) -> str:
     return machine
 
 
-def retire_showrunner_here(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
+def retire_showrunner_here(row: staff.StaffRow, *, duty_to: Sequence[str] = ()) -> int:
     machine = showrunner_retirement_machine(row)
     if not unit_retirement.unit_machine_is_local(machine):
         raise ValueError(f"{row.name}: the showrunner belongs to {machine}")
@@ -4576,7 +4620,7 @@ def retire_showrunner_here(row: staff.StaffRow, *, duty_to: str | None = None) -
                 raise staff.StaffRefused(f"{row.name}: the showrunner changed before retirement")
             staff.require_showrunner_retirable(row, authority.rows)
             if staff.hand_over_retirement_duties(authority, row, duty_to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
                 authority = staff.authority_snapshot()
             workers = authority.children(row.id, "worker")
             record = authority
@@ -4729,7 +4773,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     return True
 
 
-def retire_showrunner(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
+def retire_showrunner(row: staff.StaffRow, *, duty_to: Sequence[str] = ()) -> int:
     try:
         record = staff.authority_snapshot()
         if record.by_id(row.id) is not None:
@@ -4740,7 +4784,7 @@ def retire_showrunner(row: staff.StaffRow, *, duty_to: str | None = None) -> int
         require_showrunner_retirement_route(machine)
         with staff.slot_operation(row.id, row.name):
             if staff.hand_over_retirement_duties(record, row, duty_to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
             save_showrunner_retirement(ForwardedShowrunnerRetirement(row))
             code = request_remote_showrunner_retirement(row.id, machine, ["_retire-showrunner"],
                                                         stdin=json.dumps(row.to_json()))
@@ -4939,7 +4983,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     return None
 
 
-def retire_named_unit(name: str, *, duty_to: str | None = None) -> int:
+def retire_named_unit(name: str, *, duty_to: Sequence[str] = ()) -> int:
     def apply() -> int:
         try:
             try:
@@ -4974,7 +5018,7 @@ def retire_named_unit(name: str, *, duty_to: str | None = None) -> int:
                 return 0
             try:
                 if staff.hand_over_retirement_duties(record, row, duty_to):
-                    row = replace(row, duties=())
+                    row = staff.without_duties(row)
                     record = staff.authority_snapshot()
                 unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
                 return retirement_retire(unit, settings=settings, record=record)

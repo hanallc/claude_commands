@@ -46,7 +46,8 @@ The `contract` reviewer also owns the phase style review under
 
 The Codex lenses use the unit's read-only workers.
 Dispatch with `assign.sh --role review` under <LongLivedWorkers/>.
-The worker command selects a free reviewer and retains its native conversation across phases.
+The worker command selects a free reviewer. Each new phase starts an empty conversation for it.
+A later review pass of the same phase continues the conversation.
 Writers keep their assigned roles.
 
 The worker is the address and the lens is the judgment. Pass the lens to

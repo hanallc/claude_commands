@@ -40,7 +40,7 @@ remaining Work Order, and optional polish or an idea that is not required.
 Handle current-phase defects under <PhaseEnd/> step 3; in `single`, return them
 to <Synthesize/>.
 
-After the move, ask about each candidate under “Found work”. Skip the rest of this block.
+After the move, handle each candidate under “Found work”. Skip the rest of this block.
 
 Before the move, each new candidate is an `add` proposal with title, target, need, completion
 condition, source phase, and `Class: gate`. Write the title as one plain

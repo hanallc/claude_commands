@@ -92,6 +92,14 @@ class UnappliedTests(ReviewLinksServerFixture):
         _ = list_page.save_go_no(self.root, urlencode({**fields, "ask": current.ask_id, "token": token}))
         self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
 
+    def test_a_note_shows_the_picture_of_its_words(self) -> None:
+        note = unapplied_saves.Note(staff.StaffId("morty"), "L1", "1", "1", "Go", "2026-12-01T10:00:00+00:00", unapplied_saves.UNSAVED_REASON,
+                                    "", f"Image: /old/pasted/{'0' * 20}.png", staff.StaffId("sdlc"), "", "", "")
+        with patch.object(unapplied_saves, "_item_notes", return_value=(note,)):
+            shown = unapplied_saves.note_html("morty", "L1")
+        self.assertNotIn("/old/pasted", shown)
+        self.assertIn("Picture not found", shown)
+
     def test_words_of_a_lost_go_reach_the_producer_once(self) -> None:
         self.prepare_server()
         keeper, _unit, item, _ask, body = self.go_fixture()
@@ -124,7 +132,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                 self.assertEqual(code, 200, reply)
                 self.assertIs(cast(dict[str, object], json.loads(reply))["applied"], False)
             send.assert_called_once()
-            self.assertEqual(send.call_args.args[0], f"session:{keeper.current_session}")
+            self.assertEqual(send.call_args.args[0], f"staff:{keeper.id}")
             self.assertIn("The action was not applied. The server lost the record of this Go. The ask stays closed. "
                           + "Open a new ask if the work still needs a Go.\n" + words, str(cast(object, send.call_args.args[2])))
         current = list_records.load(keeper.id, item.id)
@@ -166,12 +174,15 @@ class UnappliedTests(ReviewLinksServerFixture):
                 self.assertEqual(self.post(go_ledger.GO_PATH, waiting + unsent)[0], 200)
                 self.assertEqual(list_page.go_words_states(self.root, self.root, [waiting]), ["unsaved"], "nate can press again.")
                 self.assertEqual(list_page.closed_go_items(self.root, [waiting]), [False])
+                self.assertEqual(list_page.go_words_fields(self.root, [waiting, "keeper=x"]), [True, True])
             send.assert_called_once()
         _ = the_list.close(keeper.id, item.id, "The work is done.", source=keeper.name)
         self.assertEqual(list_page.go_words_states(self.root, self.root, [waiting]), ["delivered"])
         self.assertEqual(list_page.closed_go_items(self.root, [waiting, "keeper=x"]), [True, False])
+        self.assertEqual(list_page.go_words_fields(self.root, [waiting, "keeper=x"]), [False, True])
         with patch.object(list_records, "load", side_effect=OSError("The item is unreadable.")):
             self.assertEqual(list_page.closed_go_items(self.root, [waiting]), [False])
+            self.assertEqual(list_page.go_words_fields(self.root, [waiting]), [True])
         saved = list_records.load(keeper.id, item.id)
         self.assertIs(saved.state, list_records.ItemState.CLOSED)
         other = "The saved Go does not have these words. The words do not change it."
@@ -189,7 +200,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                     self.assertEqual(code, 200, reply)
                     self.assertIs(cast(dict[str, object], json.loads(reply))["applied"], False)
                 send.assert_called_once()
-                self.assertEqual(send.call_args.args[0], f"session:{keeper.current_session}")
+                self.assertEqual(send.call_args.args[0], f"staff:{keeper.id}")
                 self.assertIn(f"{text}\n{words}", str(cast(object, send.call_args.args[2])))
                 self.assertEqual(list_page.go_words_states(self.root, self.root, [signed]), ["delivered"])
                 self.assertIsInstance(save_receipts.check(go_ledger.GO_PATH, {}, (signed + unsent).encode(), ""), save_receipts.Done)
@@ -604,7 +615,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                     with capture_sender("send_message") as send:
                         restarted = self.restart_server(case.root)
                         restarted.retry_review_words()
-                    messages = self.sent_messages(send).get(f"session:{note.producer}", [])
+                    messages = self.sent_messages(send).get(f"staff:{note.producer}", [])
                     self.assertEqual(len(messages), 0 if durable else 1, messages)
                     self.assertTrue(all("Keep the old note." in message for message in messages))
                     self.assertTrue(unapplied_saves.finish(note, list_page.deliver))

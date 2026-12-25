@@ -1,8 +1,10 @@
 """Check the move of change rows into a temporary List."""
 from __future__ import annotations
 
+import io
 import json
 import os
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -399,6 +401,22 @@ class ChangeMoveTests(ListPageFixture):
             send.assert_not_called()
             staff_send.assert_not_called()
 
+    def test_the_answer_command_answers_a_question_on_a_change(self) -> None:
+        """List 5816: the List command takes the ID of each waiting question of the item."""
+        item = self.add("Check the question", ItemState.WORKING)
+        _ = self.path.write_text(table(row("C1", item, events=(ASK,))))
+        _ = self.delivery(question={"question_id": SLOT, "text": QUESTION})
+        saved = self.save(item, self.history(item))
+        arguments = ["answer", saved.id, "--text", ANSWER, "--question"]
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": MORTY.current_session}),
+              patch.object(change_page, "main", return_value=0) as answer,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(the_list.main([*arguments, SLOT]), 0)
+            answer.assert_called_once_with(["answer-question", "--item", KEY, "--question", SLOT, "--text", ANSWER])
+            self.assertEqual(the_list.main([*arguments, "Q9"]), 1)
+            answer.assert_called_once()
+        self.assertIn(f"Unknown question. Use --question {SLOT}.", errors.getvalue())
+
     def test_reopened_question_keeps_the_turn(self) -> None:
         """A question to nate that is open again still waits for him after the move of a change with an old question."""
         item = self.add("Check the question")
@@ -549,7 +567,7 @@ class ChangeMoveTests(ListPageFixture):
         def record(target: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
             self.assertTrue(urgent)
             self.assertIn(f"on change {KEY} (List item {item.number})", text)
-            tag = once_key.removeprefix(f"list-question-late:{item.id}-").rpartition("-")[0]
+            tag = once_key.removeprefix(f"list-question-late:{item.id}-").partition(":")[0].rpartition("-")[0]
             self.assertIn(f"change_page.py answer-question --item {KEY} --question {tag} ", text)
             sent.append((target.id, tag))
 

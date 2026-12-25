@@ -218,6 +218,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     finish_source_root: str
     waiter_pin: dict[str, str]
     waiter_stop_requested: Literal[True]
+    waiter_signaled: Literal[True]
     scope_attempted: Literal[True]
     copies_source_released: Literal[True]
     late_notice: Literal[True]
@@ -240,7 +241,8 @@ def _recorded_item(raw: object) -> ItemRecord:
 
 def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
     return (all(key not in fields or fields[key] is True
-                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested", "late_notice"))
+                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested", "waiter_signaled",
+                            "late_notice"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
             and isinstance(fields.get("temp_folder", ""), str)
@@ -695,7 +697,7 @@ def stop_with_reason(
         if index_stop:
             # Index the run before it can outlive its supervisor.
             pending_stop.touch(exist_ok=True)
-            stopping["stop_pass_requested"] = True
+            stopping["run_stop_committed"] = True
         signaled = False
         try:
             try:
@@ -1041,7 +1043,7 @@ def _stop_slice_command(
             if not recovered_commit:
                 if refused:
                     del record["scope_error"]
-                record.update(stop_reason=reason, stop_pass_requested=True)
+                record.update(stop_reason=reason, run_stop_committed=True)
                 if stop_notice_id:
                     record["stop_notice_id"] = stop_notice_id
             if new_hold_request:
@@ -1570,20 +1572,22 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     dispatch = record.get("pane_dispatch_id")
     if isinstance(dispatch, str) and dispatch and progress_history.worker_pass_stopped(path.parent.parent, identity, dispatch):
         record["after_stop"] = True
+    queue_result = (partial(send.queue_run_result, run_stopped=True) if run_was_stopped(record)
+                    else send.queue_run_result)
     with send.result_origin(path.parent.parent):
         if (dispatch or record.get("done_message_file")) and not record.get("after_stop"):
             link: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS
             if dispatch:
                 link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
             # A custom completion message can omit the exit status and log path.
-            send.queue_run_result(identity, record["run_id"], text, result_pass=link,
-                                  result_details=resume_details(record) if record.get("done_message_file") else "")
+            queue_result(identity, record["run_id"], text, result_pass=link,
+                         result_details=resume_details(record) if record.get("done_message_file") else "")
         elif record.get("done_message_file"):
             verdict = result_verdict(record, command_result(record))
-            send.queue_run_result(identity, record["run_id"], text, after_stop=True,
-                                  result_details=f"Result: {verdict}\nLog: {record['log']}")
+            queue_result(identity, record["run_id"], text, after_stop=True,
+                         result_details=f"Result: {verdict}\nLog: {record['log']}")
         else:
-            send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
+            queue_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -2817,25 +2821,52 @@ def _last_log_line(log: str) -> str:
     return lines[-1] if lines else ""
 
 
+class RunEnd(Enum):
+    STOPPED = "a stop reason is saved"
+    MEMORY_LIMIT = "the command reached its memory limit"
+    CLEANUP_FAILED = "the cleanup of the run failed"
+    REPLACED = "a newer call replaced the run"
+    ENDED = "the exit status tells the result"
+
+
+def run_end(record: CommandRunRecord, result: CommandResult) -> RunEnd:
+    """The first cause that applies tells how the run ended."""
+    if record.get("stop_reason"):
+        return RunEnd.STOPPED
+    if record.get("memory_limit_hit"):
+        return RunEnd.MEMORY_LIMIT
+    if record.get("scope_error"):
+        return RunEnd.CLEANUP_FAILED
+    if isinstance(result, CompletedCommand) and result.code == SUPERSEDED_STATUS:
+        return RunEnd.REPLACED
+    return RunEnd.ENDED
+
+
+def run_was_stopped(record: RunRecord) -> bool:
+    """A person or a program stopped the run, or a newer call replaced it. A signal to the waiter is no such stop."""
+    return (run_end(record, command_result(record)) in (RunEnd.STOPPED, RunEnd.REPLACED)
+            and not record.get("waiter_signaled"))
+
+
 def result_verdict(record: CommandRunRecord, result: CommandResult) -> str:
     from scripts.lib import run_result
 
     exit_code = result.code if isinstance(result, CompletedCommand) else result
-    stop_reason = record.get("stop_reason", "")
-    if stop_reason:
+    end = run_end(record, result)
+    if end is RunEnd.STOPPED:
         verdict = f"STOPPED ({_exit_words(result)})"
-    elif record.get("memory_limit_hit"):
+    elif end is RunEnd.MEMORY_LIMIT:
         verdict = f"FAIL (stopped at the memory limit of {_integer(record.get('command_memory_max')) / GIB:g} GiB)"
-    elif record.get("scope_error"):
+    elif end is RunEnd.CLEANUP_FAILED:
         verdict = f"FAIL (cleanup; {_exit_words(result)})"
+    elif end is RunEnd.REPLACED:
+        verdict = "SUPERSEDED (exit 76)"
     elif isinstance(exit_code, SupervisorLost):
         verdict = ORPHAN_VERDICT
     elif exit_code == 0 and _last_log_line(record['log']).startswith(run_result.NO_TESTS_PREFIX):
         verdict = "NO TESTS (exit 0; no test ran, not a pass)"
     elif exit_code == 0:
         verdict = "PASS (exit 0)"
-    elif exit_code == SUPERSEDED_STATUS:
-        verdict = "SUPERSEDED (exit 76)"
     elif exit_code == TREE_CHANGED_STATUS:
         verdict = "CANCELLED (exit 77)"
     else:
@@ -3458,7 +3489,9 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
             return 0
         record = _recover_staged_pane_stop(path, record)
         if signaled and not record.get("waiter_stop_requested"):
-            _ = record.setdefault("stop_reason", "the waiter received a signal")
+            if not record.get("stop_reason"):
+                record["stop_reason"] = "the waiter received a signal"
+                record["waiter_signaled"] = True
             record["waiter_stop_requested"] = True
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
         if first and _scope_fallback_pending(record):
