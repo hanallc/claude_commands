@@ -733,94 +733,6 @@ with ExitStack() as children:
 """
 
 
-# This sweep starts the waiter directly before it deletes the lock of a stage without content.
-SWEEP_WITH_WAITER = """
-from pathlib import Path
-import subprocess
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from scripts.lint import sweep
-
-stage, create, waiter = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-started, children = [], []
-
-
-def start(event, args):
-    if event != "os.remove" or args[0] != stage.name + ".lock" or started:
-        return
-    started.append(stage)
-    child = subprocess.Popen([sys.executable, "-B", "-c", waiter, sys.argv[1], str(stage), create],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    children.append(child)
-    assert child.stdout.readline() == "waits\\n"
-
-
-sys.addaudithook(start)
-status = sweep.main(["--unused-folders"])
-(child,) = children
-print("waiter:", child.stdout.readline().strip(), child.stdout.readline().strip())
-child.communicate(timeout=30)
-sys.exit(status or child.returncode)
-"""
-
-
-# A remover opens the lock of its new stage. Before it takes the lock, a full sweep runs.
-REMOVE_DURING_SWEEP = """
-import os
-from pathlib import Path
-import subprocess
-import sys
-from unittest import mock
-
-sys.path.insert(0, sys.argv[1])
-from scripts.lib import build_folder_lock, build_folders
-
-source, stage = Path(sys.argv[2]), Path(sys.argv[3])
-lock = stage.with_name(stage.name + ".lock")
-take = build_folder_lock.take_lock
-swept = []
-
-
-def sweep_first(descriptor, mode, timing):
-    if not swept and lock.exists() and os.path.samestat(os.fstat(descriptor), lock.stat()):
-        swept.append(lock)
-        try:
-            result = subprocess.run([sys.argv[1] + "/scripts/lib/py", sys.argv[1] + "/scripts/lint/sweep.py",
-                                     "--unused-folders"], capture_output=True, text=True, timeout=60)
-        except subprocess.TimeoutExpired as error:
-            sys.exit(f"the inner sweep did not end: {error}; stdout: {error.stdout}; stderr: {error.stderr}")
-        assert result.returncode == 0, result.stderr
-        print(result.stdout, end="")
-        print("the lock stays:", os.path.samestat(os.fstat(descriptor), lock.stat()))
-    return take(descriptor, mode, timing)
-
-
-source.mkdir(parents=True)
-(source / "output").write_text("x")
-with (mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
-      mock.patch.object(build_folder_lock, "take_lock", sweep_first)):
-    print("removed:", build_folders.remove_build_folder(source))
-print("entries:", sorted(path.name for path in source.parent.iterdir()))
-"""
-
-
-# The review of the stages runs as another user than the owner of their lock files.
-REVIEW_AS_OTHER_USER = """
-import os
-import sys
-from unittest import mock
-
-sys.path.insert(0, sys.argv[1])
-from scripts.lib import build_folders
-
-root = build_folders.build_root()
-with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
-    for path, result in build_folders.unfinished_removals(root):
-        print(path, type(result).__name__, result.reason)
-"""
-
-
 # This program starts and ends run folders below one shared parent after its input gives a line.
 # The hook makes the exclusive hold at a release longer, so a few cycles are sufficient to meet it.
 CYCLE_RUN_FOLDERS = """
@@ -936,6 +848,94 @@ class SharedTestRunsParentTests(ToolFolderRemovalFixture):
         self.assert_child_ok(result)
         # PROTECTED comes from the held publication name. The folder lease alone gives LOCK_HELD.
         self.assertEqual(result.stdout.splitlines(), ["PROTECTED x", "0 False"], result.stderr)
+
+
+# This sweep starts the waiter directly before it deletes the lock of a stage without content.
+SWEEP_WITH_WAITER = """
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lint import sweep
+
+stage, create, waiter = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+started, children = [], []
+
+
+def start(event, args):
+    if event != "os.remove" or args[0] != stage.name + ".lock" or started:
+        return
+    started.append(stage)
+    child = subprocess.Popen([sys.executable, "-B", "-c", waiter, sys.argv[1], str(stage), create],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    children.append(child)
+    assert child.stdout.readline() == "waits\\n"
+
+
+sys.addaudithook(start)
+status = sweep.main(["--unused-folders"])
+(child,) = children
+print("waiter:", child.stdout.readline().strip(), child.stdout.readline().strip())
+child.communicate(timeout=30)
+sys.exit(status or child.returncode)
+"""
+
+
+# A remover opens the lock of its new stage. Before it takes the lock, a full sweep runs.
+REMOVE_DURING_SWEEP = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folder_lock, build_folders
+
+source, stage = Path(sys.argv[2]), Path(sys.argv[3])
+lock = stage.with_name(stage.name + ".lock")
+take = build_folder_lock.take_lock
+swept = []
+
+
+def sweep_first(descriptor, mode, timing):
+    if not swept and lock.exists() and os.path.samestat(os.fstat(descriptor), lock.stat()):
+        swept.append(lock)
+        try:
+            result = subprocess.run([sys.argv[1] + "/scripts/lib/py", sys.argv[1] + "/scripts/lint/sweep.py",
+                                     "--unused-folders"], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as error:
+            sys.exit(f"the inner sweep did not end: {error}; stdout: {error.stdout}; stderr: {error.stderr}")
+        assert result.returncode == 0, result.stderr
+        print(result.stdout, end="")
+        print("the lock stays:", os.path.samestat(os.fstat(descriptor), lock.stat()))
+    return take(descriptor, mode, timing)
+
+
+source.mkdir(parents=True)
+(source / "output").write_text("x")
+with (mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+      mock.patch.object(build_folder_lock, "take_lock", sweep_first)):
+    print("removed:", build_folders.remove_build_folder(source))
+print("entries:", sorted(path.name for path in source.parent.iterdir()))
+"""
+
+
+# The review of the stages runs as another user than the owner of their lock files.
+REVIEW_AS_OTHER_USER = """
+import os
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+root = build_folders.build_root()
+with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+    for path, result in build_folders.unfinished_removals(root):
+        print(path, type(result).__name__, result.reason)
+"""
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
