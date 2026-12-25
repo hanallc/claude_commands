@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from scripts.lib import conf
 from scripts.list_copy.validation_actions import (
-    KEEPER, PRODUCER, AnswerQuestion, Click, FileQuestion, Operation, Part, Press, RestartPages, RestoreFile, Tool, Type,
+    KEEPER, PRODUCER, AnswerQuestion, Click, FileQuestion, OldStep, Operation, Part, Press, RestartPages, RestoreFile, Tool, Type,
     WriteFile, add, close, deliver, press, start, update,
 )
 from scripts.production.list_records import FoundWorkAnswer, ItemType, WorkStep
@@ -94,6 +94,8 @@ PART = Part("flow", (EAST, WEST), (
 
     find_work("found_work.add_to_this_item.ask", "flow.code", EAST, FoundWorkAnswer.ADD),
     answer_found_work("found_work.add_to_this_item", "flow.code", "W1", FoundWorkAnswer.ADD),
+    # The answer started count 2. This event names count 1, so the List drops it.
+    Operation("steps.testing.old_count", ("flow.code",), OldStep("flow.code", WorkStep.TESTING, "{at:+0h}", 1)),
     find_work("found_work.deny.ask", "flow.code", EAST, FoundWorkAnswer.DENY),
     answer_found_work("found_work.deny", "flow.code", "W2", FoundWorkAnswer.DENY),
     find_work("found_work.new_item_work_on_now.ask", "flow.code", EAST, FoundWorkAnswer.START),
