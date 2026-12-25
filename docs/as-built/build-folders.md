@@ -680,7 +680,8 @@ A checkout gives its name only when it is the main worktree of its repository an
 The origin lookup clears inherited Git variables and uses the configured Git timeout.
 The guard applies the same build forms to `claude` as to other repositories.
 The `<unit>` part accepts current and former names from unit rows.
-The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`.
+`worktrees.py finish` alone also accepts the unit name of the one exact folder that the record of its worktree names. [Finish](worktrees.md#finish) gives the rule.
+The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`, except such a recorded folder.
 The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
 
 1. The folder or a child holds a build folder lease.

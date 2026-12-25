@@ -583,10 +583,20 @@ class CheckoutOutputWaitingForMove(worktrees.Kept):
     """The checkout is gone and the move lock kept its output."""
 
 
-def remove_output(output: Path) -> str | CheckoutOutputWaitingForMove:
+def unit_name_approval(path: Path, output: Path) -> finished_output.UnitNameApproval:
+    """Let the record approve the unit name only for the build folder of its own worktree path."""
+    form = build_folders.parse_form(output)
+    if (isinstance(form, build_folders.WorktreeOutput)
+            and build_folders.worktree_path(form.repo, form.unit, form.short_name).resolve() == path):
+        return finished_output.UnitNameApproval.WORKTREE_RECORD
+    return finished_output.UnitNameApproval.STAFF
+
+
+def remove_output(output: Path, approval: finished_output.UnitNameApproval = finished_output.UnitNameApproval.STAFF,
+                  ) -> str | CheckoutOutputWaitingForMove:
     """Remove the build output of a removed checkout; return the reason it stays."""
     with build_folders.authorized_removal_parent(output) as parent:
-        result = finished_output.remove_finished_output(output, parent=parent)
+        result = finished_output.remove_finished_output(output, parent=parent, approval=approval)
     if isinstance(result, finished_output.OutputWaitingForMove):
         return CheckoutOutputWaitingForMove(output, f"the checkout is removed; its build output stays: {result.reason}")
     return result.reason if isinstance(result, removal_guard.Kept) else ""
@@ -662,10 +672,15 @@ def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None 
         if isinstance(found, worktrees.Kept):
             return found
         discard_line = worktrees.save_discard(record, found[1])
-    if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
+    if (output := worktrees.output_folder(record)) is not None:
+        # A recheck comes from the sweep, which removes only the output of a staff unit.
+        approval = (unit_name_approval(path, output) if recheck is None
+                    else finished_output.UnitNameApproval.STAFF)
+        reason = remove_output(output, approval)
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
-        return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
+        if reason:
+            return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
                                           merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)

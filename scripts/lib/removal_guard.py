@@ -378,6 +378,8 @@ class RemovalGuard:
     forms: tuple[Form, ...]
     names: KnownNames
     mounts: Mounts
+    # Each path is one exact build folder that a worktree record names. Its unit name needs no staff unit.
+    recorded_outputs: frozenset[Path] = frozenset()
 
     @property
     def root(self) -> Path:
@@ -410,7 +412,8 @@ class RemovalGuard:
         if staff_repo not in self.names.repositories and not (verify and repo == VERIFY_REPO):
             raise Refused(RefusalReason.UNAPPROVED_REPO, repo)
         for form in forms:
-            if "<unit>" not in form.value or parts[1].casefold() in self.names.units:
+            if ("<unit>" not in form.value or parts[1].casefold() in self.names.units
+                    or self.root.joinpath(*parts) in self.recorded_outputs):
                 return form
         raise Refused(RefusalReason.UNAPPROVED_UNIT, parts[1])
 

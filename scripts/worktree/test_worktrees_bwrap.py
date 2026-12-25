@@ -1,15 +1,18 @@
 """Prove the worktree finish removal boundary in bubblewrap."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory
+from scripts.lib.removal_bwrap_test_support import (
+    LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory, set_removal_mode,
+)
 
 
-SETUP = """
+REPOSITORY = """
 import os
 from pathlib import Path
 import subprocess
@@ -37,6 +40,10 @@ git(home, "init", "-q", "--bare", "--initial-branch=main", str(origin))
 git(source, "remote", "set-url", "origin", str(origin))
 git(source, "commit", "-q", "--allow-empty", "-m", "Start the fixture")
 git(source, "push", "-q", "-u", "origin", "main")
+"""
+
+
+SETUP = REPOSITORY + """
 for name in ("unreadable", "readable", "dirty"):
     branch = "unit-" + name
     tree = home / "worktrees/proof/unit" / name
@@ -134,3 +141,145 @@ class WorktreeFinishProofTests(unittest.TestCase):
 
 if __name__ == "__main__":
     _ = unittest.main()
+
+
+# "yard" is the name of a showrunner, so no staff unit has it.
+YARD = REPOSITORY + """
+import json
+from scripts.worktree import worktree_records
+
+trees, outputs = home / "worktrees/proof/yard", Path("/build/proof/yard")
+
+
+def command(*arguments):
+    sys.argv = ["worktrees.py", *map(str, arguments)]
+    return worktrees.main()
+
+
+def make(name):
+    assert command("make", "proof", "yard", name) == 0, name
+    (outputs / name / "artifact").write_text(name)
+    return trees / name
+
+
+def folder(path):
+    path.mkdir(parents=True)
+    (path / "artifact").write_text(path.name)
+
+
+def drop_checkout(name):
+    git(source, "worktree", "remove", "--force", str(trees / name))
+
+
+for path in (outputs / "other", Path("/build/proof/unit/other")):
+    folder(path)
+(outputs / "link").symlink_to(outputs / "other", target_is_directory=True)
+"""
+
+
+YARD_FINISH = """
+(make("trial") / "untracked").write_text("drop this work")
+assert command("finish", "--discard", trees / "trial") == 0
+"""
+
+
+# Each finish here ends with a build folder that stays.
+YARD_KEEPS = """
+# This record names the folder of another worktree.
+record = worktree_records.record_file(make("wrong"))
+fields = json.loads(record.read_text())
+fields.update(short_name="other", output=str(outputs / "other"))
+record.write_text(json.dumps(fields))
+assert command("finish", "--discard", trees / "wrong") == 1
+
+# No record names this folder.
+folder(outputs / "gone")
+assert command("finish", outputs / "gone") == 1
+
+make("linked")
+(outputs / "linked/artifact").unlink()
+(outputs / "linked").rmdir()
+(outputs / "linked").symlink_to(outputs / "other", target_is_directory=True)
+assert command("finish", "--discard", trees / "linked") == 1
+"""
+
+
+# The checkout is gone and the build folder stays. In "no-branch" the branch is gone too.
+YARD_AGAIN = """
+for name, options in (("branch", ()), ("branch-discard", ("--discard",)),
+                      ("no-branch", ()), ("no-branch-discard", ("--discard",))):
+    make(name)
+    drop_checkout(name)
+    if name.startswith("no-branch"):
+        git(source, "branch", "-D", "yard-" + name)
+    assert command("finish", *options, trees / name) == 0, name
+"""
+
+
+YARD_SWEEP = """
+from scripts.lint import sweep
+
+make("recorded")
+drop_checkout("recorded")
+folder(Path("/build/proof/unit/gone"))
+raise SystemExit(sweep.main(["--unused-folders"]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class RecordedUnitNameProofTests(unittest.TestCase):
+    """make accepts a unit name that no staff unit has. Only the end of that worktree removes its build folder."""
+
+    def sandbox(self) -> RemovalSandbox:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="finish-unit-name-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        staff = sandbox.host_path(sandbox.home / "staff.json")
+        text = staff.read_text()
+        showrunner = {"id": "44444444-4444-4444-8444-444444444444", "parent": None, "kind": "showrunner", "name": "yard"}
+        _ = staff.write_text(text.replace('"rows": [', f'"rows": [{json.dumps(showrunner)}, ', 1))
+        return sandbox
+
+    def run_yard(self, sandbox: RemovalSandbox, script: str) -> str:
+        outside = sandbox.outside.read_bytes()
+        result = sandbox.python("-c", YARD + script, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        self.assertEqual(self.artifact(sandbox, "yard/other"), "other", printed)
+        self.assertTrue(sandbox.host_path(sandbox.build / "proof/yard").joinpath("link").is_symlink(), printed)
+        return printed
+
+    def artifact(self, sandbox: RemovalSandbox, output: str) -> str:
+        return (sandbox.host_path(sandbox.build / "proof" / output) / "artifact").read_text()
+
+    def test_finish_removes_the_build_folder_of_each_worktree_that_make_accepts(self) -> None:
+        sandbox = self.sandbox()
+        printed = self.run_yard(sandbox, YARD_FINISH)
+        self.assertIn(f"finished {sandbox.home / 'worktrees/proof/yard/trial'}:", printed)
+        build = sandbox.host_path(sandbox.build / "proof")
+        self.assertEqual({path.relative_to(build) for path in build.rglob("artifact")},
+                         {Path("yard/other/artifact"), Path("unit/other/artifact")})
+        self.assertFalse((build / "yard/trial").exists())
+
+    def test_finish_keeps_each_folder_that_is_not_the_output_of_its_worktree(self) -> None:
+        sandbox = self.sandbox()
+        printed = self.run_yard(sandbox, YARD_KEEPS)
+        self.assertEqual(printed.count("unit name is not approved: yard"), 2, printed)
+        for output in ("yard/gone", "yard/wrong", "unit/other"):
+            self.assertEqual(self.artifact(sandbox, output), Path(output).name, printed)
+
+    def test_a_second_finish_ends_the_parts_that_are_left(self) -> None:
+        sandbox = self.sandbox()
+        printed = self.run_yard(sandbox, YARD_AGAIN)
+        for name in ("branch", "branch-discard", "no-branch", "no-branch-discard"):
+            self.assertIn(f"finished {sandbox.home / 'worktrees/proof/yard' / name}:", printed)
+            self.assertFalse(sandbox.host_path(sandbox.build / "proof/yard" / name).exists(), printed)
+
+    def test_the_sweep_keeps_the_build_folder_of_a_recorded_unit_name(self) -> None:
+        sandbox = self.sandbox()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        printed = self.run_yard(sandbox, YARD_SWEEP)
+        self.assertIn("kept /build/proof/yard/recorded: unit name is not approved: yard", printed)
+        self.assertEqual(self.artifact(sandbox, "yard/recorded"), "recorded", printed)
+        self.assertFalse(sandbox.host_path(sandbox.build / "proof/unit/gone").exists(), printed)
