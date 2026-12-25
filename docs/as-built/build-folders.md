@@ -572,7 +572,7 @@ A lint copy can hold source text that is in no other place. `fix_return.copy_par
 For a worktree or a numbered copy, `finished_output.checkout_lint_copy_keep` looks from the checkout and from its real `target` folder.
 Such an output stays with the reason `the folder holds a lint copy`. If the check cannot read one of these folders, the output stays also.
 The hand check and the Mac rows use the same check. A person removes the lint copy first, with its own yes ([Removal by hand](removal-by-hand.md)). Then the output can go.
-The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree` and `idle-copy`, and to each target folder part (`old-unit` included).
+The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree`, `finished-worktree-equal` and `idle-copy`, and to each target folder part (`old-unit` included).
 A finished worktree stays with its output when the copy is in the output or in the worktree itself.
 The check runs when the sweep makes the list and again before the removal. For a whole output, the last check comes after the last walk, immediately before the rename.
 A numbered copy gets the check with its Git checks, at the list and before the rename. A started delete continues.

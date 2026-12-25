@@ -12,7 +12,7 @@ A make from a fixed commit refuses a branch that moved after the saved make.
 The caller session's staff row decides the unit. A worker's row counts as its parent unit's row.
 `worktrees.py make` and `make_worktree.sh` refuse a unit name that is not the row's current name.
 They refuse a working directory inside the worktree of another staff row.
-A session with no staff row makes the typed unit, as before the staff check. The folder guard still accepts only a unit name from staff.
+A session with no staff row makes the typed unit, as before the staff check. For `make_worktree.sh`, the folder guard accepts only a unit name from staff. [Finish](#finish) gives the names that `worktrees.py make` accepts.
 A staff file that cannot be read refuses the make.
 
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
