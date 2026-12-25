@@ -232,14 +232,11 @@ class QueueContext:
 
 
 def _pills(word: str | None, item: list_records.ListSummary, context: QueueContext) -> str:
-    pills: list[str] = []
-    if word is not None and word in list_records.ItemMark:
-        mark = list_records.ItemMark(word)
-        label = html.escape(context.definition.word(mark))
-        pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{label}</span>')
-    if item.has_unread_reply:
-        label = html.escape(context.definition.word(list_records.ItemMark.NEW_ANSWER))
-        pills.append(f'<span class="list-state state-working">{label}</span>')
+    marks = [list_records.ItemMark(word)] if word is not None and word in list_records.ItemMark else []
+    if item.has_unread_reply and list_records.ItemMark.NEW_ANSWER not in marks:
+        marks.append(list_records.ItemMark.NEW_ANSWER)
+    pills = [f'<span class="list-state {list_page.MARK_TONES[mark]}">{html.escape(context.definition.word(mark))}</span>'
+             for mark in marks]
     if the_list.parking_active(item.parked_until, context.today):
         pills.append('<span class="list-state muted">Parked</span>')
     return ''.join(pills)

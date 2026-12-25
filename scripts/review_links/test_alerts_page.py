@@ -251,6 +251,7 @@ class AlertsPageTests(unittest.TestCase):
             ((staff.Duty.BACKUP_ALERTS,), (43,)), ((staff.Duty.PROMPT_LEDGER_ALERTS,), (44,)),
             ((staff.Duty.SETTINGS_KEY_NOTICES,), (45,)), ((staff.Duty.CHANGE_RECORD_ALERTS,), (72,)),
             ((staff.Duty.VAULT_SAVE_ALERTS,), (78,)), ((staff.Duty.SAVE_FAULTS,), (79,)),
+            ((staff.Duty.MOVE_FAULTS,), (82,)),
         ) for number in numbers}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
