@@ -3291,13 +3291,23 @@ def prepare_item_reply_read(root: Path, keeper: staff.StaffId, shown_read: Shown
         if previous is None or stamp > previous[2]:
             writes[reply.change.key] = (source, production, stamp)
 
+    # A moved change is in the item, whose write lock the caller holds.
+    moved = change_store.moved()
+
     def save() -> None:
-        for source, production, stamp in writes.values():
-            change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
+        if not moved:
+            for source, production, stamp in writes.values():
+                change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
+
+    def with_receipts(edited: list_records.ListItem) -> list_records.ListItem:
+        if moved:
+            for key, (_, _, stamp) in writes.items():
+                edited = change_store.with_event(edited, key, review_events.ReviewLog(stamp, 'nate', 'Marked read'))
+        return edited
 
     shown = bool(writes) or any(within_cutoff(stamp) for stamp in replies.list_times.values())
     later = later_change or any(not within_cutoff(stamp) for stamp in replies.list_times.values())
-    return the_list.PreparedReplyRead(cutoff, shown, later, save)
+    return the_list.PreparedReplyRead(cutoff, shown, later, save, with_receipts)
 
 
 CHANGE_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Change</span><span>On main</span>'
