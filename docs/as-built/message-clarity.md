@@ -206,9 +206,14 @@ The worker reads the transcript once and ignores each message that arrived after
 The new process holds those messages in its own queue.
 The worker then saves the restart time in `queue/<mailbox>.recovered`.
 A later recovery of that session skips the messages and the damage from before this time.
+The same file holds a start position for each transcript file of that session: a byte offset and a line number.
+The position is the start of the first message record from the restart time or later. Without such a record, it is the end of the read.
+A later recovery of that session starts its read there, so it reads only the new part of the transcript.
+The path, the device and the inode identify the transcript file.
+A replaced file, a file shorter than the position, or a missing or damaged position causes a full read.
+For a plain file, a position that does not come directly after a line end also causes a full read.
 Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
 Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
-A restart of all staff sessions together takes about 90 seconds of reading.
 A Codex restart uses the program change below.
 
 If a later session also does not read the message, the first line stays the same.
@@ -230,8 +235,11 @@ The worker processes notices before scans. Each notice has its own time limit wi
 The worker removes the notice only after it saves the message and the delivery request for the pending reader.
 A refusal can still stop delivery after this transfer.
 The worker checks its deadline during directory searches and between transcript records.
-After a timeout, it saves the byte position and peer records for each transcript.
-The next worker resumes the scan. A compressed transcript requires decoding from the start.
+After a timeout, it saves the byte position and the peer records for each transcript.
+It also saves the start of the first record from the restart time or later.
+The next worker resumes the scan. A timeout does not count as a failure if the scan advanced and the worker saved its position.
+When the request is older than `session_batch_minutes`, each timeout counts.
+Thus a scan that does not finish still gives a notice. A compressed transcript requires decoding from the start.
 An incomplete account search requires a retry even when another account has a transcript.
 A missing folder does not make the search incomplete.
 After all processes exit, a complete search without a transcript counts as a failed attempt.
