@@ -1104,11 +1104,12 @@ The yes holds the rows of one list. A new yes for `outside` replaces the earlier
 Each path gets all checks again immediately before its removal, and two more checks:
 
 1. Its fingerprint is the same as in the list. So no entry in the path changed after the list.
-2. No program holds a lock on it, if it is a file. The program holds the lock itself while it removes the file.
+2. No program holds an `flock` lock on it, if it is a file. The program holds the lock itself while it removes the file.
 
 The removal takes only the entries that the last check read. A new or changed entry stops the removal of that path.
-The program reads the permission, the folders that must stay and the files in use again for each path.
-One read counts only for as long as it took. A read of the files in use takes about 1.4 seconds.
+The program reads the permission again before each removal.
+It reads the folders that must stay and the files in use again when the last read is older than the time that it took, about 1.4 seconds.
+Two paths of the list can hold the same file (a hard link). The removal of the first path changes that file, so the second path stays and needs a new list.
 It prints `removed`, or `stays` with the reason, for each path that exists. The totals at the end also count the paths that were gone.
 `sweep.py stop outside`, a changed yes record, a signal or an incomplete process scan ends the run before the next removal.
 If a removal stops in the middle of a folder, the rest of that folder stays and needs a new list.

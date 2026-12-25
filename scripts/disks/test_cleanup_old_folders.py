@@ -250,10 +250,12 @@ with patch.object(cleanup, "local_machine", return_value=cleanup.Machine.NATEDEV
               mock.patch.object(cleanup_old_folders, "run_masked_cleanup", return_value=0)):
             self.assertEqual(cleanup_old_folders.run_cli(("--host-list",)), 0)
         command = cast(tuple[str, ...], mask.call_args.args[1])
-        # Without the build folder argument, the worker ends after its imports.
-        worker = command[:command.index(str(cleanup_old_folders.LINUX_BUILD_ROOT))]
-        result = subprocess.run(worker, cwd=start, capture_output=True, text=True, check=False)
-        self.assertIn("IndexError", result.stderr)
+        # The last line of the program starts the cleanup. Name the files of the imported modules instead.
+        program = command[4].rpartition("\n")[0] + (
+            "\nfor name in ('scripts.disks.cleanup_old_folders', 'scripts.lib.removal_guard'): print(sys.modules[name].__file__)")
+        result = subprocess.run((*command[:4], program, *command[5:]), cwd=start, capture_output=True, text=True, check=False)
+        self.assertEqual((result.stderr, result.stdout.splitlines()),
+                         ("", [cleanup_old_folders.__file__, removal_guard.__file__]))
 
     @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
     def test_invalid_mask_entries_stop_before_bubblewrap(self) -> None:
@@ -292,7 +294,8 @@ with patch.object(cleanup, "local_machine", return_value=cleanup.Machine.NATEDEV
                         setup = f"""
 from pathlib import Path
 import sys
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, str(Path(sys.argv[1]).parents[2]))
+sys.argv[0] = sys.argv[1]
 from scripts.disks import cleanup_old_folders as cleanup
 review_local = cleanup.review_local
 def review_and_add(machine: cleanup.Machine) -> tuple[cleanup.HostList, cleanup.CleanupBounds]:
@@ -302,7 +305,7 @@ def review_and_add(machine: cleanup.Machine) -> tuple[cleanup.HostList, cleanup.
     return result
 cleanup.review_local = review_and_add
 """
-                        command = (*command[:3], setup + command[3], *command[4:])
+                        command = (*command[:4], setup + command[4], *command[5:])
                     else:
                         late.mkdir()
                     return masked_command(mounts, command)

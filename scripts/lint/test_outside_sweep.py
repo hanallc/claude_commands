@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -20,7 +20,7 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts.lib import folder_publication, removal_guard
+from scripts.lib import build_folder_lock, folder_publication, removal_guard
 from scripts.lint import outside_sweep, tmp_sweep
 from scripts.production import staff
 
@@ -126,7 +126,8 @@ class OutsideSweepTests(unittest.TestCase):
         for path, reason in cases.items():
             with self.subTest(str(path)):
                 self.assertEqual(self.reason(path, now, (folder / "file",)), reason)
-        self.assertTrue(self.reason(closed, now).startswith(f"{tmp_sweep.UNREADABLE}: "))
+        for path in (closed, closed / "file"):
+            self.assertTrue(self.reason(path, now).startswith(f"{tmp_sweep.UNREADABLE}: "))
         with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
             self.assertEqual(self.reason(folder, now), "another user owns an entry in it")
 
@@ -210,7 +211,8 @@ class OutsideSweepTests(unittest.TestCase):
         numbers = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
         handlers = {number: signal.getsignal(number) for number in numbers}
         try:
-            with (mock.patch.object(outside_sweep, "approved_rows", return_value=rows),
+            with (mock.patch.object(outside_sweep, "permission", return_value="the yes"),
+                  mock.patch.object(outside_sweep, "approved_rows", return_value=rows),
                   mock.patch.object(outside_sweep, "protected_folders", return_value={}),
                   mock.patch.object(outside_sweep, "used_files", return_value={}) as used):
                 yield used
@@ -259,7 +261,7 @@ class OutsideSweepTests(unittest.TestCase):
         self.assertEqual((folder / "new").read_text(), "new work")
 
     def test_a_run_stops_before_the_next_removal(self) -> None:
-        """A signal, a changed permission and a failed scan each end the run. The later paths have no check."""
+        """A signal and a failed scan each end the run. The later paths have no check."""
         def stop_signal(_used: mock.Mock) -> None:
             os.kill(os.getpid(), signal.SIGTERM)
 
@@ -287,10 +289,48 @@ class OutsideSweepTests(unittest.TestCase):
     def test_a_changed_yes_record_ends_the_run(self) -> None:
         path = self.folder("folder")
         row = self.row(path)
-        with self.approved(row), mock.patch.object(outside_sweep, "approved_rows", side_effect=[(row,), ()]):
+        with self.approved(row), mock.patch.object(outside_sweep, "permission", side_effect=["the yes", "another yes"]):
             status, lines = self.run_remove()
         self.assertEqual((status, lines[0]), (1, "outside sweep: stopped: the yes record changed; 1 paths have no check"))
         self.assertTrue(path.is_dir())
+
+    def test_a_withdrawn_permission_ends_the_run_while_the_other_reads_still_count(self) -> None:
+        first, second = self.folder("first"), self.folder("second")
+
+        def permission() -> str:
+            if not first.exists():
+                raise outside_sweep.RunStopped("the kind is stopped")
+            return "the yes"
+
+        def long_scan() -> dict[outside_sweep.FileId, str]:
+            time.sleep(0.5)
+            return {}
+
+        with (self.approved(self.row(first), self.row(second)) as used,
+              mock.patch.object(outside_sweep, "permission", side_effect=permission)):
+            used.side_effect = long_scan
+            status, lines = self.run_remove()
+        self.assertEqual((status, lines[1]), (1, "outside sweep: stopped: the kind is stopped; 1 paths have no check"))
+        self.assertEqual(used.call_count, 1)
+        self.assertTrue(second.is_dir())
+
+    def test_a_fault_of_one_path_does_not_stop_the_next(self) -> None:
+        """The reason can hold a file name that is not UTF-8."""
+        first, second = self.folder("first"), self.folder("second")
+        hold = build_folder_lock.folder_parent
+
+        def folder_parent(path: Path, root: Path, *, create: bool) -> AbstractContextManager[int]:
+            if path == first:
+                raise ValueError("no checked name for " + os.fsdecode(b"a\xff"))
+            return hold(path, root, create=create)
+
+        with (self.approved(self.row(first), self.row(second)),
+              mock.patch.object(build_folder_lock, "folder_parent", side_effect=folder_parent)):
+            status, lines = self.run_remove()
+        _ = "\n".join(lines).encode()
+        self.assertEqual((status, lines[1:]), (0, [f"removed {str(second)!r}", "1 removed, 0.00 GiB; 0 were gone; 1 stay"]))
+        self.assertIn("no checked name for a", lines[0])
+        self.assertTrue(first.is_dir())
 
 
 if __name__ == "__main__":

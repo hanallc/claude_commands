@@ -30,7 +30,7 @@ exactly the paths of that list. A new list has a new code and needs a new yes.
 and the proof record. Each path gets the checks again immediately before its removal, and these checks:
 
 1. Its fingerprint is the one in the list, so no entry in it changed.
-2. No program holds a lock on it, when it is a file.
+2. No program holds an flock lock on it, when it is a file.
 
 The removal takes only the entries of the last check. An entry that is new or changed stops the removal of that path.
 `sweep.py stop outside` ends a run at its next read of the permission. A run after a stopped run continues the list.
@@ -269,12 +269,13 @@ def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewe
     """Run each check of one path, except the check of its use. entries gets each entry of the path."""
     if not path.is_absolute() or os.path.normpath(path) != str(path):
         return Staying(path, "the path is not absolute and plain")
-    if not os.path.lexists(path):
-        return Staying(path, ABSENT)
-    if os.path.realpath(path) != str(path):
-        return Staying(path, "the path has a link")
     try:
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return Staying(path, ABSENT)
+        if os.path.realpath(path) != str(path):
+            return Staying(path, "the path has a link")
         if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
             return Staying(path, "it is not a folder or a regular file")
         file = info.st_dev, info.st_ino
@@ -334,6 +335,11 @@ def gib(size: int) -> str:
     return f"{size / tmp_sweep.GIB:.2f} GiB"
 
 
+def printable(reason: str) -> str:
+    """A reason can hold a file name that is not UTF-8. Print its other bytes as escapes."""
+    return reason.encode(errors="backslashreplace").decode()
+
+
 def show(judged: Sequence[JudgedGroup]) -> None:
     """Print the summary of each group, then each path that stays."""
     for part in judged:
@@ -347,7 +353,7 @@ def show(judged: Sequence[JudgedGroup]) -> None:
     staying = [path for part in judged for path in part.staying]
     print(f"all groups: {len(going)} paths, {gib(sum(path.size for path in going))}, {len(staying)} stay")
     for path in staying:
-        print(f"stays {str(path.path)!r}: {path.reason}")
+        print(f"stays {str(path.path)!r}: {printable(path.reason)}")
 
 
 def list_main(review: Path) -> int:
@@ -368,24 +374,32 @@ class RunStopped(Exception):
     """The run ends before its next removal."""
 
 
-def approved_rows() -> tuple[removal_guard.ListedEntry, ...]:
-    """The rows of the one list that nate's yes names. Without each permission, the run stops."""
+def permission() -> removal_yes.YesRecord:
+    """The record of nate's yes. Without each permission, the run stops."""
     kind = RemovalKind.OUTSIDE
-    if conf.read_or_repository("build_folders").text("removal.mode") != "remove":
-        raise RunStopped("removal.mode is not remove")
-    if not RULE.proved():
-        raise RunStopped(f"it needs the proof record {RULE.path()}")
-    if fault := removal_approval.approval_fault(kind):
-        raise RunStopped(fault)
-    # An approval of root names no list, so the typed yes must also count.
     try:
+        if conf.read_or_repository("build_folders").text("removal.mode", recover_invalid=False) != "remove":
+            raise RunStopped("removal.mode is not remove")
+        if not RULE.proved():
+            raise RunStopped(f"it needs the proof record {RULE.path()}")
+        if fault := removal_approval.approval_fault(kind):
+            raise RunStopped(fault)
+        # An approval of root names no list, so the typed yes must also count.
         record = removal_yes.read_record(kind)
         if fault := removal_yes.yes_fault(kind):
             raise RunStopped(fault)
         if record.time <= removal_approval.stopped_at(kind):
             raise RunStopped(f"the yes for {record.shown.mark} is older than the stop")
-        rows = tuple(removal_guard.ListedEntry.parse(line) for line in record.shown.rows)
     except (OSError, ValueError, YesRefused) as error:
+        raise RunStopped(removal_guard.single_line(error)) from error
+    return record
+
+
+def approved_rows(record: removal_yes.YesRecord) -> tuple[removal_guard.ListedEntry, ...]:
+    """The rows of the one list that the yes names."""
+    try:
+        rows = tuple(removal_guard.ListedEntry.parse(line) for line in record.shown.rows)
+    except ValueError as error:
         raise RunStopped(removal_guard.single_line(error)) from error
     if any(row.tool is not removal_guard.Tool.OUTSIDE or row.reason != REASON or not row.fingerprint for row in rows):
         raise RunStopped("the list of the yes has a row of another form")
@@ -396,11 +410,11 @@ def approved_rows() -> tuple[removal_guard.ListedEntry, ...]:
 class NewestReads:
     """The permission, the folders that must stay and the files in use.
 
-    They are read again before a removal when they are older than the time that the read took. So a read is some seconds
-    old at most, and a list with many small paths uses about half of its time for the reads.
+    The permission is read before each removal. The other two are read again when they are older than the time that the
+    read took. So a list with many small paths uses about half of its time for them.
     """
 
-    rows: tuple[removal_guard.ListedEntry, ...]
+    record: removal_yes.YesRecord
     protected: dict[FileId, str] = field(default_factory=dict)
     uses: dict[FileId, str] = field(default_factory=dict)
     good_until: float = 0.0
@@ -409,11 +423,11 @@ class NewestReads:
     def refresh(self) -> None:
         if self.signalled:
             raise RunStopped("a stop signal")
+        if permission() != self.record:
+            raise RunStopped("the yes record changed")
         started = time.monotonic()
         if started < self.good_until:
             return
-        if approved_rows() != self.rows:
-            raise RunStopped("the yes record changed")
         try:
             self.protected = protected_folders()
             self.uses = used_files()
@@ -470,15 +484,16 @@ def remove_path(row: removal_guard.ListedEntry, reads: NewestReads) -> str:
                 checked, removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.PLAIN), before_delete=last_check)
     except removal_guard.PartialCleanup as error:
         return f"{len(error.deleted)} of its {len(entries)} entries are removed: {removal_guard.single_line(error)}"
-    except (OSError, removal_guard.Refused, RecursionError) as error:
+    except (OSError, ValueError, removal_guard.Refused, RecursionError) as error:
         return removal_guard.single_line(error)
     return ""
 
 
 def remove_main() -> int:
     """Remove the paths of the approved list that pass each check. Print one line for each path."""
-    rows = approved_rows()
-    reads = NewestReads(rows)
+    record = permission()
+    rows = approved_rows(record)
+    reads = NewestReads(record)
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         _ = signal.signal(number, reads.signal)
     removed: list[int] = []
@@ -497,7 +512,7 @@ def remove_main() -> int:
             gone += 1
         else:
             stay += 1
-            print(f"stays {str(row.path)!r}: {reason}", flush=True)
+            print(f"stays {str(row.path)!r}: {printable(reason)}", flush=True)
     if stopped:
         print(f"outside sweep: stopped: {stopped}; {len(rows) - len(removed) - gone - stay} paths have no check", file=sys.stderr)
     print(f"{len(removed)} removed, {gib(sum(removed))}; {gone} were gone; {stay} stay")
