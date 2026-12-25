@@ -11502,7 +11502,7 @@ function bindStudioQuestion(item,card,form,view){
     await refuse(reason);
    },
    finished:(_conflict,result)=>{
-    answer.finish(result,saved);
+    answer.finish(result,saved && (result?.applied!==false || result?.words_saved===true));
     if(staysInPlace && !saved) returnAnswer();
     hold.restore();
     // After a save, the row stays away until the next refresh brings its saved state.

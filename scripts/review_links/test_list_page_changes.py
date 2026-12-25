@@ -2427,8 +2427,9 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_verdict_on_a_moved_change_reads_the_shown_answer_if_the_page_closes(self) -> None:
+        words = "The window closes too soon."
         self.check_verdicts_read_after_the_page_closes(list_settings.Route.MOVED, (
-            (1, "works", ""), (2, "not works", ""), (3, "not works", "The window closes too soon.")))
+            (1, "works", ""), (2, "not works", ""), (3, "not works", words), (4, "validate", words), (5, "feedback", words)))
 
     def check_verdicts_read_after_the_page_closes(self, route: list_settings.Route | None,
                                                   presses: tuple[tuple[int, str, str], ...]) -> None:
@@ -2436,8 +2437,11 @@ class ListPageTests(ListPageFixture):
         save_review = serve.ReviewLinksHandler.save_review
 
         def save(handler: serve.ReviewLinksHandler, body: str, fields: dict[str, list[str]], attempt: str) -> None:
-            save_review(handler, body, fields, attempt)
-            saved.set()
+            try:
+                save_review(handler, body, fields, attempt)
+            finally:
+                # A closed connection raises an error after the save.
+                saved.set()
 
         item = self.add("Check the window")
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
