@@ -934,6 +934,45 @@ class RunTests(unittest.TestCase):
                         _ = page.script(f"document.querySelector('[data-item-step]').{change};")
                         self.assertEqual(pages.read(Item(RUNNER.id, "L41"))["step"], "no step")
 
+    def test_a_question_goes_out_only_with_its_screenshot(self) -> None:
+        document = Path(self.enterContext(tempfile.TemporaryDirectory())) / "studio.html"
+        _ = document.write_text("""<!doctype html><div data-page-owner><button data-owner-new>New</button></div>
+            <form id="review-new-item"><label data-kind="question">Question</label>
+            <label><input type="radio" name="recipient_id" value="producer">Producer</label><textarea name="words"></textarea>
+            <div data-capture-slot><a data-shot hidden>Screenshot</a></div><p data-fallback hidden>Screenshot unavailable.</p>
+            <button type="submit">Send</button></form><script>
+            window.sends = '';
+            document.querySelector('form').addEventListener('submit', event => {
+                event.preventDefault();
+                window.sends += document.querySelector('[data-shot]').hidden ? 'words' : 'words and screenshot';
+                document.dispatchEvent(new Event('review-item-created'));
+            });</script>""", encoding="utf-8")
+        address = document.as_uri()
+        no_screenshot = "The dialog made no screenshot."
+        for name, shown, limit, expected in (("late", "[data-shot]", 60, ("applied", "words and screenshot")),
+                                             ("failed", "[data-fallback]", 60, (no_screenshot, "")),
+                                             ("time limit", "[data-owner-new]", 0, (no_screenshot, ""))):
+            browser = shared_firefox()
+            with self.subTest(name=name):
+                with browser.page(address, 1024, 768):
+                    browser.wait_for_load(address)
+                    page = Page(browser, Mock(spec=inside.PageServer))
+                    pages = validation.Pages(page.server)
+                    pages.tab_page = page
+
+                    def end_capture(_seconds: float, page: Page = page, shown: str = shown) -> None:
+                        """Show the result of the capture when the driver waits."""
+                        _ = page.script("document.querySelector(arguments[0]).hidden = false;", shown)
+
+                    with (patch.object(pages, "open_tab"), patch.object(time, "sleep", end_capture),
+                          patch.object(manifest, "wait_seconds", return_value=limit)):
+                        try:
+                            outcome = pages.file_question(staff.StaffId("producer"), "Which color?")["later"]
+                        except Failed as error:
+                            outcome = str(error)
+                    sends = page.script("return window.sends;")
+                self.assertEqual((outcome, sends), expected)
+
     def test_a_silent_browser_keeps_its_first_error_and_the_next_page_has_a_new_browser(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         document = root / "item.html"

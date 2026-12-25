@@ -652,6 +652,14 @@ class Pages:
             _ = self.page.script("""
                 document.addEventListener('review-item-created', () => {window.validationFiled = true;}, {once:true});
             """)
+            # Without a ready screenshot, the saved Question depends on the speed of the capture.
+            shown = "return !!document.querySelector(arguments[0]);"
+            fallback = dialog + " [data-fallback]:not([hidden])"
+            no_screenshot = "The dialog made no screenshot."
+            self.page.wait(no_screenshot, shown,
+                           f"{dialog} [data-capture-slot]:not([hidden]) [data-shot]:not([hidden]), {fallback}")
+            if self.page.script(shown, fallback):
+                raise Failed(no_screenshot)
             self.page.press(dialog + ' button[type="submit"]')
             status = """
                 const error = document.querySelector('#review-new-item .new-item-error');
