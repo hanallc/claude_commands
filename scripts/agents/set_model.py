@@ -1424,7 +1424,7 @@ def _record_restart(row: staff.StaffRow, result: ProfileMemberResult, outcome: a
 
     if isinstance(outcome, stop_results.ClaudeUp):
         return _prove_role_member(row, result)
-    if outcome is None or isinstance(outcome, accounts.SessionIdlePaneClosed) or (
+    if outcome is None or isinstance(outcome, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)) or (
             isinstance(outcome, accounts.SessionMoveRefused) and outcome.returncode == 0):
         # The session has no work now. Its next start uses the role default.
         result["status"], result["reason"] = "scheduled", ""
@@ -1757,7 +1757,7 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         progress[row.id] = AppliedAccountMove(applied_pane=pane, applied_native=applied_id)
                         submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
                         applied = True
-                    elif isinstance(outcome, accounts.SessionIdlePaneClosed):
+                    elif isinstance(outcome, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
                         result["status"], result["reason"] = "scheduled", ""
                     else:
                         result["reason"] = accounts.move_result_line(outcome)
@@ -2167,7 +2167,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                         return result
                 moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
                                                       expected.get("actual_account", ""))
-                if isinstance(moved, accounts.SessionIdlePaneClosed):
+                if isinstance(moved, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
                     save_idle_account_move(row.id)
                     idle_account_move = True
                 elif not isinstance(moved, stop_results.ClaudeUp):

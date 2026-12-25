@@ -81,7 +81,7 @@ from scripts.agents.stop_results import (
     StopUnproved as StopUnproved, IdleRestartBusy,
     ClaudeUp as ClaudeUp, ClaudeStartState, ResumePending as ResumePending, MoveHandedOff as MoveHandedOff, ResumeFailed as ResumeFailed,
     SessionNotFound as SessionNotFound, MoveResult as MoveResult, claude_up_line as claude_up_line,
-    ProgramChangeStart, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
+    ProgramChangeStart, WorkerKeptStopped, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
 )
 from scripts.message import sessions
 
@@ -4173,6 +4173,7 @@ def resume_worker_program(row: StaffRow, record: StaffSnapshot,
 
 class WorkerSwitchCleared(Enum):
     CURRENT = "the switch did not change the worker"
+    FINISHED = "the switch is finished"
 
 
 def _use_move_account(row: StaffRow, move: OpenProfileMove, claim: moves.MemberMoveClaim, target: str) -> OpenProfileMove:
@@ -4244,8 +4245,11 @@ def _check_switch_work(row: StaffRow, journal: ProfileSwitchJournal, path: Path,
 
 
 def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_panes.WorkerLockHold, target: str
-                         ) -> ClaudeUp | ResumeFailed | WorkerSwitchCleared:
+                         ) -> ClaudeUp | ResumeFailed | WorkerSwitchCleared | ProgramChangeStart:
     """End the open program change of a worker before its account move. A rollback returns `ResumeFailed`.
+
+    The change of a paused or exited worker stays open and starts nothing, unless it finished or did not change the worker.
+    `ProgramChangeStart` then names what the next resume of the worker starts.
 
     The caller holds the worker lock. A change that cannot end raises the refusal."""
     from scripts.agents import worker_switch
@@ -4253,11 +4257,8 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
     claim = moves.read_member_move_claims(row.id).admitted
     if not isinstance(claim, moves.MemberMoveClaim):
         raise ValueError(f"{row.name}: the open switch changed")
+    held = staff.is_paused_or_exited(row)
     try:
-        if isinstance(row.paused, staff.Paused):
-            raise ValueError("the worker is paused")
-        if isinstance(row.exited, staff.Exited):
-            raise ValueError("the worker exited")
         journal = ProfileSwitchJournal.read(_profile_switch_path(claim.request.operation, row.id), row)
         move = _open_profile_move(row, None)
         if isinstance(move, NoOpenProfileMove):
@@ -4269,12 +4270,19 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
         # The submission claim refuses while the process of the switch still runs. Without a request, the worker lock does.
         with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview)
               if isinstance(saved, moves.ProfileSubmission) and not saved.result else nullcontext()):
-            if journal.step is ProfileSwitchStep.ADMITTED and not _source_is_fenced(row) and keeps_program:
+            # A resume needs one program in the model row and in the change, so a held worker keeps a change that is only requested.
+            if (journal.step is ProfileSwitchStep.ADMITTED and not _source_is_fenced(row) and keeps_program
+                    and (not held or isinstance(move.settings, SourceProgram))):
                 _clear_worker_switch(row, claim)
                 return WorkerSwitchCleared.CURRENT
             if journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED,
                                 ProfileSwitchStep.EXPORTED):
                 move = _use_move_account(row, move, claim, target)
+        if held:
+            if journal.terminal or _left_live_switch(row) and journal.step is not ProfileSwitchStep.ADMITTED:
+                _close_worker_change(row, move, hold)
+                return WorkerSwitchCleared.FINISHED
+            return _worker_change_start(move, journal)
         # The resume takes the submission claim itself. The worker lock covers the time between the two.
         with worker_switch.use_task_lock(hold):
             result = _resume_profile_switch(row, record, move, to="", began=monotonic())
@@ -6393,6 +6401,8 @@ def _update_move_progress(batch: MoveBatch, session: str,
                 state = moves.MemberAlreadyOnTarget(ended, elapsed, result.account)
             else:
                 state = moves.MemberMoved(ended, elapsed, holder, moves.move_destination(result.account))
+        elif isinstance(result, WorkerKeptStopped):
+            state = moves.MemberAlreadyOnTarget(ended, elapsed, batch.destinations.get(session, batch.target))
         elif isinstance(result, MoveTargetNotReached):
             destination = moves.move_destination(batch.destinations.get(session, batch.target))
             state = moves.MemberRetainedOnAccount(ended, elapsed, moves.move_failure_reason(result.reason),
@@ -7204,6 +7214,11 @@ def _claim_locked_row(row: LockedMoveRow, batch: MoveBatch, target: str, admitte
 def _prepare_locked_row(row: LockedMoveRow, batch: MoveBatch, target: str, record: StaffSnapshot, *,
                         check_presence: bool, why: str) -> MoveStopTarget | MoveResult:
     batch.destinations[row.session] = target
+    member = row.member.staff_row(record)
+    if member is not None and base_kind(member.kind) == "worker" and staff.is_paused_or_exited(member):
+        # This move does not stop or start the worker. The caller continues with the pane move, which saves the account.
+        _remove_latest_move(row.identity, batch.request_id)
+        return WorkerKeptStopped(member.id, staff.kept_worker_reason(member))
     plan = _prepare_move(row, target, record, check_presence=check_presence)
     if isinstance(plan, MoveStopTarget):
         if isinstance(plan.source, LiveMoveSource):
@@ -8167,7 +8182,8 @@ def _pending_move_line(result: moves.MoveWaitingForRow | moves.MoveInProgress) -
     return status + _move_retry_advice(result.command)
 
 
-def _print_retry_result(result: MoveResult) -> int:
+def _print_retry_result(result: MoveResult, account: str) -> int:
+    """Report a retry to this account. A paused or exited worker continues with the pane move."""
     if isinstance(result, SessionNotFound):
         print("Removed the pending move for a session that no longer exists.")
         return 0
@@ -8179,6 +8195,14 @@ def _print_retry_result(result: MoveResult) -> int:
         return 1
     if isinstance(result, (ClaudeUp, MoveHandedOff)):
         return 0
+    if isinstance(result, WorkerKeptStopped):
+        moved = accounts.move(result.session_id, account, why=_MOVE_RETRY_REASON)
+        if isinstance(moved, (accounts.MoveStarted, accounts.MoveStartFailed)):
+            print(moved.stdout, end="")
+            print(moved.stderr, end="", file=sys.stderr)
+            return moved.returncode
+        print(f"Move failed: {moved.reason}", file=sys.stderr)
+        return 1
     print(f"Move failed: {result.reason}", file=sys.stderr)
     return 1
 
@@ -8343,7 +8367,7 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
                 announced = True
             result, = move_sessions([identity], state.account, why=_MOVE_RETRY_REASON, request=request, intent=state.intent,
                                     user_command=True, operation=state.operation)
-            code |= _print_retry_result(result)
+            code |= _print_retry_result(result, state.account)
 
     def retained(row: StaffRow) -> None:
         nonlocal code, found
@@ -8360,7 +8384,7 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
                                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=True)
         if isinstance(result, ClaudeUp) and result.account == request.request.target:
             moves.discard_pending_member_move(row.id, request.request.request_id)
-        code |= _print_retry_result(result)
+        code |= _print_retry_result(result, request.request.target)
 
     try:
         if native_session:
@@ -8599,7 +8623,7 @@ def main(argv: list[str] | None = None) -> int:
             elif isinstance(result, (moves.MoveWaitingForRow, moves.MoveInProgress)):
                 fields["reason"] = _pending_move_line(result)
             _ = output.write(json.dumps({"result": type(result).__name__, **fields}) + "\n")
-    return int(any(not isinstance(result, (ClaudeUp, MoveHandedOff)) for result in results))
+    return int(any(not isinstance(result, (ClaudeUp, MoveHandedOff, WorkerKeptStopped)) for result in results))
 
 
 if __name__ == "__main__":

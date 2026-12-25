@@ -6636,6 +6636,13 @@ def command_reference(row: StaffRow) -> str:
     return row.id if base_kind(row.kind) == "worker" else row.name
 
 
+def kept_worker_reason(row: StaffRow, *, live: bool = False) -> str:
+    """Name the pause or the exit that a normal restore and an account move keep, and the command that ends it."""
+    state = "is paused" if isinstance(row.paused, Paused) else "exited"
+    return (f"The worker {state}{', but its session runs' if live else ' and stays stopped'}. "
+            + f"Run `agents resume {command_reference(row)}`")
+
+
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
     row = _lookup(rows, reference)
     if row is None:

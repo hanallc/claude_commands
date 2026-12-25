@@ -3793,13 +3793,6 @@ def _end_hold(row: staff.StaffRow, worker_hold: WorkerHold) -> staff.StaffRow:
     return staff.resume(str(row.id))
 
 
-def _kept_worker_reason(row: staff.StaffRow, *, live: bool = False) -> str:
-    """Name the pause or the exit that a normal restore keeps, and the command that ends it."""
-    state = "is paused" if isinstance(row.paused, staff.Paused) else "exited"
-    return (f"The worker {state}{', but its session runs' if live else ' and stays stopped'}. "
-            + f"Run `agents resume {staff.command_reference(row)}`")
-
-
 class ParkedStartRefused(str):
     """No-worker mode, a hold on worker starts, a pause or an exit keeps a parked worker stopped."""
 
@@ -3853,7 +3846,7 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         request = current_parked_restore_request()
     restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
     if staff.is_paused_or_exited(row) and (restore_request is None or restore_request.worker_hold is WorkerHold.KEEP):
-        return ParkedStartRefused(_kept_worker_reason(row))
+        return ParkedStartRefused(staff.kept_worker_reason(row))
     start = _program_switch().prepare_worker_change(row, hold, close_finished=True)
     if isinstance(start, stop_results.ResumeFailed):
         return start.reason
@@ -4069,7 +4062,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         row = state.row
         if worker_hold is WorkerHold.END or not staff.is_paused_or_exited(row):
             return False
-        reason = _kept_worker_reason(row, live=isinstance(state, worker_panes.OpenWorker))
+        reason = staff.kept_worker_reason(row, live=isinstance(state, worker_panes.OpenWorker))
         if isinstance(state, worker_panes.OpenWorker) or moves.has_open_family_switch(row.id):
             keep_stopped(row, reason)
             return True

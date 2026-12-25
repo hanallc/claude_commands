@@ -102,6 +102,13 @@ class ResumePending:
 
 
 @dataclass(frozen=True)
+class WorkerKeptStopped:
+    """An account move started nothing, because the worker is paused or exited."""
+    session_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class ProgramChangeStart:
     """The program and the account that a resume of an open program change starts."""
     family: Literal["claude", "codex"]
@@ -109,7 +116,7 @@ class ProgramChangeStart:
 
 
 ResumeResult = ClaudeUp | ResumeFailed | SessionNotFound
-MoveResult = ResumeResult | MoveHandedOff | StopFailed | ResumePending
+MoveResult = ResumeResult | MoveHandedOff | StopFailed | ResumePending | WorkerKeptStopped
 
 
 def claude_up_line(result: ClaudeUp) -> str:

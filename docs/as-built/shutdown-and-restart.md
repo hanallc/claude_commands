@@ -921,6 +921,7 @@ If the delivery cannot close the pane, the restore exits 8. The next restore tri
 If the assignment ends the worker, the delivery removes the worker. The restore says this and gives no resume command.
 If the session still runs, the restore says so. It sends no prompt and does not stop the session.
 The result of a detached run stays in the queue until the worker resumes.
+An account move also does not start a paused or exited worker. The next `agents resume <worker>` starts it on the new account. `accounts.md` describes this move.
 
 `agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
 This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
