@@ -4255,7 +4255,18 @@ If a timer has no description, the page names that timer and shows the other job
 The existing report refresh publishes the timeline in `report.json`.
 It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
 The feed streams invocation boundaries from the journal and keeps seven days of results.
-It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+It reads seven days of journal records for each new service. It reads retained services from 60 seconds before the previous refresh time, but not from before the seven days.
+A record can become visible after a refresh that is later than its time. The 60 seconds include such a record. A second read of a record changes nothing.
+It reads seven days again for all services when a retained service changes to or from `Type=oneshot`, or when the previous refresh time is later than now or older than seven days.
+
+The feed saves this history in `.review-link-timer-history.json` in its output folder. A restart then reads only the journal records from 60 seconds before the saved time.
+
+- The feed writes the file after a refresh that read seven days for a service, and when it exits for new code. It does not write the file at the exit while a refresh is pending.
+- The file has mode 0600. The page server refuses each name that starts with `.review-link-`.
+- The first refresh after a start reads the file and then the journal records from 60 seconds before the saved time. An older file only makes this read longer.
+- The feed uses no part of a file that is damaged, has another version, has another history length or has a bad value. It then reads seven days for all services.
+- A failed write prints one line. `memory_feed.py --once` does not read or write the file.
+
 The read for retained services opens only the user's journal files that can hold a newer entry.
 `scripts/lib/journal_files.py` finds these files. The steve token read uses the same rules for the files of all owners. The rules are:
 
