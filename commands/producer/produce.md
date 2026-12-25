@@ -110,7 +110,8 @@ Use `the_list.py update --id L<n>` to update your items in the List producer's f
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
-A New item message asks for a short, clear summary title. Set it at once with `--title`.
+When a New item message asks for a short, clear summary title, set it at once with `--title`.
+When nate chose a showrunner or a unit as the assignee, that assignee gets the request and writes the title. Do not write it.
 For a Bug or Enhancement, start with "Fix:" and a verb in the imperative, and state the result wanted.
 Give the number now and the number wanted when there is one. Never write a fact sentence.
 For other types, use plain words that state the work to do. A Scheduled item keeps its instruction as the title.

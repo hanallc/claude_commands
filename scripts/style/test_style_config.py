@@ -157,6 +157,16 @@ class StyleConfigTests(unittest.TestCase):
                     self.assertEqual(style_config.config_for_unit(unit, record), config)
                     self.assertEqual(style_config.config_for_unit(str(unit.id), record), config)
 
+    def test_branch_point_does_not_change_a_production_that_is_not_style(self) -> None:
+        self.document("product")
+        write_style_units(self.doc)
+        config = self.read()
+        text = self.doc.read_text()
+        without = text.replace("- **Branch point:** refs/heads/product/main\n", "")
+        self.assertNotEqual(without, text)
+        _ = self.doc.write_text(without)
+        self.assertEqual(self.read(), config)
+
     def test_document_reads_once_without_cache(self) -> None:
         self.document()
         write_style_units(self.doc)

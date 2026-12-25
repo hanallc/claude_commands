@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     )
     from scripts.build_queue import admission_wire, first_step, placement
     from scripts.lib import build_folders, process_supervisor, removal_guard
+    from scripts.build_queue.pending_replacement import PendingReplacement
     from scripts.copies.copy_run_state import CopyAdmissionRelease, CopyRunWait
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
@@ -545,7 +546,7 @@ def delivery_job_item(revision: str) -> ItemRecord | None:
 def commit_job_item(message: str) -> ItemRecord | None:
     subject = message.partition("\n")[0]
     phase = re.fullmatch(r"Merge .+ phase (\S+)(?: shrink| as-built)? \([0-9a-f]+\) into \S+", subject)
-    items = item_refs.resolve_items("", (message,), (subject,))
+    items = item_refs.commit_items(subject, message)
     if len(items) == 1:
         return submitted_item(items[0])
     if not items and phase and (item := item_refs.phase_item(phase[1])):
@@ -4641,6 +4642,17 @@ def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ..
         raise CopyError(str(error)) from error
 
 
+def direct_replacement(replaces: tuple[admission_wire.RunIdentity, ...]) -> PendingReplacement:
+    """This run and the --replace run ids. The queue knows a run by its start time in /proc."""
+    from scripts.build_queue import admission_records, pending_replacement
+    from scripts.build_queue.admission_wire import RunIdentity
+
+    start = admission_records.process_start_time(os.getpid())
+    if start is None:
+        raise CopyError("--replace works only on Linux; this host has no /proc")
+    return pending_replacement.PendingReplacement(RunIdentity(os.getpid(), start), replaces)
+
+
 def start_copy_wait(state: CopyRunWait) -> NoReturn:
     from scripts.lib import build_folders
     from scripts.build_queue import admission_wire
@@ -4698,12 +4710,15 @@ def load_copy_admission(saved: CopyAdmissionRelease) -> first_step.FirstStepAdmi
 
 def finish_copy_result(result: subprocess.CompletedProcess[str], scope: ExitStack, *,
                        tree: Path, command: Sequence[str], paths: Sequence[str],
-                       before: Sequence[PublicationCandidates], captured: str) -> int:
-    from scripts.build_queue import first_step
+                       before: Sequence[PublicationCandidates], captured: str,
+                       environment: Mapping[str, str]) -> int:
+    from scripts.build_queue import first_step, pending_replacement
 
     if result.stderr:
         _ = sys.stderr.write(result.stderr)
     command_exit = result.returncode if result.returncode >= 0 else 128 - result.returncode
+    if command_exit == 0 and pending_replacement.is_pending(environment):
+        print("copies: --replace had no effect: this run took no place in the build queue", file=sys.stderr)
     selection = PublicationSelection.CHANGED
     if command_exit == 0 and not isinstance(verify_command(command), VerifyCommand):
         tool = tuple(build_call_arguments(command)[:1])
@@ -4836,7 +4851,8 @@ def finish_copy_run(args: CopyArguments, descriptor: int) -> int:
                                                else bytes.fromhex(value) for name, value in group.items()}
                                                for group in state.before]
         return finish_copy_result(result, scope, tree=state.tree, command=state.command,
-                                  paths=args.publish, before=before, captured=state.output)
+                                  paths=args.publish, before=before, captured=state.output,
+                                  environment=state.environment)
 
 
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy, *,
@@ -4847,7 +4863,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     from scripts.lib.folder_publication import LockedPublicationHold, publication_hold
     from scripts.copies.copy_run_state import CopyPublicationHold, CopyRunWait
     from scripts.build_queue.admission_records import checked_owner
-    from scripts.build_queue import first_step, placement
+    from scripts.build_queue import first_step, pending_replacement, placement
     from scripts.build_targets.gate_targets import aws_first_holds, gate_reason_labels
 
     assignments = assignments or {}
@@ -4935,6 +4951,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 _ = (output / "paths.json").write_text(json.dumps(args.publish))
                 captured = environment["COPIES_STEP_OUTPUT"] = str(output)
         else:
+            # A host with no /proc refuses the ids before the copy is made.
+            pending = direct_replacement(replaces) if replaces else None
             if command_program(command) in GATE_SCRIPTS:
                 _ = scope.enter_context(hold_gate_publication(absolute_gate_outputs({**os.environ, **assignments})))
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
@@ -4961,6 +4979,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
+            if pending is not None and isinstance(prepared, DirectCommandCopy):
+                environment.update(pending_replacement.save(Path.cwd().parent / "pending-replacement.json", pending))
             if is_type_gate(command):
                 environment["COPIES_RUN_PID"] = str(os.getpid())
             target = tree / "target"
@@ -5003,7 +5023,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         else:
             result = launch()
         return finish_copy_result(result, scope, tree=tree, command=command,
-                                  paths=args.publish, before=before, captured=captured)
+                                  paths=args.publish, before=before, captured=captured, environment=environment)
 
 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:

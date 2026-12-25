@@ -39,6 +39,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.python_startup.message_guard_test_support import private_report
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.worktree import worktree_records, worktrees
@@ -478,6 +479,39 @@ class WorktreeAttributionTests(unittest.TestCase):
                                                "--repo", str(self.first), *order])
                 self.assertEqual((code, output.getvalue()), expected)
 
+    def test_claim_with_many_holders_gives_a_short_notice(self) -> None:
+        from scripts.berth import holders
+        from scripts.lib import berth_board
+
+        held_by = {"crates/hana/src/tool/geometry.rs": range(20), "docs/hana/hana-organon-design.md": range(15, 24),
+                   "crates/hana/src/tool/mod.rs": range(22, 25), "docs/hana/one.md": range(24, 25)}
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("".join(f"{path}\n" for path in held_by))
+        names = [f"01a25692-9bbe-7182-b112-{number:012d}" for number in range(25)]
+        entries: list[berth_board.Reservation] = []
+        for number, name in enumerate(names):
+            scopes = tuple(f"file:{path}" for path, numbers in held_by.items() if number in numbers)
+            entries.append(berth_board.Reservation(
+                name, "main", Path(f"/tmp/worktrees/hana/unit-{number}/home"), f"refs/heads/unit-{number}", scopes, "active",
+                "blocking", merge_extent=berth_board.MergeProtected(scopes)))
+        held = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(
+            "r1", "c1", phase_reservation.commit_id(self.first, "HEAD")))
+        overlap = (phase_reservation.CheckAnswer("answered", "", None), {"blockers": names})
+        with (contextlib.redirect_stdout(io.StringIO()) as output,
+              mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(tuple(entries))),
+              mock.patch.object(phase_reservation, "_run_claim", side_effect=[overlap, (held, {})])):
+            self.assertEqual(phase_reservation.main(["claim", "--session-dir", str(self.session), "--phase", "1",
+                                                     "--repo", str(self.first)]), 0)
+        notice = output.getvalue().splitlines()[0]
+        self.assertEqual(notice, (
+            "phase reservation: Another unit also holds these files: crates/hana/src/tool/geometry.rs (20 holders), "
+            + "docs/hana/hana-organon-design.md (9 holders), crates/hana/src/tool/mod.rs (3 holders), docs/hana/one.md (1 holder). "
+            + "The claim recorded that this work merges after these holders. Continue your work. Decide the order if this is "
+            + "wrong. Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder. "
+            + holders.show_holders([self.first])))
+        self.assertLessEqual(len(notice), holders.notice_limit())
+
     def test_record_active_names_the_order_of_a_default_answer(self) -> None:
         from scripts.lib import berth_board
 
@@ -612,6 +646,60 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0][2:4], ["--target", "fixture-integration"])
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
+    def production_document(self) -> tuple[Path, str]:
+        """A document whose merge checkout is on production-b, and its text. The branch production-a also exists."""
+        for branch in ("production-a", "production-b"):
+            _ = self.git(self.main, "worktree", "add", "-q", "-b", branch, str(self.case / f"{branch}-folder"))
+        doc = self.main / "reservation-production.md"
+        text = f"- **{MERGE_CHECKOUT_FIELD}:** `{self.case / 'production-b-folder'}`\n"
+        _ = doc.write_text(text)
+        _ = fixture_member("showrunner", name="reservation", doc=staff.LiveDoc("natedev", doc))
+        return doc, text
+
+    def assert_claim_and_release_target(self, branch: str) -> None:
+        from scripts.lib import berth_board
+
+        phase, = phase_reservation.open_phases(self.session)
+        _ = phase_reservation.enroll(phase.directory, "1", "board_ready")
+        _ = (phase.directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(
+            "r1", "c1", phase_reservation.commit_id(self.first, "HEAD")))
+        with (mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+              mock.patch.object(phase_reservation, "_run_claim", return_value=(answer, {})) as request):
+            target = phase_reservation._phase_target(self.first, phase, "")  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(self.claim("1", self.first), (0, ""))
+        command = cast(list[str], request.call_args.args[-1])
+        self.assertEqual(command[2:4], ["--target", branch])
+        self.assertEqual(target, branch)
+
+    def test_the_target_is_the_branch_of_the_merge_checkout_of_another_production(self) -> None:
+        # List 6314: production A merges into the integration worktree of production B.
+        _ = self.production_document()
+        self.assert_claim_and_release_target("production-b")
+
+    def test_the_target_is_the_branch_point_of_a_child_production(self) -> None:
+        # List 6314: the parent merges the units of the child production into its own branch.
+        doc, text = self.production_document()
+        _ = doc.write_text(text + "- **Branch point:** `refs/heads/production-a` — the parent merges the units\n")
+        self.assert_claim_and_release_target("production-a")
+
+    def test_the_branch_point_does_not_change_other_targets(self) -> None:
+        doc, text = self.production_document()
+        other = self.case / "other-repository"
+        _ = self.git(self.main, "clone", "-q", "--branch", "production-a", str(self.main), str(other))
+        _ = self.git(self.main, "tag", "only-a-tag")
+        phase, = phase_reservation.open_phases(self.session)
+        for name, fields, root, expected in (
+            ("style production", "- **Kind:** style\n- **Branch point:** production-a\n", self.first, "production-b"),
+            ("no local branch", "- **Branch point:** only-a-tag\n", self.first, "production-b"),
+            ("empty line", "- **Branch point:**\n", self.first, "production-b"),
+            ("different repository", "- **Branch point:** production-a\n", other, ""),
+        ):
+            with self.subTest(name):
+                _ = doc.write_text(text + fields)
+                target = phase_reservation._production_target(root, phase.directory)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(target, expected)
 
     def claim_after_default_answer(self, holders: list[str], response: dict[str, object], *,
                                    exit_code: int, held: str = "", order: tuple[str, ...] = (),
@@ -1549,7 +1637,7 @@ class WorktreeAttributionTests(unittest.TestCase):
                                        + f"echo {shlex.quote(json.dumps(answer))}\n")
             with self.subTest(status=status), mock.patch.dict(os.environ, {"PATH": path}), self.assertRaisesRegex(
                     phase_reservation.StateRefused, f"fixture-claim: {reason}"):
-                _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard="drop")
+                _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard=self.drop())
 
     def berth_answers(self, *answers: tuple[int, dict[str, object]]) -> Path:
         """Put a cargo-berth stand-in on PATH. Each release takes the next answer and logs its arguments."""
@@ -1582,6 +1670,7 @@ echo "$*" >> {shlex.quote(str(calls))}
                 "reservations": ["fixture-claim"], "message": "fixture reason", "payload": payload}
 
     def test_discard_abandons_an_open_claim_in_both_berth_contracts(self) -> None:
+        self.protect(phase_reservation.commit_id(self.second, "HEAD"))
         pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
         abandoned: dict[str, object] = {"status": "released", "disposition": {"kind": "abandoned"}}
         for version, code, opened, ended in ((6, 0, "", ""), (7, 8, "open", "ended_now")):
@@ -1589,9 +1678,131 @@ echo "$*" >> {shlex.quote(str(calls))}
                 calls = self.berth_answers((code, self.release_answer("outstanding", pending, version=version, state=opened)),
                                            (0, self.release_answer("released", abandoned, version=version, state=ended)))
                 self.assertEqual(phase_reservation.release_before_removal(
-                    self.second, self.main, staff.snapshot(), discard="drop"), ["fixture-claim"])
+                    self.second, self.main, staff.snapshot(), discard=self.drop()), ["fixture-claim"])
                 self.assertEqual(calls.read_text().splitlines(), [
                     "release fixture-claim --json", "release --abandon --why drop fixture-claim --json"])
+
+    def judged_answer(self, evidence: str = "not_integrated", *, code: int = 8, envelope: str = "outstanding", state: str = "open",
+                      paths: list[str] | None = None) -> tuple[int, dict[str, object]]:
+        """The answer of a second release. A later cargo-berth also names the pending paths."""
+        data: dict[str, object] = {"status": "evidence_revalidated", "evidence": {"status": evidence},
+                                   "marker": {"status": "already_absent"}}
+        if paths is not None:
+            data["pending_paths"] = paths
+        return code, self.release_answer(envelope, data, version=7, state=state)
+
+    def drop(self) -> phase_reservation.Discard:
+        def save_commit(commit: str) -> str:
+            worktrees.save_discard_tips(self.main, "topic", (commit,), "")
+            return worktrees.restore_line("topic", commit)
+
+        return phase_reservation.Discard("drop", save_commit)
+
+    def saved_answer(self, status: str, paths: tuple[str, ...] | None = ()) -> tuple[int, dict[str, object]]:
+        """The answer of a release that saved the commit. Without paths, cargo-berth could not list them."""
+        data: dict[str, object] = {"status": status}
+        if paths is not None:
+            data["pending_paths"] = list(paths)
+        return 8, self.release_answer("outstanding", data, version=7, state="open")
+
+    def abandoned_answer(self) -> tuple[int, dict[str, object]]:
+        return 0, self.release_answer("released", {"status": "released", "disposition": {"kind": "abandoned"}},
+                                      version=7, state="ended_now")
+
+    def protect(self, commit: str) -> None:
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object], mock.patch.object(
+            phase_reservation, "_lifecycle", return_value={"status": "outstanding", "protected_tip": commit})))
+
+    def test_discard_abandons_a_claim_that_berth_judged_not_integrated(self) -> None:
+        self.protect(phase_reservation.commit_id(self.second, "HEAD"))
+        ended = self.abandoned_answer()
+        plain, abandon = "release fixture-claim --json", "release --abandon --why drop fixture-claim --json"
+        for name, answers, expected in (
+                ("judged", (self.judged_answer(), ended), [plain, abandon]),
+                ("judged with paths", (self.judged_answer(paths=["other.rs"]), ended), [plain, abandon]),
+                *((status, (self.saved_answer(status, None), self.judged_answer(), ended), [plain, plain, abandon]) for status in (
+                    "checkpointed_pending_paths_unavailable", "resnapshotted_pending_paths_unavailable")),
+                ("saved, then judged", (self.saved_answer("checkpointed"), self.judged_answer(), ended), [plain, plain, abandon]),
+                ("saved again, then judged", (self.saved_answer("resnapshotted"), self.judged_answer(), ended),
+                 [plain, plain, abandon])):
+            with self.subTest(name):
+                calls = self.berth_answers(*answers)
+                self.assertTrue(phase_reservation._release_holder(  # pyright: ignore[reportPrivateUsage]
+                    self.second, "fixture-claim", self.drop()))
+                self.assertEqual(calls.read_text().splitlines(), expected)
+
+    def test_a_judged_claim_stays_without_a_discard_or_without_a_not_integrated_judgment(self) -> None:
+        self.protect(phase_reservation.commit_id(self.second, "HEAD"))
+        other = self.judged_answer()
+        cast(dict[str, object], cast(dict[str, object], other[1]["payload"])["data"])["reservation_id"] = "other-claim"
+        for name, discard, answer in (
+                ("no discard", "", self.judged_answer()),
+                ("unknown object", "drop", self.judged_answer("object_unknown", code=9, envelope="object_unknown")),
+                ("rewritten target", "drop", self.judged_answer("trunk_rewritten", envelope="trunk_rewritten")),
+                ("evidence differs", "drop", self.judged_answer("object_unknown")),
+                ("ended", "drop", self.judged_answer(code=2, state="already_ended")),
+                ("other reservation", "drop", other)):
+            with self.subTest(name):
+                calls = self.berth_answers(answer)
+                with self.assertRaisesRegex(phase_reservation.StateRefused, "fixture-claim: fixture reason"):
+                    _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard=self.drop() if discard else None)
+                self.assertEqual(calls.read_text(), "release fixture-claim --json\n")
+
+    def test_discard_stops_after_two_answers_that_only_saved_the_commit(self) -> None:
+        self.protect(phase_reservation.commit_id(self.second, "HEAD"))
+        calls = self.berth_answers(self.saved_answer("checkpointed"), self.saved_answer("resnapshotted"), self.abandoned_answer())
+        with self.assertRaisesRegex(phase_reservation.StateRefused, "fixture-claim: fixture reason"):
+            _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard=self.drop())
+        self.assertEqual(calls.read_text(), "release fixture-claim --json\n" * 2)
+
+    def lost_commit(self, name: str) -> tuple[str, str]:
+        """Protect a commit that the branch then loses. Return the commit and the name of its hidden ref."""
+        def git(*arguments: str) -> str:
+            return subprocess.run(["git", "-C", str(self.second), *arguments], check=True, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        _ = git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", name)
+        lost = git("rev-parse", "HEAD")
+        _ = git("reset", "-q", "--hard", "HEAD~1")
+        self.protect(lost)
+        return lost, worktrees.discarded_ref("topic", lost)
+
+    def test_discard_saves_a_protected_commit_that_the_branch_lost(self) -> None:
+        for name, answer in (("pending", self.saved_answer("outstanding", ("code.txt",))), ("judged", self.judged_answer())):
+            with self.subTest(name):
+                lost, ref = self.lost_commit(name)
+                calls = self.berth_answers(answer, self.abandoned_answer())
+                abandonment = calls.with_name("answer-1")
+                # The abandonment fails if the hidden ref does not have the commit yet.
+                _ = abandonment.write_text(f'[ "$(git rev-parse {shlex.quote(ref)})" = {lost} ] || exit 1\n' + abandonment.read_text())
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(phase_reservation.release_before_removal(
+                        self.second, self.main, staff.snapshot(), discard=self.drop()), ["fixture-claim"])
+                self.assertEqual(calls.read_text().splitlines(), [
+                    "release fixture-claim --json", "release --abandon --why drop fixture-claim --json"])
+                self.assertEqual(phase_reservation.commit_id(self.main, ref), lost)
+                self.assertIn(f"Saved protected commit {lost} of reservation fixture-claim", output.getvalue())
+                self.assertIn(f"{ref}: git push origin {lost}:refs/heads/topic\n", output.getvalue())
+
+    def test_discard_keeps_a_claim_when_its_protected_commit_cannot_be_saved(self) -> None:
+        for name, answer in (("pending", self.saved_answer("outstanding", ("code.txt",))), ("judged", self.judged_answer())):
+            for cause, reason in (("absent object", "cannot save protected commit {}: the repository lacks commit"),
+                                  ("ref in use", "cannot save protected commit {}: refs/rescue/discarded/topic/"),
+                                  ("no commit", "the board names no protected commit to save")):
+                with self.subTest(name, cause=cause):
+                    commit = "2" * 40 if cause == "absent object" else ""
+                    if cause == "ref in use":
+                        commit, ref = self.lost_commit(f"{name} {cause}")
+                        _ = subprocess.run(["git", "-C", str(self.main), "update-ref", ref, "HEAD"], check=True,
+                                           timeout=TEST_HANG_GUARD_SECS)
+                    else:
+                        self.protect(commit)
+                    calls = self.berth_answers(answer, self.abandoned_answer())
+                    with self.assertRaisesRegex(phase_reservation.StateRefused, reason.format(commit)):
+                        _ = phase_reservation.release_before_removal(
+                            self.second, self.main, staff.snapshot(), discard=self.drop())
+                    self.assertEqual(calls.read_text(), "release fixture-claim --json\n")
 
     def test_a_claim_abandoned_before_counts_as_abandoned_for_each_evidence_status(self) -> None:
         for status in ("outstanding", "integrated", "object_unknown", "released"):
@@ -1600,7 +1811,7 @@ echo "$*" >> {shlex.quote(str(calls))}
                     settled: dict[str, object] = {"status": "already_settled", "disposition": {"kind": kind}}
                     _ = self.berth_answers((0, self.release_answer(status, settled, version=7, state="already_ended")))
                     release = phase_reservation._release_holder  # pyright: ignore[reportPrivateUsage]
-                    self.assertIs(release(self.second, "fixture-claim", "drop"), abandoned)
+                    self.assertIs(release(self.second, "fixture-claim", self.drop()), abandoned)
 
     def test_discard_keeps_each_claim_that_berth_did_not_report_open_with_pending_paths(self) -> None:
         pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
@@ -1611,7 +1822,7 @@ echo "$*" >> {shlex.quote(str(calls))}
             with self.subTest(code=code, status=status, state=state):
                 calls = self.berth_answers((code, self.release_answer(status, data, version=7, state=state)))
                 with self.assertRaisesRegex(phase_reservation.StateRefused, "fixture-claim: fixture reason"):
-                    _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard="drop")
+                    _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard=self.drop())
                 self.assertEqual(calls.read_text(), "release fixture-claim --json\n")
 
     def test_release_claim_confirms_only_an_ended_reservation_in_both_berth_contracts(self) -> None:
@@ -4102,9 +4313,10 @@ phase_reservation.enroll(Path(sys.argv[1]), "34h", "board_ready")
                 self.assertEqual((directory / phase_reservation.STATE_FILE).exists(), not refused)
 
     def test_the_write_guard_keeps_the_configured_session_root(self) -> None:
-        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir}):
-            for name in (session_folder.ROOT_ENV, "CONF_DIR"):
-                _ = os.environ.pop(name, None)
+        # The child names its live root from the settings of the checkout, so this process reads the same folder.
+        settings = Path(__file__).resolve().parents[2] / "config"
+        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "CONF_DIR": str(settings)}):
+            _ = os.environ.pop(session_folder.ROOT_ENV, None)
             configured = session_folder.configured_root().resolve()
         with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.root / "private")}):
             child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['DEVTOOLS_TEST_LIVE_SESSIONS'])"],

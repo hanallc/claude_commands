@@ -183,7 +183,7 @@ def indexed_monthly_sources(connection: sqlite3.Connection) -> tuple[IndexedMont
     """
     rows = cast(list[tuple[str, int]], connection.execute("SELECT path, offset FROM files").fetchall())
     cloud_gate_files = {path for (path,) in cast(list[tuple[str]], connection.execute(
-        "SELECT DISTINCT src FROM gate_runs WHERE source = ?", (store.CLOUD_GATE_SOURCE,)).fetchall())}
+        "SELECT DISTINCT src FROM gate_runs WHERE " + index.CLOUD_GATE_RUNS).fetchall())}
     sources: list[IndexedMonthlySource] = []
     legacy_hosts: dict[str, str] = {}
     for name, offset in rows:
@@ -293,32 +293,38 @@ def sweep_idle(events: list[tuple[float, int, int, int, int]],
 
 
 def step_selection(boundary_context: bool) -> str:
-    """Select window steps and the earlier runs or later waits that affect them."""
-    context_sql = ""
-    selected_sql = "SELECT id FROM window_steps"
-    if boundary_context:
-        machine_sql = "coalesce(nullif(target,''), json_extract(:legacy_hosts, '$.' || json_quote(host)), host, 'unknown')"
-        context_sql = (
-            ", seed_keys AS (SELECT DISTINCT session, " + machine_sql
-            + " AS machine FROM window_steps WHERE step='nextest' AND session IS NOT NULL)"
-            + ", context_ids AS MATERIALIZED (SELECT (SELECT id FROM steps AS prior"
-            + " WHERE step='nextest' AND session=seed_keys.session AND started_at_us < :lower_us"
-            + " AND " + machine_sql + " = seed_keys.machine"
-            + " ORDER BY started_at_us DESC, id DESC LIMIT 1) AS id FROM seed_keys)"
-        )
-        selected_sql += (
-            " UNION SELECT id FROM context_ids WHERE id IS NOT NULL"
-            + " UNION SELECT id FROM steps WHERE duration_s > 0"
-            + " AND unixepoch(started_at,'subsec')+duration_s > :lower_epoch"
-            + " AND unixepoch(started_at,'subsec') < :lower_epoch"
-            + " UNION SELECT id FROM steps WHERE mem_wait_s > 0"
-            + " AND unixepoch(started_at,'subsec') >= :upper_epoch"
-            + " AND unixepoch(started_at,'subsec')-mem_wait_s < :upper_epoch"
-        )
+    """Define selected_steps: the window steps, and the earlier runs or later waits that affect them.
+
+    A full step row is large. Read the cost fields from the covering index.
+    Read only the few context keys from the table.
+    """
+    window_sql = " FROM steps WHERE " + moments.window_bounds("started_at")
+    fields_sql = "SELECT " + ",".join(index.COST_STEP_COLUMNS)
+    selected_sql = "selected_steps AS (" + fields_sql + window_sql
+    if not boundary_context:
+        return "WITH " + selected_sql + ")"
+    machine_sql = "coalesce(nullif(target,''), json_extract(:legacy_hosts, '$.' || json_quote(host)), host, 'unknown')"
+    outside_window = " EXCEPT SELECT table_row FROM window_steps"
     return (
-        "WITH window_steps AS MATERIALIZED (SELECT id,target,host,session,step FROM steps WHERE "
-        + moments.window_bounds("started_at") + ")" + context_sql
-        + ", selected_ids AS (" + selected_sql + ")")
+        "WITH window_steps AS MATERIALIZED (SELECT rowid AS table_row,target,host,session,step" + window_sql + ")"
+        + ", seed_keys AS (SELECT DISTINCT session, " + machine_sql
+        + " AS machine FROM window_steps WHERE step='nextest' AND session IS NOT NULL)"
+        # The index of the step ends gives the row numbers. Read the start only for a row outside the window.
+        + ", later_ends AS (SELECT rowid AS table_row FROM steps WHERE duration_s > 0"
+        + " AND unixepoch(started_at,'subsec')+duration_s > :lower_epoch" + outside_window + ")"
+        + ", context_rows AS (SELECT (SELECT rowid FROM steps AS prior"
+        + " WHERE step='nextest' AND session=seed_keys.session AND started_at_us < :lower_us"
+        + " AND " + machine_sql + " = seed_keys.machine"
+        + " ORDER BY started_at_us DESC, id DESC LIMIT 1) AS table_row FROM seed_keys"
+        + " UNION SELECT rowid FROM steps WHERE rowid IN (SELECT table_row FROM later_ends)"
+        + " AND unixepoch(started_at,'subsec') < :lower_epoch"
+        + " UNION SELECT rowid FROM steps WHERE mem_wait_s > 0"
+        + " AND unixepoch(started_at,'subsec') >= :upper_epoch"
+        + " AND unixepoch(started_at,'subsec')-mem_wait_s < :upper_epoch" + outside_window + ")"
+        # The time and the id find the context rows in the covering index too.
+        + ", " + selected_sql + " UNION ALL " + fields_sql + " FROM steps WHERE (started_at, id) IN"
+        + " (SELECT started_at, id FROM steps WHERE rowid IN (SELECT table_row FROM context_rows)))"
+    )
 
 
 def read_costs(connection: sqlite3.Connection, start: datetime, end: datetime, *,
@@ -346,10 +352,9 @@ def read_costs(connection: sqlite3.Connection, start: datetime, end: datetime, *
             + " worktree, repo, build_base, tree_key, unixepoch(started_at, 'subsec'),"
             + " CASE WHEN unixepoch(started_at,'subsec') >= :lower_epoch THEN (" + index.COUNTED_FAILURE + ") ELSE 0 END,"
             + " c.mac,c.mac_reason,c.local_reason,c.mac_s,c.outcome,repo_identity"
-            + " FROM steps LEFT JOIN"
+            + " FROM selected_steps AS steps LEFT JOIN"
             + " (SELECT id,mac,mac_reason,local_reason,mac_s,outcome FROM main.calls) c"
             + " ON c.id = steps.call_id AND unixepoch(started_at,'subsec') >= :lower_epoch"
-            + " WHERE steps.id IN (SELECT id FROM selected_ids)"
             + " ORDER BY unixepoch(started_at, 'subsec'), steps.id", parameters))
     contributions: list[CostContribution] = []
     observations: list[SourceObservation] = []
