@@ -572,7 +572,7 @@ A lint copy can hold source text that is in no other place. `fix_return.copy_par
 For a worktree or a numbered copy, `finished_output.checkout_lint_copy_keep` looks from the checkout and from its real `target` folder.
 Such an output stays with the reason `the folder holds a lint copy`. If the check cannot read one of these folders, the output stays also.
 The hand check and the Mac rows use the same check. A person removes the lint copy first, with its own yes ([Removal by hand](removal-by-hand.md)). Then the output can go.
-The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree` and `idle-copy`, and to each target folder part (`old-unit` included).
+The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree`, `finished-worktree-equal` and `idle-copy`, and to each target folder part (`old-unit` included).
 A finished worktree stays with its output when the copy is in the output or in the worktree itself.
 The check runs when the sweep makes the list and again before the removal. For a whole output, the last check comes after the last walk, immediately before the rename.
 A numbered copy gets the check with its Git checks, at the list and before the rename. A started delete continues.
@@ -714,7 +714,8 @@ A checkout gives its name only when it is the main worktree of its repository an
 The origin lookup clears inherited Git variables and uses the configured Git timeout.
 The guard applies the same build forms to `claude` as to other repositories.
 The `<unit>` part accepts current and former names from unit rows.
-The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`.
+`worktrees.py finish` alone also accepts the unit name of the one exact folder that the record of its worktree names. [Finish](worktrees.md#finish) gives the rule.
+The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`. A worktree record approves no reserved name and no machine name.
 The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
 
 1. The folder or a child holds a build folder lease.
