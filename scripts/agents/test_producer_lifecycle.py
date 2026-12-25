@@ -27,7 +27,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import roster, sessions
+from scripts.message import review_hold, roster, sessions
 from scripts.production import broadcast, staff, the_list, update_registration
 from scripts.production.staff_test_support import (
     fixture_list_producer,
@@ -520,6 +520,8 @@ class ProducerLifecycleTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.object(roster, "roster", return_value=roster.Roster([], []))))
         _ = cast(object, self.enterContext(patch.object(restart_support, "send_message",
             side_effect=AssertionError("fixture did not declare a message"))))
+        # A new conversation ID starts a separate process that sends kept messages.
+        _ = cast(object, self.enterContext(patch.object(review_hold, "_start_release")))
         _ = cast(object, self.enterContext(patch.object(remote, "local_machine", return_value="natedev")))
         self.old_name_calls, self.notice_texts = [], []
         self.real_old_name_files = False
@@ -1392,7 +1394,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertTrue(producer_lifecycle.pending_rename(old.name))
         return row
 
-    def assert_new_producer_renames(self, name: str, new: str, *, stopped: staff.StaffRow, notice: str = "",
+    def assert_new_producer_renames(self, name: str, new: str, *, stopped: staff.StaffRow,
                                     kept: Sequence[Path] = ()) -> None:
         """Make a producer with the name of a stopped rename, and rename it through the command."""
         row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id("new " + name),
@@ -1409,7 +1411,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(herdr, "shared_session", return_value="fixture"),
               patch.object(herdr.Herdr, "retitle", return_value=True) as retitle):
             code, _, errors = command("rename", name, new)
-        self.assertEqual((code, errors), (0, notice))
+        self.assertEqual((code, errors), (0, ""))
         renamed = staff.snapshot().by_id(row.id)
         assert renamed is not None
         self.assertEqual((renamed.name, renamed.doc), (new, staff.LiveDoc("natedev", self.root / "documents" / new)))
@@ -1423,20 +1425,6 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertTrue(producer_lifecycle.pending_rename("dwight"))
         self.assertEqual(self.retire_with_records(row), (0, "new: retired\n", ""))
         self.assertFalse(producer_lifecycle.pending_rename("dwight"))
-        self.assert_new_producer_renames("dwight", "next", stopped=row)
-
-    def test_a_rename_removes_a_journal_only_if_its_producer_has_no_staff_row(self) -> None:
-        _ = self.list_producer()
-        row = self.rename_that_stops_after_the_staff_row(self.producer("dwight"), "new")
-        with patch.object(staff, "require_stopped"):
-            self.assertIsNotNone(staff.retire(row.id))
-        self.assertTrue(producer_lifecycle.pending_rename("dwight"))
-        incomplete = replace(staff.authority_snapshot(), completeness=staff.StaffCompleteness.INCOMPLETE)
-        with patch.object(staff, "authority_snapshot", return_value=incomplete):
-            code, output, errors = command("rename", "dwight", "next")
-        self.assertEqual((code, output), (2, ""), errors)
-        self.assertIn("incomplete staff record. Run agents rename dwight next again.", errors)
-        self.assertTrue(producer_lifecycle.pending_rename("dwight"))
         self.assert_new_producer_renames("dwight", "next", stopped=row)
 
     def vault_file(self) -> Path:
@@ -1455,9 +1443,18 @@ class ProducerLifecycleTests(unittest.TestCase):
         file = self.vault_file()
         row = self.rename_that_stops_after_the_staff_row(dwight, "new")
         self.assertEqual(file.read_text(), "Open ~/documents/dwight/notes.md\n")
-        self.assertEqual(self.retire_with_records(row),
-                         (0, "new: 1 vault lines have the new folder path\nnew: retired\n", ""))
-        self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
+        remove_row = staff.retire
+
+        def remove_row_last(identity: staff.StaffId) -> staff.StaffRow | None:
+            self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
+            self.assertFalse(producer_lifecycle.pending_rename("dwight"))
+            return remove_row(identity)
+
+        with patch.object(staff, "retire", side_effect=remove_row_last) as removed:
+            self.assertEqual(self.retire_with_records(row),
+                             (0, "new: 1 vault lines have the new folder path\nnew: retired\n", ""))
+        removed.assert_called_once_with(row.id)
+        self.assertIsNone(staff.snapshot().by_id(row.id))
         self.assert_new_producer_renames("dwight", "next", stopped=row)
         self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
 
@@ -1494,74 +1491,6 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(producer_lifecycle.pending_rename(earlier))
         self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
 
-    def test_a_rename_completes_the_vault_lines_of_an_absent_producer(self) -> None:
-        _ = self.list_producer()
-        dwight = self.producer("dwight")
-        file = self.vault_file()
-        row = self.rename_that_stops_after_the_staff_row(dwight, "new")
-        with patch.object(staff, "require_stopped"):
-            self.assertIsNotNone(staff.retire(row.id))
-        code, output, _ = command("rename", "dwight", "next")
-        self.assertNotEqual(code, 0)
-        self.assertEqual(output, "new: 1 vault lines have the new folder path\n")
-        self.assertFalse(producer_lifecycle.pending_rename("dwight"))
-        self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
-        self.assert_new_producer_renames("dwight", "next", stopped=row)
-        self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
-
-    def test_a_stopped_rename_changes_no_vault_line_while_both_folders_exist(self) -> None:
-        _ = self.list_producer()
-        dwight = self.producer("dwight")
-        file = self.vault_file()
-        row = self.rename_that_stops_after_the_staff_row(dwight, "new")
-        with patch.object(staff, "require_stopped"):
-            self.assertIsNotNone(staff.retire(row.id))
-        old = self.root / "documents/dwight"
-        old.mkdir()
-        # No member has the name, so the command ends after it removes the record.
-        code, output, errors = command("rename", "dwight", "next")
-        self.assertNotEqual(code, 0)
-        self.assertEqual(output, "")
-        self.assertEqual(errors.splitlines()[0],
-                         f"anomaly: the rename from {old} to {old.with_name('new')} stopped, and both folders exist. "
-                         + f"These vault files still have documents/dwight/: {file}")
-        self.assertFalse(producer_lifecycle.pending_rename("dwight"))
-        self.assertEqual(file.read_text(), "Open ~/documents/dwight/notes.md\n")
-
-    def test_a_stopped_rename_changes_no_vault_line_of_a_new_producer_on_the_other_machine(self) -> None:
-        _ = self.list_producer()
-        dwight = self.producer("dwight")
-        file = self.vault_file()
-        row = self.rename_that_stops_after_the_staff_row(dwight, "new")
-        with patch.object(staff, "require_stopped"):
-            self.assertIsNotNone(staff.retire(row.id))
-        old = self.root / "documents/dwight"
-        _ = fixture_member("producer", name="dwight", runtime_id=fixture_runtime_id("new dwight"),
-                           doc=staff.LiveDoc("mac", old), worktree=staff.PresentWorktree("mac", old))
-        code, output, errors = command("rename", "dwight", "next")
-        self.assertEqual((code, output), (2, ""), errors)
-        self.assertEqual(errors.splitlines()[0],
-                         f"anomaly: the rename from {old} to {old.with_name('new')} stopped, and another staff row has "
-                         + f"the name dwight now. These vault files still have documents/dwight/: {file}")
-        self.assertIn("dwight: run the command on mac", errors)
-        self.assertFalse(producer_lifecycle.pending_rename("dwight"))
-        self.assertEqual(file.read_text(), "Open ~/documents/dwight/notes.md\n")
-
-    def test_a_new_producer_with_its_own_folder_renames_past_a_stopped_rename(self) -> None:
-        _ = self.list_producer()
-        dwight = self.producer("dwight")
-        file = self.vault_file()
-        row = self.rename_that_stops_after_the_staff_row(dwight, "new")
-        with patch.object(staff, "require_stopped"):
-            self.assertIsNotNone(staff.retire(row.id))
-        old = self.root / "documents/dwight"
-        self.assert_new_producer_renames(
-            "dwight", "next", stopped=row,
-            notice=f"anomaly: the rename from {old} to {old.with_name('new')} stopped, and both folders exist. "
-                   + f"These vault files still have documents/dwight/: {file}\n")
-        # The stopped rename changed nothing. The rename of the new producer owns the old path.
-        self.assertEqual(file.read_text(), "Open ~/documents/next/notes.md\n")
-
     def test_retirement_changes_no_vault_line_if_the_folder_did_not_move(self) -> None:
         _ = self.list_producer()
         row = self.producer("dwight")
@@ -1573,34 +1502,75 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(producer_lifecycle.pending_rename("dwight"))
         self.assertEqual(file.read_text(), "Open ~/documents/dwight/notes.md\n")
 
-    def test_a_failed_vault_step_keeps_the_saved_rename_until_the_retry(self) -> None:
+    def rename_that_stops_before_the_staff_document(self) -> staff.StaffRow:
+        """Stop a retirement after its handoff check, and then stop a rename after the folder move."""
+        row = self.producer("dwight")
+        _ = (self.root / "documents/dwight/handoff.md").write_text("No work.")
+        with patch.object(producer_lifecycle, "_machinery_stop", side_effect=OSError("fixture stop")):
+            self.assertIn("fixture stop", command("retire", "dwight")[2])
+        with patch.object(staff, "set_doc", side_effect=OSError("fixture stop")):
+            self.assertIn("fixture stop", command("rename", "dwight", "new")[2])
+        self.assertTrue(producer_lifecycle.pending_rename("dwight"))
+        self.assertFalse((self.root / "documents/dwight").exists())
+        self.assertEqual(staff.snapshot().by_id(row.id), row)
+        return row
+
+    def test_retirement_uses_the_saved_folder_if_the_staff_document_did_not_change(self) -> None:
+        _ = self.list_producer()
+        row = self.rename_that_stops_before_the_staff_document()
+        file = self.vault_file()
+        with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+            self.assertEqual(command("retire", row.id),
+                             (0, "new: 1 vault lines have the new folder path\ndwight: retired\n", ""))
+        self.assertFalse(producer_lifecycle.pending_rename("dwight"))
+        self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
+
+    def test_retirement_prints_the_vault_files_if_no_folder_exists(self) -> None:
+        _ = self.list_producer()
+        row = self.rename_that_stops_before_the_staff_document()
+        file = self.vault_file()
+        _ = (self.root / "documents/new").rename(self.root / "documents/elsewhere")
+        with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+            self.assertEqual(command("retire", row.id), (0, "dwight: retired\n",
+                "anomaly: dwight: the producer has no document folder. "
+                + f"These vault files still have documents/dwight/: {file}\n"))
+        self.assertFalse(producer_lifecycle.pending_rename("dwight"))
+        self.assertEqual(file.read_text(), "Open ~/documents/dwight/notes.md\n")
+
+    def test_a_failed_vault_step_keeps_the_producer_until_the_retry(self) -> None:
         _ = self.list_producer()
         dwight = self.producer("dwight")
         file = self.vault_file()
         row = self.rename_that_stops_after_the_staff_row(dwight, "new")
-        retry = f"Run agents retire {row.id} again."
         settings = file.parent / ".git/config"
         valid = settings.read_bytes()
-        write = patch.object(producer_lifecycle, "_rewrite_file", side_effect=PermissionError("fixture write"))
+
+        def assert_retirement_fails(reason: str) -> None:
+            code, output, errors = self.retire_with_records(row)
+            self.assertEqual((code, output), (2, ""), errors)
+            self.assertIn(reason, errors)
+            self.assertIn(f"Run agents retire {row.id} again.", errors)
+            self.assertEqual(staff.snapshot().by_id(row.id), row)
+            with self.assertRaisesRegex(ValueError, "another staff row has this name"):
+                producer_lifecycle.require_free_name("dwight", staff.snapshot())
+            self.assertTrue(producer_lifecycle.pending_rename("dwight"))
+            receipts = pane_record.record_directory()
+            self.assertEqual(list(receipts.glob(".producer-retired-*")), [])
+            self.assertNotIn("completed_row", producer_creation.read_record(receipts / f".producer-retire-{row.id}"))
+
         # git grep refuses this value. No other git command reads it.
         _ = settings.write_bytes(valid + b"[grep]\n\tthreads = -1\n")
-        code, output, errors = self.retire_with_records(row)
-        self.assertEqual((code, output), (2, ""), errors)
-        self.assertIn(f"{file.parent}: git grep failed: ", errors)
-        self.assertIn(retry, errors)
-        self.assertTrue(producer_lifecycle.pending_rename("dwight"))
+        assert_retirement_fails(f"{file.parent}: git grep failed: ")
         _ = settings.write_bytes(valid)
+        with patch.object(producer_lifecycle, "_rewrite_file", side_effect=PermissionError("fixture write")):
+            assert_retirement_fails(f"These vault files still have documents/dwight/: {file}. ")
+        with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+            self.assertEqual(command("retire", row.id),
+                             (0, "new: 1 vault lines have the new folder path\nnew: retired\n", ""))
         self.assertIsNone(staff.snapshot().by_id(row.id))
-        with write:
-            code, output, errors = command("retire", row.id)
-        self.assertEqual((code, output), (2, ""), errors)
-        self.assertIn(f"These vault files still have documents/dwight/:\n{file}\n{retry}", errors)
-        self.assertTrue(producer_lifecycle.pending_rename("dwight"))
-        self.assertEqual(command("retire", row.id),
-                         (0, "new: 1 vault lines have the new folder path\nnew: retired\n", ""))
         self.assertFalse(producer_lifecycle.pending_rename("dwight"))
         self.assertEqual(file.read_text(), "Open ~/documents/new/notes.md\n")
-        self.assertFalse(any(pane_record.record_directory().glob(".producer-retired-*")))
+        self.assertEqual(list(pane_record.record_directory().glob(".producer-retired-*")), [])
 
     def test_retirement_clears_a_damaged_record_only_from_a_free_name(self) -> None:
         _ = self.list_producer()

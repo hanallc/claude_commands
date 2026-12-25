@@ -1011,16 +1011,8 @@ When the document folder has the old name, the command moves it to the new name,
 Rename and retire refuse while the producer has a pending admission.
 The command saves its steps in `<pane record directory>/.producer-rename-<OLD>` and removes this record at the end.
 If a rename stops, the same command continues from the saved step.
-While the producer of the record has a staff row, a different new name is refused. The message gives the saved new name.
-If that producer has no staff row, `agents rename` removes the record. A new producer with the old name can then be renamed.
-If the staff record is incomplete and has no such row, the command fails and keeps the record. It prints the retry command.
-Before `agents rename` or `agents retire` removes the record of a stopped rename, it completes the vault lines:
-- If only the new folder exists, the command changes the full old path in the vault to the new path.
-- If only the old folder exists, or the rename moves no folder, the lines are correct and stay.
-- If both folders exist, a new producer can own the old folder. The command changes no line and prints both folders and the files with the old path.
-- If another staff row has the old name now, `agents rename` does the same.
-- If the two folders are missing, `agents retire` uses the present folder of the producer as the new folder. Without such a folder, the command changes no line and prints the files.
-- If a search or a write fails, or a file still has the old path, the command fails, keeps the record and prints the retry command.
+The command refuses a different new name. The message gives the saved new name.
+If the producer of the record has no staff row, `agents rename` fails and keeps the record.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
 If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
@@ -1031,11 +1023,17 @@ The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
+Before it removes the staff record, the command completes the vault lines of each stopped rename that holds the producer's staff ID. It then removes that rename record.
+- If the present document folder of the producer exists, the full old path changes to this folder. If this folder is the old folder, no line changes.
+- If the present folder does not exist, the full old path changes to the new folder in the rename record.
+- If neither folder exists, no line changes. The command prints one line with the files that have the old path.
+- If the rename moves no folder, no line changes.
+- If a search or a write fails, or a file still has the old path, the command fails. It keeps the staff record, the names and the rename record. It prints the retry command with the staff ID.
+
 It keeps the conversation files.
-The command removes the producer's own creation, cast, saved clone and rename records, and its idle lock files.
+The command removes the producer's own creation, cast and saved clone records, and its idle lock files.
 It does this for the current name and each former name, so another producer can use these names.
-It also removes each other rename record that holds its staff ID, for example a record with an ID in the file name.
-A record belongs to the producer when it holds its staff ID or its conversation ID. A rename record holds only the staff ID.
+A record belongs to the producer when it holds its staff ID or its conversation ID.
 The command keeps a record of another producer.
 A damaged record names no owner. The command removes it only if no staff row and no open creation has the name.
 A damaged rename record with an ID in the file name stays. It blocks no command that uses a name.
