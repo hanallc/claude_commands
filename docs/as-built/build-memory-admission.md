@@ -2757,7 +2757,8 @@ Agents made loose repo copies, repros and test trees in /tmp and ~/rust, and not
 Sessions run for weeks, so a session end is no cleanup point (user, 2026-10-26/27).
 Each scratch folder belongs to a task. The task's end keeps its folders for manual removal.
 `scratch.py new [--task <task> | --until <when>] [--name <word>]` makes a folder and prints its path.
-`scratch.py new --worker [--name <word>]` makes a folder under `TMPDIR` for the caller's worker task.
+`scratch.py new --worker [--name <word>]` makes a folder for the caller's worker task in the temporary folder of the caller's session (`unit/tmp`).
+It uses `TMPDIR` when `TMPDIR` is in that session folder or when the caller has no session folder.
 The DONE completion hook ends that task before pane closure. Other workers' folders remain.
 `scratch.py list` shows each folder's task and last change.
 The other commands are `adopt`, `hold`, `release`, `renew` and `end`.
