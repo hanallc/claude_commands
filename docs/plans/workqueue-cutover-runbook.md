@@ -31,7 +31,7 @@ Do the rows in this order on Dec 26. All times are +07.
 | 10:30 to about 12:00 | 1A, validate the release | can change |
 | 12:30 | 0, read the facts of the two Macs, at the same time as row 1B | must not change |
 | 12:30 to about 13:45 | 1B, prove the release | must not change |
-| 14:00, or later if row 1B is not complete | 2 through 7, the stop | must not change |
+| 14:00 to about 14:10, or later if row 1B is not complete | 2 through 7, the stop | must not change |
 | after row 7 | 8 and 9 | can change |
 | after row 9, when nate is here and workqueue says so | 10, move the owners sleepy and cables | can change |
 
@@ -280,9 +280,16 @@ If the Mac does not answer during the run, the run restores the old data and exi
 
 Do this on Dec 26 at 12:30 +07, at the same time as row 0. Row 0 only reads. R is the commit of main at this time.
 The compare ends at about 13:45 +07.
-Main must not change from 12:30 +07 until row 7 is complete, at about 14:40 +07.
+The List stops at 14:00 +07 and opens between 14:05 and 14:10 +07.
+Main must not change from 12:30 +07 until row 7 is complete, at about 14:10 +07.
 Wait for workqueue to confirm that simone has the word of nate for a still main.
-If nate permits a still main only from 13:00 +07, start this row at 13:00 +07 and row 2 at about 14:20 +07.
+If nate permits a still main only from 13:00 +07, start this row at 13:00 +07 and do these steps:
+
+1. Put `W` on R, as below. Then find the files that changed after R1 with the `changed_files.py` block below, before you start a run.
+2. Send the list to workqueue. workqueue decides which runs start on R:
+   - Only the proof, about 25 minutes. Row 2 starts at 14:00 +07. The parts and the compare of row 1A count, and there is no compare in this row.
+   - All five runs with the compare, about 75 minutes. Row 2 starts at about 14:20 +07.
+
 If nate says no, use the steps "Without that word" at the end of this row.
 The start of row 2 waits until each run of this row ends with exit 0. If the runs end after 14:00 +07, the start moves.
 Nobody makes a run shorter.
@@ -349,7 +356,7 @@ Expect `changed files rc=0` as the last line. Each changed file has one of these
 - `other`: a document, a test, or a Python file that these programs do not import.
 
 The command does not follow a Python program that starts as a separate process.
-Write the list in the report. simone and workqueue read it. It gives information only: the runs on R are always necessary.
+Write the list in the report. simone and workqueue read it. With a still main from 12:30 +07, it gives information only: all five runs on R are necessary.
 
 When all five runs are complete with exit 0, compare the four parts with the approved report:
 
@@ -426,6 +433,7 @@ If the command prints a file or a different `rc`, do not stop the List. Tell wor
 Nobody removes the file by hand. It holds an answer that the List did not complete.
 With such a file, a save of the List can wait for its own lock (List 6380).
 
+Write the start time of this row in the report. Row 7 has a limit of 15 minutes from this time.
 simone tells nate. The director starts one command for rows 2 through 6.
 Run it once. Use the commands in rows 3 through 6 to inspect the result.
 
@@ -526,6 +534,8 @@ scripts/lib/py -c 'import time; from scripts.production.cutover import LiveProgr
 The commit of main and the `loaded` revision of both servers must be R.
 If one is different, do not release. Tell simone and workqueue at once. simone decides.
 Without nate's word for a still main, first use steps 2 and 3 at the end of row 1B to see the changed files.
+
+If the List is not open 15 minutes after row 2 started, tell workqueue at once.
 
 Release only if all five conditions hold.
 
