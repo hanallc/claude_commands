@@ -136,6 +136,8 @@ class MailboxTransferTests(StaffTestCase):
         reader = staff.require_duty_holder(staff.snapshot(), staff.Duty.MESSAGE_OWNER_NOTICES)
         self.write_row("queue/reader.jsonl", to=f"staff:{reader.id}")
         self.write_row("queue/user.jsonl", to="user")
+        # The outbox of a transferred member waits for cargo-courier.
+        self.write_row("queue/outbox.jsonl", to=f"staff:{send.COURIER_OUTBOX}{reader.id}")
         old = self.fields()
         code, output = self.transfer("start")
         self.assertEqual((code, output), (0, f"courier ({self.member.id}): cargo-courier owns the mailbox\n"))

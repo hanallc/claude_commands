@@ -299,8 +299,9 @@ class OldMailbox:
                 if address.startswith(prefix):
                     address = SESSION_PREFIX + address.removeprefix(prefix)
             is_socket = address.startswith(SOCKET_PREFIX)
-            # A socket of the other machine is not a socket of this member. Another prefix is a queue of send.py.
-            if not address or (host if is_socket else ":" in address and not address.startswith(NATIVE_PREFIXES)):
+            # A socket of the other machine is not a socket of this member. Another prefix is a queue of send.py, as is an outbox.
+            if (not address or address.startswith(STAFF_PREFIX + send.COURIER_OUTBOX)
+                    or (host if is_socket else ":" in address and not address.startswith(NATIVE_PREFIXES))):
                 continue
             target = send.resolve_staff_recipient(address, membership, records=records)
             if isinstance(target, staff.StaffRow):
@@ -473,9 +474,9 @@ def _require_no_move(member: staff.StaffRow) -> None:
 
 
 def _require_notice_reader(member: staff.StaffRow) -> None:
-    """Keep one reader for the failed messages of send.py. The message lock makes a second start wait for this one."""
+    """Keep one reader that does not need cargo-courier. The message lock makes a second start wait for this one."""
     record = staff.snapshot()
-    others = replace(record, rows=tuple(row for row in record.rows if row.id != member.id))
+    others = replace(record, rows=tuple(row for row in record.rows if row.id != member.id and mailbox_guard.owns_old_mailbox(row)))
     try:
         _ = send.message_notice_holder(others)
     except staff.StaffRefused as error:
