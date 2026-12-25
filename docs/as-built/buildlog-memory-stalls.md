@@ -420,7 +420,7 @@ Missing records remain unknown.
 - **Old samples stay as written.** A sample line without the profile fields indexes as NULL; nothing infers or backfills a profile for it.
 - **Units differ by table, deliberately.** `steps` stores stall in seconds (`REAL`, the scope's own total). `samples` stores the raw counters since boot in microseconds (`INTEGER`).
 - **The file name hashes the schema SQL.** Bump `SCHEMA_VERSION` only when the way rows are derived changes.
-  The gate history indexes stay outside this hash.
+  The indexes in `UNHASHED_INDEXES` stay outside this hash.
   The updater adds them to the existing file under the update lock, including after a shared refresh.
   It keeps the file name and saved log offsets.
 - **`sample.py` has no import side effects.** `record.py` imports it after every step for `parse_pressure` and `Unmeasured`.
