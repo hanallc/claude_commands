@@ -6930,6 +6930,29 @@ def _pause_storage() -> _PauseStorage:
     return cast(_PauseStorage, cast(object, import_module("scripts.message.review_hold")))
 
 
+def is_paused_or_exited(row: StaffRow) -> bool:
+    return isinstance(row.paused, Paused) or isinstance(row.exited, Exited)
+
+
+def must_stay_stopped(row: StaffRow) -> bool:
+    """Tell if an account move or a task must not start this worker. A document worker uses its own move."""
+    return base_kind(row.kind) == "worker" and is_paused_or_exited(row) and not row.is_document_worker
+
+
+def command_reference(row: StaffRow) -> str:
+    """Give the word that names a member in a command. Workers of different directors can have the same name."""
+    return row.id if base_kind(row.kind) == "worker" else row.name
+
+
+def stay_stopped_reason(row: StaffRow, *, live: bool | None = None) -> str:
+    """Name the pause or the exit of a worker and the command that ends it.
+
+    `live` tells if the session runs. With None, the text does not name the session."""
+    state = "is paused" if isinstance(row.paused, Paused) else "exited"
+    session = "" if live is None else ", but its session runs" if live else " and stays stopped"
+    return f"The worker {state}{session}. Run `agents resume {command_reference(row)}`"
+
+
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
     row = _lookup(rows, reference)
     if row is None:

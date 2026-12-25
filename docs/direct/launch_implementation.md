@@ -44,6 +44,7 @@ completes.
    Inspect `worker.py list all`.
    Omit `--to` for automatic selection, or pass a retained worker's short name.
    The worker command reuses idle or stopped workers and starts an empty conversation for each new phase.
+   It does not start a paused or exited worker.
    It refuses selection when all suitable workers are busy.
 
    Use these commands with the selected worker names:
