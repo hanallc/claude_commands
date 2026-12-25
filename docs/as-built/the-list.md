@@ -394,6 +394,10 @@ The item with the report shows its reply regardless of the review link location.
 
 The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
 The section counts **Works** verdicts and changes closed by the backfill.
+A withdrawn change has no row in the section and no part in its count. The item log keeps the change and its withdrawal.
+If the page reads each linked change as a withdrawn change of the item, the section shows only "Each change was withdrawn."
+An unread answer of a withdrawn change shows as a reply of the item with the title of the change. **Mark read** clears it.
+**Mark read** saves the read marks of the changes in the item with the same write.
 Both verdicts stay available while a change waits for a reply.
 A verdict ends a pending showrunner check.
 An open question can still receive its reply after either verdict.
@@ -1631,6 +1635,8 @@ The copy needs the change tables. For each merge that proves a destination, incl
 
 `scripts/production/check_changes_view.py` compares each change on its live List item with the backup of the stop and the saved change tables.
 It writes no List item and no change table. It writes the files of `--rows` and `--json`, and it can fill the cache of Git ranges in the state folder.
+It prints the count and the keys of the withdrawn changes that the live items name and do not show. A withdrawn change that a view shows is a difference.
+A different title, filed date, log or table cell of a withdrawn change is also a difference. An item number that the old table does not have is not.
 Its `--help` text gives the options, the permitted classes and the exit codes.
 
 ## Move old questions to List items
