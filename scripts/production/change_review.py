@@ -381,13 +381,14 @@ def git_step_timeout() -> float:
     return float(conf.read("change_review").whole("git_step_timeout_seconds"))
 
 
-def git_step(*arguments: str) -> subprocess.CompletedProcess[str]:
+def git_step(*arguments: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     """List 2607: one git step of the change add. A step past git_step_timeout_seconds raises ChangeReviewError.
 
     Each caller then stops with its own refusal, such as the merge Stop, and never with a traceback.
     """
     try:
-        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, timeout=git_step_timeout())
+        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, timeout=git_step_timeout(),
+                              input=input_text)
     except subprocess.TimeoutExpired as error:
         raise ChangeReviewError(f"git {' '.join(arguments)}: no answer after {git_step_timeout():g} s") from error
 
@@ -727,9 +728,12 @@ class RequiredPair:
 
 
 def _inner_merges(repo: Path, commits: Sequence[Commit]) -> list[Commit]:
-    """The merge commits that a merge brought in. Their trailers name items too (astra P1-4)."""
+    """The merge commits that joined work of this merge. Their trailers name items too (astra P1-4).
+
+    A merge commit that joined only work of the destination, such as main, is no work of the merge.
+    """
     ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
-    shas = [sha for sha, parents in ancestry.items() if len(parents) > 1]
+    shas = [sha for sha, parents in ancestry.items() if any(parent in ancestry for parent in parents[1:])]
     if not shas:
         return []
     found: list[Commit] = []
@@ -744,7 +748,8 @@ def required_pairs(repo: Path, merge: str, commits: Sequence[Commit],
                    saved_items: Collection[str]) -> tuple[list[RequiredPair], dict[str, Commit]]:
     """Every (commit, item) pair of a merge, from Git and the saved row items, before any review line filter.
 
-    The items of a commit are its trailers and the item cells of its own review lines; merge commits count.
+    The items of a commit are its trailers and the item cells of its own review lines.
+    A merge commit counts when it joined work of this merge.
     A descendant checkpoint replaces only the items that the checkpoint names itself (astra P1-3).
     Return the pairs and each source commit by hash.
     """
@@ -3773,6 +3778,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
 
     found: list[Commit] = []
     deliveries = delivery_store.records_for_merge(merge)
+    messages = {commit.sha: commit.message for commit in commits}
     numbers: dict[str, int] = {}
     if item_changes.moved():
         deliveries = sorted(deliveries, key=lambda record: (record.source, record.item))
@@ -3788,7 +3794,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         if saved.item in covered:
             continue
         hidden = saved.no_visible_change
-        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary())
+        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary(messages))
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
@@ -5383,6 +5389,8 @@ class ChangeVerdictKind(Enum):
 class CurrentChangeVerdict:
     kind: ChangeVerdictKind
     words: str
+    # The button "Does not work" shows as pressed. An older verdict in other words came from no button.
+    fault_pressed: bool = False
 
 
 NO_CHANGE_VERDICT = CurrentChangeVerdict(ChangeVerdictKind.NONE, '')
@@ -5399,7 +5407,13 @@ def _linked_words(event: review_events.ReviewLog) -> str:
 
 
 def _checked_verdict(words: str) -> CurrentChangeVerdict:
-    return CurrentChangeVerdict(ChangeVerdictKind.WORKS if lands(words) else ChangeVerdictKind.NOT_WORKS, words)
+    return CurrentChangeVerdict(ChangeVerdictKind.WORKS if lands(words) else ChangeVerdictKind.NOT_WORKS, words,
+                                fault_pressed=re.match(r'not works(?:\s|:|$)', words, re.IGNORECASE) is not None)
+
+
+def _check_fault(earlier: CurrentChangeVerdict, words: str) -> CurrentChangeVerdict:
+    """Take the words of the check. The button that nate pressed before the check stays pressed."""
+    return replace(earlier, kind=ChangeVerdictKind.NOT_WORKS, words=words.removeprefix(VALIDATION_FAULT_PREFIX))
 
 
 def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
@@ -5412,13 +5426,13 @@ def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
     for event in review_events.decode(row.get('Review log', '')):
         if _is_linked_verdict(event):
             if event.explicit_fault:
-                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words)
+                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words, fault_pressed=True)
                 try:
                     cell_is_logged = date.fromisoformat(row.get("Date", "")) <= event.time.astimezone(user_zone()).date()
                 except ValueError:
                     cell_is_logged = True
             elif event.words.startswith(VALIDATION_FAULT_PREFIX) and item_changes.moved():
-                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
+                verdict = _check_fault(verdict, event.words)
             else:
                 verdict = _checked_verdict(_linked_words(event))
                 cell_is_logged |= cell == verdict.words
@@ -5432,7 +5446,7 @@ def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
             if verdict.kind is ChangeVerdictKind.NONE:
                 verdict = CurrentChangeVerdict(ChangeVerdictKind.BACKFILL_CLOSED, words)
         elif event.words.startswith(VALIDATION_FAULT_PREFIX):
-            verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
+            verdict = _check_fault(verdict, event.words)
     if cell and not cell_is_logged:
         return _checked_verdict(cell)
     return verdict
@@ -5454,14 +5468,12 @@ def linked_verdict_words(row: Mapping[str, str]) -> str:
                  if _is_linked_verdict(event)), '')
 
 
-def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
-    """Check if a linked row has a failed verdict in the Reviewed table."""
+def linked_reviewed_without_works(row: Mapping[str, str]) -> bool:
+    """Check if a linked row in the Reviewed table has no Works verdict. A backfill close is such a row."""
     verdict = row.get('Verdict', '')
     if not row.get(ITEM) or not verdict or verdict == WITHDRAWN:
         return False
-    if item_changes.moved():
-        return current_verdict(row).kind is ChangeVerdictKind.NOT_WORKS
-    return not lands(verdict)
+    return current_verdict(row).kind is not ChangeVerdictKind.WORKS
 
 
 def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime) -> None:

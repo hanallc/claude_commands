@@ -1490,6 +1490,12 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
         tag = question["question_id"]
         events = tuple(event for event in log if event.feedback_request_id in (tag, answer_log_id(tag)))
         pairs = change_move.exchanges(key, path, cells, data, events, item, staff.snapshot())
+        if not question.get("delivery"):
+            # Only a send opens a closed exchange again.
+            closed = {pair.exchange_id for pair in item.filed_exchanges
+                      if pair.source_key == key and pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED}
+            pairs = tuple(pair for pair in pairs
+                          if pair.exchange_id not in closed or pair.answer is not list_exchange.QuestionWithoutAnswer.OPEN)
         return change_move.conversation(item, pairs)
 
     item_changes.edit_change(path, row, edit)
@@ -3201,8 +3207,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             current = answer_row(page, row_id)
             if linked is None and change_on_list(current):
                 raise ChangeHandoffRefused("Open the report on the List.")
-            reviewed_fault = linked is not None and change_review.linked_reviewed_fault(current)
-            if current.get("Verdict") and not reviewed_fault:
+            reviewed_without_works = linked is not None and change_review.linked_reviewed_without_works(current)
+            if current.get("Verdict") and not reviewed_without_works:
                 raise ChangeHandoffRefused("this row already has a saved answer")
             slots = status.slots(page, row_id)
             retry = outcome == "question" and review_question_failed(status, page, row_id, slots.question)
@@ -3227,7 +3233,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
             if linked is not None and outcome in ("question", "validate"):
-                if reviewed_fault:
+                if reviewed_without_works:
                     change_review.reopen_linked_fault(page.review_list, current, message_page.production)
                 # TEMPORARY: removed in List 2973 phase 4
                 retain_linked_exchange(status, page, current, slots, message_page.production)
