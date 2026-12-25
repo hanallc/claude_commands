@@ -1070,8 +1070,12 @@ class ItemWrites(ListPageFixture):
         native = self.native()
         with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
               patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
-        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+            _ = the_list.close(MORTY.id, self.identity, "Done.", source="nate, in the tab of morty",
+                               assigned_to=the_list.ListCloseCaller(MORTY, False))
+        cells = item_changes.cells(self.saved(), native)
+        self.assertEqual(cells["Verdict"], "works")
+        event, = review_events.decode(cells["Review log"])
+        self.assertEqual((event.who, event.words), (MORTY.name, "works"))
 
     def test_close_tells_the_missing_agent_holder(self) -> None:
         native = self.native(DWIGHT.id)

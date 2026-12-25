@@ -6779,8 +6779,7 @@ class PendingVerdictCleanup:
             target = cast(dict[str, str], fields['list_target'])
             cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
                 staff.StaffId(target['keeper']), target['item'], target['attempt'],
-                target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2]),
-                target.get('who', 'nate')))
+                target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
         return cleanup
 
     def sync(self) -> None:
@@ -6827,7 +6826,7 @@ class PendingVerdictCleanup:
             fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
                                      'attempt': self.list_target.attempt,
                                      'validation_attempt': self.list_target.validation_attempt,
-                                     'fault_words': self.list_target.fault_words, 'who': self.list_target.who}
+                                     'fault_words': self.list_target.fault_words}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:
