@@ -35,6 +35,8 @@ class ApprovalRecordTests(unittest.TestCase):
         self.folder.mkdir(mode=0o755)
         self.place = ApprovalPlace(self.folder, os.getuid(), self.top)
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_place", return_value=self.place))
+        # The check also looks for a yes record and a stop file under HOME.
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.top)})))
 
     def write(self, kind: RemovalKind = RemovalKind.OLD_UNIT, fields: dict[str, object] | None = None) -> Path:
         record = {"kind": kind.value, "words": "yes, start old build parts", "first_run_sha256": DIGEST, **(fields or {})}

@@ -6031,7 +6031,10 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             _save(store, item)
         if matching or item == previous:
             sync_folder(store.folder())
-        return destination
+    # A writer takes the queue lock before the List lock.
+    if previous is not None and item.owner != previous.owner and _new_model(keeper):
+        _save_queue_order(keeper, previous, item)
+    return destination
 
 
 class _ReviewLookup(Enum):
@@ -7287,8 +7290,12 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     attempt = send_result.send_outcome(status, stdout)
     if (isinstance(attempt, send_result.ConfirmedSendOutcome)
             and attempt.header.outcome in {"sent", "queued", "kept", "skipped", "replaced"}):
-        held = notice is RunNotice.OWNER_START and send_result.handoff_wait(attempt.header) is not None
-        return NoticeState.HELD if held else NoticeState.ACCEPTED
+        if notice is RunNotice.OWNER_START:
+            if send_result.handoff_wait(attempt.header) is not None:
+                return NoticeState.HELD
+            if send_result.accepted_without_proof(attempt.header):
+                return NoticeState.UNCERTAIN
+        return NoticeState.ACCEPTED
     detail = (stderr or stdout).strip() or "message delivery failed"
     raise ListError(detail)
 

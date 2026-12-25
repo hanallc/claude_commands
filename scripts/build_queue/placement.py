@@ -215,6 +215,7 @@ class AttemptLost:
 
 
 MAC_OUTAGE_WAIT = "the Mac must answer before the run can start"
+RETRY_DEADLINE_WAIT = "retry deadline has not passed"
 
 
 TerminalAttemptOutcome = (AttemptCompleted | PrelaunchRefused | AttemptDeclined
@@ -718,6 +719,16 @@ PLACEMENT_REASON_TEXT = {
 }
 GATE_SPENDING_REASONS = {"daily_limit": "the daily spending limit has no room for this gate now",
                          "monthly_limit": "the monthly spending limit has no room for this gate now"}
+
+
+# An absent Mac changes between the first four reasons, and the run log names that wait one time.
+_MAC_WAIT_TEXT = {**dict.fromkeys(("unreachable", "backoff", RETRY_DEADLINE_WAIT, MAC_OUTAGE_WAIT), "the Mac does not answer"),
+                  "blocked": "the Mac is blocked"}
+
+
+def machine_wait_text(target: str, reason: str) -> str:
+    """Give the run log words for a wait on one machine, or an empty text when the reason has no words."""
+    return _MAC_WAIT_TEXT.get(reason, "") if target == "mac" else ""
 
 
 def candidate_reason_words(reason: str) -> str:

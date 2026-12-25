@@ -22,6 +22,14 @@ PROOF_RUNS = 3
 LIST_NAME = re.compile(r"(?:[a-z]+|tmp_sweep)-[0-9a-f]+\.jsonl")
 
 
+def list_path_fault(path: Path) -> str:
+    """Why the path does not name a removal list in the removal list folder."""
+    folder = Path.home() / removal_guard.LIST_DIRECTORY
+    if path.parent.resolve() != folder.resolve() or not LIST_NAME.fullmatch(path.name):
+        return f"{path}: not a removal list in {folder}"
+    return ""
+
+
 @dataclass(frozen=True)
 class RemovalProof:
     """The proof record of one sweep rule. A row with one of its reasons removes only when the record exists."""
@@ -49,9 +57,8 @@ class RemovalProof:
 
     def list_fault(self, path: Path) -> str:
         """Why a removal list cannot stand for a clean report run with rows of this rule."""
-        folder = Path.home() / removal_guard.LIST_DIRECTORY
-        if path.parent.resolve() != folder.resolve() or not LIST_NAME.fullmatch(path.name):
-            return f"{path}: not a removal list in {folder}"
+        if fault := list_path_fault(path):
+            return fault
         try:
             rows = [removal_guard.ListedEntry.parse(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
         except (OSError, ValueError, KeyError, TypeError) as error:

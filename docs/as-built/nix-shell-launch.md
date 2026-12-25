@@ -31,7 +31,7 @@ Forged links still require explicit approval.
 
 Standing copies under the configured copies root (`build_folders.conf` `roots.copies`: `/tmp/claude/copies` on natedev
 and on the Mac) at `<pair>/<copy>` also qualify.
-Task clones from `copies.py clone` qualify with the same proof. The clone is a direct child of `roots.build`.
+Task clones from `copies.py clone` qualify with the same proof. The clone is in a unit folder of `roots.build`. An older clone is a direct child of `roots.build`.
 The `.envrc` must be a regular file at the checkout root.
 `copy_record.record_path` finds a standing copy's record inside the copy.
 For a task clone, it reads the record inside the clone and requires `test_hana_clone: true`.

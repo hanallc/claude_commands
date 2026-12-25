@@ -749,9 +749,9 @@ def checkout_publication_names(checkout: Path, *outputs: Path,
 
 @contextmanager
 def hold_checkout_publication(*checkouts: Path) -> Generator[None]:
-    """Hold each checkout and its assigned output before changing either."""
+    """Hold each checkout and its assigned output before changing either. Wait for a held name with the lock limit."""
     names = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
-    with hold_publication_names(names):
+    with hold_publication_names(names, wait=True):
         current = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
         if current != names:
             raise ValueError("a checkout's output changed during publication lock acquisition")
@@ -1967,6 +1967,10 @@ def _rust_checkouts(rust: Path) -> list[Path]:
     return [entry for entry in entries if not entry.is_symlink() and (entry / ".git").is_dir()]
 
 
+TOOLS_REPOSITORY = "claude"
+"""The repo word of the checkout that holds these tools."""
+
+
 def verified_main_checkouts() -> dict[str, Path]:
     """Read the repo words and registered main checkouts on this host."""
     prefix = "main_checkout."
@@ -1984,7 +1988,7 @@ def verified_main_checkouts() -> dict[str, Path]:
     # A repo word with no key for this host has its main checkout at ~/rust/<word>.
     rust = Path.home() / "rust"
     sources = {entry.name: str(entry) for entry in _rust_checkouts(rust)}
-    sources["claude"] = str(Path.home() / ".claude")
+    sources[TOOLS_REPOSITORY] = str(Path.home() / ".claude")
     sources.update((key.removeprefix(prefix), value)
                    for key, value in configured.items() if value)
     verified: dict[str, Path] = {}
@@ -2278,7 +2282,10 @@ def _refuse_numbered_copy_removal(path: Path) -> None:
 
 
 def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
-    """Check that the output's worktree is gone and its repository folder exists."""
+    """Check that the output's worktree is gone and its repository folder exists.
+
+    A task clone has the same path form. Its task record decides when it ends, so it is never such an output.
+    """
     from scripts.lib import removal_guard
 
     repository = workspace / form.repo
@@ -2287,7 +2294,8 @@ def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
     try:
         _ = (repository / form.unit / form.short_name).lstat()
     except (FileNotFoundError, NotADirectoryError):
-        return True
+        # An unreadable record also keeps the folder.
+        return not os.path.lexists(output_path(form.repo, form.unit, form.short_name) / _copy_records().RECORD)
     except OSError:
         return False
     return False
@@ -2302,11 +2310,15 @@ def unused_output_worktrees(form: ParsedFolder) -> tuple[Path, ...] | NoUnusedOu
 
     Only this function accepts a form for the unused output rule (List 6356). The selection, the assessment, the
     removal and the completion of a stopped removal use it. A form that needs no worktree gives an empty tuple.
+    A Verify output records no checkout, so it needs no worktree.
     The completion knows only the folder of the output, so it asks with an empty short name.
     """
-    if isinstance(form, WorktreeOutput) and not form.unit.startswith("."):
-        return (Path(form.repo, form.unit, form.short_name),)
-    return NoUnusedOutputForm.REFUSED
+    if not isinstance(form, WorktreeOutput):
+        return NoUnusedOutputForm.REFUSED
+    names = (form.repo, form.unit, form.short_name)
+    if form.unit == build_folder_lock.VERIFY_UNIT and (not form.short_name or build_folder_lock.names_verify_output(names)):
+        return ()
+    return NoUnusedOutputForm.REFUSED if form.unit.startswith(".") else (Path(*names),)
 
 
 class TestRunPlacement(Enum):
@@ -5095,15 +5107,20 @@ def _shared_gate_mount(path: Path) -> Path | None:
     return root
 
 
-class _CopyRecordRoot(Protocol):
+class _CopyRecords(Protocol):
+    RECORD: str
+
     def root(self) -> Path: ...
 
 
-def _is_configured_scratch_root(path: Path) -> bool:
+def _copy_records() -> _CopyRecords:
     # Load the reader here because copy_record imports build_folders.
-    copy_record = cast(_CopyRecordRoot, cast(object, import_module("scripts.lib.copy_record")))
+    return cast(_CopyRecords, cast(object, import_module("scripts.lib.copy_record")))
+
+
+def _is_configured_scratch_root(path: Path) -> bool:
     try:
-        return path == copy_record.root().absolute()
+        return path == _copy_records().root().absolute()
     except (OSError, Unusable, RuntimeError):
         return False
 
@@ -7626,7 +7643,9 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
 
     def find_git(folder: Path, folders: set[str], files: set[str]) -> None:
         nonlocal test_repositories
-        if folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES):
+        # A Verify output never allows test repositories, so Git data there needs a person.
+        if (path.parent.name != build_folder_lock.VERIFY_UNIT
+                and folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES)):
             test_repositories = True
             return
         names = folders | files
@@ -7778,9 +7797,14 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             return metadata_failure(StageKept.error("cannot remove the stage metadata", error).reason)
 
 
-def _can_hold_stages(folder: Path, root: Path) -> bool:
-    """Tell whether the sweep completes removals in this folder: the build root, a repository or a unit folder.
+# The runs of these tools keep their source folders here, so a stage here is one of these folders.
+_TOOLS_MAIN_OUTPUT = (TOOLS_REPOSITORY, "main")
 
+
+def _can_hold_stages(folder: Path, root: Path) -> bool:
+    """Tell whether the sweep completes removals in this folder.
+
+    Such a folder is the build root, a repository folder, a unit folder or the main output of these tools.
     A unit folder counts only when the unused output rule accepts its outputs.
     """
     if not folder.is_relative_to(root):
@@ -7788,7 +7812,7 @@ def _can_hold_stages(folder: Path, root: Path) -> bool:
     names = folder.relative_to(root).parts
     if len(names) > 2 or any(_HIDDEN_REMOVAL.fullmatch(name) for name in names):
         return False
-    if len(names) < 2:
+    if len(names) < 2 or names == _TOOLS_MAIN_OUTPUT:
         return True
     repo, unit = names
     return (unit not in ("ci", "main") and not any(_TEMPORARY_BUILD_NAME.fullmatch(name) for name in names)
@@ -7796,7 +7820,7 @@ def _can_hold_stages(folder: Path, root: Path) -> bool:
 
 
 def _stage_paths(root: Path) -> Iterator[Path]:
-    """Inspect the build root, the repository folders and the unit folders. Never enter a removal stage."""
+    """Inspect each folder that _can_hold_stages accepts. Never enter a removal stage."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
 
@@ -7852,9 +7876,13 @@ def _sweep_stage(stage: Path, root: Path, action: _StageAction | ReadyStage,
     """Review or complete one stage of the sweep.
 
     A stage in a unit folder is worktree output. Its removal refused Git data before the rename, so Git data in the
-    stage is new work. Only the test repositories of cargo-berth can be there before the rename.
+    stage is new work. Only the test repositories of cargo-berth can be there before the rename, and not in a Verify
+    output.
+    A task clone has its Git data before the rename. Its own removal completes such a stage.
+    A stage in the main output of these tools is a source folder. Its Git data was there before the rename.
     """
-    in_unit = len(stage.relative_to(root).parts) == 3
+    parent = stage.parent.relative_to(root).parts
+    in_unit = len(parent) == 2 and parent != _TOOLS_MAIN_OUTPUT
     if in_unit and (reason := _copy_stage_keep(stage)):
         return StageKept(reason)
     return _recover_staged_folder(stage, wait=False, action=action, refuse_git=in_unit)
@@ -8001,9 +8029,11 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
 
     A folder whose lock is free and whose lease names an ended process is a stopped run's leftover:
     it is removed and its name reused. Any other folder is passed over.
+    When another run holds a parent name, wait for it with the limit of a lock wait.
     """
     root = parent if parent is not None else inherited_temporary_parent()
     number = 1
+    deadline: float | None = None
     while True:
         spec = BuildFolderSpec(kind="tool", parent=root, purpose=tool, suffix=f"-{number}" if number > 1 else "",
                                suffix_length=0, owner_pid=owner_pid)
@@ -8013,10 +8043,19 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
             raise
         except PublicationNameHeld as error:
             path = build_folder_path(spec)
-            names = path_change_names((path, removal_stage_path(path)))
-            if not any(folder_publication.verify_publication_name(name).key.contains(error.key) for name in names):
+            keys = publication_keys(path_change_names((path, removal_stage_path(path))))
+            if any(key.contains(error.key) for key in keys):
+                number += 1
+                continue
+            timing = folder_publication.probe_timing()
+            if deadline is None:
+                deadline = time.monotonic() + timing.wait_seconds
+            outer = folder_publication.publication_hold.get()
+            # Never wait for another name while a caller holds a prefix.
+            if (outer is not None and outer.descriptors or time.monotonic() >= deadline
+                    or not any(error.key.contains(key) for key in keys)):
                 raise
-            number += 1
+            time.sleep(timing.retry_seconds)
         except BlockingIOError:
             number += 1
         except FileExistsError:

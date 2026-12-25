@@ -6,6 +6,7 @@ from contextlib import redirect_stderr
 import fcntl
 from io import StringIO
 from itertools import count
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,10 +15,29 @@ import unittest
 from unittest.mock import patch
 
 from scripts.direct import verify_target
-from scripts.lib import build_folders
+from scripts.lib import build_folder_lock, build_folders, copy_record
 
 
 class VerifyTargetTests(unittest.TestCase):
+    def test_only_a_proved_clone_in_the_build_root_holds_its_output(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        _ = self.enterContext(patch.object(copy_record, "build_root", return_value=root))
+        # Each record names a folder. A good record names its own folder.
+        records = {"clone-good": "clone-good", "clone-moved": "clone-old", "linked": "clone-own-link",
+                   "slot": "slot", "old-claude/unit/clone-saved": "old-claude/unit/clone-saved"}
+        for name, named in records.items():
+            (root / name).mkdir(parents=True)
+            _ = (root / name / copy_record.RECORD).write_text(json.dumps(
+                {"task": "gate:proof", "test_hana_clone": True, "clone_path": str(root / named)}))
+        (root / "clone-plain").mkdir()
+        (root / "clone-link").symlink_to(root / "clone-good")
+        (root / "clone-own-link").symlink_to(root / "linked")
+        for name, expected in (("clone-good", root), ("clone-plain", None), ("clone-moved", None),
+                               ("clone-link", None), ("clone-own-link", None), ("slot", None),
+                               ("old-claude/unit/clone-saved", None)):
+            with self.subTest(name=name):
+                self.assertEqual(verify_target.placement_root(root / name / "target", root, None), expected)
+
     def test_assigned_output_refreshes_its_use_stamp(self) -> None:
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()
         root = folder / "build"
@@ -41,6 +61,19 @@ class VerifyTargetTests(unittest.TestCase):
                 else:
                     self.assertGreater(stamp.stat().st_mtime, 1)
                 self.assertEqual(stamp.read_text(), assignment)
+
+    def test_an_allocated_output_has_the_form_that_the_guard_accepts(self) -> None:
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        root = folder / "build"
+        checkout = folder / "checkout"
+        for path in (root, checkout):
+            path.mkdir()
+        with (patch.dict(os.environ, {"HOME": str(folder)}, clear=True),
+              patch.object(build_folders, "build_root", return_value=root)):
+            output = verify_target.allocate_output(checkout, root, os.getpid())
+        parts = output.relative_to(root).parts
+        self.assertEqual(parts[0], build_folder_lock.VERIFY_REPO)
+        self.assertTrue(build_folder_lock.names_verify_output(parts), parts)
 
     def test_assigned_output_without_a_stamp_gets_an_empty_one(self) -> None:
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()

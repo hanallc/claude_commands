@@ -1147,7 +1147,10 @@ The controller packs the candidate commit and the captured `origin/main` commit 
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
 A lock in the build-targets state folder permits one source pack upload per host at a time.
-Other inputs upload in parallel with their usual timeout.
+The cargo-style pack and the small inputs upload in parallel without this lock.
+The upload timeout of the cargo-style pack is the remaining launch time. The upload does not start without remaining time.
+For a public clone run without an assignment, this timeout is the time to the request expiry.
+Each small input has the usual timeout.
 The scaler excludes variants that the placement history rules out.
 It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
 If the lock wait expires, the scaler reads the current result margin again.
@@ -2638,6 +2641,8 @@ Only a saved launch can continue without the pin.
 The pack includes the Nix closure for both files.
 
 The controller uploads one pack per distinct commit under the attempt's source prefix.
+For an assigned run, a failed or late upload of the pack gives the status `fallback`, and the queue tries another machine.
+A missing pack or a failed installation on the box ends the run as a failure.
 The box downloads each pack while it prepares the guest.
 Root checks the SHA-256 digest and imports the closure before the test user starts.
 Only the Python tests receive the tool folder on PATH.
