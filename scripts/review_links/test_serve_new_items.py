@@ -4439,7 +4439,7 @@ addEventListener('DOMContentLoaded', async () => {
             plan, = plans
             self.assertEqual(plan, review_actions.SubmissionDeliveries())
             self.assertEqual(actual_deliveries, [])
-            self.assertFalse((Path(os.environ["XDG_STATE_HOME"]) / "review-links" / reply_tokens.KEY_NAME).exists())
+            self.assertEqual(list(self.outside.parent.rglob(reply_tokens.KEY_NAME)), [self.root / reply_tokens.KEY_NAME])
 
     def test_f027_mac_question_send_uses_authoritative_retirement(self) -> None:
         case = self.review_fixture()
