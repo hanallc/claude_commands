@@ -2618,11 +2618,32 @@ def retirement_release_reservations(unit: unit_retirement.RetiringUnit, *, setti
             print(f"When the work is on {reservation.target.removeprefix('refs/heads/')}, end it on {remote.local_machine()} with: {command}")
 
 
+BERTH_COMMAND = r"`(?:cargo-berth|git) [^`]*`"
+# These sentences tell a person to do work in the checkout.
+BERTH_ACTION = re.compile(r"(?:\d+\. )?(?:Compare|Confirm|Integrate|On a new branch|Register|Restore|Run|Separate)\b")
+# This text and the rest of its line only introduce the numbered commands on the next lines.
+BERTH_STEPS_INTRODUCTION = re.compile(r"\bRun the commands\b.*")
+# A period inside a command or a file name does not end a sentence. A step number belongs to its step.
+BERTH_SENTENCE = re.compile(rf"(?:\d+\. )?(?=\S)(?:{BERTH_COMMAND}|.)+?(?:(?<=\.)(?=\s)|$)", re.MULTILINE)
+BERTH_COMMAND_NOTE = re.compile(r"(?:This|That|The) command\b|.*\bthe command\.$")
+
+
 def retirement_open_reason(result: subprocess.CompletedProcess[str]) -> str:
-    """Berth's reason without its next step: that step needs the checkout that the retire removes."""
+    """Berth's reason without its next steps: they need the checkout that the retire removes.
+
+    Drop each sentence that gives a command or an action, the next sentence when it only explains that command,
+    and the introduction of numbered commands."""
     message = berth_release.read_reply(result.stdout).get("message")
     reason = message if isinstance(message, str) and message else unit_retirement.retirement_failure(result)
-    return " ".join(re.sub(r"(?:Restore access|Run `[^`]*`)[^.`]*\.", "", reason).split())
+    kept: list[str] = []
+    after_command = False
+    for sentence in cast(list[str], BERTH_SENTENCE.findall(BERTH_STEPS_INTRODUCTION.sub("", reason))):
+        gives_command = re.search(BERTH_COMMAND, sentence) is not None
+        if not (gives_command or BERTH_ACTION.match(sentence)
+                or after_command and BERTH_COMMAND_NOTE.match(sentence)):
+            kept.append(sentence)
+        after_command = gives_command
+    return " ".join(" ".join(kept).split())
 
 
 def retirement_resolve_command(folder: Path, reservation: berth_board.Reservation, *, settings: conf.ConfigRead) -> str:

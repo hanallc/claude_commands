@@ -2628,9 +2628,47 @@ def _pending_integration(data: dict[str, object]) -> bool:
             and all(isinstance(path, str) and path.strip() for path in cast(list[object], paths)))
 
 
-def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
+def _saved_without_paths(data: dict[str, object]) -> bool:
+    """Whether Berth saved the commit and named no pending path: it found none, or it could not list them."""
+    status = data.get("status")
+    return (status in ("checkpointed", "resnapshotted") and data.get("pending_paths") == []
+            or status in ("checkpointed_pending_paths_unavailable", "resnapshotted_pending_paths_unavailable"))
+
+
+def _judged_not_integrated(payload: dict[str, object]) -> bool:
+    """Whether Berth judged the open reservation and found its work absent from the target."""
+    data = _object(payload.get("data"))
+    return (payload.get("reservation_state") == "open" and data.get("status") == "evidence_revalidated"
+            and _object(data.get("evidence")).get("status") == "not_integrated")
+
+
+@dataclass(frozen=True)
+class Discard:
+    """The decision to drop the work of a checkout."""
+
+    reason: str
+    # Save one commit under a hidden ref and return its restore line. Raise `Refused` when it is not saved.
+    save_commit: Callable[[str], str]
+
+
+def _save_protected_tip(checkout: Path, reservation: str, discard: Discard) -> None:
+    """Save the commit that Berth protects when the branch does not have it. The discard saves only the branch tips."""
+    tip = _string(_lifecycle(checkout, reservation).get("protected_tip"))
+    if not tip:
+        raise StateRefused(f"reservation {reservation}: the board names no protected commit to save")
+    if _is_ancestor(checkout, tip, "HEAD"):
+        return
+    try:
+        restore = discard.save_commit(tip)
+    except (worktree_records.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+        raise StateRefused(f"reservation {reservation}: cannot save protected commit {tip}: {error}") from error
+    print(f"Saved protected commit {tip} of reservation {reservation}, which the branch does not have.\n{restore}")
+
+
+def _release_holder(checkout: Path, reservation: str, discard: Discard | None) -> bool:
     """Return True only when Berth confirms abandonment."""
     options: list[str] = []
+    judged_again = False
     while True:
         try:
             result = subprocess.run(["cargo-berth", "release", *options, reservation, "--json"], cwd=checkout,
@@ -2652,10 +2690,15 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
                     return True
                 if status != "released" or disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
                     return False
-            if (outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options
-                    and _pending_integration(data)):
-                options = ["--abandon", "--why", discard]
-                continue
+            if outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options:
+                if _judged_not_integrated(payload) or _pending_integration(data):
+                    _save_protected_tip(checkout, reservation, discard)
+                    options = ["--abandon", "--why", discard.reason]
+                    continue
+                if _saved_without_paths(data) and not judged_again:
+                    # This answer only saved the commit. The next release judges it.
+                    judged_again = True
+                    continue
         detail = _string(reply.get("message")) or result.stderr.strip() or status or "Berth did not confirm release"
         raise StateRefused(f"reservation {reservation}: {detail}")
 
@@ -2679,7 +2722,7 @@ def _removal_reservations(root: Path) -> tuple[berth_board.Reservation, ...]:
 
 
 def release_before_removal(checkout: Path, repository: Path, snapshot: staff.StaffSnapshot, *,
-                           discard: str = "") -> list[str]:
+                           discard: Discard | None = None) -> list[str]:
     """Release the checkout's holds while Berth can still inspect its files."""
     checkout = checkout.resolve()
     released: list[str] = []

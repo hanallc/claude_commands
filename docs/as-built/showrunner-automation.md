@@ -50,7 +50,7 @@ Commits that neither branch contains can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
 Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
 It releases build holds, berth reservations, and Mac claims.
-For each reservation that stays open, it prints the ID, the reason of cargo-berth, and the machine and command that end it after the merge.
+For each reservation that stays open, it prints the ID, the reason of cargo-berth without its commands, and the machine and command that end it after the merge.
 The command is `cargo-berth resolve` in the main checkout. With an unknown target branch, retire prints no command.
 An unreadable board gives one line. A rerun prints the lines again. Neither case stops the retire.
 A repository without cargo-berth prints nothing.
