@@ -3453,9 +3453,9 @@ def recover_after_restart(row: StaffRow) -> None:
     from scripts.production import courier_index
 
     try:
-        members = [member.id for member in _courier_members(local_snapshot().all_rows)]
-        courier_index.add_wakes(record_path(), [row.id])
-        courier_index.start_due(record_path(), members, [row.id])
+        mailboxes, mailboxes_to_wake = courier_mailboxes(*_courier_members(local_snapshot().all_rows)), courier_mailboxes(row)
+        courier_index.add_wakes(record_path(), mailboxes_to_wake)
+        courier_index.start_due(record_path(), mailboxes, mailboxes_to_wake)
     except (OSError, ValueError, StaffRefused) as error:
         courier_index.report_no_start(error)
 
@@ -3529,17 +3529,28 @@ def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
         return []
 
 
+def courier_mailboxes(*rows: StaffRow) -> list[str]:
+    """The mailbox names of cargo-courier for each row: its staff mailbox, and the mailbox of its current conversation."""
+    names: list[str] = []
+    for row in rows:
+        names.append(f"staff-{row.id}")
+        if row.current_session:
+            prefix = "codex" if _profile_registry().conversation_family(row) == "codex" else "session"
+            names.append(f"{prefix}-{row.current_session}")
+    return names
+
+
 def _can_take_mail(row: StaffRow) -> bool:
     return isinstance(row.paused, Active) and isinstance(row.exited, Active)
 
 
-def _members_to_wake(original: StaffSnapshot, proposed: Sequence[StaffRow]) -> list[StaffId]:
-    """The members that cargo-courier can deliver to after this write, but not before it in the same session."""
+def _mailboxes_to_wake(original: StaffSnapshot, proposed: Sequence[StaffRow]) -> list[str]:
+    """The mailboxes of the members that cargo-courier can deliver to after this write, but not before it in the same session."""
     ready = [row for row in _courier_members(proposed) if _can_take_mail(row)]
     if not ready:
         return []
     ready_sessions = {row.id: row.current_session for row in _courier_members(original.all_rows) if _can_take_mail(row)}
-    return [row.id for row in ready if ready_sessions.get(row.id) != row.current_session]
+    return courier_mailboxes(*(row for row in ready if ready_sessions.get(row.id) != row.current_session))
 
 
 def _staff_transaction(
@@ -3613,7 +3624,7 @@ def _staff_transaction(
                         if any(identity[14:15] == "5" for identity in (row.id, row.current_session)):
                             raise StaffRefused("fixture runtime id cannot enter the real staff record")
             proposed.sort(key=lambda row: row.id)
-            members_to_wake: list[StaffId] = []
+            mailboxes_to_wake: list[str] = []
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
                     and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
                     and proofs == original.priority_request_proofs and receipts == original.publication_receipts
@@ -3626,15 +3637,15 @@ def _staff_transaction(
                     print("unchanged", file=sys.stderr)
             else:
                 # Before the store, so that a stop after it does not lose a wake.
-                members_to_wake = _members_to_wake(original, proposed)
-                courier_index.add_wakes(path, members_to_wake)
+                mailboxes_to_wake = _mailboxes_to_wake(original, proposed)
+                courier_index.add_wakes(path, mailboxes_to_wake)
                 _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
             # In the lock, so that an older index never replaces a newer one.
             courier_index.refresh(path)
         if members := _courier_members(proposed):
-            courier_index.start_due(path, [row.id for row in members], members_to_wake)
+            courier_index.start_due(path, courier_mailboxes(*members), mailboxes_to_wake)
         # Only a committed replacement of an existing session needs recovery.
         for member in proposed:
             prior = original.rows_by_id.get(member.id)
@@ -5700,6 +5711,7 @@ class _ProfileRegistry(Protocol):
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
     def member_family(self, row: StaffRow) -> Literal["claude", "codex", "assigned"]: ...
+    def conversation_family(self, row: StaffRow) -> Literal["claude", "codex"]: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def showrunner_profile_read_keys(self, staff_id: str, named_key: str) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...

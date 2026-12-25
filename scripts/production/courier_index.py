@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -82,6 +82,20 @@ def find_courier() -> str:
     return program
 
 
+def start_wake(record: Path, mailboxes: Sequence[str]) -> None:
+    """Tell cargo-courier about mail in each mailbox. A failed start gives one line, and stops no other start and no caller."""
+    try:
+        program = find_courier()
+    except (OSError, conf.Unusable) as error:
+        print(f"cargo-courier has no wake for {', '.join(mailboxes)}: {_one_line(error)}", file=sys.stderr)
+        return
+    for name in mailboxes:
+        try:
+            _start_detached(record.with_name(COURIER_LOG), [program, *_due_words(name)])
+        except OSError as error:
+            print(f"cargo-courier has no wake for {name}: {_one_line(error)}", file=sys.stderr)
+
+
 def refresh(record: Path) -> None:
     """Give cargo-courier the index of the new record. A failure leaves the staff write complete.
 
@@ -112,27 +126,28 @@ def refresh(record: Path) -> None:
         _forget_failures(state)
 
 
-def add_wakes(record: Path, members_to_wake: Iterable[str]) -> None:
-    """Save that the mailbox of each staff ID needs a wake, before the write that lets it take mail."""
+def add_wakes(record: Path, mailboxes: Iterable[str]) -> None:
+    """Save that each mailbox needs a wake, before the write that lets its member take mail."""
     if "STAFF_FILE" in os.environ:
         return
-    for name in map(_mailbox, members_to_wake):
+    for name in mailboxes:
         try:
             _ = _add_due(record.with_name(COURIER_DUE) / name, time.time())
         except OSError as error:
             print(f"staff: the wake of {name} is not saved: {_one_line(error)}", file=sys.stderr)
 
 
-def start_due(record: Path, members: Iterable[str], members_to_wake: Iterable[str]) -> None:
-    """Start each due file whose last start is not recent, and each member of `members_to_wake` in any case.
+def start_due(record: Path, mailboxes: Iterable[str], mailboxes_to_wake: Iterable[str]) -> None:
+    """Start each due file whose last start is not recent, and each mailbox of `mailboxes_to_wake` in any case.
 
-    `members` are the staff IDs of this machine whose mail cargo-courier owns. No start waits, and no failure is raised.
+    `mailboxes` are all mailboxes of this machine that cargo-courier owns. The due file of another mailbox goes away.
+    No start waits, and no failure is raised.
     """
     if "STAFF_FILE" in os.environ:
         return
     now, folder = time.time(), record.with_name(COURIER_DUE)
     _add_restore(record, now)
-    current, new = {RESTORE, *map(_mailbox, members)}, set(map(_mailbox, members_to_wake))
+    current, new = {RESTORE, *mailboxes}, set(mailboxes_to_wake)
     try:
         # A name with a dot is a file that atomic_file has not completed.
         saved = {name for name in os.listdir(folder) if not name.startswith(".")} if folder.exists() else set[str]()
@@ -189,10 +204,6 @@ def _claim_start(record: Path, name: str, now: float, *, is_new: bool) -> str | 
 
 def report_no_start(error: Exception) -> None:
     print(f"staff: cargo-courier is not started: {_one_line(error)}", file=sys.stderr)
-
-
-def _mailbox(member: str) -> str:
-    return f"staff-{member}"
 
 
 def _due_words(name: str) -> list[str]:
