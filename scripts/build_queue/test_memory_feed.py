@@ -274,7 +274,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
     def test_outside_queue_excludes_a_detached_verify_between_steps(self) -> None:
         members, step = self.outside_verify_fixture(detached=True)
-        self.assertFalse(gate.running_has_reservation(step))
+        self.assertFalse(admission_records.running_has_reservation(step))
         inputs = captured_reading(running=(step,)).explanation.decided_from
         with mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)):
             self.assertEqual(memory_feed.outside_queue_processes(inputs, memory_feed.FeedStaff(members), for_table=True), [])

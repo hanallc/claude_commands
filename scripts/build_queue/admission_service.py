@@ -1624,7 +1624,7 @@ class OperatingSystemReader:
 
     def record_trace_reserves(self, explanation: records.QueueExplanation) -> None:
         if isinstance(self.traces, memory_trace.TraceWorker):
-            running = (entry for entry in explanation.running if gate.running_has_reservation(entry.step))
+            running = (entry for entry in explanation.running if records.running_has_reservation(entry.step))
             reserves = {row["reservation_id"]: entry.promise for row, entry in
                         zip(explanation.decided_from.reservations, running, strict=True)
                         if records.is_hana(row["repo"]) and row["step"] == "nextest" and row.get("scoped", False)
@@ -5564,7 +5564,7 @@ class AdmissionServer:
         running: list[records.RunningStep] = []
         cutoff = inputs.now - step_estimator.HISTORY_DAYS * 86400
         for step in inputs.running:
-            if not gate.running_has_reservation(step):
+            if not records.running_has_reservation(step):
                 if step.step == "between steps" and step.item is None and isinstance(step.run, LiveBuildRun):
                     place = self.run_places.get(records.run_owner(step.run.pid, step.run.start_time))
                     if place is not None and place.item is not None:
@@ -6301,7 +6301,7 @@ class AdmissionServer:
         running: list[records.RunningStep] = []
         explained: list[records.ExplainedRunningStep] = []
         for step, entry in zip(reading.view.running, reading.explanation.running, strict=True):
-            reservation = next(reservations).get("reservation_id", "") if gate.running_has_reservation(step) else ""
+            reservation = next(reservations).get("reservation_id", "") if records.running_has_reservation(step) else ""
             running.append(with_targets(step, reservation))
             explained.append(replace(entry, step=with_targets(entry.step, reservation)))
         return replace(reading, view=replace(reading.view, running=tuple(running)),
@@ -6311,7 +6311,7 @@ class AdmissionServer:
         reading = self._local_placement_reading(reading)
         remote: list[records.RunningStep] = []
         local_indices = (index for index, entry in enumerate(reading.explanation.running)
-                         if gate.running_has_reservation(entry.step))
+                         if records.running_has_reservation(entry.step))
         local_owners = {(row["pid"], row["start_time"]): index for row, index in
                         zip(reading.explanation.decided_from.reservations, local_indices, strict=True)}
         preparations: dict[int, records.RunningStep] = {}
