@@ -354,7 +354,7 @@ class TeamRunsTests(unittest.TestCase):
                 f"--replace {made.text} names no waiting run of unit queue in fixture; this run did not enter the line")])
             self.assertEqual((fixture.server.run_places, fixture.queue_pids()), (before, pids))
 
-    def test_a_run_that_waits_for_a_later_step_is_not_a_waiting_run(self) -> None:
+    def test_a_run_that_waits_for_a_later_step_can_leave_but_gives_no_place(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)
             run, new_run = fixture.run_owner(), fixture.run_owner()
@@ -362,13 +362,14 @@ class TeamRunsTests(unittest.TestCase):
             fixture.restart()
             wait_in_line(fixture, unit_request(fixture, run, step="gate", episode="second"))
             number, pids = run_number(run), fixture.queue_pids()
-            self.assertEqual(fixture.server.handle_request(wire.RunWithdrawRequest("later", number, "queue")), [wire.Refused(
-                f"run {number.text} has a grant or has ended; withdraw takes only a waiting run")])
             new = unit_request(fixture, new_run)
             new = replace(new, identity=replace(new.identity, replaces=(number,)))
             self.assertEqual(fixture.server.handle_request(new), [wire.Refused(
                 f"--replace {number.text} names a command that has a grant; this run did not enter the line")])
             self.assertEqual(fixture.queue_pids(), pids)
+            self.assertEqual(fixture.server.handle_request(wire.RunWithdrawRequest("later", number, "queue")), [wire.Ok()])
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.queue_pids(), [])
 
     def test_withdraw_sends_the_unit_and_prints_its_answer(self) -> None:
         identity = wire.Identity("session", "queue", "withdraw", "/tree", "queue")
