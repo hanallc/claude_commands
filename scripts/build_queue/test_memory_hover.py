@@ -1722,8 +1722,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 rows = cast(list[dict[str, object]], self.page_expression(f"tooltipRows('{key}', data)", data))
                 tokens = [("Tokens", "—")] if state == "running" else []
                 self.assertEqual([(row["label"], row["value"]) for row in rows],
-                                 [("demo nextest", state), ("", "Checks the workspace targets and runs the selected tests"),
-                                  *tokens, ("Step", "nextest (2 of 2)"), *location,
+                                 [("demo nextest", state), *tokens, ("Step", "nextest (2 of 2)"), *location,
                                   *([("Memory", "no memory reading")] if state == "running" else [])])
                 self.assertNotIn("unavailable", str(rows))
 
@@ -1817,8 +1816,9 @@ document.querySelector('#result').textContent = JSON.stringify([
                  (31, 31.0, long_title, long_caption))
         for cap, expected, title, caption in cases:
             with self.subTest(cap=cap, title_length=len(title)):
+                gate_job = title == "Builds gate"
                 step = {"name": title, "queued": True, "showrunner": "builds", "started_at": 100,
-                        "used": 3, "reserved": 2, "about": caption, "changes": "main"}
+                        "used": 3, "reserved": 2, "about": caption, **({"changes": "main"} if gate_job else {})}
                 rendered = cast(dict[str, object], self.page_expression(
                     "(() => {const capture = buildStepEvidence('row:fixture-run-0', data, data.walk[0], "
                     + "[{label:'Pid',value:'123'}], tooltipRows('row:fixture-run-0', data), "
@@ -1838,15 +1838,15 @@ document.querySelector('#result').textContent = JSON.stringify([
                 self.assertEqual(evidence.memory.free_text, "18.0 GiB")
                 self.assertIn(new_item_dialog.MemorySegment("Build tools", 4, new_item_dialog.MemoryTone.TOOLS, "4.0 GiB"),
                               evidence.memory.segments)
-                expected_entry = (new_item_dialog.TipField("Work", caption) if len(caption) <= 30
-                                  else new_item_dialog.TipDetail(caption[:limits["text"]]))
-                self.assertIn(expected_entry, evidence.tip)
-                self.assertIn(new_item_dialog.TipField("Changes", "main"), evidence.tip)
+                # List 557: a gate job shows no text about its work.
+                self.assertEqual([entry for entry in evidence.tip if isinstance(entry, new_item_dialog.TipCaption)],
+                                 [] if gate_job else [new_item_dialog.TipCaption(caption[:limits["text"]])])
+                self.assertEqual(new_item_dialog.TipField("Changes", "main") in evidence.tip, gate_job)
                 self.assertIn(new_item_dialog.TipField("Runs on", "natedev"), evidence.tip)
                 # List 1086: the row memory bar shows the use, so the tooltip and its evidence have no Uses line.
                 self.assertNotIn("Uses", [entry.label for entry in evidence.tip if isinstance(entry, new_item_dialog.TipField)])
                 preview = ElementTree.fromstring(cast(str, rendered["preview"]))
-                self.assertIn(caption[:limits["text"]], "".join(preview.itertext()))
+                self.assertEqual(caption[:limits["text"]] in "".join(preview.itertext()), not gate_job)
 
     def test_new_item_evidence_includes_the_values_from_both_program_memory_charts(self) -> None:
         row = program_memory_row(program_memory_fixture(started=True))
@@ -2142,7 +2142,7 @@ document.querySelector('#result').textContent = JSON.stringify([
                     self.assertNotIn("Unit", [pair[0] for pair in fields])
                     self.assertNotIn("not recorded", html)
 
-    def test_a_gate_hover_says_what_the_job_does_and_changes_below_its_title(self) -> None:
+    def test_a_gate_hover_says_what_the_job_changes_below_its_title(self) -> None:
         about = "Merges the checkpoint into the sdlc branch, runs every test module, then pushes sdlc"
         row = {"name": "natemerge integrate", "queued": True, "used": 1, "reserved": 0, "counted": 1,
                "showrunner": "builds", "unit": "natemerge", "runner": "unit director",
@@ -2153,13 +2153,12 @@ document.querySelector('#result').textContent = JSON.stringify([
             with self.subTest(key=key):
                 html = cast(str, self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True))
                 grid = ElementTree.fromstring(html)
-                cells = [(cell.text or "", cell.get("class") or "") for cell in grid]
-                self.assertTrue(cells[0][0].startswith("natemerge · integrate"))
-                self.assertEqual(cells[2:5], [("Work", ""), ("", ""), (about, "long")])
+                self.assertTrue((grid[0].text or "").startswith("natemerge · integrate"))
+                self.assertNotIn(about, html)
                 fields = [(cell.text, grid[index+1].text) for index, cell in enumerate(grid) if cell.tag == "dt"]
-                self.assertEqual(fields[2:4], [("Changes", "sdlc branch"), ("Showrunner", "builds")])
+                self.assertEqual(fields[1:3], [("Changes", "sdlc branch"), ("Showrunner", "builds")])
 
-    def test_a_test_only_gate_hover_shows_its_work_and_no_changes_line(self) -> None:
+    def test_a_test_only_gate_hover_shows_no_work_and_no_changes_line(self) -> None:
         # nate, 12-01 (List 898): a run that only tests shows no Changes line; a merge shows its branch.
         row = {"name": "test all", "queued": True, "used": 1, "reserved": 0, "counted": 1,
                "unit": "owner not recorded", "about": "Runs every test module", "changes": ""}
@@ -2168,7 +2167,9 @@ document.querySelector('#result').textContent = JSON.stringify([
             with self.subTest(key=key):
                 html = str(self.page_expression(f"tooltipHtml('{key}', data)", data, walk=True))
                 grid = ElementTree.fromstring(html)
-                self.assertIn("<dt>Work</dt><dd>Runs every test module</dd>", html)
+                # nate, List 557: "take the word "Work" line out completely at the top".
+                self.assertNotIn("<dt>Work</dt>", html)
+                self.assertNotIn("Runs every test module", html)
                 self.assertNotIn("<dt>Changes</dt>", html)
                 self.assertNotIn("no branch", html)
                 self.assertIsNone(grid.find(".//dd[@class='caption']"))

@@ -2629,9 +2629,9 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     ]));
   }
   // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
+  // nate, List 557: a gate job shows no text about its work.
   const gateJob = typeof row.changes === 'string';
-  if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
-  else if (row.about) rows.push(field('', row.about, 'caption'));
+  if (row.about && !gateJob) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
   if (!waiting && row.trial_wait) {
     rows.push(...valueRows('Waits for', row.trial_wait.hover_text), field('Details', ''),

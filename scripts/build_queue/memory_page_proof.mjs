@@ -3502,7 +3502,7 @@ try {
                 style.textContent = 'html { overflow-y: scroll; } html::-webkit-scrollbar { width: 15px; }';
                 document.head.append(style);
                 const walk = latest.walk.map(row => row.key === 'shot-guest'
-                  ? {...row, about:'This text checks the height of the tooltip. '.repeat(12), about_parts:undefined}
+                  ? {...row, about:'This text checks the height of the tooltip. '.repeat(12), about_parts:undefined, changes:undefined}
                   : row);
                 latest = {...latest, walk};
                 const icon = document.querySelector('tr[data-tip="row:shot-guest"] .machine-icon');
@@ -8070,7 +8070,7 @@ try {
           if (comparisonImages) comparisons.push({swapShare:version,rows});
         }
 
-        // A gate job's tooltip says what the job does and what it changes, below its title (#109).
+        // A gate job's tooltip says what the job changes, below its title (#109).
         await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
         await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1100,deviceScaleFactor:1,mobile:false});
         const gateReading=structuredClone(base);
@@ -8088,7 +8088,7 @@ try {
         await evaluate(`showTip(proofTip('row', ${gateIndex}),700,420)`);
         const gateTip=await evaluate("[...document.querySelectorAll('#tip dt, #tip dd')].map(cell=>cell.textContent)");
         assert.ok(gateTip[0].startsWith('natemerge · integrate'),'The gate tooltip title: '+gateTip[0]);
-        assert.ok(gateTip.includes(gateAbout),'The gate tooltip omits its description.');
+        assert.ok(!gateTip.includes('Work') && !gateTip.includes(gateAbout),'The gate tooltip still shows its work (List 557).');
         assert.equal(gateTip[gateTip.indexOf('Changes')+1],'sdlc branch');
         // List 1086: the row memory bar shows the use, so the tooltip has no Uses line.
         assert.ok(!gateTip.includes('Uses'),'The gate tooltip still shows Uses.');
@@ -8174,7 +8174,7 @@ try {
           assert.deepEqual({...dialog,evidence:undefined},
             {open:true,recipient:'fixture-avery',reason:rowRecipientReason,kind:'question',
               sameTip:true,fits:true,evidence:undefined});
-          assert.ok(dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
+          assert.ok(!dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
         };
         const submitRowAsk = async row => {
           submittedItem = undefined;
@@ -8202,7 +8202,7 @@ try {
           assert.ok(evidence.cells.every(cell => cell.label), 'Evidence includes the action column.');
           assert.ok(evidence.memory.segments.some(segment => segment.label === 'Queued builds' && segment.gib > 0));
           assert.ok(evidence.tip.some(entry => entry.label === 'Changes' && entry.value === 'sdlc branch'));
-          assert.ok(evidence.tip.some(entry => entry.kind === 'detail' && entry.text === gateAbout));
+          assert.ok(!evidence.tip.some(entry => entry.text === gateAbout));
         };
         checkRowAsk(await openRowAsk());
         if (rowAskComparison) await capture('after-dialog-dark','#review-new-item');
