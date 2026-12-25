@@ -1123,7 +1123,8 @@ It starts no rebuild and waits for no index lock. An open item gets the new hand
 If a rebuild fails, the server log gives the reason, and the next Review build tries again.
 A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 A search of all List rows for a key (`scan_list_records` with `naming`) reads the text of each row and parses its header.
-It decodes only the rows that hold the key. The text reads and the header parses are the 1.6 s that such a search took on December 22, 2026 (List 5980).
+It decodes only the rows that hold the key and the rows with damaged links. A key that the row text can escape selects every row.
+The text reads and the header parses are the 1.6 s that such a search took on December 22, 2026 (List 5980).
 The sequence is per machine, and the List's machine is the one source.
 The List for Go pushes is on natedev.
 The Mac forwards the Go push request before natedev reads the item and selects the ask.
