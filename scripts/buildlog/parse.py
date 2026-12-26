@@ -45,6 +45,11 @@ TEST_LINE = re.compile(
     + r"(?:\((\s*\d+/\d+|[─-]+)\)\s+)?(\S+)\s+(\S.*?)\s*$"
 )
 SUMMARY = re.compile(r"^\s*Summary \[\s*[\d.]+s\]\s+(\d+)(?:/\d+)? tests? run:(.*)$")
+STRESS_SUMMARY = re.compile(
+    r"^\s*Summary \[\s*[\d.]+s\] \d+(?:/\d+)? stress run iterations?: "
+    + r"(\d+) passed(?:, (\d+) failed)?(; cancelled due to .*)?\s*$",
+    re.MULTILINE,
+)
 NOT_RESULT = frozenset({"START", "DELAY", "RETRY", "CANCEL", "SKIP", "FLAKY", "SETUP"})
 PASSED = frozenset({"PASS", "LEAK", "TMPASS"})
 TIMED_OUT = frozenset({"TIMEOUT", "TMT"})
@@ -56,6 +61,14 @@ SWEEP_ORPHANS = re.compile(r"\bremoved \d+ orphaned files \((\d+(?:\.\d+)?) (GiB
 SWEEP_UNITS = re.compile(r"\bremoved \d+ build units and \d+ incremental dirs \((\d+(?:\.\d+)?) (GiB|MiB)\)")
 SWEEP_DOC = re.compile(r"\bremoved \S.* \((\d+(?:\.\d+)?) (GiB|MiB)\), rebuilt by the next doc run")
 UNIT_BYTES = {"GiB": 1 << 30, "MiB": 1 << 20}
+
+
+def stress_failed(text: str) -> bool:
+    """Check every nextest stress summary, including earlier runs in a script."""
+    if "Summary" not in text and "\x1b" not in text:
+        return False
+    return any(match[1] == "0" or int(match[2] or 0) > 0 or match[3] is not None
+               for match in STRESS_SUMMARY.finditer(ANSI.sub("", text)))
 
 
 class TestRow(TypedDict):

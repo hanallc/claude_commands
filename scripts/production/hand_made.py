@@ -12,7 +12,8 @@ signal handler.
 
 The exit status is the program status, or REFUSED_EXIT for an attempt that ended with no
 program status. A program can also exit with that code, so the row, not the exit code,
-tells a refusal from a program exit.
+tells a refusal from a program exit. A program that exits 0 after a failed nextest stress
+run gets status 100.
 """
 from __future__ import annotations
 
@@ -881,15 +882,22 @@ def run_placed(line: Line, placed: Placed, request: Request, files: Sequence[Che
     if changed:
         line.close(placed, None, "a checked file changed after the check")
         raise Refused(f"{changed}; start a new attempt to check the new text")
-    with route.route(line, placed, program) as run, (line.folder / "output.log").open("ab") as log:
+    log_path = line.folder / "output.log"
+    with route.route(line, placed, program) as run, log_path.open("ab") as log:
         try:
             status = run.run(OutputCopy(log, output()))
         finally:
             # Only a program that started gives a start time; a machine that failed before the start gives none.
             fields["run_started_at"] = None if run.started_at is None else store.utc_iso(run.started_at)
         fields["run_ended_at"] = now_text()
+        # An error while the log is read keeps the program status.
         fields["status"] = status
         fields["peak_mem_bytes"] = run.peak_bytes
+        if status == 0:
+            with log_path.open(encoding="utf-8", errors="replace") as lines:
+                if any(parse.stress_failed(text) for text in lines):
+                    fields["status"] = status = 100
+                    note("The nextest stress summary shows a failed round, a cancelled run or no passed rounds.")
     return status
 
 
