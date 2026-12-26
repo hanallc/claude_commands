@@ -1881,21 +1881,26 @@ def _compile_in_parallel(groups: list[list[bytes]]) -> None:
     children: list[subprocess.Popen[bytes]] = []
     with ExitStack() as cleanup:
         try:
-            for group in groups:
-                with suppress(OSError):
-                    with cancellation.defer_cleanup_signals():
-                        child = cleanup.enter_context(subprocess.Popen(
-                            [sys.executable, "-I", "-S", "-c", _COMPILE_BYTECODE], env=environment,
-                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-                        children.append(child)
-                    assert child.stdin is not None
-                    with child.stdin:
-                        _ = child.stdin.write(b"\0".join(group))
-            for child in children:
-                _ = child.wait()
-        finally:
-            with cancellation.defer_cleanup_signals():
+            with cancellation.deferred_stops():
+                for group in groups:
+                    cancellation.check()
+                    with suppress(OSError):
+                        with cancellation.defer_cleanup_signals():
+                            child = cleanup.enter_context(subprocess.Popen(
+                                [sys.executable, "-I", "-S", "-c", _COMPILE_BYTECODE], env=environment,
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                            children.append(child)
+                        assert child.stdin is not None
+                        with suppress(OSError):
+                            _ = cancellation.interruptible(partial(child.stdin.write, b"\0".join(group)))
+                        cancellation.interruptible(child.stdin.close)
                 for child in children:
+                    cancellation.check()
+                    _ = cancellation.interruptible(child.wait)
+        finally:
+            with cancellation.defer_cleanup_signals(), cancellation.deferred_stops():
+                for child in children:
+                    cancellation.check()
                     if child.returncode is None:
                         child.kill()
 
