@@ -4400,7 +4400,8 @@ function selectPilotModel(wire,effort=pilotEffort.value,useFirst=false){
  pilotModel.defaultValue=model?.label ?? '';
  const efforts=model?.words.get(pilotModelKey) ?? [];
  pilotEffort.replaceChildren(...efforts.map(effort=>moveOption(effort,effort)));
- if(efforts.includes(effort)) pilotEffort.value=effort;
+ const picked=[effort,'high'].find(effort=>efforts.includes(effort));
+ if(picked) pilotEffort.value=picked;
  pilotEffort.disabled=!efforts.length;
  closeModelOptions();
 }

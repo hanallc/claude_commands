@@ -121,6 +121,8 @@ class MoveSaveTests(unittest.TestCase):
         page = pages.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True)
         for old, new in (("'producer-1'", "'staff-morty'"), ("'worker-1'", "'staff-impl'"),
                          ("'claude:fable':[{label:'claude2',left:'60.0%',fable:'68.0%',picked:true}]", "'claude:fable':claudeCapacity"),
+                         ("'codex:sol:high','codex:astra:xhigh'];",
+                          "'codex:sol:low','codex:sol:high','codex:sol:persistent','codex:astra:xhigh'];"),
                          # The page fixture answers all reads. A preview goes to the real server code.
                          (" if(request.action==='preview'){\n",
                           " if(request.action==='preview') return realFetch(path,options);\n if(false){\n"),
@@ -261,6 +263,15 @@ class MoveSaveTests(unittest.TestCase):
             self.assertEqual((window.text(DIALOG + "[data-move-preview-count]"), window.text(DIALOG + "[data-move-preview-rows]")),
                              ("1 session restarts", "morty"))
             self.assertTrue(window.save_is_active())
+
+    def test_a_model_without_the_selected_effort_selects_high(self) -> None:
+        with self.move_window() as window:
+            window.open("[data-pilot-role=producer] [data-move-profile-entry=role]")
+            window.effort("medium")
+            window.model("sol")
+            efforts = f"document.querySelector({json.dumps(DIALOG + '[data-pilot-effort]')})"
+            self.assertEqual(window.read(f"[...{efforts}.options].map(option=>option.value)"), ["low", "high", "persistent"])
+            self.assertEqual(window.read(efforts + ".value"), "high")
 
     def test_a_preview_without_an_answer_ends_with_a_reason(self) -> None:
         entry = "[data-pilot-role=producer] [data-move-profile-entry=role]"

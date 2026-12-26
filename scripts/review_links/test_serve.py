@@ -2026,6 +2026,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(len(shells), len({tuple(command[-3:-1]) for command in shells}))
                 self.assertGreater(len(shells), 0)
 
+    def test_accounts_lists_each_effort_from_least_to_most(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.lib.test_models_registry import write_registry
+
+        self.accounts_form_config(Path(os.environ["CONF_DIR"]))
+        registry = write_registry(self.root / "models.conf", {"codex.agents": {
+            "gpt-order": "ultra,high,later,low,persistent,max,medium,xhigh"}}, base_text=MODEL_CONFIG_FIXTURE)
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
+                                      "MODELS_CONFIG_TIER_ONLY": "1"}),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            profiles = cast(list[str], console.accounts_move_data()["profiles"])
+        self.assertEqual([value.rpartition(":")[2] for value in profiles if value.startswith("codex:gpt-order:")],
+                         ["low", "medium", "high", "xhigh", "max", "ultra", "persistent", "later"])
+
     def test_accounts_capacity_preselects_the_picker_fallback(self) -> None:
         from scripts.accounts import accounts
         from scripts.lib.test_models_registry import write_registry

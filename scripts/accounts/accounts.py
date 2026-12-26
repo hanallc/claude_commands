@@ -7904,9 +7904,14 @@ class NamedSession:
     in_code_mode: bool = False
 
 
-MODEL_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+MODEL_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 MODEL_ROLES = ("producers", "showrunners", "units", "workers")
 DOCUMENT_ROLES = ("designer", "reviewer")
+
+
+def effort_rank(effort: str) -> int:
+    """Place an effort from least to most, with an unknown effort at the end."""
+    return MODEL_EFFORTS.index(effort) if effort in MODEL_EFFORTS else len(MODEL_EFFORTS)
 
 
 @dataclass(frozen=True)
@@ -8972,9 +8977,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
         return isinstance(model, ObservedSessionModel) == reverse, model_name(model)
 
     def effort_order(model: SessionModel) -> int:
-        if isinstance(model, ObservedSessionModel) and model.effort in MODEL_EFFORTS:
-            return MODEL_EFFORTS.index(model.effort)
-        return len(MODEL_EFFORTS)
+        return effort_rank(model.effort if isinstance(model, ObservedSessionModel) else "")
 
     def count_cells(counts: Counter[str]) -> dict[str, list[BoardSpan]]:
         values = {key: counts[key] for key in model_roles}
