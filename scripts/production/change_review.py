@@ -5301,11 +5301,13 @@ def _remove_unused_image(path: Path, identity: str) -> None:
 def _corrects_hidden_words(cells: Mapping[str, str], item: Visible | KeepRowText) -> bool:
     """Whether the row has No visible change before and after the edit.
 
-    List 6588: such a row has nothing to show, so its words change with no image.
+    List 6588: such a row has nothing to show, so its words change with no image and it keeps its label.
     New check steps make that row visible, and a visible row needs its image.
     """
     from scripts.production import delivery_store
 
+    if not _plain(cells.get("Change", "")).startswith(delivery_store.NO_VISIBLE_CHANGE):
+        return False
     hidden = Visible("", delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE).how()
     return isinstance(item, Visible) and all(
         check.removesuffix(".") == hidden for check in (_plain(cells.get(CHECK, "")), item.how()))
@@ -5313,6 +5315,8 @@ def _corrects_hidden_words(cells: Mapping[str, str], item: Visible | KeepRowText
 
 def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -> RowWrite[str]:
     """Edit the selected text and image cells without changing the row's identity or position."""
+    from scripts.production import delivery_store
+
     removed_image = ""
 
     def write(lines: list[str]) -> str:
@@ -5321,8 +5325,8 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         current_image = _plain(cells.get(IMAGE, ""))
         # List 2607: a record entry is text only, so its check steps can go on it with no image.
-        entry = not image and not current_image and (
-            record_entry(_plain(cells.get(CHECK, "")), hidden=False) or _corrects_hidden_words(cells, item))
+        hidden = _corrects_hidden_words(cells, item)
+        entry = not image and not current_image and (hidden or record_entry(_plain(cells.get(CHECK, "")), hidden=False))
         if not entry:
             _require_row_image(image or current_image, row)
         resolved_image = "" if entry else _row_image(image or current_image, row)
@@ -5330,7 +5334,9 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         if isinstance(item, Visible):
-            cells.update({"Change": _cell(item.change), CHECK: _cell(item.how())})
+            label = delivery_store.NO_VISIBLE_CHANGE
+            words = f"{label}: {item.change}" if hidden and not item.change.startswith(label) else item.change
+            cells.update({"Change": _cell(words), CHECK: _cell(item.how())})
         removed_image = current_image if current_image != resolved_image else ""
         cells[IMAGE] = _cell(resolved_image)
         written = _row(path, columns, cells)

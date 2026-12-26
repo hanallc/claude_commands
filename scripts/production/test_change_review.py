@@ -341,12 +341,14 @@ class ProducerImageRequirementTests(ProducerFixture):
 
     def test_edit_corrects_the_words_of_no_visible_change_with_no_image(self) -> None:
         hidden = f"{delivery_store.HIDDEN_CHECK}. You see: {delivery_store.HIDDEN_SEE}"
-        _ = self.listing.write_text(LIST.replace("| not yet | Launch Hana |", f"| not yet | {hidden} |", 1))
+        label = f"{delivery_store.NO_VISIBLE_CHANGE}: "
+        _ = self.listing.write_text(LIST.replace("Panels keep shields | 2026-10-14 | not yet | Launch Hana |",
+                                                 f"{label}old words | 2026-10-14 | not yet | {hidden} |", 1))
         batch_file = self.root / "batch.json"
-        for command in ("edit", "batch"):
-            with self.subTest(command=command):
-                words = f"{delivery_store.NO_VISIBLE_CHANGE}: the {command} text is correct"
-                fields = {"production": "top", "list": str(self.listing), "row": "C76", "change": words,
+        for command, start in (("edit", label), ("edit", ""), ("batch", label), ("batch", "")):
+            with self.subTest(command=command, start=start):
+                words = f"the {command} text {'with' if start else 'without'} the label"
+                fields = {"production": "top", "list": str(self.listing), "row": "C76", "change": start + words,
                           "check": delivery_store.HIDDEN_CHECK, "see": delivery_store.HIDDEN_SEE}
                 _ = batch_file.write_text(json.dumps([{"op": "edit", **fields}]))
                 arguments = (("batch", "--file", str(batch_file)) if command == "batch"
@@ -354,15 +356,17 @@ class ProducerImageRequirementTests(ProducerFixture):
                 code, _, error = run(*arguments)
                 self.assertEqual((code, error), (0, ""))
                 row = change_review.pending(self.listing)[0]
-                self.assertEqual((row["Change"], row[change_review.CHECK], row[change_review.IMAGE]), (words, hidden, ""))
+                self.assertEqual((row["Change"], row[change_review.CHECK], row[change_review.IMAGE]), (label + words, hidden, ""))
 
     def test_edit_with_no_image_refuses_a_change_that_is_visible_before_or_after_it(self) -> None:
         hidden = (delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE)
-        saved = LIST.replace("| not yet | Launch Hana |", f"| not yet | {hidden[0]}. You see: {hidden[1]} |", 1)
+        unlabeled = LIST.replace("| not yet | Launch Hana |", f"| not yet | {hidden[0]}. You see: {hidden[1]} |", 1)
+        saved = unlabeled.replace("Panels keep shields", f"{delivery_store.NO_VISIBLE_CHANGE}: old words", 1)
         batch_file = self.root / "batch.json"
         steps = f"{hidden[0]} on the home page. Open Settings"
         for name, text, (check, see) in (
                 ("a visible change gets hidden words", LIST, hidden),
+                ("a change without the label has hidden words", unlabeled, hidden),
                 ("a hidden change gets check steps", saved, ("Open the page", "A green light")),
                 ("check steps start with the hidden words", saved, (steps, "A green light")),
                 ("saved steps start with the hidden words", saved.replace(hidden[0], steps, 1), hidden)):
