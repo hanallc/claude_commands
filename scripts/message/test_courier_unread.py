@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import redirect_stderr
+import io
 import json
 import os
 import time
@@ -10,6 +12,7 @@ from unittest import mock
 import uuid
 
 from scripts.alerts import switch
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import courier_unread, send
 from scripts.message.send_test_support import setUpModule as setUpModule
 from scripts.message.test_courier_guard import MEMBER, CourierGuardFixture
@@ -55,6 +58,8 @@ class CourierUnreadTests(CourierGuardFixture):
         self.assertEqual(self.pushes(1), [])
         remove_first()
         self.assertEqual(self.pushes(1), [])
+        pending = courier_index.pending_folder(f"staff-{self.holder}")
+        self.assertEqual((send.STATE / courier_unread.TOLD).read_text(), next(pending.glob("*.json")).stem)
         remove_second()
         self.assertEqual(self.pushes(1), [])
         _ = self.save("The third alert.", 15)
@@ -71,9 +76,11 @@ class CourierUnreadTests(CourierGuardFixture):
         remove_second = self.save("The second alert.", 30)
         self.assertEqual(self.pushes(), [])
         remove_second()
-        for number, state in enumerate(("rejected", "uncertain")):
-            with self.subTest(state=state):
-                _ = claim.write_text(json.dumps({"state": state, "retry_at": None, "messages": [first]}))
+        ended = [json.dumps({"state": state, "retry_at": None, "messages": [first]}) for state in ("rejected", "uncertain")]
+        damaged = [json.dumps({"state": state, "retry_at": retry, "messages": [first]}) for state, retry in (("", None), ("rejected", ""))]
+        for number, content in enumerate([*ended, *damaged, '{"state":', '{}']):
+            with self.subTest(content=content):
+                _ = claim.write_text(content)
                 self.assertEqual(self.pushes(), [])
                 remove = self.save(f"Alert {number}.", 20)
                 text, = self.pushes()
@@ -92,6 +99,20 @@ class CourierUnreadTests(CourierGuardFixture):
             _ = path.write_text(content)
             os.utime(path, (0, 0))
         self.assertEqual(self.pushes(), [])
+
+        reader = self.add_reader(staff.Duty.UNROUTED_ALERTS)
+        _ = write_config_fixture(self.root / "config/send.conf", "courier.alert.duty=unrouted-alerts\n")
+        _ = self.save("An alert for the new holder.", 20, member=reader)
+        text, = self.pushes()
+        self.assertIn("An alert for the new holder.", text)
+
+    def test_an_unknown_duty_reports_an_error(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "courier.alert.duty=unknown-duty\n")
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(courier_unread.main(), 1)
+        line, = errors.getvalue().splitlines()
+        self.assertIn("courier_unread.py:", line)
+        self.assertIn("unknown-duty", line)
 
     def test_a_push_that_fails_is_sent_again(self) -> None:
         _ = self.save("The alert.", 15)

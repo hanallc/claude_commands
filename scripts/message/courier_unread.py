@@ -2,7 +2,7 @@
 """Tell nate one time about an alert of cargo-courier that the holder of the alert duty did not get.
 
 cargo-courier saves each alert in the mailbox of that holder, also when the holder does not run. It tells no other person.
-Each tick of notifier.sh starts this program while such an alert is late, and one more time after that.
+notifier.sh starts this program for a new late alert or a missing message that nate knows.
 """
 from __future__ import annotations
 try:
@@ -10,6 +10,7 @@ try:
 except FileNotFoundError:
     pass
 
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
@@ -31,6 +32,8 @@ LATE_SECONDS = 900
 TOLD = "courier-unread.told"
 LOCK = "courier-unread.lock"
 PUSH_SECONDS = 30
+# cargo-courier refuses a claim with another state.
+CLAIM_STATES = frozenset(("prepared", "submitting", "uncertain", "rejected", "confirmed"))
 # The phone shows a short text. The file of the message has the complete one.
 ALERT_LENGTH = 160
 
@@ -46,30 +49,24 @@ class _Sender(TypedDict):
 _Message = TypedDict("_Message", {"from": _Sender, "priority": str, "body": str})
 
 
-class _Claim(TypedDict):
-    """The record of one delivery in cargo-courier."""
-
-    state: str
-    messages: list[str]
-    retry_at: NotRequired[str | None]
-
-
 def report_unread(folder: Path, now: float) -> None:
     """Send one push while alerts are late. The end of the condition permits the next one. A failed push is sent again."""
     # A second process has nothing to add, and it must not wait for the push of the first one.
     with file_lock.exclusive(folder / LOCK, wait=False) as lock:
         if lock is file_lock.LockResult.BUSY:
             return
-        holder = staff.duty_holder(staff.snapshot(), staff.Duty.MESSAGE_OWNER_NOTICES)
+        duty = conf.read("send").value("courier.alert.duty", staff.Duty, default=staff.Duty.MESSAGE_OWNER_NOTICES,
+                                       recover_invalid=False)
+        holder = staff.duty_holder(staff.snapshot(), duty)
         if isinstance(holder, staff.NoDutyHolder) or not (late := _late_alerts(f"staff-{holder.id}", now)):
             (folder / TOLD).unlink(missing_ok=True)
             return
         told = _read_told(folder)
         new = [alert for alert in late if alert not in told]
-        if not new:
+        if not new and told == late.keys():
             return
         # cargo-courier keeps an alert for a person when no more tries remain. That alert must not hide a later one.
-        if not told & late.keys() - _ended_messages(f"staff-{holder.id}"):
+        if new and not _still_waiting(f"staff-{holder.id}", told & late.keys()):
             if not switch.allowed(UNREAD_ALERT):
                 return
             rendered = push_texts.render("message.courier_alert_unread", machine=machines.this_machine(), holder=holder.name,
@@ -114,17 +111,28 @@ def _late_alerts(mailbox: str, now: float) -> dict[str, str]:
     return alerts
 
 
-def _ended_messages(mailbox: str) -> set[str]:
-    """The IDs of the messages that cargo-courier does not send again. Their files stay for a person."""
-    ended: set[str] = set()
+def _still_waiting(mailbox: str, known: set[str]) -> bool:
+    """A damaged claim can cover any known alert. Permit a new push in that case."""
+    if not known:
+        return False
     for path in courier_index.delivery_folder(mailbox).glob("*.json"):
         try:
-            claim = cast(_Claim, json.loads(path.read_text(encoding="utf-8")))
-            if claim["state"] == "uncertain" or claim["state"] == "rejected" and claim.get("retry_at") is None:
-                ended.update(claim["messages"])
-        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            claim = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            state, messages, retry = claim["state"], claim["messages"], claim["retry_at"]
+            if state not in CLAIM_STATES or not isinstance(messages, list) or not messages or not isinstance(retry, str | None):
+                return False
+            if retry is not None:
+                _ = datetime.fromisoformat(retry)
+            for message in cast(list[object], messages):
+                if not isinstance(message, str) or not message:
+                    return False
+                if state == "uncertain" or state == "rejected" and retry is None:
+                    known.discard(message)
+        except FileNotFoundError:
             continue
-    return ended
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+    return bool(known)
 
 
 def main() -> int:
