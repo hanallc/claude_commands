@@ -1790,6 +1790,17 @@ def change_on_list(row: dict[str, str]) -> bool:
     return any(list_move_event(event) for event in review_events.decode(row.get('Review log', '')))
 
 
+def validation_fault_after_move(row: dict[str, str]) -> bool:
+    """Check for a fault after the last move to the List."""
+    fault = False
+    for event in reversed(review_events.decode(row.get('Review log', ''))):
+        if list_move_event(event):
+            return fault
+        if event.words.startswith(change_review.VALIDATION_FAULT_PREFIX):
+            fault = True
+    return False
+
+
 def pending_list_move(item: ReviewItem) -> investigation.ListFilingMode | investigation.NoListMove:
     source = item.source
     if isinstance(source, InvestigationSource) and isinstance(pending := source.record.list_move, investigation.PendingListMove):

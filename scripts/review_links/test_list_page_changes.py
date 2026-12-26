@@ -425,6 +425,46 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(review_page.linked_change_answers(change.source, change.log), [])
         self.assertEqual(page.review_list.read_bytes(), original)
 
+    def test_review_repeats_a_check_after_a_fault_on_a_closed_item(self) -> None:
+        item, page, status = self.linked_change_records()
+        holder = list_records.load(MORTY.id, item.id)
+        the_list.save_item(list_records.item_store(MORTY.id), replace(
+            holder, state=list_records.ItemState.CLOSED, closed=NOW, closed_by="nate", closing_words="Done."))
+        key = "sdlc/C1"
+        snapshot = review_page.build_snapshot(status.root)
+        members = staff.snapshot()
+
+        def check() -> change_page.MessageDelivery:
+            current = review_items.read_current(status.root, snapshot.records[key], members)
+            fields = {"row": key, "token": change_browser.row_token(snapshot.browser, key),
+                      "revision": review_page.record_revision(current, {}, members), "outcome": "validate", "feedback": ""}
+            action = review_page.submit(status.root, urlencode(fields), status, snapshot=snapshot)
+            assert isinstance(action.delivery, change_page.MessageDelivery)
+            status.record(action.delivery)
+            return action.delivery
+
+        first = check()
+        result = change_review.save_verdict(page.review_list, "C1", "not works: Filters reset.", page.production,
+                                            validation_id=first.attempt)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        second = check()
+        self.assertNotEqual(first.attempt, second.attempt)
+        self.assertEqual(second.recipients, (OWNER.id,))
+        request, = the_list.records(MORTY.id)
+        self.assertEqual(request.title, 'Check the change "Keep the List filters and scroll position"')
+        assert isinstance(request.report, list_records.ListReport)
+        self.assertEqual(request.report.words, "Keep the List filters and scroll position")
+        result = change_review.save_verdict(page.review_list, "C1", "not works: The tag resets.", page.production,
+                                            validation_id=second.attempt)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        the_list.save_item(list_records.item_store(MORTY.id), replace(
+            request, state=list_records.ItemState.CLOSED, closed=NOW, closed_by="nate", closing_words="Checked."))
+        again = check()
+        self.assertIn(f"Validation id: {again.attempt}", again.message)
+        fresh, = the_list.records(MORTY.id)
+        self.assertNotEqual(fresh.id, request.id)
+        self.assertEqual(fresh.title, request.title)
+
     def test_moved_reports_keep_the_change_key_and_validation_result(self) -> None:
         item, page, status = self.linked_change_records()
         original = page.review_list.read_bytes()
@@ -470,6 +510,11 @@ class ListPageTests(ListPageFixture):
         assert isinstance(delivery, change_page.MessageDelivery)
         status.record(delivery)
         request, = the_list.records(MORTY.id)
+        title = 'Check the change "Keep the List filters and scroll position"'
+        with self.subTest(first=True):
+            self.assertEqual(request.title, title)
+        request = replace(request, title="Check both windows")
+        the_list.save_item(store, request)
         for closed in (False, True):
             with self.subTest(closed=closed):
                 if closed:
@@ -478,6 +523,28 @@ class ListPageTests(ListPageFixture):
                 current = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
                 card_item, = answer_sources.apply_review_handoffs([current], user_zone(), members=members)
                 self.assertEqual(card_item.moved_report, list_destination.ListDestination(MORTY.id, request.number))
+
+                result = change_review.save_verdict(page.review_list, "C1", "not works: The window closes.",
+                                                    page.production, validation_id=delivery.attempt)
+                self.assertIsInstance(result, change_review.VerdictSaved)
+                with change_page.file_change_actions(review_actions.file_change_work):
+                    second = change_page.submit(assigned, body, status)
+                    assert isinstance(second, change_page.MessageDelivery)
+                    self.assertEqual(second.recipients, (OWNER.id,))
+                    self.assertNotEqual(second.attempt, delivery.attempt)
+                    status.record(second)
+                    with self.assertRaisesRegex(change_page.ChangeHandoffRefused, "Open the report on the List"):
+                        _ = change_page.submit(assigned, body, status)
+                saved_request, = the_list.records(MORTY.id)
+                self.assertEqual(saved_request.id != request.id, closed)
+                log = review_events.decode(change_page.answer_row(assigned, "C1")["Review log"])
+                self.assertEqual(log[-1].words, f"moved to List item {saved_request.number}")
+                self.assertIn(f"Validation id: {second.attempt}", second.message)
+                self.assertIn("User feedback: Check the window.", second.message)
+                self.assertEqual(saved_request.title, title if closed else request.title)
+                self.assertTrue(status.slots(page, "C1").validation_requested)
+                delivery = second
+                request = saved_request
 
     def test_moved_reports_from_one_request_link_to_their_own_items(self) -> None:
         first, page, _ = self.linked_change_records()
