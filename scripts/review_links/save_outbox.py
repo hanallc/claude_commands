@@ -508,7 +508,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     try{save({...reply,headers});}
     catch{
      const fields=new URLSearchParams(body);
-     const message=['tell','question'].includes(fields.get('action')) && hasTypedWords(fields.get('words'));
+     const message=!fields.has('question_id') && ['tell','question'].includes(fields.get('action')) && hasTypedWords(fields.get('words'));
      const reason=LONG_REFUSAL+(message ? KEPT_WORDS : '');
      save({status:reply.status,headers,body:JSON.stringify({reason})});
     }

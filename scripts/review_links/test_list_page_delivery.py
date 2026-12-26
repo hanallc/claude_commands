@@ -4770,9 +4770,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def press_on(self, number: int, press: str, words: str = "") -> None:
         self.studio_review_check("""
- const detail=await openRow(row(NUMBER)),field=detail.querySelector('[data-feedback-form]').elements.words;
+ const detail=await openRow(row(NUMBER)),button=detail.querySelector(BUTTON);
+ const field=(button.closest('[data-agent-reply]') ?? detail.querySelector('[data-feedback-form]')).elements.words;
  if(WORDS){field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));}
- detail.querySelector(BUTTON).click();
+ button.click();
  // Park opens its menu. The first choice is Until delivered.
  detail.querySelector('[data-later-menu]:not([hidden]) [data-later-preset]')?.click();
 """.replace("NUMBER", str(number)).replace("WORDS", json.dumps(words)).replace("BUTTON", json.dumps(press)))
@@ -5096,14 +5097,22 @@ window.fetch=async(url,options)=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_long_refusal_in_a_full_browser_store_gives_the_words_back(self) -> None:
         for action, words in (("tell", "Make the line shorter."), ("tell", "Image: use the wide layout."),
-                              ("not works", "The menu still hides two choices.")):
+                              ("not works", "The menu still hides two choices."), ("question", "Which shade of blue?")):
             with self.subTest(action=action, words=words):
                 item, press = self.item_to_press(action)
+                show = "#show=answered"
+                if action == "question":
+                    list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+                    _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+                    press = '[data-agent-reply] [value="question"]'
+                    show = "#show=all"
                 with self.failing_saves() as (origin, errors, _, _):
-                    self.open_studio_review_fixture(origin, "#show=answered")
+                    self.open_studio_review_fixture(origin, show)
                     self.press_on(item.number, press, words)
                     if action == "tell":
                         self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
+                    elif action == "question":
+                        self.studio_wait(f"document.body.innerText.includes({json.dumps(NOT_SAVED)})")
                     else:
                         self.wait_for_press(item.number, press, count=1, line=NOT_SAVED)
                     # A new tab lacks the old session storage. It cannot ask the server for the reason.
@@ -5118,13 +5127,15 @@ for(let size=2**23;size>=1;size/=2)
                     errors.append(list_records.ListError("The test refuses these words. " * 200))
                     self.studio_wait("Object.keys(localStorage).some(key=>key.startsWith('console-refused:'))")
                     _ = self.studio_evaluate("localStorage.removeItem('filler')")
-                    self.open_studio_review_fixture(origin, "#show=answered")
+                    self.open_studio_review_fixture(origin, show)
                     self.studio_review_check(f"await openRow(row({item.number}));")
                     if action == "tell":
                         self.wait_for_words(item.number, count=1, line="", words=words, locked=False)
                     detail = f"""recordDetails(document.querySelector('[data-number="{item.number}"]')).textContent"""
                     reason = save_outbox.LONG_REFUSAL + (save_outbox.KEPT_WORDS if action == "tell" else "")
                     self.studio_wait(f"{detail}.includes({json.dumps(reason)})")
+                    if action == "question":
+                        self.assertIn(f"You wrote: “{words}”", str(self.studio_evaluate(detail)))
                     if action != "tell":
                         self.assertNotIn(save_outbox.KEPT_WORDS, str(self.studio_evaluate(detail)))
                 _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")

@@ -913,7 +913,7 @@ Other browsers then show the item with its buttons. The browser that holds the p
 The producer gets one alert for the damaged file. See “Receipts for held saves”.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
-The browser stores each refusal before it gives the reason to the page.
+The browser keeps a refusal only if it can write the refusal to its store.
 One reader in a window claims the requests and replies that share a hold.
 The browser marks pending requests when it clears that refusal.
 If two windows send the same press, the second window can lose its reply.
@@ -923,7 +923,7 @@ If a picture row is absent, the List shows the reason for the refused deletion.
 If the sender closes before it gets the reply, the open List reads the refusal.
 When the page returns words to a draft, it removes the refusal.
 If the page is open when the refusal arrives, a reload keeps the words but loses the reason.
-Words that came back after a reload keep their reason through each later reload. An edit or a new press ends it.
+Words that return to the item message box after a reload keep their reason through each later reload. An edit or a new press ends it.
 A refused tag stays in its field only until the next reload.
 After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
 If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
@@ -6652,9 +6652,9 @@ It also retries when the browser comes online, restores the page or shows it aga
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
 The Accounts page and each List item press use `keepRefusal`.
-The outbox keeps a refusal or an unconfirmed reply under `console-refused:<id>` until a page takes it.
-In a full browser store, this record replaces the record of the press.
-If the reason is too long, the outbox keeps the words and the short reason `LONG_REFUSAL`.
+After a successful write, the outbox keeps the refusal or unconfirmed reply under `console-refused:<id>` until a page takes it.
+In a full browser store, the outbox removes the press before it tries again.
+If the reason is too long, the outbox tries to store the words and the short reason `LONG_REFUSAL`.
 For a Tell or an Ask with typed words, `KEPT_WORDS` adds that the words are still in the box.
 The picture marker `Image:` and picture paths do not count as words. Ordinary text such as “Image: use the wide layout.” counts as words.
 The outer console resumes the entries when a frame closes or the console reloads.
