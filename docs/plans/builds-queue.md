@@ -2728,7 +2728,7 @@ Move the other `copies.standing` callers to the 44ax order with the same code: m
 
 **Built:** checkpoint 7a20eab20 on origin branch `builds-queue-macidle-cp3`, one commit on the 44ax checkpoint 654dcfcf0, sent to builds 2026-11-17. It replaces db645f5c0, whose proof image named a "final" step that does not exist, and ab6bfb6e5, which conflicted with 44ax. The user released it on 2026-11-17. It waits for the gate folder move (natest 314-319) on main; then merge main, resolve `scripts/build_queue/test_admission_service.py` and send a new hash. Five readers of running work share `mac_test.run_holds_work`. The review found two minor defects: two more readers counted a kept claim as busy. Proof image 444f6e564073 shows a waiting cargo-liner check step from a `verify.sh final` run. The admission_service.py diagnostic takes effect at the next service reload.
 
-### Phase 44ba — The admission loop does not stop when a placement ends during its own pass
+### Phase 44ba — The admission loop does not stop when a placement ends during its own pass  · status: done
 **Depends on:** nothing; urgent outage risk. Found by natest's gaterename bisect on 2026-11-17: "dictionary changed size during iteration" in the admission service.
 **Cause:** `_prepare_placements` walked `placement_requests` while `_close_placement` -> `persist` -> `_prune_ended_placements` removed entries. The error ended the service process.
 **Built:** checkpoint 7ed14c03d on origin branch `builds-queue-loopfix-cp`, sent to builds 2026-11-17. Four loops walk a snapshot and skip an entry removed during the pass. The review audited every service loop that removes entries. The fix takes effect when the admission service reloads after the merge.
