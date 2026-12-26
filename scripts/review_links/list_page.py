@@ -379,9 +379,11 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     if (item.state is list_records.ItemState.WORKING and item.question_kind is list_records.QuestionItemKind.TO_NATE
             and not (open_ask or open_question or unread_reply or parked or item.marks) and the_list.has_closed_prompt(item)):
         return ListReply(the_list.OrdinaryStateChip.FROM_ITEM_STATE, None)
-    if (item.state is list_records.ItemState.CLOSED and unread_reply
-            and membership is list_exchange.ConversationMembership.QUESTIONS):
-        return ListReply(ListChip.ANSWERED, reply_pill(item, ListChip.ANSWERED))
+    if item.state is list_records.ItemState.CLOSED:
+        if unread_reply:
+            return ListReply(ListChip.ANSWERED, reply_pill(item, ListChip.ANSWERED))
+        if not open_question:
+            membership = list_exchange.ConversationMembership.CLOSED
     if membership is list_exchange.ConversationMembership.ANSWERED and not parked and not unread_reply:
         # nate read the answer, so the item shows its own state.
         question_state = list_records.NoQuestionItem.ORDINARY
@@ -4369,7 +4371,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     menu = work_item_menu(entry, names.members, definition=definition)
     if replies or the_list.has_open_question(item):
         failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
-        sections += panel_questions(entry, item.questions, today, replies.list_ids, names, failed,
+        sections += panel_questions(entry, the_list.active_questions(item), today, replies.list_ids, names, failed,
                                     answer_links=answer_links, show_unread=False)
     if replies or menu:
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=bool(replies),
@@ -7732,7 +7734,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "search_words": search_words_for_item(item),
         "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
                                  for notice in notices) or bool(the_list.open_questions_back(item))
-                             or bool(list_exchange.waiting_work_questions(item.conversation)),
+                             or bool(the_list.waiting_work_questions(item.conversation, item.closed)),
     }
     if item.state is not list_records.ItemState.CLOSED:
         return facts, None
@@ -9665,7 +9667,7 @@ function releaseSavedAnswerReads(){
 }
 function listRowChip(data){
  const replyChip=data.replyChip==='answered' && answerIsRead(data.key) ? undefined : data.replyChip;
- if(data.state==='Closed') return replyChip==='answered' ? 'answered' : 'closed';
+ if(data.state==='Closed') return replyChip==='answered' || replyChip==='answering' ? replyChip : 'closed';
  if(replyChip && replyChip!=='needs-me') return replyChip;
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(parked) return 'parked';
@@ -9974,7 +9976,7 @@ function knownClosedRows(list){
  return keys;
 }
 const hasClosedRow=(list,key)=>knownClosedRows(list).has(resolveListKey(list,key));
-// The switch hides the Closed chip and its rows. Answered rows stay visible.
+// The switch keeps rows with a pending question or an unread answer visible.
 const closedShown=()=>content.dataset.showClosed!=='false';
 const closedHidden=data=>!closedShown() && listRowChip(data)==='closed' &&
  data.key!==tableView.linkedItem && !tableView.opened.has(data.key) && !itemHasWords(data.key);

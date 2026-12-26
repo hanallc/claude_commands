@@ -582,8 +582,26 @@ def _close_answered_changes(store: record_store.NumberedRecords, before: ListIte
     return _close_changes(store, before, after, author)
 
 
+def waiting_work_questions(conversation: list_exchange.Conversation | None, closed: Timestamp) -> frozenset[str]:
+    """Only questions that nate asked after the last close can still wait."""
+    if conversation is None:
+        return frozenset()
+    return frozenset(message.local_question for message in conversation.waiting()
+                     if message.local_question and message.sender is list_exchange.Nate.USER
+                     and message.request.startswith("work/")
+                     and (not isinstance(closed, datetime) or isinstance(message.time, datetime) and message.time > closed))
+
+
+def active_questions(item: ListItem) -> tuple[question_record.Question, ...]:
+    """Keep answers and questions that still wait. Studio rows already have this selection."""
+    if item.state is not ItemState.CLOSED or item.display_only:
+        return item.questions
+    waiting = waiting_work_questions(item.conversation, item.closed)
+    return tuple(q for q in item.questions if q.answer is not None or q.question_id in waiting)
+
+
 def open_question_ids(item: ListItem) -> frozenset[str]:
-    return frozenset(question.question_id for question in item.questions if question.answer is None)
+    return frozenset(question.question_id for question in active_questions(item) if question.answer is None)
 
 
 @contextmanager
@@ -634,6 +652,11 @@ def save_message(
             _ = check(item)
         if not request or not words.strip():
             raise ListError("Enter words and a request ID.")
+        waiting = frozenset[str]()
+        if item.state is ItemState.CLOSED:
+            waiting = waiting_work_questions(conversation, item.closed)
+            ended = frozenset(ask.id for ask in conversation.waiting() if ask.local_question and ask.local_question not in waiting)
+            conversation = replace(conversation, cancelled=conversation.cancelled | ended)
         opened = action is list_exchange.ConversationAction.ASK
         replies = conversation.replies()
         if opened:
@@ -685,8 +708,7 @@ def save_message(
             if event is not None:
                 changed = replace(changed, log=(*changed.log, ItemChange(moment, event, log_source or str(sender))))
             changed = replace(changed, unread_since=moment)
-        if (changed.conversation is not None
-                and not (item.state is ItemState.CLOSED and reply_to in list_exchange.waiting_work_questions(conversation))):
+        if changed.conversation is not None and reply_to not in waiting:
             turn = changed.conversation.turn
             if turn is list_exchange.ConversationTurn.CLOSED and item.question_kind is not NoQuestionItem.ORDINARY:
                 changed = with_marks(changed, changed.marks - {ItemMark.NEEDS_ME, ItemMark.NEW_ANSWER})
@@ -2273,7 +2295,7 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
         fields["design"] = json.dumps(list_records.design_fields(item.design), ensure_ascii=False)
     if item.schedule is not NoSchedule.UNSET:
         fields["schedule"] = json.dumps(schedule_fields(item.schedule), ensure_ascii=False)
-    if unanswered := [question_record.stored(question) for question in item.questions if question.answer is None]:
+    if unanswered := [question_record.stored(question) for question in active_questions(item) if question.answer is None]:
         fields["questions"] = json.dumps(unanswered, ensure_ascii=False)
     if item.filed_exchanges:
         exchanges = tuple(replace(exchange, question="-", answer=replace(exchange.answer, text="-")
@@ -6376,7 +6398,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             return SavedEdit(item, changed)
         conversation = changed.conversation
         closing = changed.state is ItemState.CLOSED and (
-            item.state is not ItemState.CLOSED or not list_exchange.waiting_work_questions(conversation))
+            item.state is not ItemState.CLOSED or not waiting_work_questions(conversation, changed.closed))
         if closing or (question_move is QuestionMove.READ and changed != item and conversation is not None
                        and conversation.origin is list_exchange.ConversationOrigin.FROM_NATE
                        and conversation.turn is list_exchange.ConversationTurn.NATE):
@@ -7770,7 +7792,7 @@ class QuestionReminder(StrEnum):
     PRODUCER = "producer"
 
 
-_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "question_registration"})
+_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "closed", "question_registration"})
 
 
 @dataclass(frozen=True)
@@ -8059,13 +8081,16 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
     due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
     for identity, fields in (question_headers(store) if headers is None else headers).items():
         in_field, conversation_text = "null" in fields.get("questions", ""), fields.get("conversation", "")
+        closed = fields.get("state") == ItemState.CLOSED
+        if closed and '"request": "work/' not in conversation_text:
+            continue
         if not (in_field or '"local_question": "Q' in conversation_text):
             continue
         operation_deadline.check()
         try:
             conversation = list_exchange.decode_conversation(conversation_text)
-            closed = fields.get("state") == ItemState.CLOSED
-            waiting = list_exchange.waiting_work_questions(conversation) if closed else frozenset[str]()
+            waiting = (waiting_work_questions(conversation, time_value(fields.get("closed", "")))
+                       if closed else frozenset[str]())
             if closed and not waiting:
                 continue
             if not in_field and (conversation is None
@@ -13643,7 +13668,7 @@ def has_open_question(item: ListItem) -> bool:
         if item.display_only:
             return bool(item.questions and item.conversation
                         and item.conversation.membership() is list_exchange.ConversationMembership.WAITING)
-        return bool(list_exchange.waiting_work_questions(item.conversation))
+        return bool(waiting_work_questions(item.conversation, item.closed))
     return any(question.answer is None for question in item.questions) or native_answer_pending(item)
 
 
@@ -13651,6 +13676,7 @@ def has_open_question_to_nate(item: ListItem) -> bool:
     """Check if an agent's question waits for nate's answer."""
     if item.conversation is not None and item.conversation.messages:
         return (item.conversation.origin is list_exchange.ConversationOrigin.TO_NATE
+                and item.conversation.first not in item.conversation.cancelled
                 and item.conversation.first not in item.conversation.replies()
                 and item.conversation.turn is not list_exchange.ConversationTurn.CLOSED)
     return any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
@@ -13891,7 +13917,8 @@ def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, as
     if needs_me_asks(item, members) or _marked_for_nate(item):
         return True
     if item.conversation is not None:
-        return item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS
+        return (item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS
+                and item.conversation.first not in item.conversation.cancelled and not has_closed_prompt(item))
     return has_open_question_to_nate(item)
 
 

@@ -28,7 +28,7 @@ def question_visibility(keeper: staff.StaffId, item: list_records.ListItem,
                         status: change_page.DeliveryStatus, *, answer_seen: bool | None = None
                         ) -> WaitingForAnswer | QuestionAttention:
     """Read the published state of each unanswered question."""
-    unanswered = tuple(question for question in item.questions if question.answer is None)
+    unanswered = tuple(question for question in the_list.active_questions(item) if question.answer is None)
     if not unanswered:
         return WaitingForAnswer() if the_list.native_answer_pending(item) else QuestionAttention()
     if answer_seen is None:
@@ -218,7 +218,7 @@ def ask_question(
 
 
 def work_questions(item: list_records.ListItem, key: str) -> tuple[question_record.Question, ...]:
-    return list_exchange.work_questions(item.questions, item.conversation, key)
+    return list_exchange.work_questions(the_list.active_questions(item), item.conversation, key)
 
 
 def work_request(key: str, attempt: str) -> str:
@@ -291,7 +291,7 @@ def claim_saved_question(
     question = next((question for question in item.questions if question.question_id == message.local_question), None)
     if (intent is None or question is None or question.answer is not None
             or item.state is list_records.ItemState.CLOSED
-            and message.local_question not in list_exchange.waiting_work_questions(item.conversation)):
+            and message.local_question not in the_list.waiting_work_questions(item.conversation, item.closed)):
         return change_page.NoMessageDelivery()
     saved = list_question_target(keeper, item, intent.recipient).saved(question)
     page = saved.page()

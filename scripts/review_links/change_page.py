@@ -1052,6 +1052,7 @@ def _legacy_list_question_store(listing: record_store.NumberedRecords,
 
 def _saved_list_question(listing: record_store.NumberedRecords,
                          record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
+    from scripts.production import the_list
     source = record.source
     path = listing.path(source.item_id)
     if path.resolve() != Path(source.path):
@@ -1067,7 +1068,8 @@ def _saved_list_question(listing: record_store.NumberedRecords,
     if fields.get("id") != source.item_id:
         raise ValueError("The List question source has a different item ID.")
     conversation = list_exchange.decode_conversation(fields.get("conversation", ""))
-    if fields["state"] == "Closed" and source.question_id not in list_exchange.waiting_work_questions(conversation):
+    if fields["state"] == "Closed" and source.question_id not in the_list.waiting_work_questions(
+            conversation, list_records.time_value(fields.get("closed", ""))):
         raise ClosedQuestionSource("The List question source is Closed.")
     questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")), conversation)
     return fields, _verify_open_question(record, questions)
