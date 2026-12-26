@@ -7,6 +7,7 @@ import os
 import shlex
 import stat
 import subprocess
+import sys
 import time
 
 from scripts.lib import build_folder_lock, build_folders
@@ -50,7 +51,17 @@ def removal_script(target: str, minutes: int) -> str:
     )
 
 
-def _remove_old_sessions(parent: build_folders.AuthorizedRemovalParent, depth: int, cutoff: float) -> int:
+def _record_removal(path: Path, minutes: int) -> None:
+    try:
+        from scripts.lib import limit_stops
+
+        limit_stops.record(limit_stops.ConfigLimit("mac_test", "abandoned_session_minutes"), minutes,
+                           f"abandoned compiler session {path}")
+    except Exception as error:
+        print(f"limit stop not recorded: {path}: {error}", file=sys.stderr)
+
+
+def _remove_old_sessions(parent: build_folders.AuthorizedRemovalParent, depth: int, cutoff: float, minutes: int) -> int:
     if not depth:
         return 0
     freed = 0
@@ -65,7 +76,7 @@ def _remove_old_sessions(parent: build_folders.AuthorizedRemovalParent, depth: i
             abandoned = name.startswith("s-") and name.endswith("-working") and info.st_mtime < cutoff
             if not abandoned:
                 with parent.open_child(name, info) as child:
-                    freed += _remove_old_sessions(child, depth - 1, cutoff)
+                    freed += _remove_old_sessions(child, depth - 1, cutoff, minutes)
                 continue
             stem = path.with_name(name.removesuffix("-working"))
             lock = stem.name + ".lock"
@@ -82,6 +93,7 @@ def _remove_old_sessions(parent: build_folders.AuthorizedRemovalParent, depth: i
                     continue
                 tree = build_folders.CheckedRemovalTree(path, parent, info)
                 tree.remove()
+                _record_removal(path, minutes)
                 if size.returncode == 0 and (blocks := size.stdout.split()) and blocks[0].isdecimal():
                     freed += int(blocks[0]) * 1024
                 if os.path.samestat(original_lock, parent.check_entry(lock)):
@@ -105,7 +117,7 @@ def remove_sessions(target: str, minutes: int) -> None:
                 info = parent.check_entry(path.name)
                 with parent.open_child(path.name, info) as directory:
                     # find -mmin +N selects ages of at least N plus one whole minute.
-                    freed = _remove_old_sessions(directory, 5, time.time() - (minutes + 1) * 60)
+                    freed = _remove_old_sessions(directory, 5, time.time() - (minutes + 1) * 60, minutes)
         except FileNotFoundError:
             return
         if freed:

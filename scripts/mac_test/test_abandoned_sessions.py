@@ -1,6 +1,7 @@
 """Check the build-log record for abandoned compiler sessions."""
 
 from contextlib import suppress
+from datetime import UTC, datetime
 import fcntl
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from unittest import mock
 
 from scripts.build_queue.program_start_test_support import FixtureChildPidPipe
 from scripts.buildlog import store
-from scripts.lib import build_folders, conf_fixture
+from scripts.lib import build_folders, conf_fixture, limit_stops
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test.abandoned_sessions import removal_script, remove_sessions
@@ -34,6 +35,7 @@ class AbandonedSessionTests(unittest.TestCase):
     buildlog: Path = Path()
     recorder_status: Path = Path()
     config: Path = Path()
+    state: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -43,6 +45,7 @@ class AbandonedSessionTests(unittest.TestCase):
         self.target = self.mirror / "target's output"
         self.target.mkdir(parents=True)
         self.buildlog = root / "buildlog"
+        self.state = root / "state"
         self.recorder_status = root / "recorder-status"
         self.config = root / "config"
         self.config.mkdir()
@@ -89,11 +92,18 @@ class AbandonedSessionTests(unittest.TestCase):
             ["/bin/sh", "-c", removal_script(target, 3)],
             cwd=self.mirror,
             env={"HOME": str(self.home_directory), "PATH": path, "CONF_DIR": str(self.config),
-                 MIRROR_LEASE_FDS: lease_fds,
+                 "XDG_STATE_HOME": str(self.state), MIRROR_LEASE_FDS: lease_fds,
                  "BUILDLOG_DIR": str(self.buildlog), "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
             pass_fds=pass_fds, capture_output=True, text=True, check=False, timeout=FIXTURE_WAIT_SECONDS,
         )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def assert_stops(self, *sessions: Path) -> None:
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state)}):
+            lines = limit_stops.read_local(datetime.min.replace(tzinfo=UTC))
+        self.assertCountEqual([(line["limit"], line["value"], line["work"]) for line in lines],
+                              [("mac_test.conf abandoned_session_minutes", 3, f"abandoned compiler session {session}")
+                               for session in sessions])
 
     def rows(self) -> list[dict[str, object]]:
         return [row for path in self.buildlog.glob("*/*.jsonl") for row in store.locked_rows(path)]
@@ -121,6 +131,7 @@ class AbandonedSessionTests(unittest.TestCase):
 
         self.run_removal()
 
+        self.assert_stops(*(session for session, _lock in sessions))
         for session, lock in sessions:
             self.assertFalse(session.exists())
             self.assertFalse(lock.exists())
@@ -138,6 +149,7 @@ class AbandonedSessionTests(unittest.TestCase):
         self.assertEqual((session / "compiler-output").read_bytes(), b"x" * 8192)
         self.assertEqual(lock.read_text(), "compiler lock")
         self.assertEqual(self.rows(), [])
+        self.assert_stops()
         self.assertFalse(self.recorder_status.exists())
 
         self.age_session(session)
@@ -153,6 +165,7 @@ class AbandonedSessionTests(unittest.TestCase):
             self.run_removal()
             self.assertTrue(session.is_dir())
             self.assertTrue(os.path.samestat(os.fstat(compiler.fileno()), lock.stat()))
+            self.assert_stops()
             self.assertFalse(self.recorder_status.exists())
         self.run_removal()
         self.assertFalse(session.exists())
@@ -162,6 +175,7 @@ class AbandonedSessionTests(unittest.TestCase):
     def test_failed_record_write_still_removes_the_session(self) -> None:
         session, lock = self.create_session("old")
         self.age_session(session)
+        self.state.touch()
         _ = self.buildlog.write_text("block the creation of a build-log directory")
 
         self.run_removal()
@@ -347,7 +361,7 @@ class AbandonedSessionTests(unittest.TestCase):
             unlink(path, dir_fd=dir_fd)
 
         environment = {"HOME": str(self.home_directory), "BUILDLOG_DIR": str(self.buildlog),
-                       "CONF_DIR": str(self.config),
+                       "CONF_DIR": str(self.config), "XDG_STATE_HOME": str(self.state),
                        "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
         with (mock.patch.dict(os.environ, environment), build_folders.host_publications(),
               conf_fixture.host_account_home(self.home_directory),
@@ -359,3 +373,4 @@ class AbandonedSessionTests(unittest.TestCase):
         self.assertEqual(lock.read_text(), "compiler lock")
         rows = self.recorded_rows()
         self.assertEqual([row["bytes_freed"] for row in rows], [expected_bytes])
+        self.assert_stops(session)

@@ -829,6 +829,33 @@ def _direct_test_limit_line(seconds: int) -> str:
             "Run longer tests with copies.py run and gate.py --affected --module.")
 
 
+def _direct_test_work() -> str:
+    script = sys.argv[0] if sys.argv else ""
+    arguments = sys.argv[1:]
+    if script.endswith(".py") and os.path.basename(script) != "__main__.py":
+        arguments.insert(0, script)
+    return " ".join(["direct test", *arguments])
+
+
+def _record_direct_test_stop(seconds: int, work: str) -> None:
+    try:
+        from pathlib import Path
+
+        checkout = Path(__file__).resolve().parents[3]
+        # A fixture can contain only the startup files.
+        if not (checkout / "scripts/lib/limit_stops.py").is_file():
+            return
+        sys.path.insert(0, str(checkout))
+        try:
+            from scripts.lib import limit_stops
+
+            limit_stops.record(limit_stops.ConfigLimit("test_times", "direct_test.time_limit_seconds"), seconds, work)
+        finally:
+            _ = sys.path.pop(0)
+    except Exception as error:
+        print(f"limit stop not recorded: {work}: {error}", file=sys.stderr)
+
+
 def _start_direct_test_watchdog(seconds: int) -> None:
     """Bound a direct test with a watchdog process when no user systemd manager runs.
 
@@ -839,7 +866,7 @@ def _start_direct_test_watchdog(seconds: int) -> None:
     ready_read, ready_write = os.pipe()
     try:
         _ = os.posix_spawn(
-            sys.executable, [sys.executable, "-IS", os.path.realpath(__file__), "watchdog", str(seconds)],
+            sys.executable, [sys.executable, "-ISB", os.path.realpath(__file__), "watchdog", str(seconds), _direct_test_work()],
             os.environ,
             file_actions=[(os.POSIX_SPAWN_DUP2, descriptor, 0), (os.POSIX_SPAWN_DUP2, ready_write, 1)],
             setsid=True)
@@ -854,7 +881,7 @@ def _start_direct_test_watchdog(seconds: int) -> None:
         raise ValueError("the direct test watchdog did not start")
 
 
-def _watch_direct_test(seconds: int) -> None:
+def _watch_direct_test(seconds: int, work: str) -> None:
     """Stop the test at its deadline. Standard input is the test's pidfd; standard output takes the ready report."""
     import select
     import signal
@@ -868,7 +895,7 @@ def _watch_direct_test(seconds: int) -> None:
     if not readable:
         with suppress(ProcessLookupError):
             signal.pidfd_send_signal(0, signal.SIGKILL)
-        # Stop the test first: a full stderr pipe can block this line.
+        _record_direct_test_stop(seconds, work)
         print(_direct_test_limit_line(seconds), file=sys.stderr, flush=True)
 
 
@@ -906,7 +933,10 @@ def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
     pid = os.getpid()
     token = token_hex(16)
     unit = runtime_test_proof.direct_test_scope(token, _calling_agent())
-    arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds), str(memory_max_bytes), unit]
+    arguments = [sys.executable, "-ISB", os.path.realpath(__file__), str(pid), str(seconds), str(memory_max_bytes),
+                 unit, _direct_test_work()]
+    environment = [f"{key}={os.environ[key]}" for key in ("HOME", "XDG_STATE_HOME", _TEST_RUN_FOLDER_ENV)
+                   if key in os.environ]
     reader, writer = os.pipe()
     with os.fdopen(reader, encoding="utf-8") as ready, ExitStack() as close:
         _ = close.callback(os.close, writer)
@@ -917,6 +947,7 @@ def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
         _start_transient_unit(f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token}.service", (
             ("Type", "s", "exec"),
             ("CollectMode", "s", "inactive-or-failed"),
+            ("Environment", "as", str(len(environment)), *environment),
             ("ExecStartEx", "a(sasas)", "1", sys.executable, str(len(arguments)), *arguments, "1", "no-env-expand"),
             ("StandardInputFileDescriptor", "h", str(descriptor)),
             ("StandardOutputFileDescriptor", "h", str(writer)),
@@ -967,7 +998,7 @@ def _scope_memory_limits(cgroup: str, memory_max_bytes: int) -> list[tuple[str, 
     return [(prop, "t", str(lowest[name])) for name, prop in _MEMORY_LIMITS if name in lowest]
 
 
-def _observe_direct_test(pid: int, seconds: int, memory_max_bytes: int, unit: str) -> None:
+def _observe_direct_test(pid: int, seconds: int, memory_max_bytes: int, unit: str, work: str) -> None:
     """Set the scope limit and report an expired limit after the test exits."""
     import select
     import signal
@@ -989,6 +1020,7 @@ def _observe_direct_test(pid: int, seconds: int, memory_max_bytes: int, unit: st
         print(unit, flush=True)
         _ = select.select([descriptor], [], [])
         if _settle_direct_test_scope(unit):
+            _record_direct_test_stop(seconds, work)
             print(_direct_test_limit_line(seconds), file=sys.stderr, flush=True)
     finally:
         os.close(descriptor)
@@ -1088,6 +1120,6 @@ if __name__ == "sitecustomize":
 
 if __name__ == "__main__":
     if sys.argv[1] == "watchdog":
-        _watch_direct_test(int(sys.argv[2]))
+        _watch_direct_test(int(sys.argv[2]), sys.argv[3])
     else:
-        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])

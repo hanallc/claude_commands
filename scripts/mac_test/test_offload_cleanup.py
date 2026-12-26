@@ -97,6 +97,7 @@ def shell_environment(root: Path) -> dict[str, str]:
         **testing_folders.run_environment(),
         "CONF_DIR": str(root / "config"),
         "HOME": str(root / "home with spaces"),
+        "XDG_STATE_HOME": str(root / "state"),
         "TMPDIR": str(root / "tmp"),
         "PATH": str(root / "bin") + os.pathsep + os.environ["PATH"],
         "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),

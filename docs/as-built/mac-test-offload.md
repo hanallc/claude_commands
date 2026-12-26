@@ -685,6 +685,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 - **Abandoned compiler sessions.** Before a build on the Mac, the step removes old abandoned compiler sessions and their locks.
   It removes them only from its own mirror's default build folder.
   `abandoned_session_minutes` sets the minimum age.
+  Each removal adds one line to the shared stop record with the folder path and the age limit in minutes.
   The bounded walk skips `deps`, `build`, `.fingerprint`, and `examples`.
   It preserves recent sessions and finished sessions.
   A Mac step skips this removal when it has an explicit `--target-dir`.

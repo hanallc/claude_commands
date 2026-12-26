@@ -1186,7 +1186,9 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   The scope uses a lower `memory.max` if any cgroup between the process and that slice sets one.
   It also takes the lowest `memory.high` and `memory.swap.max` from those cgroups.
 
-  The direct test limit covers loading and running tests. Unittest checks each direct selection before it runs.
+  The direct test limit covers loading and running tests.
+  Each timeout adds one line to the shared stop record with the test and the time limit in seconds.
+  Unittest checks each direct selection before it runs.
   If a direct selection contains more than one case from gate discovery, it exits before the first case.
   A direct test holds the one lock of its session, so a session runs one direct test at a time.
   The lock is `direct-test/lock` in the session folder. The cleanup of ended sessions removes it with that folder.

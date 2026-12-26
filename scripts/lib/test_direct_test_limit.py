@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import UTC, datetime
 import io
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
+from scripts.lib import limit_stops
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, WITHOUT_GATE_ANCESTRY, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager, write_stdlib_tool)
@@ -25,6 +27,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 REPO = Path(__file__).resolve().parents[2]
 MODULE_RUN = REPO / "scripts/test_times/module_run.py"
 CASE_LIMIT = 2
+HANG_WORK = "direct test direct_case.Example.test_hang"
 LIMIT_LINE = (f"stopped at the {CASE_LIMIT}-second direct test limit. "
               "Run longer tests with copies.py run and gate.py --affected --module.")
 LIMIT_REQUEST = f"scope requested: {CASE_LIMIT} 2147483648"
@@ -169,12 +172,18 @@ class DirectTestLimitTests(unittest.TestCase):
         self.environment = direct_test_fixture_environment(self.root, seconds=CASE_LIMIT)
         _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=2048\n")
         self.environment["HOME"] = str(self.root / "home")
+        self.environment["XDG_STATE_HOME"] = str(self.root / "state")
         # No caller has a folder in this session root, so each lock goes into TMPDIR.
         self.environment["DEVTOOLS_TEST_LIVE_SESSIONS"] = str(self.root / "sessions")
         hooks = self.root / "startup"
         hooks.mkdir()
         _ = (hooks / "sitecustomize.py").write_text(LIMIT_FIXTURE)
         self.environment["PYTHONPATH"] = startup.startup_pythonpath(str(hooks))
+
+    def stops(self) -> list[tuple[str, float, str]]:
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.environment["XDG_STATE_HOME"]}):
+            return [(line["limit"], line["value"], line["work"])
+                    for line in limit_stops.read_local(datetime.min.replace(tzinfo=UTC))]
 
     def invoke(self, *arguments: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(arguments, cwd=cwd or self.root, env=self.environment, stdin=subprocess.DEVNULL,
@@ -522,6 +531,7 @@ print("folder=" + os.environ["TMPDIR"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         folder = Path(result.stdout.splitlines()[-1].removeprefix("folder="))
         self.assertIn("fixture stdout\n", result.stdout)
+        self.assertEqual(self.stops(), [])
         self.assertEqual(folder.parent, self.root / "test-runs")
         self.assertFalse(folder.exists())
 
@@ -552,15 +562,23 @@ sys.addaudithook(report_watchdog)
     def test_no_user_manager_stops_a_long_test_at_the_direct_limit(self) -> None:
         self.environment = without_user_test_manager(self.root, self.environment)
         self.environment["PYTHONPATH"] = startup.startup_pythonpath("")
-        result = self.invoke(sys.executable, "-c", DIRECT_TEST_STARTUP + """
-import unittest
-case = unittest.defaultTestLoader.loadTestsFromName("direct_case.Example.test_hang")
+        for writable in (True, False):
+            with self.subTest(writable=writable):
+                if not writable:
+                    self.environment["XDG_STATE_HOME"] = str(self.root / "direct_case.py")
+                result = self.invoke(sys.executable, "-c", DIRECT_TEST_STARTUP + """
+import sys, unittest
+case = unittest.defaultTestLoader.loadTestsFromName(sys.argv[1])
 unittest.TextTestRunner().run(case)
-""")
-        self.assertEqual(result.returncode, -signal.SIGKILL.value, result.stdout + result.stderr)
-        self.assertIn("fixture started\n", result.stdout)
-        self.assertNotIn("fixture finished", result.stdout)
-        self.assertIn(LIMIT_LINE, result.stderr)
+""", "direct_case.Example.test_hang")
+                self.assertEqual(result.returncode, -signal.SIGKILL.value, result.stdout + result.stderr)
+                self.assertIn("fixture started\n", result.stdout)
+                self.assertNotIn("fixture finished", result.stdout)
+                self.assertIn(LIMIT_LINE, result.stderr)
+                if writable:
+                    self.assertEqual(self.stops(), [("test_times.conf direct_test.time_limit_seconds", CASE_LIMIT, HANG_WORK)])
+                else:
+                    self.assertEqual(result.stderr.count("limit stop not recorded:"), 1)
 
     @unittest.skipUnless(sys.platform == "linux", "Direct test limits use Linux process records")
     def test_failed_manager_check_stops_before_the_test(self) -> None:
@@ -842,7 +860,8 @@ unittest.TextTestRunner().run(Example("test_long"))
 
     def test_observer_requests_scope_deadline_and_reports_timeout(self) -> None:
         output, errors = io.StringIO(), io.StringIO()
-        with (mock.patch.object(startup, "_CGROUP_ROOT", str(self.root)),
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.environment["XDG_STATE_HOME"]}),
+              mock.patch.object(startup, "_CGROUP_ROOT", str(self.root)),
               mock.patch.object(runtime_test_proof, "process_cgroup", return_value="/user.slice/fixture.slice/test.service"),
               mock.patch.object(startup, "_start_transient_unit") as start,
               mock.patch.object(subprocess, "run") as run,
@@ -851,7 +870,7 @@ unittest.TextTestRunner().run(Example("test_long"))
               mock.patch.object(os, "dup", return_value=12),
               mock.patch.object(os, "close"),
               contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
-            startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31, FIXTURE_SCOPE)  # pyright: ignore[reportPrivateUsage]
+            startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31, FIXTURE_SCOPE, HANG_WORK)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),
@@ -863,6 +882,7 @@ unittest.TextTestRunner().run(Example("test_long"))
         settle.assert_called_once_with(FIXTURE_SCOPE)
         self.assertEqual(output.getvalue(), FIXTURE_SCOPE + "\n")
         self.assertEqual(errors.getvalue(), LIMIT_LINE + "\n")
+        self.assertEqual(self.stops(), [("test_times.conf direct_test.time_limit_seconds", CASE_LIMIT, HANG_WORK)])
 
     def test_scope_name_carries_the_agent(self) -> None:
         token, uuid = "0" * 32, "51505394-82db-43d3-a528-136f4ee38d7a"
@@ -898,6 +918,7 @@ unittest.TextTestRunner().run(Example("test_long"))
                                         ("1073741824", "805306368", "805306368")):
             with self.subTest(caller=caller):
                 self.assert_scope_memory(caller, inner, expected)
+                self.assertEqual(self.stops(), [])
 
     def assert_scope_memory(self, caller: str, inner: str, expected: str) -> None:
         cgroup = "/user.slice/fixture.slice/outer.scope/inner"
@@ -913,7 +934,8 @@ unittest.TextTestRunner().run(Example("test_long"))
                 (Path(root) / folder).mkdir(parents=True, exist_ok=True)
                 for name, value in files.items():
                     _ = (Path(root) / folder / name).write_text(value + "\n")
-            with (mock.patch.object(startup, "_CGROUP_ROOT", root),
+            with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.environment["XDG_STATE_HOME"]}),
+                  mock.patch.object(startup, "_CGROUP_ROOT", root),
                   mock.patch.object(runtime_test_proof, "process_cgroup", return_value=cgroup),
                   mock.patch.object(startup, "_start_transient_unit") as start,
                   mock.patch.object(subprocess, "run"),
@@ -922,7 +944,7 @@ unittest.TextTestRunner().run(Example("test_long"))
                   mock.patch.object(os, "dup", return_value=12),
                   mock.patch.object(os, "close"),
                   contextlib.redirect_stdout(io.StringIO())):
-                startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31, FIXTURE_SCOPE)  # pyright: ignore[reportPrivateUsage]
+                startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31, FIXTURE_SCOPE, HANG_WORK)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),
