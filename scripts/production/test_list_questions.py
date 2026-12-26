@@ -334,10 +334,10 @@ done_when_length: "0"
         write = record_store.NumberedRecords.write
         choices = (r.FoundWorkAnswer.START, r.FoundWorkAnswer.QUEUE)
         registrations = ("registered-answer", "registered-close")
-        routes = (*registrations, "owner", "withdraw", "close", "same", "different", "restart", "locked-message")
+        routes = ("closing-reply", *registrations, "owner", "withdraw", "close", "same", "different", "restart", "locked-message")
         for choice, child_saved, route in product(choices, (False, True), routes):
             with self.subTest(choice=choice, child_saved=child_saved, route=route):
-                if route in registrations:
+                if route in registrations or route == "closing-reply":
                     members = staff.snapshot()
                     path = the_list.allocate_question(RUNNER.id, members)
                     fields = update_registration.OutstandingItem(
@@ -347,6 +347,13 @@ done_when_length: "0"
                     answer_sources.create_question(record, members)
                     identity = path.stem
                     self.assertIs(r.load(KEEPER, identity).state, r.ItemState.WORKING)
+                    if route == "closing-reply":
+                        the_list.save_question_registration(replace(
+                            record, status="closed", closing_action="answer", answer_words="Use the blue switch."))
+                        _ = the_list.reopen(KEEPER, identity, source="nate")
+                        _ = the_list.save_message(
+                            KEEPER, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                            words="Did it work?", request="followup", recipient=RUNNER.id)
                 else:
                     identity = self.fixture.add().id
                 key = KEEPER, identity
@@ -378,6 +385,21 @@ done_when_length: "0"
                     the_list.recover_found_answers()
                     with file_lock.wait_limit(1), update_registration.outstanding_lock(outstanding):
                         the_list.save_question_registration(closing)
+                    self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
+                elif route == "closing-reply":
+                    original = self.store.path(identity).read_bytes()
+                    pending = claim.read_bytes()
+                    question, = the_list.ListQuestionStore(KEEPER).questions(identity)
+                    reply = ("answer", identity, "--question", question.question_id, "--text", "It worked.")
+                    with file_lock.wait_limit(1):
+                        code, _, error = self.fixture.command(*reply)
+                    self.assertEqual(code, 1)
+                    self.assertIn("Retry the change after the saved answer", error)
+                    self.assertEqual(self.store.path(identity).read_bytes(), original)
+                    self.assertEqual(claim.read_bytes(), pending)
+                    the_list.recover_found_answers()
+                    with file_lock.wait_limit(1):
+                        self.assertEqual(self.fixture.command(*reply), (0, f"answered {identity}\n", ""))
                     self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
                 elif route == "owner":
                     self.assertTrue(the_list.move_owner(*key, RUNNER.id, BOB.id, source="nate"))

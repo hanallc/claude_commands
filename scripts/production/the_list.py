@@ -1548,6 +1548,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
 def save_item(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     """Save the item while the caller holds the store lock."""
     if item.agent_questions and item.log:
+        if item.state is ItemState.CLOSED:
+            _check_found_claims(store.owner, item)
         item = list_questions.settle(item, item.log[-1].time, item.log[-1].source)
     if isinstance(store, list_records.UnallocatedQuestions):
         text = _item_record(item)
