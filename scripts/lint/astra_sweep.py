@@ -58,7 +58,9 @@ def saved_reviews(record: staff.StaffSnapshot, entries: Callable[[Path], list[Pa
                 saved.kept[row.run.path.resolve()] = "a staff row names this run"
             if isinstance(row.launch_folder, staff.SessionLaunchFolder):
                 _, launch = shutdown_record.launch_folder(row, record)
-                saved.kept[launch.resolve()] = "a staff session starts in this folder"
+                launch = launch.resolve()
+                # The session can start in a folder inside the review.
+                saved.kept.update(dict.fromkeys((launch, *launch.parents), "a staff session starts in this folder"))
         links = progress_history.recorded_dispatch_runs(row.id for row in record.all_rows)
         saved.kept.update((link.directory, "a worker dispatch names this run") for link in links.values())
         # retry_document_jobs reads these paths and can remove them. Only read them here.

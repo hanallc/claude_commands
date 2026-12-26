@@ -161,7 +161,7 @@ def _file_sessions(path: Path, stamp: FileStamp, source: Source) -> frozenset[st
             text = text[-OVERLAP_BYTES:] + block
             if source is not Source.DOCS:
                 found |= named_sessions(text)
-            for match in ASTRA.finditer(text.replace(rb"\_", b"_")):
+            for match in ASTRA.finditer(text.replace(b"\\", b"")):
                 prefix = match.group().decode()
                 found.add((prefix + match[1].decode()).lower() if match[1] else prefix.upper())
         if source is Source.LIST and path.parent.name == LIST_FOLDER:

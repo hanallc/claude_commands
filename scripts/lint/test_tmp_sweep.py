@@ -2728,7 +2728,7 @@ class AstraReviewTests(RunDataCase):
             _ = write(bare / "HEAD", "ref: refs/heads/main")
         pending = empty_tree(self.root / "behavior-job_1234")
         _ = write(astra_work.document_jobs_root() / "pending" / ("e" * 64), str(pending))
-        launch = empty_tree(self.root / "behavior-pane1234")
+        launch = empty_tree(self.root / "behavior-pane1234/diffs")
         _ = staff.create_session("astra-launch", fixture_runtime_id("launch"), staff.SessionLaunchFolder(
             remote.local_machine(), launch), staff.SessionHome(self.tmp.parent / "codex"))
         _ = write(self.root / "behavior-damaged1/document-job.json", "{")

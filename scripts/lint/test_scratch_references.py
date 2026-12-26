@@ -91,11 +91,12 @@ class ReadTests(unittest.TestCase):
         _ = note.write_text(f"/{SESSION}/log and /tmp/claude/astra/behavior-a1_bc234/review.md and {legacy}")
         _ = item.write_text('---\nid: "L1"\n---\n\nSee consultation-q_31abcd.\n')
         doc = scratch_references.DOCS / "guide.md"
-        _ = doc.write_text(rf"/{OTHER}/log BEHAVIOR-A1\_bC235 behavior-behavior-abc12345 {legacy.lower()[:-1]}1")
+        _ = doc.write_text(rf"/{OTHER}/log BEHAVIOR-A1\_bC235 behavior\-a1\_bc236 behavior-behavior-abc12345 {legacy.lower()[:-1]}1")
         found = scratch_references.read()
         self.assertEqual(found.keep_reason(OTHER), "")
         for name, source in ((SESSION, note), (legacy, note), ("behavior-a1_bc234", note), ("consultation-q_31abcd", item),
-                             ("behavior-a1_bc235", doc), ("behavior-abc12345", doc), (legacy[:-1] + "1", doc)):
+                             ("behavior-a1_bc235", doc), ("behavior-a1_bc236", doc),
+                             ("behavior-abc12345", doc), (legacy[:-1] + "1", doc)):
             self.assertIn(str(source), found.keep_reason(name))
 
     def test_a_file_that_cannot_be_read_keeps_each_folder(self) -> None:
