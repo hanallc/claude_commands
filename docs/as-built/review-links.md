@@ -1461,7 +1461,8 @@ The capture key belongs to the browser draft, even when The List saves a differe
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.
 Firefox makes the picture with a new profile folder in the normal temporary folder (`capture_profile.py`).
-Firefox waits for its profile writes, so a very busy disk can delay a picture past the 15 s limit. Then the picture fails.
+Firefox waits for its profile writes. A busy disk can delay the picture past the 15-second limit.
+If the capture fails after Send, the item shows the saved reason under **Attachments**.
 The server removes the folder after each picture. The server and Firefox hold a lock on it.
 The next picture removes a folder that a stopped server left in the temporary folder, but only when no program holds its lock.
 When a picture fails, the server log names the reason and the time used. The line holds no page address and no page text.

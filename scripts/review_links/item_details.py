@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -12,12 +12,89 @@ from enum import StrEnum
 from hashlib import sha256
 from itertools import pairwise
 
+from scripts.lib import machines
 from scripts.production import list_records, record_store, staff
 from scripts.review_links import form_nonce
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlinks
 
 # A detail that takes longer gets a line in the server log.
 SLOW_DETAIL_SECONDS = 1.0
+
+
+class ScreenshotFailure(StrEnum):
+    UNKNOWN = ""
+    TIMEOUT = "timeout"
+    FIREFOX = "firefox"
+    QUEUE = "queue"
+    FULL = "full"
+    START = "start"
+    OUTPUT = "output"
+
+    def sentence(self, seconds: int) -> str:
+        match self:
+            case ScreenshotFailure.TIMEOUT:
+                return f"{machines.this_machine()} did not finish it in {seconds} seconds."
+            case ScreenshotFailure.FIREFOX:
+                return f"Firefox on {machines.this_machine()} stopped with an error."
+            case ScreenshotFailure.QUEUE:
+                return "Too many screenshots waited before it."
+            case ScreenshotFailure.FULL:
+                return "Too many screenshots were open at that time."
+            case ScreenshotFailure.START:
+                return f"The screenshot program did not start on {machines.this_machine()}."
+            case ScreenshotFailure.OUTPUT:
+                return f"Firefox on {machines.this_machine()} gave no usable screenshot."
+            case ScreenshotFailure.UNKNOWN:
+                return ""
+
+
+@dataclass(frozen=True)
+class UnavailableScreenshot:
+    cause: ScreenshotFailure = ScreenshotFailure.UNKNOWN
+    seconds: int = 0
+
+
+NO_SCREENSHOT_FAILURE = UnavailableScreenshot()
+type ScreenshotFailures = Mapping[str, UnavailableScreenshot]
+
+
+@dataclass
+class RenderScreenshots:
+    """Use one snapshot for a render. Keep the outcomes that the detail shows."""
+    failures: ScreenshotFailures
+    used: dict[str, UnavailableScreenshot] = field(default_factory=dict)
+
+
+_screenshots: ContextVar[RenderScreenshots | None] = ContextVar("render_screenshots", default=None)
+
+
+@contextmanager
+def screenshot_view(failures: ScreenshotFailures) -> Generator[RenderScreenshots]:
+    view = RenderScreenshots(failures)
+    token = _screenshots.set(view)
+    try:
+        yield view
+    finally:
+        _screenshots.reset(token)
+
+
+def screenshot_failure(item: list_records.ListItem, evidence_key: str, *, detail: bool = True) -> UnavailableScreenshot:
+    view = _screenshots.get()
+    if view is None or list_records.is_question_type(item):
+        return NO_SCREENSHOT_FAILURE
+    outcome = view.failures.get(evidence_key, NO_SCREENSHOT_FAILURE)
+    if detail:
+        view.used[evidence_key] = outcome
+    return outcome
+
+
+def screenshot_version(item: list_records.ListItem) -> tuple[UnavailableScreenshot, ...]:
+    report = list_records.ask_report(item)
+    if isinstance(report, list_records.ListReport):
+        failure = screenshot_failure(item, report.evidence_key, detail=False)
+        if failure.cause:
+            return (failure,)
+    return ()
 
 
 class DetailSource(StrEnum):
@@ -103,6 +180,7 @@ class ItemDetail:
     linked: bool
     held_unlinks: HeldSequenceUnlinks
     steps: DetailSteps
+    screenshots: Mapping[str, UnavailableScreenshot]
 
     def body(self) -> bytes:
         """Give new form values to each reader, so that two saves from two devices never count as one save."""
