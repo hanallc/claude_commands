@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from scripts.buildlog import treekey
 from scripts.buildlog.test_index import use_test_log
+from scripts.lint.memory_test_support import write_config_fixture
 
 use_test_log()
 
@@ -89,12 +90,24 @@ class TreeKeyTests(unittest.TestCase):
             unread = treekey.read_tree_key(str(self.repo))
         self.assertEqual(unread, treekey.KeyUnread("a changed file cannot be read: [Errno 13] Permission denied: 'README'"))
 
+        for value, reason in (("invalid", "size.standard.seconds"), ("3000000", "timeout")):
+            _ = write_config_fixture(self.base / "waits.conf", f"size.standard.seconds={value}\n")
+            with patch.dict(os.environ, CONF_DIR=str(self.base)):
+                for trusted in (True, False):
+                    unread = treekey.read_tree_key(str(self.repo), checkout_programs=trusted)
+                    assert isinstance(unread, treekey.KeyUnread)
+                    self.assertIn(reason, unread.reason)
+                self.assertIsNone(treekey.tree_key(str(self.repo)))
+                self.assertIsNone(treekey.worktree(str(self.repo)))
+
     def test_a_git_past_the_deadline_names_the_timeout(self) -> None:
-        with patch.object(treekey, "GIT_TIMEOUT_S", 0.2):
+        _ = write_config_fixture(self.base / "waits.conf", "size.standard.seconds=7\n")
+        with patch.dict(os.environ, CONF_DIR=str(self.base)):
             slow = subprocess.Popen(["git", "--no-optional-locks", "-C", str(self.repo), "status", "--porcelain"],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            with patch.object(slow, "communicate", side_effect=subprocess.TimeoutExpired(slow.args, 0.2)):
-                self.assertEqual(treekey.finish_or_reason([slow]), treekey.KeyUnread("git status --porcelain did not end in 0.2 s"))
+            with patch.object(slow, "communicate", side_effect=subprocess.TimeoutExpired(slow.args, 7)):
+                self.assertEqual(treekey.finish_or_reason([slow]), treekey.KeyUnread(
+                    "Waited 7 seconds for git status --porcelain (waits.conf size.standard.seconds)."))
 
     def test_modified_file(self) -> None:
         source = self.repo / "src" / "lib.rs"
