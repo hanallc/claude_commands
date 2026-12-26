@@ -27,7 +27,7 @@ from scripts.production.development_roles import base_kind
 from scripts.accounts import role_map, worker_names
 from scripts.agents.stop_results import MoveHandedOff, StopFailed
 from scripts.lib import conf, file_lock, machines, process_start
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.message import session_records
 from scripts.production import development_roles, staff
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
@@ -1428,7 +1428,7 @@ def find_open_profile_submission(operation: str, inputs: str) -> ProfileSubmissi
     return None
 
 
-def _write_profile_submission(saved: ProfileSubmission) -> None:
+def _write_profile_submission(saved: ProfileSubmission, *, preserve_order: bool = False) -> None:
     fields: dict[str, str | int] = {
         "request_id": saved.request_id, "inputs": saved.inputs, "preview_id": saved.preview_id,
         "operation_id": saved.operation_id, "preview": saved.preview, "result": saved.result}
@@ -1440,7 +1440,14 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
         fields["registry"] = saved.registry
     if saved.pilot is not None:
         fields["pilot"] = saved.pilot
-    write_text_atomic(_profile_submission_path(saved.request_id), json.dumps(fields), new_file_mode=0o600)
+    path = _profile_submission_path(saved.request_id)
+    if not preserve_order:
+        return write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+    before = path.stat()
+    with prepared_replacement(path, json.dumps(fields), mode=0o600) as temporary:
+        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        _ = temporary.replace(path)
+        sync_folder(path.parent)
 
 
 def profile_submission_is_running(saved: ProfileSubmission) -> bool:
@@ -1479,13 +1486,16 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
                     _write_profile_submission(replace(current, owner=None))
 
 
-def finish_profile_submission(submission: ProfileSubmission, result: str) -> None:
+def finish_profile_submission(submission: ProfileSubmission, result: str, *, interrupted: bool = False) -> None:
     """Save the terminal result before returning the reply."""
     with claim_lock():
         current = read_profile_submission(submission.request_id, submission.inputs, submission.preview_id)
-        if current != submission or submission.owner is None:
+        if interrupted:
+            if current != submission or submission.result or profile_submission_is_running(submission):
+                return
+        elif current != submission or submission.owner is None:
             raise ValueError("the profile move no longer owns this request")
-        _write_profile_submission(replace(submission, result=result, owner=None))
+        _write_profile_submission(replace(submission, result=result, owner=None), preserve_order=interrupted)
 
 
 def record_profile_submission_progress(submission: ProfileSubmission, progress: str) -> ProfileSubmission:

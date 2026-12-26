@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from inspect import stack
 from itertools import product
 from pathlib import Path
@@ -31,10 +32,11 @@ from unittest.mock import Mock, patch
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
+from scripts.accounts import accounts, moves, next_moves, pane_moves, role_map, test_accounts, worker_names
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_models_registry import write_registry
 from scripts.lib import file_lock, machines, models_registry, operation_deadline, process_start as process_probe, unit_runs
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
@@ -44,13 +46,13 @@ from scripts.production import staff, session_staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id,
 )
-from scripts.agents import inventory, member_account, pane_record, remote, restart, stop_results, stop_resume, worker_lifecycle
+from scripts.agents import inventory, member_account, member_launch, pane_record, remote, restart, set_model, stop_results, stop_resume, worker_lifecycle
 from scripts.whoami import account, agent_accounts, note_file, quota_alert
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
 
 if TYPE_CHECKING:
-    from scripts.accounts.test_accounts import PaneWorkerMoveTests
+    from scripts.agents.test_worker_switch import WorkerSwitchCommandTests
     from scripts.accounts.test_stop_move import StopMoveTests
 
 
@@ -89,9 +91,7 @@ def old_pin_authority(arguments: tuple[str, ...]) -> Generator[None]:
 
 class DirectorAccountMoveTests(unittest.TestCase):
     def test_an_account_move_keeps_claude_when_the_role_names_codex(self) -> None:
-        from scripts.agents import member_launch
         from scripts.agents.test_stop_resume import StopResumeTests
-        from scripts.lib.test_models_registry import write_registry
 
         for kind in ("unit", "showrunner"):
             with self.subTest(kind=kind), ExitStack() as scope:
@@ -2359,8 +2359,6 @@ class WorkerGroupPendingTests(StaffTestCase):
 
 
     def test_account_moves_stop_fixed_workers_and_keep_pending_rows_in_both_families(self) -> None:
-        from scripts.lib.test_models_registry import write_registry
-
         _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
         for family in ("claude", "codex"):
             for target in ("codex1", "claude1"):
@@ -2477,7 +2475,7 @@ def record_move_files() -> Generator[MoveFileTrace]:
 
 class WorkerGroupAdmissionTests(unittest.TestCase):
     @staticmethod
-    def continuation_transcript(fixture: PaneWorkerMoveTests, worker: staff.StaffRow, target: str) -> Path:
+    def continuation_transcript(fixture: test_accounts.PaneWorkerMoveTests, worker: staff.StaffRow, target: str) -> Path:
         if target.startswith("codex"):
             return fixture.root / f".{target}" / "sessions" / f"rollout-{worker.current_session}.jsonl"
         return Path.home() / f".{target}" / "projects" / "fixture" / f"{worker.current_session}.jsonl"
@@ -2491,7 +2489,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             _ = stream.write(json.dumps(entry) + "\n")
 
     @staticmethod
-    def record_pane_receipts(fixture: PaneWorkerMoveTests, worker: staff.StaffRow, target: str) -> None:
+    def record_pane_receipts(fixture: test_accounts.PaneWorkerMoveTests, worker: staff.StaffRow, target: str) -> None:
         from scripts.herdr.test_worker_panes import PaneWorld
 
         world = cast(object, fixture.world)
@@ -2507,7 +2505,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         _ = fixture.enterContext(patch.object(world, "run", side_effect=record_prompt))
 
-    def use_pane_peer(self, fixture: PaneWorkerMoveTests) -> Callable[[tuple[str, ...]], str]:
+    def use_pane_peer(self, fixture: test_accounts.PaneWorkerMoveTests) -> Callable[[tuple[str, ...]], str]:
         authority_store = moves.store_file()
         peer_store = fixture.root / "peer-state" / "moves.jsonl"
         _ = fixture.enterContext(patch.object(moves, "store_file", return_value=peer_store))
@@ -2575,9 +2573,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.exercise_old_authority_worker("i1716-gomez-4-old-authority-worker", development=True)
 
     def exercise_old_authority_worker(self, name: str, *, development: bool) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=development, replay_test_move=development))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=development, replay_test_move=development))
         worker = fixture.worker(name)
         fixture.dispatch(worker)
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture selection.",
@@ -2630,7 +2626,6 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             ])
 
     def test_worker_group_recovers_the_admitted_move(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         boundaries = ((moves, "queue_member_move"), (moves, "admit_member_move"), (moves, "pin_member"),
                       (moves, "pin-error"), (moves, "pin-refused"),
@@ -2639,13 +2634,11 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                       (moves, "finish_member_move"))
         for module, boundary in boundaries:
             with self.subTest(boundary=boundary), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
                 self.exercise_worker_restart(fixture, module, boundary)
 
     def test_worker_move_renews_its_claim_and_stops_renewing_on_exit(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-4-claim-lease")
         fixture.dispatch(worker)
@@ -2700,9 +2693,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertIn("could not refresh the admitted move claim: Fixture renewal failed once.", errors.getvalue())
 
     def test_account_moves_race_a_new_workers_selection(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("codex2")
         worker = fixture.worker("i1716-gomez-4-racing-worker", family="codex")
         fixture.dispatch(worker)
@@ -2749,9 +2740,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
     def test_remote_worker_pin_checks_release_the_run_and_worker_locks(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-4-remote-worker")
         fixture.dispatch(worker)
@@ -2783,9 +2772,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertEqual(len(fixture.world.launches), 1)
 
     def test_peer_finishes_the_authority_generation_after_a_lost_finish_call(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-2-peer-finish")
         fixture.dispatch(worker)
@@ -2835,9 +2822,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertEqual(len([command for command in fixture.world.commands if command[:2] == ("agent", "prompt")]), 1)
 
     def test_a_page_save_of_an_idle_worker_takes_no_claim_at_the_authority(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         worker = fixture.worker(live=False)
         fixture.dispatch(worker, status="completed")
         _ = fixture.world.locations.pop("w1:p1")
@@ -2880,9 +2865,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
     def test_a_page_save_to_the_account_of_an_idle_pane_writes_the_pin_and_closes_the_pane(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         worker = fixture.worker(live=False)
         fixture.dispatch(worker, status="completed")
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture selection.",
@@ -2899,12 +2882,11 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         fixture.stop.assert_not_called()
 
     def test_an_idle_worker_keeps_its_pane_when_the_save_selects_the_running_account(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         cases = ("page", "hand", "paused", "exited", "leave", "group", "claim", "superseded")
         for status, case in product(("completed", "active"), cases):
             with self.subTest(status=status, case=case), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests())
                 worker = fixture.worker()
                 fixture.dispatch(worker, status=status)
                 if case == "paused":
@@ -2976,7 +2958,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                     self.assertEqual((current.current_session, current.paused, current.exited),
                                      (worker.current_session, worker.paused, worker.exited))
 
-    def exercise_worker_restart(self, fixture: PaneWorkerMoveTests, module: ModuleType, boundary: str) -> None:
+    def exercise_worker_restart(self, fixture: test_accounts.PaneWorkerMoveTests, module: ModuleType, boundary: str) -> None:
         set_test_account("claude2")
         worker = fixture.worker(f"i1716-gomez-4-ordinary-{boundary}")
         fixture.dispatch(worker)
@@ -3054,14 +3036,13 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in fixture.stop.call_args_list], [worker.id])
 
     def test_save_replaces_a_move_to_another_account_without_a_prompt(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         stops = {"admitted": (moves, "pin_member"), "saved": (moves, "finish_member_move"),
                  "finished": (pane_moves, "_finish_worker_authority"), "peer": (moves, "finish_authority_member_move"),
                  "unbound": (moves, "bind_authority_member_move"), "group": (moves, "pin_member")}
         for case in ("open", "submitted", "native", *stops):
             with self.subTest(case=case), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests())
                 worker = fixture.worker()
                 fixture.dispatch(worker)
                 now = datetime.now(timezone.utc)
@@ -3145,9 +3126,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 fixture.stop.assert_not_called()
 
     def test_worker_move_confirms_a_prompt_without_a_transcript(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-8-delayed-receipt")
         fixture.dispatch(worker)
@@ -3161,7 +3140,6 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertEqual(len(fixture.world.launches), 1)
 
     def test_only_claude_accepts_a_paste_tag_around_a_submitted_continuation(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.production import worker_admission
 
         cases: tuple[tuple[Literal["claude", "codex"], bool, int], ...] = (
@@ -3169,7 +3147,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         )
         for family, tagged, sends in cases:
             with self.subTest(family=family, tagged=tagged), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
                 target = f"{family}2"
                 set_test_account(target)
                 worker = fixture.worker("i1716-gomez-2-paste", family=family)
@@ -3197,11 +3175,10 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 self.assertEqual(confirmed.continuation, replace(intent, delivery=moves.ContinuationDelivery.CONFIRMED))
 
     def test_cli_and_accounts_keep_the_move_pending_until_continuation_is_proved(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         for late_receipt in (True, False):
             with self.subTest(late_receipt=late_receipt), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
                 set_test_account("claude2")
                 worker = fixture.worker(f"i1716-gomez-2-continuation-{late_receipt}")
                 fixture.dispatch(worker)
@@ -3258,14 +3235,153 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
 
 class ProfileWorkerGroupTests(unittest.TestCase):
+    failure: str = "The save did not finish. Select Move and save again."
+
+    @contextmanager
+    def idle_worker(self, family: staff.NativeFamily = "claude", *, pane: bool = False
+                    ) -> Generator[tuple[WorkerSwitchCommandTests, staff.StaffRow]]:
+        from scripts.agents.test_worker_switch import WorkerSwitchCommandTests
+
+        with ExitStack() as scope:
+            case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+            row = case.worker(family, open_task=False)
+            ready = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+            capacity = accounts.ProfileAccountCapacity(ready.label, (ready, replace(ready, label="claude1")))
+            with case.connected(row), patch.object(accounts, "profile_account_capacity", return_value=capacity):
+                if not pane:
+                    case.close_pane(row)
+                yield case, row
+                self.assertEqual((case.fixture.world.requests, case.prompts), ([], []))
+
+    def check_interrupted_save(self, state: str, account_label: str = "") -> None:
+        from scripts.review_links import console
+
+        with patch.object(next_moves, "read_profile_next_moves", return_value=()):
+            _ = accounts.run_queued_profile_moves(datetime.now(timezone.utc))
+        [receipt] = cast(Callable[[], list[dict[str, object]]], vars(console)["_move_receipts"])()
+        expected = self.failure if state == "failed" else ""
+        self.assertEqual((receipt["state"], receipt["reason"]), (state, expected))
+        self.assertEqual(receipt.get("short_reason", receipt["reason"]), expected)
+        report = cast(moves.ModelPreview, json.loads(next(moves.profile_submissions()).result))
+        self.assertEqual(report.get("members", [])[0].get("short_reason", ""), expected)
+        if account_label:
+            self.assertEqual(report["account"], account_label)
+
+    def test_interrupted_idle_worker_save_reports_the_pin_and_allows_another_save(self) -> None:
+        for step, state in (("pin_member", "failed"), ("finish_profile_submission", "saved")):
+            with self.subTest(step=step), self.idle_worker() as (case, row):
+                self.assertTrue(moves.pin_member(row.id, "showrunners", "claude1", test_member=False))
+                with patch.object(moves, step, side_effect=SystemExit), self.assertRaises(SystemExit):
+                    _ = case.submit_account(row, "claude2", "interrupted")
+                [saved] = moves.profile_submissions()
+                with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview) as running:
+                    set_model.recover_idle_worker_saves()
+                    self.assertEqual(moves.profile_submission_for_request(saved.request_id), running)
+                self.check_interrupted_save(state)
+                case.save_account(row, "claude2", "again")
+                case.assert_account_saved(row, "claude2")
+
+    def test_codex_save_uses_the_group_account(self) -> None:
+        for local in (True, False):
+            with self.subTest(local=local), self.idle_worker("codex") as (case, row):
+                case.set_workers_role("codex2")
+                with patch.object(moves, "finish_profile_submission", side_effect=SystemExit), self.assertRaises(SystemExit):
+                    _ = case.submit_account(row, "codex2", "interrupted")
+                def machine(item: staff.StaffRow) -> str:
+                    return "" if item.id == row.id else remote.local_machine() if local else "other"
+
+                with patch.object(staff, "member_machine", side_effect=machine):
+                    self.check_interrupted_save("saved" if local else "failed")
+
+    def test_repeated_save_ends_after_a_session_change(self) -> None:
+        for change in ("before pin", "session", "account"):
+            with self.subTest(change=change), self.idle_worker() as (case, row):
+                action = case.preview_account(row, "claude2", "interrupted")
+                step = "pin_member" if change == "before pin" else "finish_profile_submission"
+                with patch.object(moves, step, side_effect=SystemExit), self.assertRaises(SystemExit):
+                    _ = case.post_account(row, "claude2", "interrupted", action)
+                if change == "account":
+                    self.assertTrue(moves.pin_member(row.id, "showrunners", "claude1", test_member=False))
+                else:
+                    row = staff.update_current_session(row.current_session, staff.StaffId(fixture_runtime_id("changed")))
+                reply, _ = case.post_account(row, "claude2", "interrupted", action)
+                self.assertEqual((reply["state"], reply["reason"]), ("failed", self.failure))
+                case.save_account(row, "claude2", "again")
+
+    def test_interrupted_profile_needs_the_account_and_the_open_pane(self) -> None:
+        for change in ("remove", "open", "keep"):
+            with self.subTest(change=change), self.idle_worker(pane=change == "open") as (case, row):
+                scope = moves.ProfileMoveScope("worker", row.id)
+                if change == "remove":
+                    _ = write_registry(case.registry, {"roles": {"worker.implement": "codex:gpt-test:high"}}, update=True)
+                    self.assertTrue(moves.pin_member(row.id, "workers", "codex2", test_member=False,
+                                                     action=moves.MemberPinAction.PROFILE))
+                    target = moves.ProfileMoveTarget(remove_override=True)
+                    stop = patch.object(moves, "pin_member", side_effect=SystemExit)
+                elif change == "keep":
+                    self.assertTrue(moves.pin_member(row.id, "showrunners", "claude2", test_member=False))
+                    target = moves.ProfileMoveTarget("opus", "medium", "claude1")
+                    absent = set_model.SessionResult(set_model.SessionState.ABSENT)
+                    _ = self.enterContext(patch.object(set_model, "_profile_account_proof", return_value=absent))
+                    stop = patch.object(moves, "finish_profile_submission", side_effect=SystemExit)
+                else:
+                    target = moves.ProfileMoveTarget("opus", "medium")
+                    stop = patch.object(set_model, "_update_sessions", side_effect=SystemExit)
+                preview = accounts.preview_move(scope, target, "interrupted")
+                self.assertTrue(preview["eligible"], preview)
+                with stop, self.assertRaises(SystemExit):
+                    _ = accounts.apply_move(preview["preview_id"], "interrupted", scope=scope, target=target)
+                if change == "keep":
+                    self.check_interrupted_save("saved", "claude2")
+                else:
+                    self.check_interrupted_save("failed")
+
+    def test_newer_finished_save_ends_the_older_request(self) -> None:
+        with self.idle_worker() as (case, row):
+            with patch.object(moves, "finish_profile_submission", side_effect=SystemExit), self.assertRaises(SystemExit):
+                _ = case.submit_account(row, "claude2", "older")
+            with patch.object(set_model, "recover_idle_worker_saves"):
+                case.save_account(row, "claude2", "newer")
+            set_model.recover_idle_worker_saves()
+            saved, newer = moves.profile_submissions()
+            self.assertEqual((saved.request_id, newer.request_id), ("older", "newer"))
+            self.assertEqual(cast(moves.ModelPreview, json.loads(saved.result))["reason"], self.failure)
+
+    def test_malformed_preview_allows_a_queued_move(self) -> None:
+        with self.idle_worker() as (case, row):
+            scope = moves.ProfileMoveScope("worker", row.id)
+            target = moves.ProfileMoveTarget("gpt-test", "high", "codex2")
+            with patch.object(moves, "finish_profile_submission", side_effect=SystemExit), self.assertRaises(SystemExit):
+                _ = case.submit_account(row, "claude2", "older")
+            with moves.claim_profile_submission("bad", moves.profile_submission_inputs(scope, target), "bad", "[]"):
+                pass
+            now = datetime.now(timezone.utc)
+            entry = next_moves.ProfileNextMove("queued", case.registry, scope, target, "codex", next_moves.TargetReset(now), now)
+            broken = replace(entry, id="broken")
+            receipts = moves.store_file().parent / "profile-move-requests"
+            _ = (receipts / f"{sha256(broken.controller_request.encode()).hexdigest()}.json").write_text("{")
+            with (patch.object(next_moves, "read_profile_next_moves", return_value=(broken, entry)),
+                  patch.object(accounts, "_launch_queued_profile_moves") as launch):
+                _ = accounts.run_queued_profile_moves(now, detached=True)
+                launch.assert_called_once_with((entry.controller_request,))
+            self.assertEqual(cast(moves.ModelPreview, json.loads(next(moves.profile_submissions()).result)).get("status"), "scheduled")
+
+    def test_new_save_closes_the_idle_worker_profile_before_it_changes_the_settings(self) -> None:
+        with self.idle_worker() as (case, row):
+            with patch.object(moves, "finish_profile_submission", side_effect=SystemExit), self.assertRaises(SystemExit):
+                _ = case.move(row, "codex", "interrupted")
+            self.assertEqual(case.move(row, "claude", "again", "claude2").exit_code, 0)
+            self.assertEqual(member_launch.configured_launch(row.id).account.label, "claude2")
+            saved, _ = moves.profile_submissions()
+            self.assertEqual(cast(moves.ModelPreview, json.loads(saved.result)).get("status"), "scheduled")
+            case.assert_account_saved(row, "claude2")
+
     def test_live_worker_profile_preview_and_submit_use_the_role_default(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-        from scripts.agents import set_model, shutdown
-        from scripts.lib.test_models_registry import write_registry
+        from scripts.agents import shutdown
         from scripts.message import codex_daemon
         from scripts.production import unit_lookup
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         registry = fixture.root / "conf/models.conf"
         _ = write_registry(registry, {"roles": {
             "worker.implement": "codex:sol:high", "worker.test": "codex:sol:high",
@@ -3305,10 +3421,9 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 self.assertEqual(saved["roles"][key], "codex:sol:medium")
 
     def test_live_set_model_keeps_the_account_usage_errors(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.agents import shutdown
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         registry = fixture.root / "conf/models.conf"
         live = fixture.owner
         before = registry.read_bytes()
@@ -3332,9 +3447,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         self.assertEqual(registry.read_bytes(), before)
 
     @staticmethod
-    def profile_registry(fixture: PaneWorkerMoveTests, family: staff.NativeFamily) -> Path:
-        from scripts.lib.test_models_registry import write_registry
-
+    def profile_registry(fixture: test_accounts.PaneWorkerMoveTests, family: staff.NativeFamily) -> Path:
         registry = fixture.root / "conf/models.conf"
         model = "opus" if family == "claude" else "gpt-test"
         return write_registry(registry, {"roles": {
@@ -3344,10 +3457,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         }}, update=True)
 
     def test_a_paused_worker_saves_the_profile_for_its_next_authorized_start(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-        from scripts.agents import member_launch, set_model
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         set_test_account("codex2")
         worker = fixture.worker("i1716-gomez-2-paused-worker", live=False)
         fixture.dispatch(worker, status="completed")
@@ -3376,11 +3486,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-test", "high"))
 
     def test_queued_profile_uses_the_now_controller_and_reuses_its_receipt(self) -> None:
-        from scripts.accounts import next_moves
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-        from scripts.agents import member_launch
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         set_test_account("codex2")
         worker = fixture.worker("i1716-fixture-queued-worker", live=False)
         fixture.dispatch(worker, status="completed")
@@ -3445,10 +3551,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-test", "high"))
 
     def test_same_family_profile_waits_for_the_account_and_recovers_publication(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-        from scripts.agents import set_model
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True))
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-fixture-combined-worker")
         fixture.dispatch(worker, status="active")
         registry = self.profile_registry(fixture, "claude")
@@ -3498,14 +3601,13 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             self.assertEqual(submit(), recovered)
 
     def test_profile_account_move_uses_native_proof_and_keeps_completed_work(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.test_models_registry import claude_catalog_environment
 
         for condition in ("lost-progress", "wrong-account", "idle", "live"):
             with self.subTest(condition=condition), ExitStack() as stack:
-                fixture = set_up_fixture(stack.callback, PaneWorkerMoveTests(test_roles=condition != "live"))
+                fixture = set_up_fixture(stack.callback, test_accounts.PaneWorkerMoveTests(test_roles=condition != "live"))
                 world = cast(object, fixture.world)
                 assert isinstance(world, PaneWorld)
                 _ = stack.enter_context(world.process_starts())
@@ -3513,8 +3615,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 _ = cast(object, stack.enter_context(patch.dict(os.environ, {"PATH": catalog["PATH"]})))
                 self.exercise_profile_account_move(fixture, condition)
 
-    def exercise_profile_account_move(self, fixture: PaneWorkerMoveTests, condition: str) -> None:
-        from scripts.agents import set_model
+    def exercise_profile_account_move(self, fixture: test_accounts.PaneWorkerMoveTests, condition: str) -> None:
         from scripts.message import codex_daemon
         from scripts.production import unit_lookup
 
@@ -3609,7 +3710,6 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 self.assertEqual((result.report.get("status"), result.report.get("observed_account")), ("confirmed", "claude2"))
 
     def test_profile_group_moves_only_the_ordinary_worker_in_each_direction(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         cases: tuple[tuple[staff.NativeFamily, str], ...] = (
             ("claude", "normal"), ("codex", "normal"), ("codex", "destination-exits"), ("codex", "newer-request"),
@@ -3617,12 +3717,12 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         )
         for family, condition in cases:
             with self.subTest(source=family, condition=condition), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True))
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests(test_roles=True))
                 self.exercise_profile_group(fixture, family, condition=condition)
 
-    def exercise_profile_group(self, fixture: PaneWorkerMoveTests, family: staff.NativeFamily, *,
+    def exercise_profile_group(self, fixture: test_accounts.PaneWorkerMoveTests, family: staff.NativeFamily, *,
                                condition: str) -> None:
-        from scripts.agents import catch_up, member_launch, set_model, shutdown_record
+        from scripts.agents import catch_up, shutdown_record
         from scripts.agents.test_stop_resume import ProfileSwitchPeer
         from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib import session_folder
@@ -4177,7 +4277,6 @@ class NativeGroupAdmissionTests(unittest.TestCase):
                            family: Literal["claude", "codex"], source: str,
                            start: Callable[[str], None], continuations: list[str]) -> None:
         from scripts.agents import codex_trust
-        from scripts.lib.test_models_registry import write_registry
         from scripts.production import unit_lookup, worker
         from scripts.worktree import worktree_links
 
@@ -4366,8 +4465,6 @@ class NativeGroupAdmissionTests(unittest.TestCase):
                 self.check_hand_move_keeps_worker_group_request(fixture, saved=saved)
 
     def check_hand_move_keeps_worker_group_request(self, fixture: StopMoveTests, *, saved: str) -> None:
-        from scripts.lib.test_models_registry import write_registry
-
         _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
         unit = self.unit(fixture, "i1716-gomez-4-worker-parent")
         name = "i1716-gomez-4-hand-worker"

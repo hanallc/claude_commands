@@ -2001,6 +2001,10 @@ A model of the other program starts the [program change](shutdown-and-restart.md
 A live worker with no open task changes its account or its program at its next assignment.
 Its open pane takes a new model or effort of the same program at once.
 An account change alone is also saved for a worker that has no open pane.
+The next **Save** checks an interrupted request for an idle worker on either machine. Only natedev also checks on a timer.
+If the check cannot read the staff record, the request stays **Pending** until the next check.
+Recovery starts no worker. It shows **Saved** only for a closed pane with the requested settings for the next task.
+An older request or a change that the check cannot confirm shows “Not moved: The save did not finish. Select Move and save again.”
 For a change that waits, the window does not show **When**.
 Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
 For a live worker, the window does not show **When** and does not say "now" in these cases:
