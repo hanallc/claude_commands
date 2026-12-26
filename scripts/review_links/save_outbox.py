@@ -180,6 +180,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function update(entry){
   if(!entry.stored) return;
   const saved=read(entry.key);
+  if(saved?.refusalRead) entry.refusalRead=true;
   if(saved && saved!==unavailable && !saved.final) write(entry);
   else if(saved?.final && entry.final && (entry.confirmed || entry.refused)) write(entry);
  }
@@ -431,19 +432,42 @@ SCRIPT = r'''window.saveOutbox || (() => {
    Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
  }
  function handlesRefusal(id){return readers.has(id) || shown.has(id);}
+ // The hold can have both stored replies and requests that still wait for the same reply.
+ function joinedIds(hold,clear=false){
+  const ids=new Set([hold]);
+  try{
+   for(const key of Object.keys(localStorage)){
+    if(!key.startsWith(prefix) && !key.startsWith(refusedPrefix)) continue;
+    const record=read(key);
+    if(record?.hold!==hold) continue;
+    if(key.startsWith(refusedPrefix)) ids.add(key.slice(refusedPrefix.length));
+    else{
+     ids.add(record.id);
+     if(clear && !record.final){
+      record.refusalRead=true;
+      const live=active.get(key);
+      if(live) live.refusalRead=true;
+      write(record);
+     }
+    }
+   }
+  }catch{}
+  return ids;
+ }
  function linkHold({id,hold}){
-  if(!hold || hold===id) return;
+  if(!hold) return;
   const reader=readers.get(hold) ?? readers.get(id);
   if(reader){
    readers.set(id,reader);
-   readers.set(hold,reader);
+   reader.hold=hold;
+   for(const joined of joinedIds(hold)) readers.set(joined,reader);
   }
  }
  function offerRefusal(){
   window.dispatchEvent(new Event('console-refusal-ready'));
  }
  function storeRefusal({id,hold,path,body,hasWords,itemKey,final}){
-  if(shown.has(id) || shown.has(hold)) return;
+  if(shown.has(id) || shown.has(hold) || read(prefix+id)?.refusalRead) return;
   try{localStorage.setItem(refusedPrefix+id,JSON.stringify({path,hold,body,hasWords,itemKey,reply:final}));}catch{}
   if(!handlesRefusal(id) && !handlesRefusal(hold)) queueMicrotask(offerRefusal);
  }
@@ -454,8 +478,16 @@ SCRIPT = r'''window.saveOutbox || (() => {
   }catch{return '';}
  }
  function refusalShown(id){
-  shown.add(id);
-  try{localStorage.removeItem(refusedPrefix+id);}catch{}
+  if(!id) return;
+  const reader=readers.get(id);
+  const hold=reader?.hold || read(refusedPrefix+id)?.hold || id;
+  const ids=joinedIds(hold,true);
+  ids.add(id);
+  for(const key of ids){
+   shown.add(key);
+   try{localStorage.removeItem(refusedPrefix+key);}catch{}
+  }
+  reader?.release();
  }
  function storedRefusal(id){
   const direct=read(refusedPrefix+id);
@@ -485,19 +517,17 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(response.ok || response.headers.get('X-Send-Hold-Outcome')==='undone'){release();return response;}
    // The refusal itself is the draft until the editor saves or cancels it.
    if(view.heldFetch?.itemPress?.(entry)?.edits) return response;
-   timer=view.setTimeout(()=>{
-    for(const [key,reader] of readers) if(reader===receive) refusalShown(key);
-    release();
-   },refusalGraceMs);
+   timer=view.setTimeout(()=>refusalShown(id),refusalGraceMs);
    return response;
   }
   receive.release=release;
   readers.set(id,receive);
-  if(entry) linkHold(entry);
+  linkHold({id,hold:entry?.hold || id});
   view.addEventListener('pagehide',release,{once:true});
   return receive;
  }
  function updateEdit(id,words){
+  if(!id) return;
   const key=refusedPrefix+id,record=read(key);
   if(!record || record===unavailable) return;
   const fields=new URLSearchParams(record.body);
@@ -506,11 +536,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
    fields.set('words',JSON.stringify([before,words]));
    localStorage.setItem(key,JSON.stringify({...record,body:fields.toString()}));
   }catch{}
- }
- function discardEdit(id){
-  if(!id) return;
-  readers.get(id)?.release();
-  refusalShown(id);
  }
  function refusals(path){
   let keys;
@@ -526,9 +551,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
   });
  }
  function takeRefusals(path){
-  const records=refusals(path);
-  for(const {id} of records) refusalShown(id);
-  return records;
+  return refusals(path).filter(({id,hold})=>{
+   if(handlesRefusal(id) || handlesRefusal(hold)) return false;
+   refusalShown(id);
+   return true;
+  });
  }
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
@@ -558,7 +585,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   entry.final={status:response.status,headers:[...response.headers],
    body:response.body===null ? null : await response.clone().text()};
   remember(entry.key,entry.final);
-  if(entry.keepRefusal && !response.ok && outcome!=='undone') storeRefusal(entry);
+  if(entry.keepRefusal && !entry.refusalRead && !response.ok && outcome!=='undone') storeRefusal(entry);
   update(entry);
   void confirm(entry,returned);
   return response;
@@ -727,10 +754,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
    .sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order);
   for(const entry of entries) void send(entry);
  }
+ // A sequence can read a hold before the page resumes its sends.
+ for(const entry of waiting()) if(entry.refusalRead) shown.add(entry.hold || entry.id);
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,readHere,refusals,handlesRefusal,discardEdit,updateEdit,
+ window.saveOutbox={start,send,readHere,refusals,handlesRefusal,refusalShown,updateEdit,
   wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id) || storedRefusal(id)),
   resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});

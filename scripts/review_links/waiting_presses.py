@@ -148,7 +148,9 @@ function waitingPress(entry){
  }
  const action=fields.get('action');
  if(!item || !waitingPressPaths.list.includes(path) || !action || waitingPressPaths.pageActions.includes(action)) return null;
- const answer=['answer-question','question'].includes(action) && fields.get('question_id') || '',edits=waitingPressPaths.edits.includes(action);
+ const answer=['answer-question','question'].includes(action) && fields.get('question_id') || '';
+ // Undo sends the previous title. It has no editor draft.
+ const edits=waitingPressPaths.edits.includes(action) && !(action==='edit-title' && entry.hasWords===false);
  let words=waitingPressPaths.withWords.includes(action) ? press.words : '';
  if(edits){
   let pair;

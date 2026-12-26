@@ -10583,16 +10583,22 @@ function returnStudioWords([id,sent,kind],message){
 }
 function giveBackWords(entry,message){
  returnStudioWords(entry,message);
+ saveOutbox.refusalShown(entry[1].requestId);
  loadDraftRows();
  tableView.apply(false);
 }
+const studioCardHost=window.frameElement?.hasAttribute('data-studio-card-host');
 const refusedPressPaths=[...waitingPressPaths.list,...waitingPressPaths.go,
  waitingPressPaths.card,waitingPressPaths.review,waitingPressPaths.clear];
 /** Read one refusal at a time. Leave each record until the page shows its reason. */
 function returnRefusals(){
+ const card=studioCardHost && activeListCard()?.item;
+ if(studioCardHost && !recordDetails(card)?.querySelector('[data-list-item-content]')) return;
  for(const path of refusedPressPaths) for(const refusal of saveOutbox.refusals(path)){
   const press=waitingPress(refusal);
-  if(!press || saveOutbox.handlesRefusal(refusal.hold) || sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
+  if(!press || saveOutbox.handlesRefusal(refusal.id) || saveOutbox.handlesRefusal(refusal.hold)) continue;
+  if(!studioCardHost && sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
+  if(studioCardHost && resolveListKey(content,press.item)!==card.dataset.key) continue;
   saveOutbox.readHere(refusal.id,window)(refusal.response);
   showRefusal(press,refusal,refusal.reason || reviewUnreadableSave);
  }
@@ -10610,24 +10616,30 @@ function showRefusal(press,{path,body},reason){
  // The browser keeps the words of a Go until they arrive, so their notice shows this reason.
  const fields=new URLSearchParams(body);
  const kept=isGo && fields.get('delivery-mode')!=='retry' && unresolvedActionWords.get(key)?.get(goWordsId(fields));
- if(kept){kept.refused=reason;return;}
+ if(kept){
+  kept.refused=reason;
+  unsentGoNotice(rowIn(content,key) ?? {dataset:{key,number:key.split('/L').at(-1)}},kept,reason);
+  return;
+ }
  if(words && press.composer && !isGo){
   const draft=drafts.get(key);
   const returned=draft?.words===press.words ? '' : press.words;
-  giveBackWords([key,{words:returned},'words'],reason);
+  giveBackWords([key,{words:returned,requestId:press.id},'words'],reason);
   return;
  }
  const number=key.split('/L').at(-1),label=key ? 'Item '+number : 'Close item';
  const message=reason+(words ? ' You wrote: “'+words+'”' : '');
  const item=rowIn(content,key) ?? {dataset:{key,number},querySelector:()=>null};
  const questionKey=!isGo && path!==waitingPressPaths.clear && press.answer || undefined;
- tableView.showActionResult(item,undefined,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
+ const view=studioCardHost ? activeListCard().view : tableView;
+ view.showActionResult(item,undefined,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
 }
 function restoreStudioDrafts(){
  let owner=window;
  try{if(window.top.saveOutbox===saveOutbox) owner=window.top;}catch{}
  owner.addEventListener('console-refusal-ready',returnRefusals);
  addEventListener('pagehide',()=>owner.removeEventListener('console-refusal-ready',returnRefusals));
+ if(studioCardHost) return;
  repairRequests.followStored();
  queueMicrotask(returnRefusals);
  followSentWords(sentWords,(entry,message)=>{
@@ -10752,6 +10764,7 @@ const repairRequests=(()=>{
     response.status>=400 && response.status<500 && !listHoldMissing(response,result);
    if(!accepted && (state==='refused' || refused)){
     complete(key,id,false);
+    saveOutbox.refusalShown(holdId);
     return {refusal:result?.reason || reviewUnreadableSave};
    }
    return {error:result?.reason || 'The Not fixed result is unavailable.'};
@@ -10810,7 +10823,8 @@ const repairRequests=(()=>{
     complete(key,payload.request,false);
     const reason=response.headers.get('X-Send-Hold-Outcome')==='undone' ? new SendUndone().message :
      result?.reason || reviewUnreadableSave;
-    giveBackWords([key,{words:''},'words'],reason);
+    const words=drafts.get(key)?.words?.includes(payload.words) ? '' : payload.words;
+    giveBackWords([key,{words,requestId:hold},'words'],reason);
     syncOpenForm();
    })();
   }
@@ -11089,6 +11103,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
   restoreEditors(item);
+  if(view!==tableView && studioCardHost) returnRefusals();
   markSavedAnswers([item]);
   const old=detail.querySelector('[data-old-detail]');
   if(old) void replaceOldDetail(key,view,old);
@@ -12014,7 +12029,7 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  itemKey:key=>resolveListKey(content,key),
  itemRoot:()=>listOverlay,dialog:()=>reviewDialog,seconds:()=>content.dataset.refreshSeconds,
  // A Studio card host shows one item, so it reads no rows.
- enabled:!window.frameElement?.hasAttribute('data-studio-card-host'),
+ enabled:!studioCardHost,
  savedGo:(key,result)=>{
   const row=rowIn(content,key) ?? pendingStudioRows.get(resolveListKey(content,key));
   if(!row) return;
@@ -13928,7 +13943,8 @@ function bindFeedbackForm(form,view=tableView){
      if(current?.item_state==='Working'){
       priority.started=true;
       applySavedState(current,{metadataOnly:true});
-      error.message='The item is ''' + working_label + r'''. The top priority save failed. '+error.message;
+      if(!error.message.includes('The top priority save failed.'))
+       error.message='The item is ''' + working_label + r'''. The top priority save failed. '+error.message;
      }
     }
 '''), r'''    const wasHidden=item.hidden;
@@ -14003,6 +14019,7 @@ function bindFeedbackForm(form,view=tableView){
     if(asksQuestion) void stops.askEnded(key,saved && !notApplied);
     const submitted=drafts.get(key);
     if(submitted?.stamp===stampAtSubmit){
+     if(!saved) saveOutbox.refusalShown(action==='schedule' ? submitted.schedule?.requestId : submitted.requestId);
      if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
      // A reload must still follow a Tell that waits for its delivery.
      else if(!saved || !typedTell) delete submitted.requestId;
@@ -14660,7 +14677,9 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   // The delivery status can change. A refusal of Retry belongs to the press itself.
   if(retry && error){
    const label='Item '+item.dataset.number;
-   view.showActionResult(active,submission,label,{kind:'failure',message:error,hiddenMessage:label+': '+error});
+   const target=view.openItem ? view : tableView;
+   target.showActionResult(target===view ? active : rowIn(content,key) ?? item,submission,label,
+    {kind:'failure',message:error,hiddenMessage:label+': '+error});
    return;
   }
   if(message.trim()){
@@ -16270,7 +16289,7 @@ async function saveListTitle(key,signed,before,title,{undo=false}={}){
  const answer=undo ? null : readEditedAnswer(key);
  let saved=false,applied=true,result;
  try{
-  result=await postListEdit(body,'The title could not be saved.',{hasWords:Boolean(title.trim()),refused:reason=>
+  result=await postListEdit(body,'The title could not be saved.',{hasWords:!undo && Boolean(title.trim()),refused:reason=>
    item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined});
   if(result.applied===false){
    saved=true;applied=false;
@@ -16318,8 +16337,13 @@ async function submitTitleEditor(form){
     try{
      const restored=await saveListTitle(key,form.dataset,title,before,{undo:true});
      return restored===before;
-    }catch{
+    }catch(error){
      showListTitle(key,title,savedSort);
+     if(error.refusalId){
+      const label='Item '+row.dataset.number;
+      tableView.showActionResult(row,undefined,label,{kind:'failure',message:error.message,hiddenMessage:label+': '+error.message});
+      saveOutbox.refusalShown(error.refusalId);
+     }
      return false;
     }finally{tableView.apply();}
    },failure:'Could not restore the title.'});
@@ -16327,6 +16351,7 @@ async function submitTitleEditor(form){
   const current=activeListCard()?.item?.dataset.key===key ? activeListCard().item : rowIn(content,key);
   if(current?.querySelector('[data-label="Item"] strong')?.textContent===title) showListTitle(key,before,sort);
   failedTitles.set(key,{id:reason.refusalId,draft,message:reason.message});
+  saveOutbox.updateEdit(reason.refusalId,draft);
   form.removeAttribute('data-send-pending');
   const pencil=current?.querySelector('[data-edit-title]');
   if(pencil && recordIsOpen(current)) showTitleEditor(pencil);
@@ -16440,7 +16465,7 @@ function updateEdit(edit,words){
  if(edit.id) saveOutbox.updateEdit(edit.id,words);
 }
 function discardEdit(edits,key){
- saveOutbox.discardEdit(edits.get(key)?.id);
+ saveOutbox.refusalShown(edits.get(key)?.id);
  edits.delete(key);
 }
 function restoreEditors(item){
@@ -16518,6 +16543,7 @@ async function submitDescriptionEditor(form){
  }catch(reason){
   const failed={id:reason.refusalId,draft:input.value,message:reason.message};
   failedDescriptions.set(key,failed);
+  saveOutbox.updateEdit(failed.id,failed.draft);
   input.oninput=()=>updateEdit(failed,input.value);
   text.replaceChildren(...previous);
   text.hidden=true;
@@ -16614,7 +16640,8 @@ function restorePictureDeletes(){
      return false;
     })) throw new SendUndone();
    }
-   if(saveOutbox.handlesRefusal(hold)) throw new SendUndone();
+   if(saveOutbox.handlesRefusal(hold) ||
+      !document.querySelector('[data-list-picture="'+CSS.escape(picture)+'"]')) throw new SendUndone();
    return heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()});
   });
  }
@@ -16891,7 +16918,7 @@ const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,u
 // The server sent a kept page that is out of date. This read waits for the new version.
 if(studioStatus.dataset.studioOld!==undefined)
  void pageRefresh.refresh(true);
-restorePictureDeletes();
+if(!studioCardHost) restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;
  refreshAfterListSave(true);
@@ -16900,7 +16927,7 @@ document.addEventListener('review-item-saved',refreshAfterNewItem);
 document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 // In a page_frame Studio card host, the Studio shows only its item overlay (List 2626).
-if(window.frameElement?.hasAttribute('data-studio-card-host')){
+if(studioCardHost){
  document.documentElement.toggleAttribute('data-list-card-only',true);
  const host=window.frameElement;
  window.studioCardOnly={open(key){

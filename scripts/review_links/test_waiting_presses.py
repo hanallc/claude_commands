@@ -11,7 +11,8 @@ from urllib.parse import urlencode
 
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (
-    change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, studio_page, waiting_presses,
+    change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, serve, studio_page,
+    waiting_presses,
 )
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
@@ -352,6 +353,7 @@ class SavedAnswerTests(ListPageFixture):
                        "work-on-now", "add-to-queue", "turn-into", "approve-plan", "work-item-task")},
                    **{action: sent(studio_page.PAGE_PATH, action=action, words="A value") for action in (
                        "choose-mockup", "add-tag", "remove-tag", "delete-picture", "sequence")},
+                   "undoTitle": sent(studio_page.PAGE_PATH, action="edit-title", words='["New","Old"]') | {"hasWords": False},
                    "linkedRead": sent(review_page.PAGE_PATH, list_item=f"{MORTY.id}/{item.id}", row="C1", outcome="read"),
                    "retry": sent(go_ledger.GO_PATH, ask="A1", words="Merge it.") | {
                        "body": urlencode({**place, "ask": "A1", "words": "Merge it.", "delivery-mode": "retry"})},
@@ -510,6 +512,29 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_review_check(f"await openRow(row({item.number}));")
             self.assertNotIn("Cannot save edit-", str(self.studio_evaluate("document.body.innerText")))
 
+    def test_live_refused_edits_keep_the_exact_input_after_reload(self) -> None:
+        item = self.add("Read the plan")
+        with self.lost_answers(item) as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const item=row(NUMBER),detail=await openRow(item);
+ localStorage.setItem('test-answers','refuse');
+ item.querySelector('[data-edit-title]').click();
+ const title=item.querySelector('[data-title-editor]');
+ title.elements.title.value='  New title  ';
+ title.requestSubmit();
+ await until(()=>item.querySelector('[data-title-error]')?.innerText.includes('Disk full.'));
+ detail.querySelector('[data-edit-description]').click();
+ const form=detail.querySelector('[data-description-editor]');
+ form.elements.description.value='\nNew description\n';
+ form.requestSubmit();
+ await until(()=>detail.querySelector('[data-description-error]')?.innerText.includes('Disk full.'));
+""".replace("NUMBER", str(item.number)))
+            self.reload_studio()
+            self.studio_review_check(f"await openRow(row({item.number}));")
+            self.assertEqual(self.studio_evaluate("""[document.querySelector('[data-title-editor] input').value,
+ document.querySelector('[data-description-editor] textarea').value]"""), ["  New title  ", "\nNew description\n"])
+
     def test_a_closed_item_shows_the_refused_title_at_its_status_line(self) -> None:
         item = self.add("Read the plan")
         _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
@@ -523,6 +548,22 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_wait(f"""document.querySelector('[data-list-item][data-number="{item.number}"]')""")
             self.studio_review_check(f"await openRow(row({item.number}));")
             self.assertIn("The item closed. You wrote: “New title”", str(self.studio_evaluate(
+                f"""recordDetails(document.querySelector('[data-number="{item.number}"]')).innerText""")))
+
+    def test_a_collapsed_item_keeps_a_picture_deletion_refusal(self) -> None:
+        item = self.add("Check the picture")
+        hold = "b" * 24
+        record = {"path": studio_page.PAGE_PATH, "hold": hold,
+                  "body": urlencode({"keeper": MORTY.id, "id": item.id, "action": "delete-picture", "words": "layout"}),
+                  "reply": {"status": 409, "body": '{"reason":"The picture changed."}'}}
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            _ = self.studio_evaluate(f"localStorage.setItem('console-refused:{hold}',JSON.stringify({json.dumps(record)}))")
+            with patch.object(serve.StudioSendHolds, "picture_deletes", return_value={"layout": {"hold": hold, "seconds": 0}}):
+                self.reload_studio()
+            self.studio_wait("document.body.innerText.includes('The picture changed.')")
+            self.studio_review_check(f"await openRow(row({item.number}));")
+            self.assertIn("The picture changed.", str(self.studio_evaluate(
                 f"""recordDetails(document.querySelector('[data-number="{item.number}"]')).innerText""")))
 
     def test_an_unreadable_refusal_returns_the_words(self) -> None:
@@ -578,6 +619,7 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
     def test_a_reload_before_display_keeps_the_refusal_on_the_item(self) -> None:
         item = self.add("Check the change")
         for path, fields in (
+                (go_ledger.GO_PATH, {"keeper": MORTY.id, "id": item.id, "ask": "A1", "token": "expired", "words": "Check the dates."}),
                 (go_ledger.GO_PATH, {"delivery-mode": "retry", "keeper": MORTY.id, "id": item.id,
                                      "ask": "A1", "token": "test", "words": "Check the dates."}),
                 (studio_page.PAGE_PATH, {"action": "retry-words", "keeper": MORTY.id, "id": item.id}),
@@ -587,7 +629,7 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
                 self.open_studio_review_fixture(origin, "#show=all")
                 self.studio_review_check("""
  const path=PATH,body=new URLSearchParams(FIELDS),read=window.fetch;
- if(body.has('delivery-mode')){
+ if(body.has('ask')){
   const original=new URLSearchParams(body);
   original.delete('delivery-mode');
   localStorage.setItem('studio-go-words/'+body.get('keeper')+'/'+body.get('id')+'/A1\\n\\nCheck the dates.',original);

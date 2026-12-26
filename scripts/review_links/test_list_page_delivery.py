@@ -4591,6 +4591,64 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.assertIsNot(list_records.load(MORTY.id, item.id).unread_at, list_records.NoTimestamp.UNSET)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_keeps_an_edit_on_either_side_of_a_refusal(self) -> None:
+        for pending in (False, True):
+            with self.subTest(pending=pending), self.studio_review_server() as origin:
+                item = self.file_repaired_report("Fix the menu")
+                self.open_not_fixed_probe(origin, item)
+                browser = self.chrome()
+                added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+const readRepair=window.fetch;
+window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='not works' ?
+ Promise.resolve(Response.json({reason:'The repair changed.'},{status:400})) : readRepair(url,options);
+"""}, browser.session)
+                try:
+                    self.studio_review_check("""
+ const read=window.fetch;
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='not works' ?
+  (PENDING ? new Promise(()=>{}) : Promise.resolve(Response.json({reason:'The repair changed.'},{status:400}))) : read(url,options);
+ repairButton().click();
+""".replace("PENDING", json.dumps(pending)))
+                    self.studio_wait("saveOutbox.lastPress()" if pending else "document.body.innerText.includes('The repair changed.')")
+                    self.studio_review_check("""
+ const field=(await openRow(row(NUMBER))).querySelector('[data-feedback-form]').elements.words;
+ field.value='The footer is missing.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+""".replace("NUMBER", str(item.number)))
+                    self.reload_item(item.number)
+                    if pending:
+                        self.studio_wait("document.body.innerText.includes('The repair changed.')")
+                    expected = "The footer is missing." + ("\n\nThe last choice is still missing." if pending else "")
+                    self.assertEqual(self.studio_evaluate(f"""recordDetails(document.querySelector('[data-number="{item.number}"]'))
+ .querySelector('[data-feedback-form]').elements.words.value"""), expected)
+                finally:
+                    _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_closed_dialog_returns_the_go_retry_refusal_to_the_list(self) -> None:
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words("go", "Check the menu.")
+            with self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin, "#show=all")
+                self.studio_review_check("""
+ const item=row(NUMBER),link=document.createElement('a');
+ link.href='#'+new URLSearchParams({item:item.dataset.key});
+ link.dataset.listLinkedCard='';
+ (await openRow(item)).append(link);
+ link.click();
+ const retry=()=>dialog.querySelector('[data-action-words-retries] button');
+ await until(()=>retry()?.getClientRects().length);
+ const read=window.fetch;
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('delivery-mode')==='retry' ?
+  new Promise(resolve=>{window.refuseRetry=()=>resolve(Response.json({reason:'The answer changed.'},{status:400}));}) : read(url,options);
+ retry().click();
+ close();
+""".replace("NUMBER", str(item.number)))
+                self.studio_wait("window.refuseRetry && !document.querySelector('[data-list-review-dialog]').open")
+                _ = self.studio_evaluate("refuseRetry()")
+                self.studio_wait("document.body.innerText.split('The answer changed.').length===2")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_refusal_after_a_failure_shows_one_text(self) -> None:
         for action, reloads in (("go", False), ("read", False), ("go", True), ("read", True), ("not works", True)):
             with self.subTest(action=action, reloads=reloads):

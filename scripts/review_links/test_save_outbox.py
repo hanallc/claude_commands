@@ -434,6 +434,63 @@ for(const row of saveOutbox.takeRefusals('/answer?item=7')) row.response.json().
         self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
                          ["Choose a value."])
 
+    def test_joined_hold_refusal_does_not_return_after_reload(self) -> None:
+        page = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+const hold='a'.repeat(24),joined='b'.repeat(24),path='/answer?item=7',body='words=Keep';
+const reason='Choose a value.',headers={'X-Send-Hold-Outcome':'result'};
+const later=window.setTimeout;
+window.setTimeout=(run,ms,...args)=>{
+ if(ms===5000){window.expire=run;return;}
+ return later(run,ms,...args);
+};
+const show=message=>document.body.append(Object.assign(document.createElement('p'),{textContent:message}));
+const read=()=>{for(const row of saveOutbox.takeRefusals(path)) show(row.reason);};
+addEventListener('console-refusal-ready',read);
+const refuse=()=>Response.json({reason},{status:400,headers});
+window.fetch=async url=>String(url).endsWith('/confirm') ? Response.json({}) : refuse();
+if(location.pathname==='/again') read();
+else {
+ const save=id=>{
+  const key='console-save:'+id;
+  localStorage.setItem(key,JSON.stringify({key,id,hold,path,body,keepRefusal:true,stored:true,pressedAt:Date.now(),timeout:30000}));
+ };
+ save(hold);
+ if(location.pathname==='/before'){
+  localStorage.setItem('console-refused:'+joined,JSON.stringify({hold,path,body,reply:{status:400,body:JSON.stringify({reason})}}));
+ }else save(joined);
+ const fetchNow=window.fetch;
+ let first=true;
+ window.fetch=async url=>{
+  if(String(url).endsWith('/confirm')) return fetchNow(url);
+  if(first){first=false;return refuse();}
+  return new Promise(resolve=>{window.finishJoined=()=>resolve(refuse());});
+ };
+ heldFetch.resume(hold).then(response=>response.json()).then(reply=>show(reply.reason));
+ read();
+}
+</script>"""
+        self.pages["/again"] = page
+        for timing in ("before", "during", "after", "reload", "early"):
+            path = "/" + timing
+            self.pages[path] = page
+            with self.subTest(timing=timing), self.browser.page(self.origin + path, 1000, 760):
+                self.until("window.expire && document.querySelector('p') && !localStorage['console-save:'+'a'.repeat(24)]")
+                if timing != "before":
+                    self.until("window.finishJoined")
+                if timing == "during":
+                    _ = self.browser.script("window.finishJoined();", [])
+                    self.until("!localStorage['console-save:'+'b'.repeat(24)]")
+                if timing != "early":
+                    _ = self.browser.script("window.expire();", [])
+                if timing == "after":
+                    _ = self.browser.script("window.finishJoined();", [])
+                    self.until("!localStorage['console-save:'+'b'.repeat(24)]")
+                self.assertEqual(self.browser.script("return document.body.innerText.trim();", []), "Choose a value.")
+                self.navigate("/again")
+                self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                self.assertEqual(self.browser.script("return [document.body.innerText.trim(),localStorage.length];", []),
+                                 ["Choose a value." if timing == "early" else "", 0])
+
     def test_closing_the_frame_retries_the_lost_request(self) -> None:
         self.block_first = True
         for denied in (False, True):

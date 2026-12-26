@@ -1594,11 +1594,10 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
- if(!options.mount) showHiddenActionResults(items);
  restoreLog();
  options.applied?.(selection,active,{rows,matches,count,textSelection});
  // The Needs me cards now know which presses they show.
- if(options.unsavedReasons) showHiddenActionResults([...mounted.values()]);
+ if(!options.mount) showHiddenActionResults(items);
  const reset=options.emptyFilters && noResults ? resetSelection(active.now) : null;
  const canResetToResults=reset!==null && rows.some(item=>matches(item,reset));
  const filteredEmpty=options.emptyFilters && updateEmptyResult(table,{

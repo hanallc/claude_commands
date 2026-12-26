@@ -831,12 +831,18 @@ A move in the queue of the Org view shows the text only in the List view.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
 The browser stores each refusal before it gives the reason to the page.
-One reader in a window claims both the request ID and its hold ID.
+One reader in a window claims the requests and replies that share a hold.
+The browser marks pending requests when it clears that refusal. A late reply cannot restore it after a reload.
+A Studio frame that shows only an item reads the refusal when that item opens.
+If a picture row is absent, the List shows the reason for the refused deletion.
 If the sender closes before it gets the reply, the open List reads the refusal.
-The browser removes the refusal five seconds after the page gets the reply.
+When the page returns words to a draft, it removes the refusal. A newer draft keeps both texts if the submitted words are missing.
+A failed Undo of a title shows the reason without creating a draft.
+For other presses without an editor draft, the browser removes the refusal five seconds after the page gets the reply.
 If the page or frame closes sooner, the next List can show the reason again.
 Two open windows can each show the same refusal.
 A refused title or description keeps its own draft and reason through each reload.
+The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
 Each change in the editor updates that draft until nate saves again or cancels the edit.
 A closed item shows the reason and the draft on its status line.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
