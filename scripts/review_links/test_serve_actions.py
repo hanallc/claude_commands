@@ -3299,21 +3299,8 @@ const until=async(test,message)=>{
                                       "question_revision": route.signature, "outcome": "answer", "feedback": "Keep it."})
                 if target is incomplete:
                     link = update_registration.question_link(target)
-                    staged = link.rename(link.with_suffix(".pending"))
-                    lookup = update_registration.read_filed_staff_question
-
-                    def publish(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot, *,
-                                use_default_on_folder_error: bool = False
-                                ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
-                        result = lookup(owner, filename, members, use_default_on_folder_error=use_default_on_folder_error)
-                        if staged.exists():
-                            _ = staged.rename(link)
-                        return result
-
-                    with patch.object(update_registration, "read_filed_staff_question", publish):
-                        status, reply = self.post(path, body)
-                else:
-                    status, reply = self.post(path, body)
+                    link.unlink()
+                status, reply = self.post(path, body)
                 self.assertEqual(status, 200, reply)
             self.assertEqual(unrelated.read_bytes(), saved)
             if target is incomplete:

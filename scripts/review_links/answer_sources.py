@@ -14,12 +14,14 @@ from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from importlib import import_module
+from threading import Event
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import change_review, item_changes, list_records, list_settings, new_records
+from scripts.lib import after_locks
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, investigation, list_exchange, new_item_answer, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
@@ -2046,6 +2048,24 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
                 question_filing: the_list.QuestionFiling = the_list.QuestionFiling.LIVE,
                 submission_question: list_records.NativeQuestionItem | list_records.NoQuestionItem = list_records.NoQuestionItem.ORDINARY
                 ) -> list_destination.ListDestination | NoExchangeFiling:
+    """Retry a conflicting close once after the first filing releases its locks."""
+    save = partial(_file_source_once, plan, members, reload, question_filing, submission_question)
+    try:
+        return save()
+    except the_list.FoundClaimConflict as conflict:
+        # A caller can still hold the owner lock. Never recover under that lock or schedule a later retry.
+        unlocked = Event()
+        after_locks.run_after_locks(unlocked.set)
+        if not unlocked.is_set():
+            raise
+        the_list.recover_item_answers(conflict.row)
+    return save()
+
+
+def _file_source_once(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges,
+                      question_filing: the_list.QuestionFiling,
+                      submission_question: list_records.NativeQuestionItem | list_records.NoQuestionItem
+                      ) -> list_destination.ListDestination | NoExchangeFiling:
     """Read the current source under its filing lock before saving to the List."""
     planned = plan.exchanges[0]
     key = planned.source_key
@@ -2288,7 +2308,12 @@ def file_saved_question(record: update_registration.QuestionRecord, members: sta
         filing = _LiveFiling.REQUIRED if record.status == "open" else _LiveFiling.EXISTING
     with nullcontext() if required else review_items.after_store_write(review_items.question_record_key(record)):
         key = _native_question_origin(record).source_key
-        _file_live(_saved_question_reload(record, members, user_zone()), members, key, filing=filing)
+        save = partial(_file_live, _saved_question_reload(record, members, user_zone()), members, key, filing=filing)
+        if not required and record.status == "closed" and update_registration.closed_by_nate(record.item):
+            # The Review save still holds the owner lock. File Nate's answer after that lock ends.
+            after_locks.run_after_locks(save)
+        else:
+            save()
 
 
 @dataclass(frozen=True)

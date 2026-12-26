@@ -1077,7 +1077,8 @@ A Bug, Enhancement or Feature starts with design needed. An Investigation or Tas
 The List saves the answer in `.found-work-L42-W2` with the new number, choice, words and request ID.
 After a stop, the next item change or server start finishes the saved answer with the same number.
 A Sequence change and a message save under the List lock leave that saved answer for the next change or server start.
-If an answer stops during a conflicting change, the change finishes that answer and saves again one time.
+If an answer stops during an ordinary save that conflicts with it, the save finishes that answer and occurs one more time.
+An owner move does not do this. It gives a refusal, and the next move works.
 The List removes the reservation after it saves the answer on L42.
 
 ### Turn into

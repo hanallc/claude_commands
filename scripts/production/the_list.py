@@ -4904,10 +4904,6 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
         route = report_route(owner, members)
         reserved = _reserve_exchange_number(item_store(route.keeper), reservation)
     destination = reserved.destination
-    for row in rows:
-        if same_destination(row.destination, destination):
-            recover_item_answers(row)
-            break
     store = item_store(destination.keeper)
     with store.locked():
         identity = f"L{destination.number}"
@@ -6204,7 +6200,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                    closer=closer, keep_changes_open=keep_changes_open)
     try:
         result = save()
-    except _FoundClaimConflict:
+    except FoundClaimConflict:
         # The first save released both locks. The second save finishes the late answer before it takes them.
         result = save()
     if isinstance(result, SavedEdit):
@@ -12508,7 +12504,11 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
     # For you already holds these question locks and the owner lock.
     acquire = guarded is None
     if guarded is None:
-        guarded = open_question_ids(list_records.load(keeper, identity))
+        current = list_records.load(keeper, identity)
+        if (isinstance(assigned_to, ListCloseCaller) and not studio_remove
+                and current.question_kind is QuestionItemKind.TO_NATE):
+            _finish_item_answers(keeper, current)
+        guarded = open_question_ids(current)
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
         refusal_prompt = _refusal_prompt(list_records.load(keeper, identity)) if source == PAGE_SOURCE else None
@@ -12588,7 +12588,6 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             if current.question_kind is QuestionItemKind.TO_NATE and native:
                 prompt = _native_prompt(native)
                 if isinstance(prompt.answer, list_exchange.QuestionWithoutAnswer):
-                    _finish_item_answers(keeper, current)
                     try:
                         return _close_staff_question(keeper, identity, prompt.source_key, words, source, assigned_to,
                                                      schedule_scope, expected_schedule, save_close, guarded)
@@ -12865,15 +12864,19 @@ def _finish_item_answers(keeper: staff.StaffId, item: ListItem) -> None:
             _finish_found_answer(keeper, item.id, q.question_id)
 
 
-class _FoundClaimConflict(ListError):
+class FoundClaimConflict(ListError):
     """A pending answer conflicts with the edit."""
+
+    def __init__(self, row: ScannedListRow) -> None:
+        super().__init__(f"Retry the change after the saved answer for {row.item.id}.")
+        self.row: ScannedListRow = row
 
 
 def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     """Refuse a concurrent change if an answer stopped after the first check."""
     for q in list_questions.open_questions(item):
         if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
-            raise _FoundClaimConflict(f"Retry the change after the saved answer for {item.id}.")
+            raise FoundClaimConflict(ScannedListRow(keeper, item))
 
 
 def recover_item_answers(row: ScannedListRow) -> None:

@@ -352,6 +352,8 @@ done_when_length: "0"
         self.assertEqual(self.store.path(item.id).read_bytes(), before)
 
     def test_edits_during_found_answer(self) -> None:
+        from scripts.review_links import answer_sources
+
         write = record_store.NumberedRecords.write
 
         def interrupt(store: record_store.NumberedRecords, key: str, fields: Mapping[str, str], body: str) -> None:
@@ -359,12 +361,12 @@ done_when_length: "0"
                 raise OSError("Interrupted write")
             write(store, key, fields, body)
 
-        for route in ("sequence-add", "sequence-unlink", "late-close", "linked-close"):
+        for route in ("sequence-add", "sequence-unlink", "late-close", "linked-close", "linked-queue", "linked-open"):
             with self.subTest(route=route):
-                prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{KEEPER}/{uuid4().hex}.md",
+                prompt = answer_sources.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{KEEPER}/{uuid4().hex}.md",
                     "initial", list_exchange.Direction.QUESTION_TO_NATE, "Use this runner?", START, RUNNER.id,
-                    list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN)
-                if route == "linked-close":
+                    list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN, ())
+                if route.startswith("linked-"):
                     with the_list.lock_exchange_source(prompt.source_key) as source:
                         destination = the_list.file_exchanges(source, (prompt,), prompt.question,
                             linked=the_list.NextNumber.AVAILABLE, owner=RUNNER.id, members=staff.snapshot())
@@ -378,7 +380,8 @@ done_when_length: "0"
                     _ = the_list.save_sequence_add(*key, r.PageRequest("link", "sequence-add", words))
                 q = the_list.found_work(*key, RUNNER, WORK, request="ask")
                 before = set(self.store.folder().glob("L*.md"))
-                choice = r.FoundWorkAnswer.QUEUE if route == "sequence-unlink" else r.FoundWorkAnswer.START
+                choice = (r.FoundWorkAnswer.QUEUE if route in ("sequence-unlink", "linked-queue")
+                          else r.FoundWorkAnswer.START)
                 with (patch.object(record_store.NumberedRecords, "write", interrupt),
                       self.assertRaisesRegex(OSError, "Interrupted write")):
                     _ = the_list.answer_question(*key, q.question_id, choice, "Use Studio.", "original")
@@ -410,11 +413,40 @@ done_when_length: "0"
                     with patch.object(Path, "read_text", publish):
                         self.assertIs(the_list.close(*key, "Done.", source="nate").state, r.ItemState.CLOSED)
                 else:
-                    closed = replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
-                    with the_list.lock_exchange_source(prompt.source_key) as source:
-                        _ = the_list.file_exchanges(source, (closed,), prompt.question,
-                            linked=the_list.NextNumber.AVAILABLE, owner=RUNNER.id, members=staff.snapshot())
-                    self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
+                    target = r.ScannedListRow(KEEPER, item).destination
+                    if route == "linked-open":
+                        followup = replace(prompt, exchange_id="followup:1", question="Which runner?",
+                                           direction=list_exchange.Direction.ANSWER_TO_NATE,
+                                           asker=list_exchange.Nate.USER, answerer=RUNNER.id)
+                        plan = answer_sources.FilingPlan((prompt, followup), (target,), True)
+                        with patch.object(record_store.NumberedRecords, "write", interrupt):
+                            _ = answer_sources.file_source(plan, staff.snapshot(), lambda: plan.exchanges)
+                        saved = r.load(*key)
+                        self.assertIn(list_exchange.FiledExchange.from_exchange(followup), saved.filed_exchanges)
+                        self.assertEqual(claim.read_bytes(), pending)
+                        the_list.recover_found_answers()
+                    else:
+                        closed = replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
+                        plan = answer_sources.FilingPlan((closed,), (target,), True)
+                        recover = the_list.recover_item_answers
+                        before_locks = file_lock.held_fds_value()
+                        reservation = the_list.exchange_reservation(prompt.source_key)
+                        expected = (list_exchange.FiledExchange.from_exchange(closed),)
+
+                        def check_locks(row: r.ScannedListRow) -> None:
+                            self.assertEqual(file_lock.held_fds_value(), before_locks)
+                            self.assertFalse(record_store.holds_list_lock())
+                            self.assertEqual(the_list.pending_exchanges(prompt.source_key), expected)
+                            recover(row)
+
+                        with patch.object(the_list, "recover_item_answers", check_locks):
+                            filed = answer_sources.file_source(plan, staff.snapshot(), lambda: plan.exchanges)
+                        self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
+                        self.assertEqual(filed, target)
+                        self.assertEqual(the_list.exchange_reservation(prompt.source_key), reservation)
+                        self.assertEqual(r.load(*key).filed_exchanges, expected)
+                        self.assertEqual(the_list.confirmed_exchanges(prompt.source_key, target, expected), frozenset(expected))
+                        self.assertEqual(the_list.pending_exchanges(prompt.source_key), ())
                 child, = set(self.store.folder().glob("L*.md")) - before
                 answer = r.load(*key).agent_questions[0].status
                 assert isinstance(answer, r.AgentQuestionAnswer)
