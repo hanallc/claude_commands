@@ -246,7 +246,10 @@ The notes identify differences between the two copies. They do not change the ex
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It makes a fresh sealed copy. It then gives each part its own copy with the same start.
-The parts run at the same time. Each part has its own process, producer, two units, page server and browser.
+With `--part all`, the parts run at the same time.
+Each part has its own process, producer, two units, page server and browser.
+Before the page server starts, the driver removes each copied `first-message.json` marker.
+It keeps the other files in each request folder.
 No part sees the items of another part.
 `PARTS` in `validation_list.py` holds the four parts. `validation_actions.py` holds the types of the actions.
 

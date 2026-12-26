@@ -43,7 +43,7 @@ from scripts.production import (
     list_exchange, list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list, the_list,
 )
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
-from scripts.review_links import change_page, image_store, item_links, list_page, review_link, staff_names
+from scripts.review_links import change_page, image_store, item_links, list_page, review_link, review_submissions, staff_names
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 
 
@@ -909,6 +909,7 @@ class RunTests(unittest.TestCase):
             operation = Operation("restart", (), RestartPages(), makes=("task",) if lost else ())
             with (self.subTest(lost=lost), temporary_run(root) as run,
                   patch.object(staff, "list_keeper_id", return_value=keeper),
+                  patch.object(review_link, "review_root", return_value=root / "reviews"),
                   patch.object(validation, "make_roles", return_value=run.roles),
                   patch.object(validation, "PageServer", server),
                   patch.object(validation.Pages, "read", return_value={}),
@@ -924,7 +925,15 @@ class RunTests(unittest.TestCase):
 
                     with patch.object(staff, "settle_priority_request", lost_reply), self.assertRaisesRegex(OSError, "Lost priority"):
                         _ = the_list.save_priority_words(keeper, copied.id, "b" * 32, "Check the page.")
+                request = f"r6-{'c' * 32}-bug-{keeper}"
+                marker = review_submissions.first_message_marker(request)
+                marker.parent.mkdir(parents=True)
+                receipt = marker.with_name("receipt.json")
+                _ = receipt.write_text("saved")
+                _ = marker.write_text("{" if lost else json.dumps({"kind": "bug", "request_id": request, "evidence_origin": ""}))
                 status = validation.main("revision", Part("notice", (), (operation,)), 1)
+                self.assertEqual(list(marker.parent.iterdir()), [receipt])
+                self.assertEqual(receipt.read_text(), "saved")
                 report = read_report(root / "work/report")
                 self.assertEqual(status, 0, report["failures"])
                 result, = report["operations"]

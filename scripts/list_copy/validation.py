@@ -53,7 +53,9 @@ from scripts.production import (
     the_list,
 )
 from scripts.production.work_read import WorkRow, prepare
-from scripts.review_links import change_page, image_store, list_page, page_frame, review_link, staff_names, workflow_page
+from scripts.review_links import (
+    change_page, image_store, list_page, page_frame, review_link, review_submissions, staff_names, workflow_page,
+)
 
 START = datetime(2030, 1, 1, 12, tzinfo=UTC)
 ALL_PARTS = "all"
@@ -1412,6 +1414,10 @@ def settle_copied_notices() -> None:
     def sent(item: list_records.ListItem, notice: list_records.PageFeedback) -> list_records.PageFeedback:
         del item
         return replace(notice, state="sent", alerted_to="", failed_recipients=(), action_words_unconfirmed=False)
+
+    for pending in review_submissions.pending_initial_deliveries(
+            review_link.review_root(), failed=lambda path, error: path.unlink(missing_ok=True)):
+        review_submissions.initial_marker(pending.address).unlink(missing_ok=True)
 
     for row in the_list.display_list_records(include_closed=True):
         for notice in the_list.feedback_requests(row.item).values():
