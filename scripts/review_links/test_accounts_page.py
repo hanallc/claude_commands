@@ -1380,9 +1380,9 @@ MOVE_DIALOG_PROBE = '''<script>
   freshPage=UNAVAILABLE_PAGE;
   document.dispatchEvent(new Event('visibilitychange'));await flush();await flush();
   starts('units');
-  const unavailable=form.querySelector('[data-move-unavailable]');
-  check(dialog.open && !unavailable.hidden && unavailable.textContent==='The next moves cannot be read now.',
-   'the dialog names an unavailable queue');
+  check(dialog.open && form.querySelector('[data-move-hint]').getClientRects().length &&
+   hint()==='Save is not available. The next moves cannot be read now.',
+   'Show the queue error above Save.');
   check(save.disabled && whenSet.disabled && percent.matches(':disabled') && document.activeElement===cancel,
    'an unavailable queue disables Save and the choices and focuses Cancel');
   key('Tab');check(document.activeElement===cancel,'focus stays in the unavailable dialog');
@@ -6962,7 +6962,7 @@ window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve
  const save=field('[data-move-submit]'),hint=field('[data-move-hint]');
  const color=getComputedStyle(hint).color;
  const blocked=(reason,label)=>{
-  check(save.disabled && hint.textContent===reason && getComputedStyle(hint).color!==color,label);
+  check(save.disabled && hint.textContent==='Save is not available. '+reason && getComputedStyle(hint).color!==color,label);
  };
  try{
   start('showrunners');
@@ -6982,7 +6982,7 @@ window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve
   check(meters.querySelector('.move-all').textContent==='0.4%' &&
    meters.querySelector('.move-fable').textContent==='0.4%','both meters show positive balances below 1%');
   save.click();
-  for(const end=performance.now()+5000;performance.now()<end && !hint.textContent.startsWith('claude4');)
+  for(const end=performance.now()+5000;performance.now()<end && !hint.textContent.startsWith('Save is not available. claude4');)
    await new Promise(resolve=>setTimeout(resolve,20));
   blocked('claude4 has 0% left this week. The showrunners cannot move to it now.',
    'a stale page shows the server refusal in the hint');
@@ -7093,7 +7093,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
         self.check_legacy_workers_dialog(default_in_picker=False, assertions='''
   check(!target('claude2') && !form.querySelector('[name="target"]:checked'),
    'the absent default leaves all target radios unchecked');
-  check(save.disabled && form.querySelector('[data-move-hint]').textContent==='Choose an account or auto.',
+  check(save.disabled && form.querySelector('[data-move-hint]').textContent==='Save is not available. Choose an account or auto.',
    'Save is disabled and the hint asks for a choice');
   save.click();
   form.requestSubmit();
@@ -7283,8 +7283,8 @@ const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
 const queuedProfiles=[], timedSaves=new Set();
-let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, changeStart='now', canMove=true, failPreview='';
-let releaseMoveData, failMoveData=false;
+let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, changeStart='now', canMove=true, refusal='', failPreview='';
+let releaseMoveData, failMoveData=false, refusePreview='';
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 let accountReplyGate=null, releaseAccountReply;
 const holdAccountReply=()=>{accountReplyGate=new Promise(resolve=>{releaseAccountReply=resolve;});};
@@ -7307,7 +7307,7 @@ function getRows({scope,target}){
    desired_profile:target.profile || (target.remove_override ?
     roles.find(role=>role.role===member.role).profile : member.profile),
    actual_account:member.account,desired_account:target.account || member.account,
-   eligible:canMove,reason:'',revision:'fixture-revision',change_start:changeStart,
+   eligible:canMove,reason:canMove ? '' : refusal,revision:'fixture-revision',change_start:changeStart,
   }));
  // The server gives one role row when no session moves with the role.
  return rows.length || !scope.role ? rows : [{member_id:'role:'+scope.role,name:scope.role,actual_profile:'',
@@ -7332,6 +7332,7 @@ window.fetch=async(path,options)=>{
  requests.push(request);
  if(request.action==='preview'){
   if(failPreview) throw new Error(failPreview);
+  if(refusePreview) return Response.json({reason:refusePreview},{status:400});
   const data={preview_id:'preview-'+requests.length,members:getRows(request),...previewFields};
   if(delayPreview) return new Promise(resolve=>previews.push(()=>resolve(reply(data))));
   return reply(data);
@@ -7623,6 +7624,7 @@ window.fetch=async(path,options)=>{
   const [pool,home]=codexCapacity;
   codexCapacity.pop();await refresh(false);openWorker();
   check(JSON.stringify(targets())==='["codex1"]' && !field('[name=target]:checked') && field('[data-move-submit]').disabled &&
+   field('[data-move-hint]').textContent==='Save is not available. Select an account.' &&
    !visible(field('[data-move-capacity-note]')),'Require a selection when the current worker account is full.');
   field('[data-move-cancel]').click();
   codexCapacity[0]=home;
@@ -7653,7 +7655,9 @@ window.fetch=async(path,options)=>{
   for(const unavailable of ['full','unknown']){
    if(unavailable==='unknown') fresh=original.replace('data-workers-account="codex1"','data-workers-account=""');
    await refresh(false);openWorker();
-   check(dialog.open && !targets().length && visible(field('[data-move-capacity-note]')),
+   check(dialog.open && !targets().length && field('[data-move-submit]').disabled &&
+    field('[data-move-hint]').textContent==='Save is not available. No target account is available.' &&
+    !visible(field('[data-move-capacity-note]')),
     'Offer no Codex account when the workers account is '+unavailable+'.');
    model.value='opus';model.dispatchEvent(new Event('input',{bubbles:true}));
    model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();
@@ -7804,13 +7808,27 @@ window.fetch=async(path,options)=>{
     shown(note())===(start==='next task'),'Show the start of the new preview: '+start);
    failPreview='Fixture preview failed.';
    field('[name=target][value=claude2]').click();await flush();
-   check(shown(field('[data-move-error]')) && !shown(note()) && !promises(),'Promise no time after a failed preview: '+start);
+   check(shown(field('[data-move-error]')) && !field('[data-move-submit]').disabled && !shown(note()) && !promises(),
+    'Allow another attempt after a failed preview: '+start);
    failPreview='';
   }
-  canMove=false;
+  refusePreview='The worker profile is unknown.';
   field('[name=target][value=claude1]').click();await flush();
-  check(hint()==='Save is not available, because 1 member cannot move.' && !shown(note()) && !shown(field('[data-move-when]')),
-   'Promise no start for a worker that cannot move: '+hint());
+  check(hint()==='Save is not available. '+refusePreview && field('[data-move-submit]').disabled &&
+   !shown(field('[data-move-error]')) && !shown(note()) && !promises(),'Show the HTTP refusal only above Save.');
+  refusePreview='';
+  field('[name=target][value=claude2]').click();await flush();
+  check(!hint().includes('Save is not available') && !field('[data-move-submit]').disabled && shown(note()),
+   'Clear the refusal after a successful preview.');
+  canMove=false;
+  for(const [account,reason,line] of [
+   ['claude1','','gomez/impl cannot move.'],['claude2','The worker is not running.','The worker is not running.'],
+  ]){
+   refusal=reason;
+   field('[name=target][value='+account+']').click();await flush();
+   check(hint()==='Save is not available. '+line && field('[data-move-submit]').disabled && !shown(note()) &&
+    !shown(field('[data-move-when]')),'Show why the worker cannot move: '+hint());
+  }
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -7914,7 +7932,7 @@ window.fetch=async(path,options)=>{
   await open('producer');check(await bothPrograms(),'Producers offer both programs.');
   await pick('astra');
   check([...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join()==='codex1,codex2,codex3' &&
-   hint()==='Choose an account that can run this model.','A different program changes the account list.');
+   field('[data-move-submit]').disabled && hint()==='Save is not available. Choose an account that can run this model.','A different program changes the account list.');
   field('[data-move-cancel]').click();
   const sameColor=(shown,name)=>{
    const sample=document.createElement('i');sample.style.color='var(--'+name+')';shown.after(sample);
@@ -8319,6 +8337,14 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   check(dialog.open && visible(model) && title.textContent==='Move units' && openRole(),
    'An early Next opens the pilot form when the roster arrives.');
   cancel.click();
+  const card=find('[data-move-targets]'), settings=card.dataset.nextSettings;
+  card.dataset.nextSettings='null';
+  openRole().click();
+  check(dialog.open && submit.disabled && visible(field('[data-move-hint]')) &&
+   field('[data-move-hint]').textContent==='Save is not available. The next moves cannot be read now.',
+   'Show the queue error above Save in the shared window.');
+  cancel.click();
+  card.dataset.nextSettings=settings;
   const baseline=openNext().outerHTML;
   for(const [launch,timing,fields] of [
    [openNext,'now',{group:'units',move_now:'claude2'}],
@@ -8485,10 +8511,22 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   const note=field('[data-move-capacity-note]');
   delete capacity['claude:sonnet'];
   openRole().click();choose('sonnt');await flush();
-  check(visible(note) && note.textContent==='No account has capacity for this model.',
-   'A profile change shows its capacity notice.');
-  cancel.click();openNext().click();
-  check(!visible(note) && !note.textContent,'Next clears the previous capacity notice.');
+  check(submit.disabled && !visible(note) &&
+   field('[data-move-hint]').textContent==='Save is not available. No account has capacity for this model.',
+   'Show the capacity error only above Save.');
+  cancel.click();
+  const unitRole=roles.find(role=>role.role==='unit');
+  unitRole.live=true;
+  capacity['claude:opus']=[];
+  openRole().click();await flush();
+  check(!submit.disabled && field('[data-move-hint]').textContent==='There are no changes to save.' &&
+   visible(note) && note.textContent==='No account has capacity for this model.',
+   'Keep the capacity notice visible for an unchanged live role.');
+  cancel.click();
+  unitRole.live=false;
+  capacity['claude:opus']=claudeCapacity;
+  openNext().click();
+  check(dialog.open && !visible(note) && !note.textContent,'Next clears the previous capacity notice.');
   cancel.click();
 
   const worker=members.find(member=>member.id==='test-worker');
@@ -8520,7 +8558,6 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   submit.click();
   check(!dialog.open && submits.length===beforeNoChange,'An unchanged account sends no move.');
 
-  const unitRole=roles.find(role=>role.role==='unit');
   unitRole.profile='codex:sol:high';
   Object.assign(members[0],{profile:unitRole.profile,family:'codex',account:'codex1'});
   document.dispatchEvent(new Event('visibilitychange'));await flush();
@@ -9022,7 +9059,36 @@ window.fetch=async(path,options)=>{
   const first=previewRows[0], failed=previewRows[3];
   Object.assign(previewRows[1],{eligible:false,reason:'The peer is stale.'});
   Object.assign(previewRows[2],{eligible:false,reason:'The unit is stopped.'});
-  frameElement.style.width='390px';frameElement.style.height='580px';await flush();
+  frameElement.style.width='390px';frameElement.style.height='360px';await flush();
+  const allRows=previewRows;
+  const hint=field('[data-move-hint]');
+  openMember(unitMembers[0]);await flush();
+  check(!submit.disabled && hint.textContent==='There are no changes to save.',
+   'Keep Save active for an unchanged member.');
+  previewRows=[{...first,eligible:false,reason:'The unit is stopped.'}];
+  selectModel('fable');target('claude2').click();await flush();
+  check(submit.disabled && hint.textContent==='Save is not available. The unit is stopped.',
+   'Show the reason for the member refusal.');
+  cancel.click();
+  openRole();
+  const openingHeight=dialog.getBoundingClientRect().height;
+  previewRows=[{...first,eligible:false,reason:''}];
+  selectModel('fable');target('claude2').click();await flush();
+  check(submit.disabled && hint.textContent==='Save is not available. '+first.name+' cannot move.',
+   'Name the only session that cannot move.');
+  check(dialog.scrollHeight>dialog.clientHeight,'The window must scroll for this check.');
+  for(const edge of [0,dialog.scrollHeight]){
+   dialog.scrollTop=edge;await flush();
+   const windowBox=dialog.getBoundingClientRect(), text=hint.getBoundingClientRect();
+   const save=submit.getBoundingClientRect(), close=cancel.getBoundingClientRect();
+   const inside=box=>box.width>0 && box.height>0 && box.top>=windowBox.top && box.bottom<=windowBox.bottom &&
+    box.left>=windowBox.left && box.right<=windowBox.right;
+   check(windowBox.height===openingHeight && [text,save,close].every(inside) && text.bottom<=Math.min(save.top,close.top),
+    'Keep the refusal above both buttons inside the original window at scroll position '+dialog.scrollTop+'.');
+  }
+  cancel.click();
+  frameElement.style.height='580px';await flush();
+  previewRows=allRows;
   openRole();selectModel('fable');target('claude2').click();await flush();
   check(same(previews.at(-1).scope,{role:'unit'}) &&
    same(previews.at(-1).target,{profile:desired,account:'claude2'}),

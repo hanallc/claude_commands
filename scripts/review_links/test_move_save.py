@@ -301,8 +301,12 @@ class MoveSaveTests(unittest.TestCase):
                             self.assertEqual(window.text(DIALOG + "[data-move-preview-rows]"), "morty")
                             window.server.release.set()
                             error = f"document.querySelector({json.dumps(DIALOG + '[data-move-error]')})"
-                            self.assertTrue(window.wait(f"!{error}.hidden"))
-                            self.assertEqual(window.text(DIALOG + "[data-move-error]"), "The account is not ready.")
+                            hint = DIALOG + "[data-move-hint]"
+                            reason = "Save is not available. The account is not ready."
+                            self.assertTrue(window.wait(f"document.querySelector({json.dumps(hint)}).textContent === {json.dumps(reason)}"))
+                            self.assertEqual(window.text(hint), reason)
+                            self.assertFalse(window.save_is_active())
+                            self.assertTrue(window.read(f"{error}.hidden"))
                         self.assertTrue(window.read(preview + ".getClientRects().length"))
                         self.assertEqual(window.text(DIALOG + "[data-move-preview-count]"), "")
                         self.assertEqual(window.text(DIALOG + "[data-move-preview-rows]"), "")
