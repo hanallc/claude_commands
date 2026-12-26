@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import os
+import re
 import select
 import signal
 import subprocess
@@ -5669,8 +5670,15 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
 
+    def screen_read(self, screen: str) -> Callable[..., str]:
+        """Return the styled screen only to a styled read."""
+        def read(_pane: str, _lines: int, *, joined: bool, ansi: bool) -> str:
+            self.assertTrue(joined)
+            return screen if ansi else re.sub(r"\x1b\[[0-9;]*m", "", screen)
+        return read
+
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
-        mark = " " * 96 + "%" + " " * 80
+        mark = " " * 96 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
         for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
                              ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
                              ("wrapped", "natedev worktree% echo " + "x" * 190 + "%"),
@@ -5678,7 +5686,9 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                              ("draft ends in the prompt", "natedev worktree% echo natedev worktree%"),
                              ("mark and draft ends in the prompt", mark + "natedev worktree% echo natedev worktree%"),
                              ("mark and command", mark + "echo 50%"),
-                             ("leading mark", "%" + " " * 176 + "echo 50%"),
+                             ("typed mark", "natedev worktree% echo hello\n% natedev worktree%"),
+                             ("pasted mark", "natedev worktree% echo hello\n\x1b[7m%\x1b[0m natedev worktree%"),
+                             ("unsent space", mark + "natedev worktree% " + chr(160)),
                              ("text before mark", "x" + mark[1:] + "natedev worktree%"),
                              ("wrong folder", mark + "natedev other%"),
                              ("wrong machine", mark + "mac worktree%"),
@@ -5697,7 +5707,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 terminal = "old" if case == "replacement" else "term-one"
                 errors = io.StringIO()
                 with (patch.object(client, "result", return_value=listing),
-                      patch.object(client, "read", return_value=screen) as read,
+                      patch.object(client, "read", side_effect=self.screen_read(screen)) as read,
                       patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
                     if case == "unreadable":
                         read.side_effect = herdr_types.HerdrFailure("screen unavailable")
@@ -5711,8 +5721,10 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_empty_prompt_closes_an_idle_shell(self) -> None:
-        mark = " " * 96 + "%" + " " * 80
-        shorter = " " * 60 + "%" + " " * 82
+        # Herdr returned these colors for the partial line of a stopped Codex.
+        colors = "\x1b[0m\x1b[38;2;16;16;16m\x1b[48;2;240;240;240m"
+        mark = colors + " " * 96 + "\x1b[0m\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
+        shorter = " " * 60 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 82
         for prompt, cwd in (
             ("%", ""), ("natedev .claude%", ""), ("mac .claude%", ""),
             (mark + "natedev i1716-cx-producer%", "/home/natepiano/rust/hanadocs/i1716-cx-producer"),
@@ -5728,7 +5740,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                     return ""
 
                 with (patch.object(client, "result", return_value=listing),
-                      patch.object(client, "read", return_value=prompt),
+                      patch.object(client, "read", side_effect=self.screen_read(prompt)),
                       patch.object(client, "run", side_effect=close)):
                     self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
