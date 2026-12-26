@@ -11775,7 +11775,15 @@ function bindLinkedChange(card,view){
     refresh=true;
     if(saved){
      if(view!==tableView) await refreshListOverlay(item,view);
-     for(const shown of changeCards(key)) showActionFailure(shown.querySelector('[data-change-notice]'),reason);
+     const edit=reviewDrafts.get(key)?.edit;
+     for(const shown of changeCards(key)){
+      const current=shown.querySelector('[data-review-form]');
+      if(current && edit && reviewFormEdits.get(current)!==edit){
+       restoreReviewDraft(current,edit.draft);
+       reviewFormEdits.set(current,edit);
+      }
+      showActionFailure(shown.querySelector('[data-change-notice]'),reason);
+     }
      return;
     }
     action.repairSaved=action.outcome==='not works';
@@ -11790,8 +11798,8 @@ function bindLinkedChange(card,view){
     answer.finish(result,saved || result?.words_saved===true);
     saving--;
     endPending(saved || (action.sendsFeedback && result?.words_saved===true));
-    // A new verdict changes the revision. Keep old copies disabled until their replacements arrive.
-    const newVerdict=saved && action.before.pressed!==action.outcome;
+    // Retry sends saved feedback. The revision can stay the same, so the List can keep this card.
+    const newVerdict=saved && !retrying && action.before.pressed!==action.outcome;
     if(!newVerdict && !pendingChangeVerdicts.has(key)) for(const shown of changeCards(key)){
      const form=setChangeSaving(shown,false);
      form.syncSendLabels?.();

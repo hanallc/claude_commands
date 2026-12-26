@@ -4332,6 +4332,13 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_change_saves_new_feedback_after_retry(self) -> None:
+        self.check_change_feedback_after_retry(collapsed=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_collapsed_change_saves_new_feedback_after_retry(self) -> None:
+        self.check_change_feedback_after_retry(collapsed=True)
+
+    def check_change_feedback_after_retry(self, *, collapsed: bool) -> None:
         from scripts.message.send import RELAY_FAILED
         deliver = change_page.deliver_with_outcome
         finish = "answer.finish(result,saved || result?.words_saved===true);"
@@ -4354,9 +4361,11 @@ class ListPageTests(ListPageFixture):
 
             with patch.object(change_page, "deliver_with_outcome", side_effect=fail_first):
                 self.check_studio_linked_changes(r"""
+ const collapsed=__COLLAPSED__;
+ if(collapsed) await openRow(row(1));
  await window.openCopy(row(1).dataset.key);
  const copy=await readyLinkedItem();
- const card=()=>copy.querySelector('[data-studio-change="sdlc/C4"]');
+ const card=()=>dialog.open ? copy.querySelector('[data-studio-change="sdlc/C4"]') : change(4);
  const form=()=>card().querySelector('[data-review-form]');
  const notice=()=>card().querySelector('[data-change-notice]').textContent;
  const edit=text=>{
@@ -4374,13 +4383,14 @@ class ListPageTests(ListPageFixture):
  };
  try{
   const submitChange=async button=>{
+   if(card().dataset.changeSaving) throw new Error('The card still blocks the next press.');
    if(!button || button.disabled) throw new Error('The action is unavailable. '+notice());
    const done=Promise.withResolvers();
    window.changeFinished=done.resolve;
    button.click();
    const result=await done.promise;
    delete window.changeFinished;
-   await ready(form,'the current feedback form',null);
+   if(dialog.open) await ready(form,'the current feedback form',null);
    return result;
   };
   const send=()=>submitChange(form().querySelector('button[value="feedback"]'));
@@ -4390,16 +4400,32 @@ class ListPageTests(ListPageFixture):
   edit(first);
   const failed=await send();
   check(failed.send_failure==='Delivery failed: Owner unavailable.','The first delivery failed. '+notice());
-  edit(newer);
+  if(collapsed){
+   close();
+   await refreshList();
+   check(!card().querySelector('details').open && !form(),'The List change has no loaded form.');
+  }else edit(newer);
+  const original=card();
   const retried=await submitChange(card().querySelector('[data-review-feedback-retry]'));
-  check(retried.words_saved && notice()==='Sent the original words. Your new words are in the box.',
-        'Retry sent the first words. '+notice());
-  check(form().elements.feedback.value===newer,'The box keeps the newer words.');
+  check(retried.words_saved,'Retry sent the first words. '+notice());
+  if(collapsed){
+   await refreshList();
+   check(card()===original,'The List keeps the card with the same revision.');
+   await openChange(4);
+   edit(newer);
+  }else{
+   check(notice()==='Sent the original words. Your new words are in the box.','The window shows the Retry result.');
+   check(form().elements.feedback.value===newer,'The box keeps the newer words.');
+  }
   const saved=await send();
+  if(collapsed){
+   await refreshList();
+   await openChange(4);
+  }
   check(saved?.answer==='feedback sent' && !notice() && card().querySelector('.studio-change-card').textContent.includes(newer),
         'The server accepts the newer feedback. '+notice()+' '+saved?.reason);
- }finally{window.fetch=post;close();}
-""")
+ }finally{window.fetch=post;if(dialog.open) close();}
+""".replace("__COLLAPSED__", json.dumps(collapsed)))
             self.assertEqual(len(deliveries), 2)
             row = next(row for row in change_review.review_rows(page.review_list) if row["#"] == "C4")
             self.assertEqual([event.words for event in review_events.decode(row["Review log"])],
@@ -4463,7 +4489,7 @@ class ListPageTests(ListPageFixture):
   retry(row(1)).click();
   await done.promise;
   check(retries.length===1 && retries[0]===first,'Retry sends the original words once.');
-  check(card(row(1)).dataset.changeSaving,'The old List form stays disabled until the refresh.');
+  check(box(row(1)).value===newer,'The List box shows the newer words before the refresh.');
   check(notice(row(1)).textContent==='Sent the original words. Your new words are in the box.',
         'The List shows the result of Retry.');
   other.resolve();
