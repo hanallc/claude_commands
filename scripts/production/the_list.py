@@ -436,14 +436,17 @@ def message_conversation(
     if history is None:
         return None
     messages = list(history)
+    ended = {entry.what.question.question_id for entry in item.log if isinstance(entry.what, QuestionClosed)}
     for question in item.questions:
+        if question.answer is not None:
+            # Keep the answer in the List record. It has no sender for a message.
+            if item.state is ItemState.CLOSED or question.question_id in ended:
+                continue
+            return None
         identity = question.question_id
         messages.append(list_exchange.Message(identity, list_exchange.Nate.USER, question.words,
                         datetime.fromisoformat(question.asked_at), local_question=identity,
                         recipient=question.recipient_id(keeper)))
-        if question.answer is not None:
-            # The old List answer has no sender field. Do not infer the sender from its route.
-            return None
     if native and item.questions:
         if any(isinstance(message.time, list_exchange.TimeNotRecorded) for message in messages):
             return None
@@ -500,6 +503,11 @@ def _item_question_lock(store: record_store.NumberedRecords, identity: str, *,
     if finish_answers and "agent_questions" in fields:
         _finish_item_answers(store.owner, read_item(store, identity, fields, body))
     return _question_lock(identity, fields.get("question_registration", ""))
+
+
+def item_question_lock(keeper: staff.StaffId, identity: str) -> AbstractContextManager[None]:
+    """Wait for the question owner before a page action takes the List lock."""
+    return _item_question_lock(item_store(keeper), identity, finish_answers=False)
 
 
 def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
@@ -582,8 +590,47 @@ def _close_answered_changes(store: record_store.NumberedRecords, before: ListIte
     return _close_changes(store, before, after, author)
 
 
+def waiting_work_questions(conversation: list_exchange.Conversation, closed: Timestamp) -> frozenset[str]:
+    """Only questions that nate asked after the last close can still wait."""
+    return frozenset(message.local_question for message in conversation.waiting()
+                     if message.local_question and message.sender is list_exchange.Nate.USER
+                     and message.request.startswith("work/")
+                     and (not isinstance(closed, datetime) or isinstance(message.time, datetime) and message.time > closed))
+
+
+def active_questions(item: ListItem) -> tuple[question_record.Question, ...]:
+    """Keep answers and questions that still wait. Studio rows already have this selection."""
+    if item.display_only:
+        return item.questions
+    if item.state is not ItemState.CLOSED:
+        if item.conversation is None:
+            return item.questions
+        return list_exchange.uncancelled_questions(item.questions, item.conversation)
+    waiting = waiting_work_questions(item.conversation, item.closed) if item.conversation else frozenset[str]()
+    return tuple(q for q in item.questions if q.answer is not None or q.question_id in waiting)
+
+
+def _reply_questions(item: ListItem) -> tuple[question_record.Question, ...]:
+    """Include archived questions for late answers. A replacement has no archive entry."""
+    if item.state is not ItemState.CLOSED:
+        return item.questions
+    known = {q.question_id for q in item.questions}
+    return (*item.questions, *(entry.what.question for entry in item.log
+                               if isinstance(entry.what, QuestionClosed) and entry.what.question.question_id not in known))
+
+
+def _is_ended_nate_question(item: ListItem, ask: list_exchange.Message) -> bool:
+    return ask.sender is list_exchange.Nate.USER and any(
+        q.question_id == ask.local_question for q in _reply_questions(item))
+
+
+def _answer_event_time(item: ListItem, asked: datetime, moment: datetime) -> datetime:
+    moment = max(moment, _with_zone(asked))
+    return max(moment, item.closed) if isinstance(item.closed, datetime) else moment
+
+
 def open_question_ids(item: ListItem) -> frozenset[str]:
-    return frozenset(question.question_id for question in item.questions if question.answer is None)
+    return frozenset(question.question_id for question in active_questions(item) if question.answer is None)
 
 
 @contextmanager
@@ -635,6 +682,8 @@ def save_message(
         if not request or not words.strip():
             raise ListError("Enter words and a request ID.")
         opened = action is list_exchange.ConversationAction.ASK
+        keep_closed = False
+        moment = now()
         replies = conversation.replies()
         if opened:
             if supersedes:
@@ -649,23 +698,48 @@ def save_message(
                 raise ListError("The question has no saved message to follow.")
             if not reply_to and conversation.messages:
                 reply_to = conversation.messages[-1].id
-        elif not any(message.id == reply_to and message.action is list_exchange.ConversationAction.ASK
-                     for message in conversation.messages) or reply_to in replies or reply_to in conversation.cancelled:
-            raise ActionChanged("The selected question has no open reply.")
+        else:
+            target = next((ask for ask in conversation.messages if ask.id == reply_to), None)
+            if (target is None or target.action is not list_exchange.ConversationAction.ASK or reply_to in replies
+                    or reply_to in conversation.cancelled and not (
+                        action is list_exchange.ConversationAction.REPLY and _is_ended_nate_question(item, target))):
+                raise ActionChanged("The selected question has no open reply.")
+            if (action is list_exchange.ConversationAction.REPLY and target.local_question
+                    and target.sender is list_exchange.Nate.USER):
+                work = item.state is ItemState.CLOSED and target.local_question in waiting_work_questions(conversation, item.closed)
+                late = reply_to in conversation.cancelled or (
+                    item.state is ItemState.CLOSED and not work and _is_ended_nate_question(item, target))
+                keep_closed = item.state is ItemState.CLOSED and (work or late)
+                if late:
+                    members = staff.snapshot()
+                    member = members.by_id(staff.StaffId(sender))
+                    answerer = (_QuestionAnswerer(member, _active_list_keeper(members)) if member is not None
+                                else NoQuestionAnswerer.ABSENT)
+                    _ = ListQuestionStore(keeper, answerer=answerer).require_answerer(item, target.local_question)
+                if keep_closed:
+                    asked = target.time if isinstance(target.time, datetime) else moment
+                    moment = _answer_event_time(item, asked, moment)
+            conversation = replace(conversation, cancelled=conversation.cancelled - {reply_to})
         question_ids = [question.question_id for question in item.questions]
+        question_ids.extend(ask.local_question for ask in conversation.messages if ask.local_question)
         question_ids.extend(reserved_questions)
         question_ids.extend(entry.what.question.question_id for entry in item.log
                             if isinstance(entry.what, QuestionClosed))
         local_id = f"Q{1 + max((int(key[1:]) for key in question_ids), default=0)}" if opened else ""
         key = local_id or f"message/{request}"
-        moment = now()
+        current = item
+        if opened and supersedes:
+            current = replace(item, questions=tuple(q for q in item.questions if q.question_id not in supersedes))
+        if opened and sender is list_exchange.Nate.USER and item.state is ItemState.CLOSED:
+            ended = frozenset(ask.id for ask in conversation.waiting() if ask.local_question)
+            conversation = replace(conversation, cancelled=conversation.cancelled | ended)
+            if isinstance(item.closed, datetime):
+                moment = max(moment, item.closed + timedelta(microseconds=1))
+            current = _archive_unanswered_questions(current, moment, PAGE_SOURCE)
         intent = list_exchange.SendIntent(recipient, secrets.token_hex(32)) if notify and recipient is not None else None
         message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
                                         intent, local_id, recipient if opened else None, unavailable_producer, source_slot,
                                         review_unavailable)
-        current = item
-        if opened and supersedes:
-            current = replace(item, questions=tuple(q for q in item.questions if q.question_id not in supersedes))
         changed = _append_message(current, conversation, message, moment)
         if outbound_words and intent is not None:
             notice = PageFeedback(intent.key, outbound_words, action="action-words", recipient=intent.recipient,
@@ -685,7 +759,7 @@ def save_message(
             if event is not None:
                 changed = replace(changed, log=(*changed.log, ItemChange(moment, event, log_source or str(sender))))
             changed = replace(changed, unread_since=moment)
-        if changed.conversation is not None:
+        if changed.conversation is not None and not keep_closed:
             turn = changed.conversation.turn
             if turn is list_exchange.ConversationTurn.CLOSED and item.question_kind is not NoQuestionItem.ORDINARY:
                 changed = with_marks(changed, changed.marks - {ItemMark.NEEDS_ME, ItemMark.NEW_ANSWER})
@@ -1870,11 +1944,10 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 19
-# Later versions add only targets that refresh a card and marks of a waiting question.
-# So a page can show each row from this version on.
-# The first page after a new version then does not wait for the new index.
-_SHOWN_PROJECTION_VERSION = 14
+_LIST_PROJECTION_VERSION = 20
+# Older rows can show ended questions or the wrong time for a Closed answer.
+_SHOWN_PROJECTION_VERSION = 20
+_UNAFFECTED_PROJECTION_VERSION = 14
 _TEAM_TURN = "nate_waits_for_team"
 _ASKED_AGENT = "asked_agent"
 _CHANGE_QUESTIONS = "waiting_change_question_ids"
@@ -1932,7 +2005,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1943,7 +2016,10 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             unread = data["fields"]["unread_since"]
             unread_agrees = not unread or unread == data["studio_facts"]["unread_at"]
             unchanged = allowed and turn_known and tuple(data["stamp"]) == stamp
-            can_show_older = older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION
+            affected = (bool(data["studio_fields"].get("questions"))
+                        or data["fields"].get("state") == ItemState.CLOSED and data["has_unread_reply"])
+            minimum = _SHOWN_PROJECTION_VERSION if affected else _UNAFFECTED_PROJECTION_VERSION
+            can_show_older = older and not repair and data["version"] >= minimum
             if not unchanged or older and not (unread_agrees and can_show_older):
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
@@ -2217,7 +2293,7 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
         fields["design"] = json.dumps(list_records.design_fields(item.design), ensure_ascii=False)
     if item.schedule is not NoSchedule.UNSET:
         fields["schedule"] = json.dumps(schedule_fields(item.schedule), ensure_ascii=False)
-    if unanswered := [question_record.stored(question) for question in item.questions if question.answer is None]:
+    if unanswered := [question_record.stored(question) for question in active_questions(item) if question.answer is None]:
         fields["questions"] = json.dumps(unanswered, ensure_ascii=False)
     if item.filed_exchanges:
         exchanges = tuple(replace(exchange, question="-", answer=replace(exchange.answer, text="-")
@@ -5080,7 +5156,7 @@ def save_registered_reply(record: update_registration.QuestionRecord, origin: Na
         replies = conversation.replies()
         asks = [ask for ask in conversation.messages
                 if ask.action is list_exchange.ConversationAction.ASK and ask.recipient is not None
-                and ask.id not in conversation.cancelled]
+                and (ask.id not in conversation.cancelled or _is_ended_nate_question(item, ask))]
         if "review_submission" in record.item and origin.source_key == f"submission/question/{question_id}":
             question_id = record.pending_id
         if question_id:
@@ -6237,8 +6313,9 @@ class _LockedListStore:
 
 @contextmanager
 def lock_work_questions(keeper: staff.StaffId, identity: str, ids: frozenset[str]) -> Generator[_LockedListStore]:
-    path = item_store(keeper).path(identity)
-    with _question_locks(path, ids), _LockedListStore.hold(keeper) as locked:
+    store = item_store(keeper)
+    path = store.path(identity)
+    with _question_locks(path, ids), _item_question_lock(store, identity), _LockedListStore.hold(keeper, store=store) as locked:
         locked.guarded_source = path
         locked.guarded_questions = ids
         yield locked
@@ -6340,7 +6417,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         if isinstance(what, MarkedRead) and changed.state is not item.state:
             question_move = QuestionMove.READ
         conversation = changed.conversation
-        if (changed.state is ItemState.CLOSED
+        closing = changed.state is ItemState.CLOSED and (
+            item.state is not ItemState.CLOSED or conversation is None or not waiting_work_questions(conversation, changed.closed))
+        if (closing
                 or (question_move is QuestionMove.READ and changed != item and conversation is not None
                     and conversation.origin is list_exchange.ConversationOrigin.FROM_NATE
                     and conversation.turn is list_exchange.ConversationTurn.NATE
@@ -6476,7 +6555,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                         for entry in entries):
                 entries.append(ItemChange(moment, _action_words_feedback(item, request.request, item.producer, action_words),
                                           PAGE_SOURCE))
-        read_closes = question_move is QuestionMove.READ and changed.state is ItemState.CLOSED
+        read_closes = question_move is QuestionMove.READ and item.state is not ItemState.CLOSED and changed.state is ItemState.CLOSED
         ids = open_question_ids(item) if read_closes else frozenset[str]()
         holders = review_links.holders(review_keys) if isinstance(review_links, LockedReviewLinks) else None
         with (_question_locks(store.path(identity), ids, wait=False),
@@ -6590,6 +6669,14 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
         schedule = NoSchedule.UNSET if bug else item.schedule
         if bug:
             item = _archive_unanswered_questions(item, moment, PAGE_SOURCE)
+        elif item.conversation is not None:
+            # A question outside the conversation stays open for an answer after a reopen.
+            asked = {message.local_question for message in item.conversation.messages}
+            outside = tuple(question for question in item.questions
+                            if question.answer is None and question.question_id not in asked)
+            item = _archive_unanswered_questions(
+                replace(item, questions=tuple(q for q in item.questions if q not in outside)), moment, PAGE_SOURCE)
+            item = replace(item, questions=(*item.questions, *outside))
         return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=WORKS_CLOSING_WORDS, closed_by=PAGE_SOURCE,
                        latest_status=status, next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET, schedule=schedule)
 
@@ -7747,7 +7834,7 @@ _ROUTED_REPORTS = frozenset({ReportKind.BUG, ReportKind.INVESTIGATION, ReportKin
 # The orders and the first message of a report on the List have this text.
 _REPORT_ANSWER_GUIDE = ("Answer with the result or a decision. Send no receipt: nate sees the item number, the owner and the producer. "
                         + "The first answer ends the wait. To take the item, set it to Working or Queued.")
-_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "question_registration", "report", "later_reports"})
+_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "closed", "question_registration", "report", "later_reports"})
 
 
 @dataclass(frozen=True)
@@ -7880,7 +7967,7 @@ def _read_sent_report(item: ListItem, key: str) -> NativeQuestion:
                                         _sent_time(item, sent), report.words)
     return NativeQuestion(question, _first_agent(item, sent.asked), sent.asked, sent.owner, key, sent.answer, report.kind,
                           sent.awaiting_reply, sent.wait,
-                          list_exchange.work_questions(item.questions, item.conversation, sent.record_key), sent.record_key)
+                          list_exchange.work_questions(active_questions(item), item.conversation, sent.record_key), sent.record_key)
 
 
 def _report_waits(native: NativeQuestion) -> tuple[str, ...]:
@@ -7979,7 +8066,7 @@ def sent_item_reply(key: str) -> tuple[tuple[staff.StaffId, ...], str, str] | No
     keeper, item, native = found
     ended = native.kind is ReportKind.QUESTION and native not in waiting_native_questions(item)
     # A follow-up on a List item is a List question.
-    if asked := [question for question in (item.questions if ended else native.replaced_by) if question.answer is None]:
+    if asked := [question for question in (active_questions(item) if ended else native.replaced_by) if question.answer is None]:
         return (asked[-1].recipient_id(keeper),), question_answer_command(keeper, item.id, asked[-1].question_id), ""
     route = _native_route(native, staff.snapshot(), keeper)
     # A question on the card of a report replaces the report, also after its answer.
@@ -8168,7 +8255,7 @@ def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
     A question on the item or on one of its changes is Late after its second order (List 2495). A New item question is Late when it went on
     because of no answer, or when the wait of its present agent ended. It is not Late while an agent waits for nate.
     """
-    if item.state is ItemState.CLOSED:
+    if item.state is ItemState.CLOSED and not has_open_question(item):
         return False
     receipts = _question_receipts(folder(keeper))
     from_new_item = item.waiting_question_ids or waiting_new_item_ids(item)
@@ -8338,31 +8425,29 @@ def _timed_question(question: question_record.Question) -> question_record.Quest
 
 def due_question_reminders(store: record_store.NumberedRecords, moment: datetime, headers: QuestionHeaders | None = None
                            ) -> list[tuple[ListItem, question_record.Question, QuestionReminder]]:
-    """Return the orders that are due now for the List questions. A Closed or Parked item gets no order.
-
-    The questions field or the conversation holds an open question. The loaded item joins the two by question ID.
-    A question on a change has no local ID, so it is not here.
-    """
+    """Include questions that nate asked on a change after he closed the item."""
     receipts = _question_receipts(store.folder())
     due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
     for identity, fields in (question_headers(store) if headers is None else headers).items():
         in_field, conversation_text = "null" in fields.get("questions", ""), fields.get("conversation", "")
-        if fields.get("state") == ItemState.CLOSED or not (in_field or '"local_question": "Q' in conversation_text):
+        closed = fields.get("state") == ItemState.CLOSED
+        if closed and '"request": "work/' not in conversation_text:
+            continue
+        if not (in_field or '"local_question": "Q' in conversation_text):
             continue
         operation_deadline.check()
         try:
             conversation = list_exchange.decode_conversation(conversation_text)
+            if closed and (conversation is None or not waiting_work_questions(conversation, time_value(fields.get("closed", "")))):
+                continue
             if not in_field and (conversation is None
                                  or not any(message.local_question for message in conversation.waiting())):
                 continue
             item = list_records.load(store.owner, identity)
             if item.parked_until is not NoTimestamp.UNSET:
                 continue
-            # The questions field can still hold a question that the conversation cancelled.
-            cancelled = {message.local_question for message in conversation.messages
-                         if message.id in conversation.cancelled} if conversation is not None else set[str]()
-            due.extend((item, question, reminder) for question in item.questions
-                       if question.answer is None and question.question_id not in cancelled
+            due.extend((item, question, reminder) for question in active_questions(item)
+                       if question.answer is None
                        for reminder in (_question_reminder_due(item.id, question, receipts, moment),)
                        if reminder is not None)
         except RECORD_FAULTS as error:
@@ -8603,7 +8688,7 @@ def _at_work(identity: staff.StaffId, members: staff.StaffSnapshot) -> bool:
 def _change_of_question(item: ListItem, question_id: str) -> str | None:
     """Return the key of the change that holds this waiting question."""
     from scripts.production import item_changes
-    if any(question.question_id == question_id for question in item.questions):
+    if any(question.question_id == question_id for question in _reply_questions(item)):
         return None
     return next((key for key, question in item_changes.open_questions(item) if question.question_id == question_id), None)
 
@@ -8611,7 +8696,7 @@ def _change_of_question(item: ListItem, question_id: str) -> str | None:
 def _answer_refusal(item: ListItem, question_id: str, reason: str) -> str:
     """Name the ID of each question that waits on the item."""
     waits = _open_waits(item)
-    if any(question.question_id == question_id for question in item.questions) or waits.keys() <= open_question_ids(item):
+    if any(question.question_id == question_id for question in _reply_questions(item)) or waits.keys() <= open_question_ids(item):
         return reason
     return "Unknown question. Use " + " or ".join(f"--question {identity}" for identity in waits) + "."
 
@@ -8637,7 +8722,7 @@ def _answer_commands(keeper: staff.StaffId, item: ListItem, question_id: str) ->
     Another ID gives each open wait of the item. Each follow-up of a question is a wait of its item.
     """
     waits = tuple(_open_waits(item))
-    if question_id in waits:
+    if question_id in waits or any(q.question_id == question_id and q.answer is None for q in _reply_questions(item)):
         waits = (question_id,)
     elif (report := _named_report(item, question_id)) is not None:
         related = {report.question.question_id, *(question.question_id for question in report.replaced_by)}
@@ -8961,8 +9046,18 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
     receipts = _question_receipts(store.folder())
     moment = now()
     headers = question_headers(store)
-    _send_question_orders([_item_question_order(item, waiting, reminder, store.owner)
-                           for item, waiting, reminder in due_question_reminders(store, moment, headers)], receipts, members)
+    for item, waiting, reminder in due_question_reminders(store, moment, headers):
+        try:
+            # A late reply is safe. A lock during the send can delay a new question.
+            current = list_records.load(store.owner, item.id)
+            if current.parked_until is not NoTimestamp.UNSET:
+                continue
+            question = next((q for q in active_questions(current)
+                             if q.question_id == waiting.question_id and q.answer is None), None)
+            if question is not None:
+                _send_question_order(_item_question_order(current, question, reminder, store.owner), receipts, members)
+        except (*RECORD_FAULTS, subprocess.SubprocessError) as error:
+            print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
     _send_native_questions(store, members, moment, headers)
     try:
         changes = due_change_question_orders(store, members, moment, headers)
@@ -9661,7 +9756,7 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
     """Read only the links, change keys and Plan facts of a current index entry. The complete row costs several times as much."""
     try:
         data = cast(_SavedListProjection, json.loads(zlib.decompress(_projection_path(path.parent, path.stem).read_bytes())))
-        if (data["version"] not in range(_SHOWN_PROJECTION_VERSION, _LIST_PROJECTION_VERSION + 1)
+        if (data["version"] not in range(_UNAFFECTED_PROJECTION_VERSION, _LIST_PROJECTION_VERSION + 1)
                 or data["zone"] != zone or tuple(data["stamp"]) != stamp
                 or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance)):
             return None
@@ -13644,7 +13739,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             work_open = (has_open_question_to_nate(item)
-                         or any(question.answer is None for question in item.questions)
+                         or bool(open_question_ids(item))
                          or _filed_question_waits_for_reply(item.filed_exchanges)
                          or (isinstance(read_event, MarkedReadKeepingUpdates)
                              and (item.parked_until is not NoTimestamp.UNSET or bool(open_asks(item)))))
@@ -14150,7 +14245,8 @@ def reply_chip(*, open_question: bool = False, open_followup: bool = False, unre
 
 def has_open_question(item: ListItem) -> bool:
     """Check if a List question or a native question item waits for an answer to nate."""
-    return any(question.answer is None for question in item.questions) or native_answer_pending(item)
+    return (any(question.answer is None for question in active_questions(item))
+            or item.state is not ItemState.CLOSED and native_answer_pending(item))
 
 
 def has_open_question_to_nate(item: ListItem) -> bool:
@@ -14190,7 +14286,7 @@ def asked_after_park(item: ListItem) -> bool:
         return False
     unread = unread_answer_ids(item)
     return any(question.question_id in asked_after and (question.answer is None or question.question_id in unread)
-               for question in item.questions)
+               for question in active_questions(item))
 
 
 def native_answer_pending(item: ListItem) -> bool:
@@ -14209,7 +14305,7 @@ def _pending_question_followups(item: ListItem) -> Iterator[list_exchange.FiledE
                     and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN)
     followup_ids = {entry.what.question_id for entry in item.log
                     if isinstance(entry.what, QuestionRequestReceipt) and entry.what.followup}
-    yield from (question for question in item.questions
+    yield from (question for question in active_questions(item)
                 if question.answer is None and question.question_id in followup_ids)
 
 
@@ -14340,7 +14436,7 @@ def nate_waits_for_team(item: ListItem) -> bool:
     """
     if item.published_team_turn is not None:
         return item.published_team_turn
-    asked = [moment for question in item.questions
+    asked = [moment for question in active_questions(item)
              if question.answer is None and (moment := _stored_moment(question.asked_at)) is not None]
     if item.conversation is not None and item.conversation.turn is not list_exchange.ConversationTurn.CLOSED:
         asked += [message.time for message in item.conversation.waiting() if isinstance(message.time, datetime)]
@@ -14793,7 +14889,7 @@ class ListQuestionStore:
                 and question.recipient_id(self.keeper) != self.ask_recipient else question
                 for question in current.questions)
             return (*questions, *archived)
-        return current.questions
+        return _reply_questions(current)
 
     def add(self, item: str, question: question_record.Question) -> None:
         # ask_question holds the List lock from the receipt check through this write.
@@ -14816,7 +14912,7 @@ class ListQuestionStore:
         _ = _save_page_request(store, self.keeper, changed, request)
 
     def require_answerer(self, current: ListItem, question_id: str) -> _QuestionAnswerer:
-        question = next((question for question in current.questions if question.question_id == question_id), None)
+        question = next((question for question in _reply_questions(current) if question.question_id == question_id), None)
         if question is None or question.answer is not None:
             raise ActionChanged("This item has no open question with that id.")
         answerer = self.answerer
@@ -14845,11 +14941,14 @@ class ListQuestionStore:
                     console_text.clear_refusal(key)
                     return
             questions = tuple(replace(saved, answer=answer) if saved.question_id == question_id else saved
-                              for saved in current.questions)
+                              for saved in _reply_questions(current) if saved.question_id == question_id or saved in current.questions)
             moment = now()
+            if current.state is ItemState.CLOSED:
+                asked = next(q.asked_at for q in questions if q.question_id == question_id)
+                moment = _answer_event_time(current, datetime.fromisoformat(asked), moment)
             entry = ItemChange(moment, QuestionAnswered(question_id), answerer.member.name)
             changed = replace(current, questions=questions, updated=moment, unread_since=moment, log=(*current.log, entry))
-            if isinstance(current.question_kind, QuestionItemKind):
+            if current.state is not ItemState.CLOSED and isinstance(current.question_kind, QuestionItemKind):
                 if current.question_kind is not QuestionItemKind.TO_NATE or not _waits_for_question_followup(changed):
                     if current.question_kind is QuestionItemKind.TO_NATE:
                         changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, answerer.member.name)
@@ -15999,7 +16098,7 @@ def _save_cli_answer(args: argparse.Namespace, record: staff.StaffSnapshot, call
         print(f"answered {item.id}")
         return 0
     native = next((native for native in native_questions(item) if native.question.question_id == question), None)
-    listed = next((row for row in item.questions if row.question_id == question), None)
+    listed = next((row for row in _reply_questions(item) if row.question_id == question), None)
     native_saved = listed_saved = f"answered {item.id}"
     if native is not None and listed is not None:
         # The two questions have the same ID, so the output names the one that got the answer.
@@ -16014,14 +16113,13 @@ def _save_cli_answer(args: argparse.Namespace, record: staff.StaffSnapshot, call
         if prior is not None and prior.sender == caller.id and prior.words == console_text.saved_form(text, key):
             print(listed_saved)
             return 0
-    # A List question can have the same ID. An open question gets the answer. When both are open,
-    # the New item question is first for an agent that can answer it. A repeat of its answer saves nothing.
-    still_open = question in open_question_ids(item)
-    if native is not None and (native_first or not still_open
+    # An agent on the New item route answers that question first. An archived List question also accepts an answer.
+    can_answer = listed is not None and listed.answer is None
+    if native is not None and (native_first or not can_answer
                                or _repeats_native_answer(keeper, item, native, text, caller)):
         _ = answer_native_question(keeper, item, native, text, caller, record)
         print(native_saved + (f". A List question with the ID {question} is still open. "
-                              + "Answer it with the same command and other words." if still_open else ""))
+                              + "Answer it with the same command and other words." if question in open_question_ids(item) else ""))
         return 0
     result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
     if isinstance(result, question_answers.AnswerRefused):

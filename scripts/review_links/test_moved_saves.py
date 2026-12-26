@@ -2036,6 +2036,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIs(closed.state, list_records.ItemState.CLOSED)
         assert closed.conversation is not None
         self.assertEqual(closed.conversation.cancelled, {first})
+        with self.assertRaisesRegex(the_list.ActionChanged, "no open reply"):
+            _ = the_list.save_message(keeper, identity, sender=keeper, action=ConversationAction.REPLY,
+                                      words="The first answer.", request="late", reply_to=first)
         with self.assertRaisesRegex(Exception, "not waiting for a reply"):
             _ = change_page.resend_submission_reply(saved.key)
         with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
