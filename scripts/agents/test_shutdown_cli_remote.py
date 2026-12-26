@@ -7,8 +7,8 @@ import fcntl
 import json
 import math
 import os
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack, redirect_stdout
+from collections.abc import Callable, Generator, Sequence
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import replace
 from typing import cast, final
 from scripts.mac_test import mac_transport
@@ -21,7 +21,7 @@ from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies.copies_test_support import fake_remote_removal, publish_mirror
 from scripts.copies.remote_test_support import local_mirror_removal_transport
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, conf, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import unit_move, staff, unit_config, change_review, the_list
 from scripts.agents import shutdown, remote, stop_resume, unit_retirement
@@ -840,8 +840,58 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual((holder.id, holder.name), (recipient.id, "unit-one"))
         self.assertIsNone(staff.by_id(row.id))
 
+    def retire_after_wait(self, row: staff.StaffRow, finish_first: Callable[[], None], *arguments: str) -> tuple[int, str]:
+        lock = unit_retirement.retirement_journal(row).with_suffix(".lock")
+        notice = f"Another retirement of {row.name} is in progress. This command waits for it."
+
+        @contextmanager
+        def release_on_wait(path: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if path == lock and wait:
+                self.assertEqual(cast(io.StringIO, sys.stdout).getvalue().splitlines(), [notice])
+                with redirect_stdout(io.StringIO()), mock.patch.object(shutdown, "run_remote", self.remote_call):
+                    finish_first()
+                holder.close()
+            with file_lock.exclusive(path, wait=wait) as result:
+                yield result
+
+        with ExitStack() as holder, mock.patch.object(shutdown, "exclusive", release_on_wait):
+            _ = holder.enter_context(shutdown.forwarding_lock(row))
+            code, output = self.retire(*arguments)
+        self.assertEqual(output.splitlines().count(notice), 1, output)
+        return code, output
+
+    def test_second_retirement_waits_and_reports_the_retired_unit(self) -> None:
+        row = self.move_to_other_machine()
+        record = staff.authority_snapshot()
+        unit = shutdown.retirement_find_unit(shutdown.unit_production_name(row, record), row.id, record=record)
+
+        def finish_first() -> None:
+            self.assertEqual(shutdown.retire_forwarded_unit(unit, record, duty_to=(), mark_started=lambda: None), 0)
+            self.assertIsNone(staff.authority_snapshot().by_id(row.id))
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=AssertionError("unexpected second request")):
+            code, output = self.retire_after_wait(row, finish_first)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines()[1:], [f"{row.name} is already retired."])
+
+    def test_second_retirement_uses_the_staff_record_after_the_duty_moves(self) -> None:
+        row = self.move_to_other_machine()
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        parent = staff.authority_snapshot().parent_of(row)
+        assert parent is not None
+
+        def move_duty() -> None:
+            _ = staff.move_duty(duty, parent.id)
+
+        code, output = self.retire_after_wait(row, move_duty, "--duty-to", parent.id)
+        self.assertEqual(code, 0, output)
+        record = staff.authority_snapshot()
+        self.assertIsNone(record.by_id(row.id))
+        self.assertEqual(staff.duty_holder(record, duty), record.by_id(parent.id))
+
     def test_remote_retirement_moves_duties_for_an_older_host(self) -> None:
-        for failure in ("none", "retire-check", "retire", "second move", "lock"):
+        for failure in ("none", "retire-check", "retire", "second move"):
             with self.subTest(failure=failure):
                 case = RetireUnitTests()
                 case.setUp()
@@ -904,21 +954,14 @@ class RetireUnitTests(RetireUnitFixture):
             with ExitStack() as attempt:
                 if failure == "second move":
                     _ = attempt.enter_context(mock.patch.object(staff, "move_duty", side_effect=stop_second_move))
-                if failure == "lock":
-                    _ = self.staff.staff_config(lock_seconds=0.01)
-                    lock.parent.mkdir(parents=True, exist_ok=True)
-                    stream = attempt.enter_context(lock.open("w"))
-                    fcntl.flock(stream, fcntl.LOCK_EX)
                 code, output = self.retire("--duty-to", parent.id, "--duty-to", f"{duty}={parent.id}")
             if failure != "none":
                 self.assertEqual(code, 1, output)
                 self.assertFalse(journal.exists())
                 self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / journal.name).exists())
-                if failure in ("retire-check", "lock"):
+                if failure == "retire-check":
                     self.assertEqual(staff.authority_snapshot(), before)
                     self.assertEqual(self.stops(), [])
-                    if failure == "lock":
-                        self.assertIn(f"Another retirement of {row.id} is in progress. Run agents retire {row.id} again.", output)
                     self.assertEqual(requests, [])
                     return
                 current = staff.authority_snapshot()

@@ -107,7 +107,7 @@ import subprocess
 import time
 from collections.abc import Callable, Generator, Sequence
 from threading import Thread
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from dataclasses import dataclass, replace
 from enum import Enum
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
@@ -134,7 +134,7 @@ from scripts.lib import (
     waiting_rows, models_registry, registry_rows,
 )
 from scripts.lib import names as display_names
-from scripts.lib.file_lock import LockResult, LockWaitExpired, exclusive, wait_limit
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
 from scripts.message.review_hold import retirement_journal_folder
@@ -4184,6 +4184,27 @@ def clean_retired_unit(unit: unit_retirement.RetiringUnit, record: staff.StaffSn
     return RetirementResult.COMPLETE
 
 
+@contextmanager
+def forwarding_lock(row: staff.StaffRow) -> Generator[bool]:
+    """Hold the caller's lock for remote retirement. Tell the caller if it waited."""
+    if isinstance(row.worktree, staff.WorktreeUnfilled) or unit_retirement.unit_machine_is_local(row.worktree.machine):
+        yield False
+        return
+    lock = unit_retirement.retirement_journal(row).with_suffix(".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as held:
+        waited = held.enter_context(exclusive(lock, wait=False)) is LockResult.BUSY
+        if waited:
+            print(f"Another retirement of {row.name} is in progress. This command waits for it.", flush=True)
+            # A fresh context excludes any outer lock wait limit.
+            _ = Context().run(held.enter_context, exclusive(lock))
+        try:
+            yield waited
+        finally:
+            with suppress(OSError):
+                lock.unlink(missing_ok=True)
+
+
 def start_unit_retirement(unit: unit_retirement.RetiringUnit, *, settings: conf.ConfigRead,
                           mark_started: Callable[[], None], record: staff.StaffSnapshot | None = None,
                           duty_to: Sequence[str] = ()) -> int:
@@ -4242,7 +4263,6 @@ def retire_forwarded_unit(unit: unit_retirement.RetiringUnit, record: staff.Staf
     if checked["code"] or checked.get("cleanup_pending"):
         return checked["code"]
     journal = unit_retirement.retirement_journal(row)
-    journal.parent.mkdir(parents=True, exist_ok=True)
     with check_retirement_registries(
             row.id, RetirementRegistries.HERE,
             copy_cleanup_required=checked.get("copy_cleanup_required", True)) as checked_mirrors:
@@ -4256,42 +4276,28 @@ def forward_checked_retirement(unit: unit_retirement.RetiringUnit, record: staff
                                duty_to: Sequence[str], mark_started: Callable[[], None],
                                caller_recipients: dict[staff.Duty, staff.StaffId]) -> int:
     row = unit.staff_member
-    lock = journal.with_suffix(".lock")
-
-    def remove_lock() -> None:
-        with suppress(OSError):
-            lock.unlink(missing_ok=True)
-
-    with ExitStack() as held:
-        try:
-            with wait_limit(conf.read("staff").number("operation_lock_seconds")):
-                _ = held.enter_context(exclusive(lock))
-        except LockWaitExpired:
-            print(f"Another retirement of {row.id} is in progress. Run agents retire {row.id} again.")
-            return 1
-        _ = held.callback(remove_lock)
-        record = retirement_staff(row, record)
-        try:
-            previous_journal = journal.read_bytes()
-        except FileNotFoundError:
-            previous_journal = unit_retirement.NoRetirementJournal()
-        if caller_recipients:
-            mark_started()
-            row, record = move_unit_retirement_duties(record, row, caller_recipients)
-            duty_to = ()
-        completed = retirement_completed_row(row)
-        save_retirement_completion(replace(unit, staff_member=completed), {})
-        outcome = unit_remote_command(RetirementRun.RETIRE.value, row, record,
-                                      merge_branch=unit.production.merge_branch, duty_to=duty_to)
-        if error := outcome.get("retirement_reply_error"):
-            summary = "Cannot confirm retirement on the worktree host" if outcome["code"] else "Remote cleanup is incomplete"
-            report_retirement_cleanup(row, summary, error)
-            return outcome["code"]
-        if outcome["code"] or outcome.get("cleanup_pending"):
-            if not outcome.get("retirement_started") and staff.authority_snapshot().by_id(row.id) is not None:
-                restore_forwarding_journal(journal, previous_journal)
-            return outcome["code"]
-        return retirement_complete(completed)
+    record = retirement_staff(row, record)
+    try:
+        previous_journal = journal.read_bytes()
+    except FileNotFoundError:
+        previous_journal = unit_retirement.NoRetirementJournal()
+    if caller_recipients:
+        mark_started()
+        row, record = move_unit_retirement_duties(record, row, caller_recipients)
+        duty_to = ()
+    completed = retirement_completed_row(row)
+    save_retirement_completion(replace(unit, staff_member=completed), {})
+    outcome = unit_remote_command(RetirementRun.RETIRE.value, row, record,
+                                  merge_branch=unit.production.merge_branch, duty_to=duty_to)
+    if error := outcome.get("retirement_reply_error"):
+        summary = "Cannot confirm retirement on the worktree host" if outcome["code"] else "Remote cleanup is incomplete"
+        report_retirement_cleanup(row, summary, error)
+        return outcome["code"]
+    if outcome["code"] or outcome.get("cleanup_pending"):
+        if not outcome.get("retirement_started") and staff.authority_snapshot().by_id(row.id) is not None:
+            restore_forwarding_journal(journal, previous_journal)
+        return outcome["code"]
+    return retirement_complete(completed)
 
 
 def restore_forwarding_journal(journal: Path, previous: bytes | unit_retirement.NoRetirementJournal) -> None:
@@ -5209,9 +5215,20 @@ def retire_named_unit(name: str, *, duty_to: Sequence[str] = ()) -> int:
                 started = True
 
             try:
-                unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
-                return start_unit_retirement(unit, settings=settings, record=record, duty_to=duty_to,
-                                             mark_started=mark_started)
+                with forwarding_lock(row) as waited:
+                    if waited:
+                        record = staff.authority_snapshot()
+                        current = record.by_id(row.id)
+                        if current is None:
+                            completed = retirement_completion_for_reference(row.id, record)
+                            if completed is not None:
+                                return completed
+                            print(f"{row.name} is already retired.")
+                            return 0
+                        row = current
+                    unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
+                    return start_unit_retirement(unit, settings=settings, record=record, duty_to=duty_to,
+                                                 mark_started=mark_started)
             except RetirementDeferred as error:
                 report_retirement_deferred(row, str(error))
                 return 0

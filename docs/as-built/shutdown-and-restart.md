@@ -667,6 +667,8 @@ Without `--duty-to`, retirement names the duties, lists eligible staff, and give
 For an active unit, the worktree host moves the duties after all checks pass.
 If that host uses an older command, the caller moves the duties after the checks.
 Retirement also moves the duties of active showrunners and producers. Old unit records hold no active duties.
+A second remote retirement of the same unit from the same machine waits for the first without a time limit.
+After the wait, the command reads the staff record again.
 A retry after all moves can omit `--duty-to`.
 Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
 Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.

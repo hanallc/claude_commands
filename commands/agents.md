@@ -36,6 +36,7 @@ Use the `agents` program.
   Before it transfers duties, the command checks the active checkout, its processes, and the registered mirrors.
   For a local checkout on natedev, the command checks the Mac only if a registered mirror of the unit uses the Mac.
   Update `copies.py` on the named host if the mirror check reports a usage error.
+  A second remote retirement of the same unit from this machine waits without a time limit and then reads the staff record again.
   If a remote retirement reply is missing, run the command again with the same staff ID.
   The command uses the staff receipt to find the worktree host and its cleanup journal.
   Retirement keeps the forwarding journal when it cannot confirm the result of remote changes.
