@@ -40,6 +40,7 @@ class StartOrder:
     # A job that ended, or that a page or a save needs now.
     _finished: set[StartJob] = field(default_factory=set, init=False)
     _needed: set[StartJob] = field(default_factory=set, init=False)
+    _recovery_needed: bool = field(default=False, init=False)
     _stopped: bool = field(default=False, init=False)
     _condition: threading.Condition = field(default_factory=threading.Condition, init=False)
 
@@ -80,15 +81,29 @@ class StartOrder:
             self._stopped = True
             self._condition.notify_all()
 
-    def wait_for_needed_jobs(self) -> bool:
-        """Wait only for jobs that a reader needs. Return False when the server stops."""
+    def need_recovery(self) -> None:
+        """Start recovery immediately when a reader needs a pending send result."""
         with self._condition:
-            while not self._stopped and self._needed - self._finished:
-                remaining = self._end - time.monotonic()
+            self._recovery_needed = True
+            self._condition.notify_all()
+
+    def wait_quiet(self) -> bool:
+        """Wait for needed jobs or a quiet time before recovery."""
+        with self._condition:
+            while not self._stopped:
+                if self._recovery_needed:
+                    return True
+                if self._needed - self._finished:
+                    start = self._end
+                elif StartJob.REVIEW in self._needed or StartJob.STUDIO in self._needed:
+                    return True
+                else:
+                    start = self._quiet_start()
+                remaining = start - time.monotonic()
                 if remaining <= 0:
-                    break
+                    return True
                 _ = self._condition.wait(remaining)
-            return not self._stopped
+            return False
 
     def wait_turn(self, job: StartJob) -> bool:
         """Wait until this job can run. Return False when the server stops."""
@@ -105,8 +120,10 @@ class StartOrder:
         """Return the start time of this job if nothing changes before it."""
         if job in self._needed:
             return -math.inf
-        # The user waits for a needed job, and a job beside it makes that wait longer.
-        if (self._reads or self._needed - self._finished
+        if (self._needed - self._finished
                 or any(earlier not in self._finished for earlier in StartJob if earlier < job)):
             return self._end
-        return min(self._end, self._quiet_since + QUIET_SECONDS)
+        return self._quiet_start()
+
+    def _quiet_start(self) -> float:
+        return self._end if self._reads else min(self._end, self._quiet_since + QUIET_SECONDS)

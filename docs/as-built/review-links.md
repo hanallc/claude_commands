@@ -2763,21 +2763,42 @@ A page load does not wait for a render that only brings news from the files.
   The old server holds the save lock and writes the page to a memory file. The memory file has no path on the disk.
   The first render of the new server replaces the page.
   The old server passes on no page if a save runs or if a save is newer than the page.
-- With this start page, the start jobs of the new server let the item reads of the user run first (`start_order.py`, List 5924).
-  - The jobs are the first Review build, the first Studio render, the check of the List index, the first snapshot sweep and the reply proof check. They run in this order, one at a time.
-    The reply proof check runs only after a start that used the saved fact of an earlier proof move.
-  - They wait until no item read runs and 2 seconds passed without one. They run 15 seconds after the start at the latest.
-  - A Review visit starts the Review build at once. A save starts the Review build and the Studio render at once.
-    A Studio load that needs a new page starts the Studio render at once.
-  - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
-  - A stop of the server ends each wait, and the job does not run.
-  - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
-    The first Studio render then starts at once, and the other jobs wait for its end, with the same limits.
-    A Review build beside the render makes both slow, because they do the same reads in one process (List 6415).
-  - With a kept Studio page, recovery of open sends starts at once.
-    Without a kept page, recovery waits for the first Studio render and any other job that a reader needs.
-    The same hard limit applies. The server still recovers held presses before this wait.
-- The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
+- The server gives item reads priority over start jobs (`start_order.py`, Lists 5924, 6415 and 6662).
+  - With a kept Studio page, the jobs run one at a time in this order.
+    1. Review builds the first snapshot.
+    2. Studio renders the start page.
+    3. The server checks the List index.
+    4. The server runs the first snapshot sweep.
+    5. The server checks reply proofs only if it used the saved record of an earlier proof move.
+  - Without a kept page, Studio starts the first render immediately. A page load waits for this render.
+    Review and Studio read the same files in one process, so a concurrent build delays the render.
+  - A Review visit requests the Review build. A Studio load that needs a new page requests the Studio render.
+    A save requests both jobs. The server starts each requested job immediately.
+    A refresh of an open tab can wait because the tab shows the page from before the restart.
+  - Other jobs wait for all requested jobs and all earlier jobs to finish.
+    They also wait until no item read runs and 2 seconds pass without an item read.
+  - The server restores held sends before it starts recovery threads.
+    Recovery covers deliveries, captures, Review words, refusal answers and image answers.
+    These threads can run together. They wait for all requested jobs to finish.
+    If the server requested Review or Studio, recovery then starts immediately. Otherwise, recovery waits for the same quiet time.
+    A request for a pending send result starts recovery immediately, even during a Studio render.
+  - All waits end 15 seconds after startup at the latest.
+    A server stop cancels jobs and recovery threads that still wait. The next start checks interrupted sends again.
+- Before the first Review publication, Studio reads a linked card or its image as an item read.
+  The read does not start the Review build. Its snapshot serves one request and has no publication version.
+  - Review reads the requested key. For a question, it also checks the List file in the link.
+    A moved question can keep the name of its old file.
+    If only a closed copy matches an old question name, Review waits for publication.
+  - Review checks the handoff index against the current files. A change to another item does not require a full build.
+    The card uses the same settings, actions and List copy rules as the full build.
+    Review reads only the items that the text names. It reads the known tags only for a tag reference.
+  - A pasted link with `list-item` gets an immediate 404 only if its file is absent or the item does not name the key.
+    A broken folder link does not prove absence. Another item can name an old report key.
+  - Review uses the first publication for uncertain matches, damaged copies and direct navigation that needs a saved address.
+    An invalid Later time delays only the card for that key.
+    List proposals and efficiencies with an L number wait for the first publication.
+    A browser can retry a data request while the build runs. A document or frame waits.
+  - After publication, Studio uses the published snapshot and the usual List caches. An ordinary Review save needs a published snapshot.
 - A List stop and its release each change the List view, so no kept page is valid (List 6415).
   If the view changes during a Review build, the worker stops that build at the end of the current step.
   The cache records the List view at the start of each read attempt.
@@ -6258,6 +6279,10 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
   - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
+    The local server starts the List links thread before it checks the refusal index.
+    The thread prepares the links of each Studio List folder with the same reader as an item detail.
+    A detail that arrives during this read uses the result when the folder version still matches.
+    The server can save the rows for the next restart even if nobody opens an item.
     A row holds the item number, After numbers, Related numbers, tags, dependencies, the keys of the changes that the item holds, the Plan number, the state and the answers that name a new item.
     The detail of a List item and a linked change card read only the items that hold their changes. The rows name these items.
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
@@ -6290,7 +6315,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     It runs once at each quiet moment after a request or a page build.
     At a quiet moment, no request and no build is in progress, and the last one ended 2 seconds ago or earlier.
     With no quiet moment, it runs 5 seconds after the new work started, and then every 5 seconds.
-    Known limit: after a build of a large page, it takes 0.1 to 0.33 seconds. The first one after a start took 0.19 seconds.
+    Known limit: after a build of a large page, it takes 0.1 to 0.37 seconds. The first one after a start took 0.19 seconds.
   - Full cleanup with no page open: it reads each object, also the old ones, so it removes loops of old objects.
     It runs at a quiet moment when no request came for 60 seconds and the memory grew to 1.1 times its size after the last full cleanup.
   - Full cleanup at the memory limit: it runs when the memory grew to 3 times that size, also while a page is open.
