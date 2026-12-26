@@ -462,7 +462,7 @@ def locked_items(identities: Collection[str]) -> Generator[dict[str, ListItem]]:
 
 @contextmanager
 def _locked_items(identities: Collection[str], *, rollback: bool,
-                  current: Index | None = None) -> Generator[dict[str, ListItem]]:
+                  current: _ChangeRows | None = None) -> Generator[dict[str, ListItem]]:
     # Another thread can remove an item after the caller read the index.
     current = current or index()
     if missing := [identity for identity in identities if identity not in current.items]:
@@ -512,7 +512,7 @@ def _locked_change(key: str, row: str, destination: str = "") -> Generator[tuple
         for attempt in range(2):
             if attempt:
                 drop_index()
-            current = index()
+            current = index() if destination else _rows_of((key,))
             identity = current.holders.get(key)
             if not identity or destination and destination not in current.items:
                 continue

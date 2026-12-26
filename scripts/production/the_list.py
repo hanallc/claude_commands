@@ -1978,10 +1978,23 @@ def _projection_path(folder: Path, identity: str) -> Path:
     return _projection_folder(folder) / f"{identity}.json.z"
 
 
+class SkippedProjection(Enum):
+    NO_GO = "the current Studio row has no open Go request"
+
+
+def _has_go(fields: dict[str, str]) -> bool:
+    if "asks" not in fields:
+        return False
+    asks = cast(object, json.loads(fields["asks"]))
+    if not isinstance(asks, list):
+        raise ListError("asks must be a list")
+    return any(AskKind(ask["kind"]) is AskKind.GO for ask in cast(list[dict[str, str]], asks))
+
+
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
                           zone: str, limit: int, source_stamps: dict[Path, record_store.FileStamp] | None, *,
-                          repair: bool = False
-                          ) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
+                          repair: bool = False, go_only: bool = False
+                          ) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision | SkippedProjection, bool]:
     """Return only current rows. Pending means the disk index still needs repair."""
     stamp = record_store.file_stamp(path)
     if source_stamps is not None:
@@ -2020,6 +2033,9 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                         or data["fields"].get("state") == ItemState.CLOSED and data["has_unread_reply"])
             minimum = _SHOWN_PROJECTION_VERSION if affected else _UNAFFECTED_PROJECTION_VERSION
             can_show_older = older and not repair and data["version"] >= minimum
+            if (go_only and unchanged and not older and "opened" in data["studio_fields"]
+                    and not _has_go(data["studio_fields"])):
+                return SkippedProjection.NO_GO, False
             if not unchanged or older and not (unread_agrees and can_show_older):
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
@@ -2529,6 +2545,8 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
         match row:
             case ListProjection():
                 rows.append(row)
+            case SkippedProjection.NO_GO:
+                continue
             case UnindexedListRevision.MISSING:
                 unindexed = True
             case InvalidListRevision.REJECTED:
@@ -2599,7 +2617,7 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
                                       sources: list[Path] | None = None,
                                       aliases: dict[Path, list[staff.StaffId]] | None = None,
                                       only_keeper: staff.StaffId | AllItems = AllItems.INCLUDED,
-                                      require_current: bool = False,
+                                      require_current: bool = False, go_only: bool = False,
                                       on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
     """Use current projections and decode only rows that need a full read."""
     zone = kept_zone()
@@ -2619,7 +2637,9 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
             current: ListProjection | None = None
             try:
                 if zone is not None:
-                    row, pending = _read_list_projection(store, path, allowance, zone.key, limit, None)
+                    row, pending = _read_list_projection(store, path, allowance, zone.key, limit, None, go_only=go_only)
+                    if row is SkippedProjection.NO_GO:
+                        return None
                     if isinstance(row, ListProjection) and not (require_current and pending):
                         if (value := projected(row)) is not None:
                             return value
@@ -9714,6 +9734,7 @@ _LINK_ROWS_VERSION = 4, 14
 # These settings match no others, so such an index is not saved.
 _MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
+_link_load = stamped_rows.FolderLoad()
 _after_indexes: dict[Path, _FolderIndex] = {}
 
 
@@ -9735,7 +9756,7 @@ def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
 def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path, _FolderRow]:
     """Give the rows that the last server saved. The caller compares the stamp of each row with its file."""
     rows: dict[Path, _FolderRow] = {}
-    for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
+    for name, saved in _link_load.read(_link_rows_file(), settings, folder).items():
         try:
             number, befores, related, sources, tags, dependencies, changes, reviews, plan, state = cast(
                 tuple[object, object, object, list[_StoredSource], object, object, object, object, object, object], saved.value)
@@ -11183,20 +11204,69 @@ def _change_folder_stamps() -> dict[staff.StaffId, record_store.FileStamp] | _Un
     return _UnprovedHolders.NOT_PROVED if unread or not stamps else stamps
 
 
-def _holders_by_link_rows(keys: frozenset[str]) -> dict[str, ScannedListRow] | _UnprovedHolders:
-    stamps = _change_folder_stamps()
-    if isinstance(stamps, _UnprovedHolders):
-        return stamps
+@dataclass(frozen=True)
+class _ChangeHolderLinks:
+    store: record_store.NumberedRecords
+    keys: tuple[str, ...]
+
+
+def _change_links(stamps: dict[staff.StaffId, record_store.FileStamp]) -> dict[str, _ChangeHolderLinks] | _UnprovedHolders:
+    """Require a link row for each item and one folder for each number."""
     listed: set[str] = set()
-    claims: dict[str, frozenset[str]] = {}
+    links: dict[str, _ChangeHolderLinks] = {}
     for keeper in stamps:
         store = item_store(keeper)
-        names = {stem for stem, suffix in map(os.path.splitext, os.listdir(store.folder())) if suffix == ".md" and store.valid_id(stem)}
+        folder = store.folder()
+        names = {stem for stem, suffix in map(os.path.splitext, os.listdir(folder)) if suffix == ".md" and store.valid_id(stem)}
         rows = {file.stem: row for file, row in _folder_index(keeper).rows.items()}
         if not names <= rows.keys() or not names.isdisjoint(listed):
             return _UnprovedHolders.NOT_PROVED
         listed |= names
-        claims.update((name, held) for name, row in rows.items() if (held := keys.intersection(row.changes)))
+        for name in sorted(names):
+            if changes := rows[name].changes:
+                links[name] = _ChangeHolderLinks(store, changes)
+    return links
+
+
+def change_review_rows() -> dict[str, list[str]] | _UnprovedHolders:
+    """Give review list names and row numbers in item order, including lists without a table file."""
+    from scripts.production import change_routing, item_changes
+
+    if not list_records.full_list_kept():
+        with suppress(OSError, ValueError, KeyError, TypeError, RecursionError):
+            stamps = _change_folder_stamps()
+            if isinstance(stamps, _UnprovedHolders):
+                return stamps
+            links = _change_links(stamps)
+            if isinstance(links, _UnprovedHolders):
+                return links
+            result: dict[str, list[str]] = {}
+            for identity, link in links.items():
+                # A native key names the owner of the item. Only its header names the review list.
+                details: new_records.RecordDetails = {}
+                if any(map(item_changes.native, link.keys)):
+                    details = new_records.decode(link.store.field(identity, "record_details"))
+                for key in link.keys:
+                    if item_changes.native(key):
+                        listing = cast(new_records.ChangeDetails, details[key])["listing"]
+                        number = key
+                    else:
+                        owner, _, number = key.partition("/")
+                        listing = f"{change_routing.PREFIX}{owner}.md"
+                    result.setdefault(listing, []).append(number)
+            if stamps == _change_folder_stamps():
+                return result
+    return _UnprovedHolders.NOT_PROVED
+
+
+def _holders_by_link_rows(keys: frozenset[str]) -> dict[str, ScannedListRow] | _UnprovedHolders:
+    stamps = _change_folder_stamps()
+    if isinstance(stamps, _UnprovedHolders):
+        return stamps
+    links = _change_links(stamps)
+    if isinstance(links, _UnprovedHolders):
+        return links
+    claims = {name: held for name, link in links.items() if (held := keys.intersection(link.keys))}
     items = {row.item.id: row for row in list_records.scan_list_records(only_items=frozenset(claims))}
     held = {name: keys.intersection(list_records.held_change_keys(row.item)) for name, row in items.items()}
     # Each write of an item replaces its file, which changes the stamp of the folder.
@@ -14552,14 +14622,14 @@ class StudioRequestItem:
     unread_update: UnreadUpdate | NoUnreadUpdate
 
 
-def studio_request_items(failures: record_store.RecordReadFailures, *,
+def studio_request_items(failures: record_store.RecordReadFailures, *, go_only: bool = False,
                          aliases: dict[Path, list[staff.StaffId]] | None = None) -> list[StudioRequestItem]:
     """Read current rows and decode only records without a usable row."""
     return display_projected_list_records(
         lambda row: StudioRequestItem(row.summary.keeper, row.studio.display, row.studio.facts["asked_after_park"],
                                       published_unread_update(row.studio.facts)),
         lambda keeper, item, _: StudioRequestItem(keeper, settled_item(item), asked_after_park(item), unread_update(item)),
-        sources=failures, aliases=aliases)
+        sources=failures, aliases=aliases, go_only=go_only)
 
 
 def _wait_answers(item: ListItem, members: staff.StaffSnapshot) -> set[str]:

@@ -11,11 +11,13 @@ from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from scripts.production import (
+    item_changes, new_records, record_store,
     list_design, list_destination, list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff,
     the_list, unrouted_alert, update_registration,
 )
@@ -2960,6 +2962,93 @@ const savedStudioTop=""", 1)
         self.assertEqual(role, f"a test_unit of {parent.name}")
         go, = list_page.go_rows(self.root / "reviews")
         self.assertEqual((go.row.title, go.row.requested_by), ("Check the test.", unit.name))
+
+    def test_go_rows_skip_current_items_without_a_go(self) -> None:
+        root = self.root / "reviews"
+        _ = self.add("No request")
+        approval = self.add("Approval")
+        _ = the_list.add_ask(MORTY.id, approval.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                             what="Publish.", why="Check the page.", config=False, requester=MORTY.id, source="morty")
+        folder = list_records.folder(MORTY.id)
+        requests = ("Current", "Stale", "Missing", "Damaged")
+        for title in requests:
+            item = self.add(title)
+            entry = folder.with_name(".list-projection") / f"{item.id}.json.z"
+            before = entry.read_bytes()
+            _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what=title,
+                                 why="Check the page.", config=False, requester=MORTY.id, source="morty")
+            if title == "Stale":
+                _ = entry.write_bytes(before)
+            elif title == "Missing":
+                entry.unlink()
+            elif title == "Damaged":
+                _ = entry.write_bytes(b"bad index")
+        failures = record_store.RecordReadFailures()
+        decode = cast(Callable[..., object], getattr(the_list, "_load_list_projection"))
+        with (patch.object(the_list, "_decoded_projections", {}),
+              patch.object(the_list, "_load_list_projection", wraps=decode) as reads):
+            self.assertCountEqual([go.row.title for go in list_page.go_rows(root, failures=failures)], requests)
+            self.assertEqual(reads.call_count, 2)
+            sources = record_store.RecordReadFailures()
+            self.assertEqual(len(the_list.studio_request_items(sources)), len(requests) + 2)
+            self.assertEqual((failures, failures.unavailable), (sources, sources.unavailable))
+
+    def test_recovery_reads_only_changes_with_delivery_files(self) -> None:
+        item, page, status = self.linked_change_records()
+        other = self.add("Another list")
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        second = change_review.list_file("second")
+
+        def publish(listing: Path, target: list_records.ListItem, key: str) -> str:
+            details: new_records.ChangeDetails = {
+                "listing": listing.name, "merge": "abcdef12", "live": "2026-01-01", "check": "Check the page.",
+                "image": "", "production": "", "producer": "", "from_record": True, "request": "", "urgency": ""}
+            return item_changes.save(listing, target.id, target.title, details, False, key=key)["#"]
+
+        _ = publish(page.review_list, item, "sdlc/C1")
+        _ = publish(second, other, "second/C1")
+        native = publish(page.review_list, self.add("Native change"), "")
+        recovered = change_page.DeliveryStatus(status.root)
+        sent: list[str] = []
+
+        def send(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            sent.append(message)
+
+        with patch.object(change_page, "send_to_staff", send), patch.object(list_records, "_kept_items", {}):
+            for number in ("C1", native):
+                attempt = status.begin(page, number, "validation", "Check the page.", recipients=(OWNER.id,))
+                if number == native:
+                    page.review_list.unlink()
+                    _ = status.path(page, number).write_text("{}")
+                with patch.object(list_records, "load", wraps=list_records.load) as reads:
+                    change_page.recover_pending(recovered)
+                    change_page.recover_pending(recovered)
+                self.assertNotIn(other.id, [call.args[1] for call in reads.call_args_list])
+                self.assertEqual(sum(attempt in message for message in sent), 1)
+            question = replace(page, review_list=self.root / "question-old.md")
+            unknown = status.begin(question, "question-old", "validation", "Other request.", recipients=(OWNER.id,))
+            attempt = status.begin(page, "C1", "validation", "Check again.", recipients=(OWNER.id,))
+            with patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as full:
+                change_page.recover_pending(recovered)
+            full.assert_not_called()
+            self.assertFalse(any(unknown in message for message in sent))
+            self.assertEqual(sum(attempt in message for message in sent), 1)
+
+            # A new item during the header read invalidates the proof of the holders.
+            field = record_store.NumberedRecords.field
+
+            def add_during_read(store: record_store.NumberedRecords, identity: str, name: str) -> str:
+                value = field(store, identity, name)
+                if name == "record_details":
+                    _ = self.add("New arrival")
+                return value
+
+            attempt = status.begin(page, "C1", "validation", "Check the new item.", recipients=(OWNER.id,))
+            with (patch.object(record_store.NumberedRecords, "field", add_during_read),
+                  patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as full):
+                change_page.recover_pending(recovered)
+            self.assertGreater(full.call_count, 0)
+            self.assertEqual(sum(attempt in message for message in sent), 1)
 
     def test_go_request_row_role_text_log_line_and_hidden_boxes(self) -> None:
         merge = staff.StaffRow(staff.StaffId("6c0c0a8e-3c1f-4d8e-9e43-0d51f0a7c2b1"), "unit", "natemerge",

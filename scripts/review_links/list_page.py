@@ -2644,7 +2644,8 @@ def go_rows(root: Path, members: staff.StaffSnapshot | None = None, *,
     """Read the open Go requests from the published List rows, each with the signed fields of its Go and No forms."""
     if members is None:
         members = staff.snapshot()
-    items = the_list.studio_request_items(failures if failures is not None else record_store.RecordReadFailures())
+    items = the_list.studio_request_items(failures if failures is not None else record_store.RecordReadFailures(),
+                                          go_only=True)
     requesters = Requesters(members)
     secret = form_secret(root)
     rows: list[for_you_page.GoRow] = []

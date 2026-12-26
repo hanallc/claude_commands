@@ -13,7 +13,7 @@ from typing import NamedTuple, cast
 
 from scripts.lib.atomic_file import write_rebuildable_locked_atomic
 from scripts.lib.file_lock import LockResult, exclusive
-from scripts.lib.file_stamps import FileStamp, read_stamp
+from scripts.lib.file_stamps import FileStamp, file_stamp, read_stamp
 
 
 class StampedRow(NamedTuple):
@@ -27,6 +27,24 @@ class StampedRow(NamedTuple):
 FolderRows = Mapping[str, StampedRow]
 # The JSON values that must be equal before a saved row can be used, such as a version.
 RowsHead = Mapping[str, object]
+
+
+class FolderLoad:
+    """Share one saved revision across a sequence of folder reads under the caller's lock."""
+
+    def __init__(self) -> None:
+        self._revision: tuple[Path, FileStamp, RowsHead] | None = None
+        self._folders: dict[str, object] = {}
+
+    def read(self, path: Path, head: RowsHead, folder: Path) -> FolderRows:
+        try:
+            revision = path, file_stamp(path), head
+        except OSError:
+            return {}
+        if revision != self._revision:
+            self._folders = _folders(_text(path), head)
+            self._revision = revision
+        return _rows(self._folders.get(str(folder)))
 
 
 def read_folder(path: Path, head: RowsHead, folder: Path) -> FolderRows:

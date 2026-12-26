@@ -1725,7 +1725,14 @@ If a List handoff read fails with a reader, the worker starts a full build immed
 Without a reader, it runs the full build at the next idle deadline.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
-The server starts recovery before the snapshot worker.
+The server starts recovery at once, before the snapshot worker.
+For changes on the List, recovery matches delivery files to the change keys in the List links and the review tables.
+A native key omits the review list name. Recovery reads that name from the item header, even when the table file is absent.
+Recovery decodes only the holders of changes with delivery files. It keeps the complete table text for production routing.
+A delivery can need a send because of the file, a pending validation on the item or an open question on the item.
+Change recovery ignores delivery files that match no change.
+It reads the full List if the links cannot identify the holders or it cannot read a review list.
+It checks each unfinished delivery again under the delivery lock before it claims the send.
 The live service requests the initial Review build at startup.
 Creating a console manifest after server construction does not start a Review build.
 The same guard tracks and skips each source or record that fails during a build.
@@ -6286,6 +6293,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     If this step fails, the thread writes one journal line and continues.
     The thread checks for a stop between picture folders and before the List scan.
     The thread prepares the links of each Studio List folder with the same reader as an item detail.
+    All folders share one parse of the saved file. The reader keeps one revision and reads the file again when its stamp changes.
     A detail that arrives during this read uses the result when the folder version still matches.
     The server can save the rows for the next restart even if nobody opens an item.
     A row holds the item number, After numbers, Related numbers, tags, dependencies, the keys of the changes that the item holds, the Plan number, the state and the answers that name a new item.

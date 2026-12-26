@@ -1517,6 +1517,10 @@ An answer starts no work.
 
 ## Go requests
 
+For you checks the open asks in each current Studio index entry before it decodes the item.
+It skips an entry without a Go request and keeps the file in the page sources.
+The skip adds no item to the cache. Older, stale, missing or damaged entries use the usual List reader.
+
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
 The request keeps `ask_id`, `target`, `opened`, `what`, `why`, and the `config` flag.
 `target` names the staff session that can use the grant.
