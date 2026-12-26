@@ -851,15 +851,15 @@ class Holds:
                         and not direct.result.kept):
                     # The direct save can have a result before it writes the hold file.
                     continue
-                saved = self._existing(request)
-                if not isinstance(saved, NoHold) and saved.get("digest") == digest:
-                    continue
                 if request not in save_log.sends(self._folder.parent, named):
                     continue
                 # The hold file can show a refusal before the log records it.
                 saved = self._existing(request)
-                if (not isinstance(saved, NoHold) and saved["state"] == "released"
-                        and _refused(saved) and not saved.get("kept")):
+                if isinstance(saved, NoHold):
+                    return request
+                if saved.get("digest") == digest:
+                    continue
+                if saved["state"] == "released" and saved["status"] >= 400 and not saved.get("kept"):
                     # Only the log identifies words that rule 3 kept in older files.
                     if save_log.last_records(self._folder.parent, [request])[request].result != "kept by rule 3":
                         continue

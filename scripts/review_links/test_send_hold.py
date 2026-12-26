@@ -1347,7 +1347,10 @@ holds.result("f"*24, wait=10)
         body = b"image=abc123def456&action="
         record = save_log.record
         for direct in (False, True):
-            for status, kept in ((200, False), (409, False), (409, True)):
+            cases = [(200, False), (409, False), (409, True)]
+            if direct:
+                cases.append((503, False))
+            for status, kept in cases:
                 with self.subTest(direct=direct, status=status, kept=kept):
                     folder = self.folder / f"{direct}-{status}-{kept}" / send_hold.HOLD_FOLDER
                     outcome = HeldResponse(status, "text/plain", b"", kept=kept)
@@ -1366,6 +1369,8 @@ holds.result("f"*24, wait=10)
                         if direct:
                             with holds.direct("/images", {}, body + b"delete", request) as action:
                                 assert isinstance(action, send_hold.DirectSave)
+                                if status == 503:
+                                    action.repeats_failure = False
                                 action.result = outcome
                         else:
                             with patch.object(threading.Timer, "start"):
