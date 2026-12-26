@@ -237,8 +237,8 @@ class ResultTests(unittest.TestCase):
                 planned = {"start": offset, "repeat": "FREQ=DAILY;UNTIL=+345600s",
                            "exceptions": [{"number": number, "start": "+259200s"}]}
                 actual = names.normalize({
-                    "message": f"List {number} changed type.",
-                    "words": f"Check the list {number} times.",
+                    "message": f"nate changed List {number} to a Plan.",
+                    "words": f"List {number} rows. Check the list {number} times.",
                     "schedule": json.dumps(schedule),
                     "log": [{"time": opened.isoformat(), "schedule": schedule}],
                     "eta": {"after": "2030-01-01/2030-01-01T06:00Z"},
@@ -249,8 +249,8 @@ class ResultTests(unittest.TestCase):
                     "work": {owner: [{"item": number, "reason": f"after L{number}0"}]},
                 })
                 self.assertEqual(actual, {
-                    "message": "repair changed type.",
-                    "words": f"Check the list {number} times.",
+                    "message": "nate changed repair to a Plan.",
+                    "words": f"List {number} rows. Check the list {number} times.",
                     "schedule": json.dumps(planned),
                     "log": [{"time": "add", "schedule": planned}],
                     "eta": {"after": "+18000s/+21600s"},
