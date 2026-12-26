@@ -192,7 +192,7 @@ def _note_box(note: Note) -> str:
         title = f"Your {html.escape(note.action)} was not applied." if note.reason == UNSAVED_REASON else ""
         return _box(title or note.reason, note.reason if title else "", note.words)
     changed = datetime.fromisoformat(note.changed).astimezone(user_zone()).strftime("%H:%M %Z")
-    reason = html.escape(note.reason)
+    reason = note.reason
     if note.replacement:
         reason = f"The request changed at {changed}" + (f": {reason}" if reason else ".")
     elif note.ask and note.reason != LOST_GO_REASON:
@@ -212,7 +212,10 @@ def _not_applied(action: str, time: datetime) -> str:
 
 def _box(title: str, reason: str, words: str = "") -> str:
     text = f'\nYou wrote: “{pasted_image.render_words(words, html.escape)}”' if words else ""
-    return ('<div class="unapplied-save" style="border-left:3px solid var(--warning);padding:4px 10px;'
+    reason = html.escape(reason)
+    # Some notes show the reason as the title. The quoted words never identify the reason.
+    return (f'<div class="unapplied-save" data-unapplied-reason="{reason or html.escape(title)}" '
+            'style="border-left:3px solid var(--warning);padding:4px 10px;'
             'margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere">'
             f'<strong style="color:var(--warning)">{title}</strong> {reason}{text}</div>')
 
