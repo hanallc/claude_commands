@@ -4185,17 +4185,14 @@ def clean_retired_unit(unit: unit_retirement.RetiringUnit, record: staff.StaffSn
 
 
 @contextmanager
-def forwarding_lock(row: staff.StaffRow) -> Generator[bool]:
+def forwarding_lock(identity: staff.StaffId, name: str) -> Generator[bool]:
     """Hold the caller's lock for remote retirement. Tell the caller if it waited."""
-    if isinstance(row.worktree, staff.WorktreeUnfilled) or unit_retirement.unit_machine_is_local(row.worktree.machine):
-        yield False
-        return
-    lock = unit_retirement.retirement_journal(row).with_suffix(".lock")
+    lock = retirement_journal_folder() / f"{identity}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as held:
         waited = held.enter_context(exclusive(lock, wait=False)) is LockResult.BUSY
         if waited:
-            print(f"Another retirement of {row.name} is in progress. This command waits for it.", flush=True)
+            print(f"Another retirement of {name} is in progress. This command waits for it.", flush=True)
             # A fresh context excludes any outer lock wait limit.
             _ = Context().run(held.enter_context, exclusive(lock))
         try:
@@ -5175,6 +5172,23 @@ def complete_from_retirement_receipt(name: str, record: staff.StaffSnapshot) -> 
     return retirement_complete(completed)
 
 
+def complete_already_retired_unit(identity: staff.StaffId, name: str, record: staff.StaffSnapshot) -> int:
+    print(f"{name} is already retired.")
+    _ = retirement_completion_for_reference(identity, record)
+    return 0
+
+
+def complete_missing_unit(name: str, record: staff.StaffSnapshot) -> int | None:
+    identity = staff.StaffId(name)
+    receipt = record.retirement_cleanup.get(identity)
+    if isinstance(receipt, staff.RetirementCheckoutClaim) and not unit_retirement.unit_machine_is_local(receipt.machine):
+        with forwarding_lock(identity, name) as waited:
+            if waited:
+                return complete_already_retired_unit(identity, name, staff.authority_snapshot())
+            return retirement_completion_for_reference(name, record)
+    return retirement_completion_for_reference(name, record)
+
+
 def retire_named_unit(name: str, *, duty_to: Sequence[str] = ()) -> int:
     def apply() -> int:
         try:
@@ -5189,12 +5203,12 @@ def retire_named_unit(name: str, *, duty_to: Sequence[str] = ()) -> int:
             except ValueError:
                 if any(name in (member.name, member.id, member.current_session) for member in record.all_rows):
                     raise
-                completed = retirement_completion_for_reference(name, record)
+                completed = complete_missing_unit(name, record)
                 if isinstance(completed, int):
                     return completed
                 raise
             if isinstance(row, AbsentStaffRecord):
-                completed = retirement_completion_for_reference(name, record)
+                completed = complete_missing_unit(name, record)
                 if isinstance(completed, int):
                     return completed
                 identity = row.identity
@@ -5215,16 +5229,13 @@ def retire_named_unit(name: str, *, duty_to: Sequence[str] = ()) -> int:
                 started = True
 
             try:
-                with forwarding_lock(row) as waited:
-                    if waited:
+                with ExitStack() as held:
+                    if _worktree_is_remote(row):
+                        _ = held.enter_context(forwarding_lock(row.id, row.name))
                         record = staff.authority_snapshot()
                         current = record.by_id(row.id)
                         if current is None:
-                            completed = retirement_completion_for_reference(row.id, record)
-                            if completed is not None:
-                                return completed
-                            print(f"{row.name} is already retired.")
-                            return 0
+                            return complete_already_retired_unit(row.id, row.name, record)
                         row = current
                     unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
                     return start_unit_retirement(unit, settings=settings, record=record, duty_to=duty_to,

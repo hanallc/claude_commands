@@ -840,39 +840,91 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual((holder.id, holder.name), (recipient.id, "unit-one"))
         self.assertIsNone(staff.by_id(row.id))
 
-    def retire_after_wait(self, row: staff.StaffRow, finish_first: Callable[[], None], *arguments: str) -> tuple[int, str]:
+    def second_retirement(self, row: staff.StaffRow, finish_first: Callable[[], None], *arguments: str,
+                          before_lock: bool = False, claim_only: bool = False) -> tuple[int, str]:
         lock = unit_retirement.retirement_journal(row).with_suffix(".lock")
-        notice = f"Another retirement of {row.name} is in progress. This command waits for it."
+        name = row.id if claim_only else row.name
+        notice = f"Another retirement of {name} is in progress. This command waits for it."
 
         @contextmanager
-        def release_on_wait(path: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
-            if path == lock and wait:
-                self.assertEqual(cast(io.StringIO, sys.stdout).getvalue().splitlines(), [notice])
+        def release_first(path: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if path == lock and wait != before_lock:
+                self.assertEqual(cast(io.StringIO, sys.stdout).getvalue().splitlines(), [notice] if wait else [])
                 with redirect_stdout(io.StringIO()), mock.patch.object(shutdown, "run_remote", self.remote_call):
                     finish_first()
                 holder.close()
             with file_lock.exclusive(path, wait=wait) as result:
                 yield result
 
-        with ExitStack() as holder, mock.patch.object(shutdown, "exclusive", release_on_wait):
-            _ = holder.enter_context(shutdown.forwarding_lock(row))
-            code, output = self.retire(*arguments)
-        self.assertEqual(output.splitlines().count(notice), 1, output)
+        with ExitStack() as holder:
+            _ = holder.enter_context(shutdown.forwarding_lock(row.id, row.name))
+            with mock.patch.object(shutdown, "exclusive", release_first):
+                code, output = self.retire(*arguments)
+        self.assertEqual(output.splitlines().count(notice), 0 if before_lock else 1, output)
         return code, output
+
+    def finish_remote_retirement(self, row: staff.StaffRow) -> None:
+        record = staff.authority_snapshot()
+        unit = shutdown.retirement_find_unit(shutdown.unit_production_name(row, record), row.id, record=record)
+        self.assertEqual(shutdown.retire_forwarded_unit(unit, record, duty_to=(), mark_started=lambda: None), 0)
+        self.assertIsNone(staff.authority_snapshot().by_id(row.id))
 
     def test_second_retirement_waits_and_reports_the_retired_unit(self) -> None:
         row = self.move_to_other_machine()
-        record = staff.authority_snapshot()
-        unit = shutdown.retirement_find_unit(shutdown.unit_production_name(row, record), row.id, record=record)
-
-        def finish_first() -> None:
-            self.assertEqual(shutdown.retire_forwarded_unit(unit, record, duty_to=(), mark_started=lambda: None), 0)
-            self.assertIsNone(staff.authority_snapshot().by_id(row.id))
-
         with mock.patch.object(shutdown, "run_remote", side_effect=AssertionError("unexpected second request")):
-            code, output = self.retire_after_wait(row, finish_first)
+            code, output = self.second_retirement(row, lambda: self.finish_remote_retirement(row))
         self.assertEqual(code, 0, output)
         self.assertEqual(output.splitlines()[1:], [f"{row.name} is already retired."])
+
+    def test_second_retirement_reads_staff_when_the_first_finishes_before_the_lock(self) -> None:
+        row = self.move_to_other_machine()
+        with mock.patch.object(shutdown, "run_remote", side_effect=AssertionError("unexpected second request")):
+            code, output = self.second_retirement(row, lambda: self.finish_remote_retirement(row), before_lock=True)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines(), [f"{row.name} is already retired."])
+
+    def test_second_retirement_waits_for_the_remote_checkout_claim(self) -> None:
+        row = self.move_to_other_machine()
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        record = staff.authority_snapshot()
+        self.assertIsNone(record.by_id(row.id))
+        self.assertIsInstance(record.retirement_cleanup.get(row.id), staff.RetirementCheckoutClaim)
+
+        def finish_cleanup() -> None:
+            self.assertEqual(shutdown.retirement_completion_for_reference(row.id, record), 0)
+            self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=AssertionError("unexpected second request")):
+            code, output = self.second_retirement(row, finish_cleanup, claim_only=True)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines()[1:], [f"{row.id} is already retired."])
+
+    def test_second_retirement_reports_the_changed_branch_after_retirement(self) -> None:
+        row = self.move_to_other_machine()
+
+        def leave_checkout() -> None:
+            with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+                self.finish_remote_retirement(row)
+            _ = git(self.worktree, "switch", "-qc", "replacement")
+
+        def retry(args: list[str], stdin: str = "",
+                  limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            try:
+                return self.remote_call(args, stdin, limit)
+            except shutdown.RetirementRace:
+                # SSH omits the exception on stderr.
+                return 1, ""
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=retry):
+            code, output = self.second_retirement(row, leave_checkout)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines()[1:], [
+            f"{row.name} is already retired.",
+            "The local branch changed after the merge check. The checkout is present. "
+            + f"This attempt removed no branch refs. Run agents retire {row.id} again.",
+        ])
 
     def test_second_retirement_uses_the_staff_record_after_the_duty_moves(self) -> None:
         row = self.move_to_other_machine()
@@ -884,7 +936,7 @@ class RetireUnitTests(RetireUnitFixture):
         def move_duty() -> None:
             _ = staff.move_duty(duty, parent.id)
 
-        code, output = self.retire_after_wait(row, move_duty, "--duty-to", parent.id)
+        code, output = self.second_retirement(row, move_duty, "--duty-to", parent.id)
         self.assertEqual(code, 0, output)
         record = staff.authority_snapshot()
         self.assertIsNone(record.by_id(row.id))
