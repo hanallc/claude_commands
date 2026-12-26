@@ -110,7 +110,7 @@ class PlanDetail:
     rows: Mapping[int, the_list.ListProjection]
     press: plan_press.Press
     view: PlanView
-    members: tuple[the_list.ListProjection, ...]
+    ordered_titles: Mapping[int, str]
 
 
 class NoPanel(Enum):
@@ -122,19 +122,33 @@ def load(keeper: staff.StaffId, item: ListItem, model: list_settings.Model) -> P
         return NoPanel.ABSENT
     scan = the_list.list_folder_projections(keeper)
     rows = scan.rows
-    members = tuple(sorted((row for row in rows if row.summary.part_of == item.number), key=lambda row: row.number))
+    members = [row for row in rows if row.summary.part_of == item.number]
     count = plan_state.counted(item, (row.summary for row in members))
-    return PlanDetail({row.number: row for row in rows}, plan_press.read(keeper, item.id),
-                      PlanView(count, plan_state.approved(item), ()), members)
+    press = plan_press.read(keeper, item.id)
+    titles = {row.number: row.summary.title for row in members}
+    if isinstance(press, plan_press.CompletePress):
+        titles.update((line.number, line.title) for line in press.lines)
+    text = _document_text(item)
+    numbers = plan_sequence.read(text).numbers if isinstance(text, str) else ()
+    ordered = {number: titles[number] for number in numbers if number in titles}
+    ordered.update((number, titles[number]) for number in sorted(titles.keys() - ordered.keys()))
+    return PlanDetail({row.number: row for row in rows}, press,
+                      PlanView(count, plan_state.approved(item), ()), ordered)
+
+
+def _document_text(item: ListItem) -> str | plan_document.NoDocument:
+    path = plan_document.document(item)
+    if not isinstance(path, Path):
+        return path
+    try:
+        return path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        return plan_document.NoDocument.ABSENT
 
 
 def _revision(keeper: staff.StaffId, item: ListItem) -> str:
-    path = plan_document.document(item)
-    if not isinstance(path, Path):
-        return ""
-    try:
-        text = path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeError):
+    text = _document_text(item)
+    if not isinstance(text, str):
         return ""
     revision = plan_sequence.read(text).revision
     if not plan_document.awaits_press(item, revision):
@@ -170,16 +184,14 @@ def cells(item: ListSummary, badge: str, href: str) -> str:
 def box(detail: PlanDetail, render_cells: Callable[[the_list.ListProjection], str],
         definition: workflow.Definition, local_time: Callable[[datetime], str]) -> str:
     press = detail.press
-    titles = {row.number: row.summary.title for row in detail.members}
     column = ""
     rows: list[str] = []
     if isinstance(press, plan_press.CompletePress):
-        titles.update((line.number, line.title) for line in press.lines)
         label = heading(press.button, definition, local_time(press.completed_at))
         column = f"<th>{html.escape(label)}</th>"
-    for number in sorted(titles):
+    for number, title in detail.ordered_titles.items():
         row = detail.rows.get(number)
-        content = render_cells(row) if row else f"<td>{html.escape(titles[number])}</td><td></td>"
+        content = render_cells(row) if row else f"<td>{html.escape(title)}</td><td></td>"
         if isinstance(press, plan_press.CompletePress):
             content += f"<td>{html.escape(press.texts.get(number, ''))}</td>"
         rows.append(f'<tr data-plan-number="{number}">{content}</tr>')

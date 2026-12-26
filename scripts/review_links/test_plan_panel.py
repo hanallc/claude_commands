@@ -122,6 +122,36 @@ class PlanPanelTests(ListPageFixture):
                     self.assertIn(member.title, content)
                     self.assertIn(f">{member.state}</span>", content)
 
+    def test_items_follow_the_plan_document_before_and_after_a_press(self) -> None:
+        plan = self.add("Release", ItemState.NEW, item_type=ItemType.PLAN)
+        _ = the_list.reserve_numbers(MORTY.id, 1)
+        for state in (ItemState.NEW, ItemState.QUEUED, ItemState.WORKING):
+            _ = self.member(plan, state)
+        _ = the_list.reserve_numbers(MORTY.id, 2)
+        _ = self.member(plan, ItemState.DELIVERED)
+        text = line(8, "Build") + line(3, "Check") + line(5, "Publish") + line(6, "Other")
+        cases: tuple[tuple[bytes | None, list[int]], ...] = (
+            (None, [3, 4, 5, 8]),
+            (text.encode() + b"\xff", [3, 4, 5, 8]),
+            (text.encode(), [8, 3, 5, 4]),
+        )
+        for document, expected in cases:
+            with self.subTest(document=document):
+                if document is not None:
+                    path = self.document(plan, text)
+                    _ = path.write_bytes(document)
+                numbers = re.findall(r'data-plan-number="(\d+)"', self.detail(plan))
+                self.assertEqual([int(number) for number in numbers], expected)
+
+        rows = (plan_press.LineResult(3, "Check", False, plan_press.Unchanged("Working")),
+                plan_press.LineResult(5, "Publish", True, plan_press.Started("notice")),
+                plan_press.LineResult(8, "Build", False, plan_press.Unchanged("Delivered")))
+        done = plan_press.CompletePress("c" * 32, "Work on now", hashlib.sha256(text.encode()).hexdigest(),
+                                        rows, (), (), {3: "No change", 5: "Started", 8: "Delivered"}, NOW)
+        plan_press.write(MORTY.id, plan.id, done)
+        results = re.findall(r'<tr data-plan-number="(\d+)">.*?<td>([^<]*)</td></tr>', self.detail(plan))
+        self.assertEqual(results, [("8", "Delivered"), ("3", "No change"), ("5", "Started"), ("4", "")])
+
     def test_count_keeps_saved_marks_and_replaces_only_needs_me(self) -> None:
         for mark, state, action in ((ItemMark.NEW_ANSWER, ItemState.DELIVERED, "read"),
                                     (ItemMark.PAUSED, ItemState.WORKING, "unpause")):
