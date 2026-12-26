@@ -5476,7 +5476,8 @@ The writer checks that the question is still open.
 
 The server sends the answer to the owner's staff id.
 For a linked picture, the server saves the verdict and the user's words in the List log before it sends.
-The same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
+If the item is open after the answer, the same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
+An item that stays Delivered or Closed keeps its next step.
 It clears only the unread replies of that picture. Other unread List replies stay unread.
 It keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.

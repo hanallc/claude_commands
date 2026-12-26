@@ -15155,16 +15155,18 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         producer = staff.snapshot().by_id(item.producer)
         producer_name = producer.name if producer is not None else item.producer
         changes: ItemChanges = {}
-        # A Delivered report waits for Works or Not fixed, so a picture answer keeps it as it is.
+        # A Delivered report waits for Works or Not fixed.
         awaits_check = item.state is ItemState.DELIVERED and isinstance(list_records.ask_report(item), ListReport)
-        if not awaits_check:
-            changes["next_step"] = f"{producer_name}: {_IMAGE_ANSWER_NEXT_STEP}{image_id}"
         keeps_delivery = item.state is ItemState.DELIVERED and (approved or awaits_check)
         if item.state is ItemState.DELIVERED and not keeps_delivery:
             changes["state"] = ItemState.WORKING
             if (eta := working_eta(item.eta)) != item.eta:
                 changes["eta"] = eta
-        _require_question_move(item, QuestionMove.OTHER, changes.get("state", item.state))
+        state = changes.get("state", item.state)
+        # The producer has no work to do if the item stays Delivered or Closed.
+        if state not in (ItemState.DELIVERED, ItemState.CLOSED):
+            changes["next_step"] = f"{producer_name}: {_IMAGE_ANSWER_NEXT_STEP}{image_id}"
+        _require_question_move(item, QuestionMove.OTHER, state)
         picture = re.compile(r"(?<![a-z0-9])" + re.escape(image_id) + r"(?![a-z0-9])", re.IGNORECASE)
         closed_go = GoClosedInTab(moment) if approved else GoClosedNo(moment)
         asks = tuple(replace(ask, status=closed_go if isinstance(ask.details, GoRequestDetails) else AskGiven(moment, key))
