@@ -1065,13 +1065,16 @@ class PassRuns:
         self._record = record
         self._read = cache(run_state)
         self._directories = worker_run_directories(record, scanned=scanned, read=self._read)
+        self._found: dict[staff.StaffId, tuple[Path, ...]] = {}
 
     def of(self, row: staff.StaffRow) -> tuple[Path, ...]:
         """Return the worker's primary run and every other run that has a pass for the worker."""
-        found = self._directories.by_worker.get(row.id)
-        if not found:
-            raise ValueError(f"worker {row.name}: run is unknown")
-        return self.with_primary(row, found[0])
+        if row.id not in self._found:
+            found = self._directories.by_worker.get(row.id)
+            if not found:
+                raise ValueError(f"worker {row.name}: run is unknown")
+            self._found[row.id] = self.with_primary(row, found[0])
+        return self._found[row.id]
 
     def dispatches(self, row: staff.StaffRow) -> tuple[
             progress_history.ActiveDispatch | progress_history.NoActiveDispatch | progress_history.ActiveDispatchUnavailable, ...]:

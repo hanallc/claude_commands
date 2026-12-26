@@ -410,7 +410,8 @@ def select_workers(rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot
             # The individual move checks the row again and reports any error.
             pass
         other.append(row)
-    return accounts.WorkerMoveSelection((*busy, *active, *other), tuple(empty))
+    return accounts.WorkerMoveSelection((*busy, *active, *other), tuple(empty),
+                                        {member: found[0] for member, found in folders.items()})
 
 
 def _restarted(move: WorkerMove) -> bool:
