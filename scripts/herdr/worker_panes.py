@@ -2503,10 +2503,10 @@ def open_switch_split(row: staff.StaffRow, client: herdr.Herdr, directory: Path,
 def wake_worker_results(hold: WorkerLockHold, identity: StaffId) -> None:
     """The sender checks the dispatch under the same lock after startup."""
     def wake() -> None:
-        from scripts.message import send
+        resume = cast(Callable[[StaffId], None], import_module("scripts.message.send").resume_run_results)
 
         try:
-            send.resume_run_results(identity)
+            resume(identity)
         except (OSError, ValueError, staff.StaffRefused) as error:
             print(f"Worker {identity} retains its queued results: {error}", file=sys.stderr)
 

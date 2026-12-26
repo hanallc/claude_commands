@@ -666,9 +666,13 @@ class ListPageDeliveryTests(ListPageFixture):
                     self.assertIsInstance(result, dict)
                     saved = cast(dict[str, object], result)
                     # The page can confirm the result before this read.
-                    if saved != {"status": 404, "result": {"hold_state": "confirmed"}}:
+                    reply = cast(dict[str, object], saved["result"])
+                    if reply.get("hold_state") == "confirmed":
+                        self.assertEqual(saved["status"], 404, saved)
+                        reply = cast(dict[str, object], reply["reply"])
+                    else:
                         self.assertEqual(saved["status"], 200, saved)
-                        self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
+                    self.assertIs(reply["words_saved"], True, saved)
 
                     if reload_during_undo:
                         self.open_studio_review_fixture(origin)
@@ -2552,7 +2556,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                     def shown() -> str:
                         entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
-                        return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone))
+                        return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0))
 
                     with (patch.object(change_page, "send_to_staff", side_effect=send),
                           patch.object(change_page, "alert_delivery_failures", return_value=True)):
@@ -2586,7 +2591,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                 self.assertEqual(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed())
             entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
-            self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone)))
+            self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)))
 
     def saved_go(self, root: Path, kind: list_records.AskKind = list_records.AskKind.GO) -> tuple[list_records.ListItem, str, Path]:
         """Save one Go for OWNER. The result has the item, the Go id and the alert file."""
@@ -3725,6 +3731,87 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.check_pending_retry("answer", "Retry answer delivery")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_confirmed_retry_shows_sent_only_after_the_delivery(self) -> None:
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words("works", "The menu shows the choice again.")
+            online = threading.Event()
+
+            def send(*_args: object, **_options: object) -> change_page.DeliveryConfirmed:
+                if not online.is_set():
+                    raise OSError("The owner is offline.")
+                return change_page.DeliveryConfirmed()
+
+            row = f"""document.querySelector('[data-number="{item.number}"]')"""
+            retry = f"recordDetails({row})?.querySelector('[data-action-words-retries] button')"
+            missing = f"document.body.innerText.includes({json.dumps(f'Not sent to {OWNER.name}.')})"
+            with (patch.object(change_page, "send_to_staff", side_effect=send),
+                  patch.object(change_page, "alert_delivery_failures", return_value=True),
+                  self.studio_review_server() as origin):
+                self.open_studio_review_fixture(origin, "?show=closed")
+                self.studio_wait(f"Boolean({row}?.getClientRects().length)")
+                _ = self.studio_evaluate(f"recordIsOpen({row}) || {row}.querySelector('.list-toggle').click()")
+                self.studio_wait(f"Boolean({retry}) && {missing}")
+                self.studio_review_check(r"""
+ const request=window.fetch;
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method!=='POST' || new URLSearchParams(options.body).get('action')!=='retry-words') return response;
+  // Another page reads and confirms the reply before this page can read it.
+  const id=new Headers(options.headers).get('X-Undo-Request'),address='/send-hold/'+id;
+  while((await request(address,{cache:'no-store'})).status===202);
+  await request(address+'/confirm',{method:'POST',headers:{'X-Undo-Request':id}});
+  window.confirmedReply=await request(address,{cache:'no-store'});
+  return confirmedReply.clone();
+ };
+ window.sentTexts=0;
+ const look=()=>{
+  if(document.body.innerText.includes('Sent the saved words.')) sentTexts++;
+  requestAnimationFrame(look);
+ };
+ look();
+""")
+                _ = self.studio_evaluate(f"{retry}.click()")
+                self.studio_wait(f"window.confirmedReply && {retry} && {missing}")
+                self.assertEqual(self.studio_evaluate("confirmedReply.headers.get('X-Send-Hold-Outcome')"), "confirmed")
+                self.assertEqual(self.studio_evaluate("sentTexts"), 0)
+                online.set()
+                _ = self.studio_evaluate(f"{retry}.click()")
+                self.studio_wait(f"document.body.innerText.includes('Sent the saved words.') && !{retry}")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_confirmed_go_shows_its_failed_send(self) -> None:
+        item = self.add("Push the branch", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push the branch.",
+                             why="The push needs approval.", config=False, requester=MORTY.id, source=MORTY.name)
+        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_wait("document.querySelector('[data-go-box-form=go] button')?.getClientRects().length")
+            self.studio_review_check(r"""
+ const request=window.fetch;
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method!=='POST' || new URL(url,location.href).pathname!==GO_PATH ||
+   new URLSearchParams(options.body).has('delivery-mode')) return response;
+  // Another page reads and confirms the reply before this page can read it.
+  const id=new Headers(options.headers).get('X-Undo-Request'),address='/send-hold/'+id;
+  while((await request(address,{cache:'no-store'})).status===202);
+  await request(address+'/confirm',{method:'POST',headers:{'X-Undo-Request':id}});
+  window.confirmedReply=await request(address,{cache:'no-store'});
+  return confirmedReply.clone();
+ };
+ document.querySelector('[data-go-box-form=go] button').click();
+""".replace("GO_PATH", json.dumps(go_ledger.GO_PATH)))
+            self.studio_wait("window.confirmedReply && "
+                             + "document.querySelector('[data-for-you-notice]').textContent.startsWith('Not sent: Delivery failed: ')")
+            self.assertEqual(self.studio_evaluate("confirmedReply.headers.get('X-Send-Hold-Outcome')"), "confirmed")
+            self.assertIs(self.studio_evaluate("document.querySelector('[data-for-you-notice]').checkVisibility()"), True)
+        saved, = list_records.load(MORTY.id, item.id).asks
+        self.assertIs(saved.is_open, False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_retry_keeps_the_name_that_a_message_without_words_misses(self) -> None:
         with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
             item = self.failed_words("works", "The menu shows the choice again.")
@@ -4482,6 +4569,57 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.check_unsaved_press("go", answers=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_other_items_change_while_a_press_is_not_saved(self) -> None:
+        """A refresh keeps the row, the words and the text of the press. After the save, the row gets its new title."""
+        for action, words, opens in (("tell", "Make the line shorter.", True), ("go", "Check the date too.", False),
+                                     ("read", "", True)):
+            with self.subTest(action=action, words=words, opens=opens):
+                line = NOT_SAVED if words else press_not_saved(action)
+                item, press = self.item_to_press(action)
+                other = self.add("Read the plan")
+                title = "document.querySelector('[data-list-item][data-number=\"NUMBER\"] .list-row').textContent.includes(TITLE)"
+
+                def rename(record: list_records.ListItem, name: str) -> str:
+                    _ = the_list.update(MORTY.id, record.id, {"title": name}, source="morty")
+                    return title.replace("NUMBER", str(record.number)).replace("TITLE", json.dumps(name))
+
+                close_item = the_list.close
+                with self.failing_saves() as (origin, errors, _, _):
+                    self.open_studio_review_fixture(origin, "#show=all")
+                    _ = self.studio_evaluate("window.testPage=true")
+                    self.press_on(item.number, press, words)
+                    toggle = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()"
+                    self.wait_for_press(item.number, press, count=1, line=line)
+                    if not opens:
+                        _ = self.studio_evaluate(toggle)
+                    own = rename(item, "Check the wide layout")
+                    # The first refresh replaces each changed row. The second one replaces only the row that changed again.
+                    for name in ("Read the long plan", "Read the short plan"):
+                        if action == "read" and name == "Read the short plan":
+                            # The open item closes while its press is not saved.
+                            _ = close_item(MORTY.id, item.id, "The test is complete.", source="nate")
+                        changed = rename(other, name)
+                        _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-saved'))")
+                        self.studio_wait(changed)
+                    self.assertIs(self.studio_evaluate(own), False)
+                    self.assertEqual(self.studio_evaluate(
+                        f"document.querySelectorAll('[data-list-item][data-number=\"{item.number}\"]').length"), 1)
+                    if not opens:
+                        _ = self.studio_evaluate(toggle)
+                    self.wait_for_press(item.number, press, count=1, line=line)
+                    self.assertEqual(self.studio_evaluate(f"""recordDetails(document.querySelector('[data-list-item][data-number="{item.number}"]'))
+ .querySelector('[data-feedback-form]').elements.words.value"""), words)
+                    errors.clear()
+                    self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                    self.studio_wait(own)
+                    self.assertIs(self.studio_evaluate("window.testPage"), True)
+                current = list_records.load(MORTY.id, item.id)
+                if action == "go":
+                    self.assertEqual([ask.is_open for ask in current.asks], [False])
+                for record in (item, other):
+                    _ = the_list.close(MORTY.id, record.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_go_that_is_not_saved_comes_back_after_a_reload(self) -> None:
         self.check_unsaved_press("go", reloads=True)
 
@@ -4772,7 +4910,10 @@ window.fetch=async(url,options)=>{
                         self.assertIn('data-feedback-form', body)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                         self.assertIn("Feedback for morty", without_role_colors(log))
-                        self.assertIn(html.escape(words.splitlines()[0]), log)
+                        self.assertIn(html.escape(words.splitlines()[0]), re.sub(r"</?a\b[^>]*>", "", log))
+                        if action == "park":
+                            # An item has no link to itself.
+                            self.assertIn("parked item 106 until 2026-12-03.", log)
                         self.assertNotIn(fields["request"], log)
                     list_page.deliver(delivery)
                     self.assertEqual(send.call_args.args[0], MORTY.id)
