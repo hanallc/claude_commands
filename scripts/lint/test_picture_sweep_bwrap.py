@@ -72,14 +72,20 @@ class PictureCase(unittest.TestCase):
             os.utime(folder, (1, 1))
         return folder
 
-    def sweep(self, program: str = "") -> tuple[str, list[removal_guard.ListedEntry]]:
+    def sweep(self, program: str = "", *, expected_status: int = 0) -> tuple[str, list[removal_guard.ListedEntry]]:
         result = (self.sandbox.python("-c", program, str(LINUX_CHECKOUT)) if program else
                   self.sandbox.script("scripts/lint/sweep.py", "--unused-folders"))
         printed = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 0, printed)
+        self.assertEqual(result.returncode, expected_status, printed)
         lists = self.sandbox.host_path(self.sandbox.home / removal_guard.LIST_DIRECTORY)
         listing = lists / (lists / sweep.FULL_SWEEP_REPORT).read_text().strip()
         return printed, [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
+
+    def removals(self) -> list[dict[str, object]]:
+        logs = self.sandbox.host_path(self.sandbox.home / "buildlog")
+        records = [cast(dict[str, object], json.loads(line)) for log in logs.glob("*/*.jsonl")
+                   for line in log.read_text().splitlines()]
+        return [row for row in records if row.get("kind") == "sweep_trim"]
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
@@ -94,6 +100,8 @@ class PictureProofTests(PictureCase):
         (nested / "child").mkdir()
         linked = self.picture("123456789abe")
         (linked / "link").symlink_to("../../index.html")
+        shared = self.picture("123456789abf")
+        (self.root / "shared.png").hardlink_to(shared / "image.png")
         for folder in (nested, linked):
             os.utime(folder, (1, 1))
         base = self.sandbox.home / ".local/share/review-links" / image_store.CHANGE_FOLDER
@@ -114,9 +122,7 @@ class PictureProofTests(PictureCase):
         kept = {path: entry for path, entry in before.items()
                 if path.parts[:2] not in {(image_store.CHANGE_FOLDER, name) for name in FREE}}
         self.assertEqual(inventory(self.root), kept, printed)
-        logs = self.sandbox.host_path(self.sandbox.home / "buildlog")
-        records = [cast(dict[str, object], json.loads(line)) for log in logs.glob("*/*.jsonl")
-                   for line in log.read_text().splitlines()]
+        records = self.removals()
         self.assertCountEqual([(row["folder"], row["bytes_freed"], row["extent"], row["cause"])
-                               for row in records if row.get("kind") == "sweep_trim"],
+                               for row in records],
                               [(str(path), size, "whole", picture_sweep.CAUSE) for path, size in expected.items()], printed)

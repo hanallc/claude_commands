@@ -2458,6 +2458,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
     if kind is removal_approval.RemovalKind.RETIRED_UNIT_BUILD:
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
+    if kind is removal_approval.RemovalKind.UNUSED_PICTURE:
+        return removal_guard.Kept("only the full picture sweep can remove this folder")
     if fault := (berth_output_fault() if kind is removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
                  else removal_approval.approval_fault(kind)):
         return removal_guard.Kept(fault)

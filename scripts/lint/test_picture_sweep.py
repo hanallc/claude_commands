@@ -1,11 +1,14 @@
 """Check the picture sweep when saved data changes during a sweep."""
 from __future__ import annotations
 
+import json
 import sys
+from typing import cast
 import unittest
 
 from scripts.lib.removal_bwrap_test_support import inventory
-from scripts.lint.test_picture_sweep_bwrap import FREE, PictureCase
+from scripts.lint import picture_sweep
+from scripts.lint.test_picture_sweep_bwrap import FREE, ITEM, PictureCase
 from scripts.lint.test_sweep_finished import output
 
 # Run the real sweep. Change the saved data only after it publishes the removal list.
@@ -25,7 +28,7 @@ def publish_then_change(plan):
     path = publish(plan)
     removal_guard.RemovalList.publish = publish
     review, = change_review.lists_directory().glob("*.md")
-    first, second = sorted(pictures.iterdir())
+    first, second = sorted(pictures.iterdir())[:2]
     EVENT
     return path
 
@@ -33,34 +36,60 @@ removal_guard.RemovalList.publish = publish_then_change
 raise SystemExit(sweep.main(["--unused-folders"]))
 """
 
-WITHDRAW = """
+DURING_REMOVAL = """
+import os
+from pathlib import Path
+import signal
 import sys
+import time
 sys.path.insert(0, sys.argv[1])
+from scripts.buildlog import store
 from scripts.lib import file_lock, removal_approval, removal_guard
 from scripts.lint import picture_sweep, sweep
-from scripts.review_links import review_link
+from scripts.production import list_records
+from scripts.review_links import image_store, review_link
 
+root = review_link.review_root()
+first, second = sorted((root / image_store.CHANGE_FOLDER).iterdir())[:2]
 remove = removal_guard.remove_cleanup
 
+EVENT
+raise SystemExit(sweep.main(["--unused-folders"]))
+"""
+
+WITHDRAW = """
 def remove_then_stop(*args, **kwargs):
     remove(*args, **kwargs)
-    lock = review_link.review_root() / ".change-image-references.lock"
+    lock = root / ".change-image-references.lock"
     if file_lock.probe_existing_exclusive(lock) is not file_lock.LockAvailability.HELD:
         raise AssertionError("The sweep released the picture lock before removal ended.")
     removal_approval.record_path(picture_sweep.KIND).unlink(missing_ok=True)
 
 removal_guard.remove_cleanup = remove_then_stop
-raise SystemExit(sweep.main(["--unused-folders"]))
+"""
+
+LAST_CHECK = """
+scan = list_records.scan_list_records
+
+def stop_after_search(*args, **kwargs):
+    result = scan(*args, **kwargs)
+    if kwargs.get("naming") == (first.name,):
+        STOP
+    return result
+
+list_records.scan_list_records = stop_after_search
 """
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class PictureChangeTests(PictureCase):
     def test_a_new_reference_and_a_changed_image_keep_the_listed_folders(self) -> None:
+        last = self.picture("eeeeeeeeeeef")
         change = """review.write_text(review.read_text() + f"| C2 | {first.name} |\\n")
     (second / "image.png").write_bytes(b"replacement")"""
         printed, rows = self.sweep(AFTER_LIST.replace("EVENT", change, 1))
-        self.assertCountEqual([row.path.name for row in rows], FREE, printed)
+        self.assertCountEqual([row.path.name for row in rows], (*FREE, last.name), printed)
+        self.assertFalse(last.exists(), printed)
         self.assertEqual((self.pictures / FREE[0] / "image.png").read_bytes(), b"saved picture")
         self.assertEqual((self.pictures / FREE[1] / "image.png").read_bytes(), b"replacement")
         self.assertIn("changed", printed)
@@ -76,10 +105,19 @@ class PictureChangeTests(PictureCase):
         build = self.sandbox.host_path(self.sandbox.build)
         self.sandbox.host_path(self.sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
         before = inventory(self.pictures)
-        for source in (self.item, self.review):
+        doc = self.sandbox.home / "showrunner.md"
+        staff = self.sandbox.host_path(self.sandbox.home / "staff.json")
+        record = cast(dict[str, list[dict[str, object]]], json.loads(staff.read_text()))
+        runner = next(row for row in record["rows"] if row["kind"] == "showrunner")
+        runner["doc"] = {"machine": "natedev", "path": str(doc), "state": "live"}
+        _ = staff.write_text(json.dumps(record))
+        document = self.sandbox.host_path(doc)
+        _ = document.write_text("No review list.")
+        for source, damage in ((self.item, b"\xff"), (self.review, b"\xff"),
+                               (document, b"- **Change review:** ~nouser/review.md")):
             with self.subTest(source=source):
                 saved = source.read_bytes()
-                _ = source.write_bytes(b"\xff")
+                _ = source.write_bytes(damage)
                 folder = output(build, "gone")
                 printed, rows = self.sweep()
                 _ = source.write_bytes(saved)
@@ -89,9 +127,96 @@ class PictureChangeTests(PictureCase):
                 self.assertEqual(printed.count("picture sweep:"), 1, printed)
 
     def test_withdrawal_after_one_removal_keeps_the_next_picture(self) -> None:
-        printed, rows = self.sweep(WITHDRAW)
+        printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", WITHDRAW))
         self.assertCountEqual([row.path.name for row in rows], FREE, printed)
         remaining = [path for path in self.pictures.iterdir()]
         self.assertEqual(len(remaining), 1, printed)
         self.assertEqual((remaining[0] / "image.png").read_bytes(), b"saved picture")
         self.assertIn("waits for nate's approval", printed)
+
+    def test_a_late_list_reference_or_read_error_keeps_the_picture(self) -> None:
+        item = self.sandbox.home / self.item.relative_to(self.sandbox.host_path(self.sandbox.home))
+        change = f"""
+item = Path({str(item)!r})
+saved = item.read_bytes()
+
+def save_after_read(checked, *args, **kwargs):
+    if checked.path == first:
+        item.write_bytes(saved.replace(b"{ITEM}", first.name.encode()))
+    else:
+        item.write_bytes(second.name.encode() + bytes([255]))
+    try:
+        remove(checked, *args, **kwargs)
+    finally:
+        item.write_bytes(saved)
+
+removal_guard.remove_cleanup = save_after_read
+"""
+        before = inventory(self.pictures)
+        printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", change))
+        self.assertCountEqual([row.path.name for row in rows], FREE, printed)
+        self.assertEqual(inventory(self.pictures), before, printed)
+        self.assertIn("a List item names", printed)
+        self.assertIn(FREE[1], printed)
+
+    def test_a_stop_during_the_last_search_keeps_the_batch(self) -> None:
+        before = inventory(self.pictures)
+        for stop in ("removal_approval.record_path(picture_sweep.KIND).unlink()", "os.kill(os.getpid(), signal.SIGTERM)"):
+            with self.subTest(stop=stop):
+                change = LAST_CHECK.replace("STOP", stop)
+                printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", change))
+                self.assertCountEqual([row.path.name for row in rows], FREE, printed)
+                self.assertEqual(inventory(self.pictures), before, printed)
+                self.sandbox.approve(picture_sweep.KIND)
+
+    def test_an_interruption_keeps_the_first_removal_record(self) -> None:
+        interrupt = """
+def interrupt_second(checked, *args, **kwargs):
+    if checked.path == second:
+        os._exit(23)
+    remove(checked, *args, **kwargs)
+
+removal_guard.remove_cleanup = interrupt_second
+"""
+        printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", interrupt), expected_status=23)
+        self.assertEqual([path.name for path in self.pictures.iterdir()], [FREE[1]], printed)
+        self.assertIn(f"removed {picture_sweep.CAUSE} {str(rows[0].path)!r}", printed)
+        self.assertEqual([row["folder"] for row in self.removals()], [str(rows[0].path)], printed)
+
+    def test_a_partial_removal_records_the_freed_bytes_and_continues(self) -> None:
+        change = """
+rmdir = os.rmdir
+
+def add_file(name, *args, **kwargs):
+    if name == first.name:
+        (first / "new").write_text("keep")
+    rmdir(name, *args, **kwargs)
+
+os.rmdir = add_file
+"""
+        size = sum(file.stat().st_blocks * 512 for file in (self.pictures / FREE[0]).iterdir())
+        printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", change), expected_status=1)
+        self.assertEqual((self.pictures / FREE[0] / "new").read_text(), "keep")
+        self.assertFalse((self.pictures / FREE[1]).exists(), printed)
+        self.assertIn("removed part of", printed)
+        self.assertIn("Directory not empty", printed)
+        self.assertCountEqual([(row["folder"], row["extent"], row["bytes_freed"]) for row in self.removals()],
+                              [(str(rows[0].path), "partial", size), (str(rows[1].path), "whole", rows[1].size)], printed)
+
+    def test_a_failed_log_write_allows_the_next_removal(self) -> None:
+        change = """
+log = store.host_file(store.host_name(), time.time())
+
+def block_first_record(checked, *args, **kwargs):
+    if checked.path == first:
+        log.mkdir(parents=True)
+    else:
+        log.rmdir()
+    remove(checked, *args, **kwargs)
+
+removal_guard.remove_cleanup = block_first_record
+"""
+        printed, rows = self.sweep(DURING_REMOVAL.replace("EVENT", change), expected_status=1)
+        self.assertIn("could not record removal", printed)
+        self.assertEqual(list(self.pictures.iterdir()), [], printed)
+        self.assertEqual([row["folder"] for row in self.removals()], [str(rows[1].path)], printed)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from functools import partial
 
 from scripts.lib import conf, file_lock, finished_output, removal_approval, removal_guard, removal_proof
 
@@ -20,7 +21,7 @@ def report_read_error() -> Generator[None]:
     # ListError and Unusable derive from ValueError. StaffUnreadable derives from OSError.
     try:
         yield
-    except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound, change_review.ChangeReviewError) as error:
+    except (OSError, ValueError, RuntimeError, staff.StaffRefused, staff.StaffNotFound, change_review.ChangeReviewError) as error:
         print(f"picture sweep: {removal_guard.single_line(error)}")
 
 
@@ -35,7 +36,7 @@ def picture_rows(plan: removal_guard.RemovalList | removal_guard.ListMode,
             _ = (root / image_store.CHANGE_FOLDER).lstat()
         except FileNotFoundError:
             return rows
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"picture sweep: {removal_guard.single_line(error)}")
         return rows
 
@@ -66,6 +67,21 @@ def removal_stops(stop_requested: Callable[[], bool]) -> bool:
     return False
 
 
+class PictureSweepStopped(Exception):
+    """The stop request or the approval ends the batch."""
+
+
+def check_before_delete(name: str, stop_requested: Callable[[], bool]) -> None:
+    from scripts.production import list_records
+
+    # A List writer can take the picture lock under the List lock. Never reverse that order.
+    named = list_records.scan_list_records(require_root=True, naming=(name,))
+    if removal_stops(stop_requested):
+        raise PictureSweepStopped
+    if named:
+        raise removal_guard.ChangedEntry("a List item names the picture")
+
+
 def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requested: Callable[[], bool]) -> int:
     if not rows or stop_requested():
         return 0
@@ -78,7 +94,7 @@ def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requeste
     from scripts.production import change_review
     from scripts.review_links import images, review_link
 
-    removed: list[tuple[removal_guard.ListedEntry, float]] = []
+    status = 0
     with report_read_error():
         root = review_link.review_root().resolve()
         limit = conf.read("lint").whole("disk_cleanup.lock_wait_seconds")
@@ -94,14 +110,17 @@ def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requeste
                     with removal_guard.check_picture(row.path) as (checked, found, approval):
                         if found.fingerprint != row.fingerprint:
                             raise removal_guard.ChangedEntry("the picture changed since the list was written")
-                        removal_guard.remove_cleanup(checked, approval)
-                        removed.append((row, time.time()))
+                        removal_guard.remove_cleanup(
+                            checked, approval, before_delete=partial(check_before_delete, row.path.name, stop_requested))
+                        print(f"removed {CAUSE} {str(row.path)!r}", flush=True)
+                        if not finished_output.record_sweep_removal(str(row.path), CAUSE, row.size, "whole", time.time()):
+                            status = 1
+                except PictureSweepStopped:
+                    break
+                except removal_guard.PartialCleanup as error:
+                    print(f"removed part of {str(row.path)!r}: {removal_guard.single_line(error)}", flush=True)
+                    _ = finished_output.record_sweep_removal(str(row.path), CAUSE, error.bytes_freed, "partial", time.time())
+                    status = 1
                 except (OSError, ValueError, removal_guard.Refused) as error:
                     print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
-
-    status = 0
-    for row, at in removed:
-        print(f"removed {CAUSE} {str(row.path)!r}")
-        if not finished_output.record_sweep_removal(str(row.path), CAUSE, row.size, "whole", at):
-            status = 1
     return status

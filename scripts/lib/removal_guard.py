@@ -733,9 +733,10 @@ class CleanupTarget:
 class PartialCleanup(OSError):
     """Keep the completed deletions when a later removal fails."""
 
-    def __init__(self, error: OSError | Refused, deleted: Sequence[Path]) -> None:
+    def __init__(self, error: OSError | Refused, deleted: Sequence[Path], *, bytes_freed: int = 0) -> None:
         super().__init__(str(error))
         self.deleted: tuple[Path, ...] = tuple(deleted)
+        self.bytes_freed: int = bytes_freed
 
 
 class RemovalPass(Enum):
@@ -786,8 +787,13 @@ def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedClean
                             additional: tuple[CleanupTarget, ...]) -> None:
     deleted: list[Path] = []
 
-    def record(path: str, _info: os.stat_result) -> None:
+    bytes_freed = 0
+
+    def record(path: str, info: os.stat_result) -> None:
+        nonlocal bytes_freed
         deleted.append(Path(path))
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            bytes_freed += info.st_blocks * 512
 
     try:
         _remove(checked, approval, record)
@@ -795,7 +801,7 @@ def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedClean
             _remove(target.checked, target.approval, record)
     except (OSError, Refused) as error:
         if deleted:
-            raise PartialCleanup(error, deleted) from error
+            raise PartialCleanup(error, deleted, bytes_freed=bytes_freed) from error
         raise
 
 
@@ -1155,7 +1161,7 @@ def survey(path: Path, checked: CheckedEntry | PictureFolder | None = None, *, r
             raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if isinstance(checked, PictureFolder) and relative != ".":
-            if not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise Refused(RefusalReason.UNMATCHED_FORM, str(path / relative))
             _check_leaf(parent, name, path / relative, identity(info), checked.mount)
         digest.update(json.dumps((relative, _stamp(info))).encode())

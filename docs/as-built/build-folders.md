@@ -1058,15 +1058,19 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 A full Linux sweep reads the List items and review rows before it publishes the removal list.
 It lists each folder under `<review root>/change-images` that no item or row names and that exceeds `change_image_unclaimed_days`.
 The folder name must have 12 lower-case hexadecimal digits.
-The folder can hold only regular files. The guard refuses links and mounts.
+The folder can hold only regular files. The guard refuses hard links, symbolic links and mounts.
 Each row gives the disk space that the files use.
 
 Removal needs the proof of three lists and nate's approval for this kind.
 When the list has picture rows, the sweep takes `image_reference_lock` once and reads the references again.
 A failed read keeps all pictures. A new reference or a change to the folder keeps that picture.
-The sweep checks the stop request and approval before each removal.
-It holds the lock through the last removal.
-For each folder that goes, the sweep prints one line and records `unused change picture` with extent `whole` in the build log.
+Only the full sweep can remove these folders. It holds the picture lock through the last removal.
+List writers can save text without the picture lock.
+Immediately before deletion, the sweep searches the saved List items for the picture name again.
+It then checks the stop request and approval. A stop or lost approval ends the batch.
+After each removal, the sweep prints the result and records `unused change picture` in the build log before the next removal.
+The record gives the bytes freed and the extent `whole` or `partial`.
+A partial removal or a failed record gives exit status 1. The sweep continues with the other folders.
 
 ### nate's approval of each kind
 
