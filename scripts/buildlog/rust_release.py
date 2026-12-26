@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -13,7 +12,7 @@ import sys
 import tomllib
 import urllib.request
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO, Literal, TypedDict, cast
@@ -25,7 +24,7 @@ from scripts.lib import process_group
 
 from scripts.build_hold import override_guard
 from scripts.copies import copies
-from scripts.lib import cargo_output, conf, scratch
+from scripts.lib import build_folders, cargo_output, conf, scratch
 from scripts.notify import review
 from scripts.notify.push_texts import RenderedPush
 from scripts.production import session_staff
@@ -399,18 +398,18 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
                         "warning_crates": warning_crates, "errors": errors, "error_crates": error_crates,
                         "mend_builds": mend.returncode == 0, "target_gib": target_gib, "mend_target_gib": mend_target_gib}
             finally:
-                target = checkout / "target"
                 for name in ("mend-target", "mend-root"):
+                    path = checkout / "target" / name
                     try:
-                        with ExitStack() as stack:
-                            parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                            _ = stack.callback(os.close, parent)
-                            if stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
-                                shutil.rmtree(name, dir_fd=parent)
+                        with build_folders.authorized_removal_parent(path) as parent:
+                            info = parent.check_entry(name)
+                            if stat.S_ISDIR(info.st_mode):
+                                build_folders.CheckedRemovalTree(path, parent, info).remove()
                     except FileNotFoundError:
                         continue
-                    except OSError as error:
-                        print(f"rust release: cannot remove {target / name}: {error}", file=sys.stderr)
+                    except (OSError, ValueError, RecursionError) as error:
+                        with suppress(OSError):
+                            print(f"rust release: cannot remove {path}: {error}", file=sys.stderr)
     except TrialDeferred as error:
         return {"status": "waiting", "version": version, "reason": str(error)}
     except (copies.CopyError, OSError, Refusal, subprocess.SubprocessError) as error:

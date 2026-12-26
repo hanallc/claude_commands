@@ -480,7 +480,11 @@ class RustReleaseTests(unittest.TestCase):
         _ = (outside / "saved").write_text("keep")
         root.symlink_to(outside)
         _ = target.write_text("file")
-        _ = rust_release.trial_release("1.100.0", runner, lambda: False)
+        checkout = runner.clone
+        trial = rust_release.trial_release("1.100.0", runner, lambda: False)
+        assert trial["status"] == "failed"
+        self.assertEqual(trial["step"], "clippy")
+        self.assertEqual(runner.clone, checkout)
         self.assertEqual(root.readlink(), outside)
         self.assertEqual((outside / "saved").read_text(), "keep")
         self.assertEqual(target.read_text(), "file")
@@ -498,6 +502,11 @@ class RustReleaseTests(unittest.TestCase):
         try:
             with fake_cargo_output_roots(outputs), redirect_stderr(io.StringIO()) as errors:
                 trial = rust_release.trial_release("1.100.0", runner, lambda: False)
+            self.assertNotIn(root, runner.cache.iterdir())
+            root.mkdir()
+            with fake_cargo_output_roots(outputs), open(os.devnull) as read_only, redirect_stderr(read_only):
+                retry = rust_release.trial_release("1.100.0", runner, lambda: False)
+            self.assertEqual(retry, trial)
         finally:
             target.chmod(0o755)
         assert trial["status"] == "failed"
