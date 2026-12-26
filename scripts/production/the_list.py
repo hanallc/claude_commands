@@ -1259,6 +1259,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
         return {"action": action, "ask": _stored_ask(content.ask), "recipient": content.recipient}
     if isinstance(content, PageFeedback):
         fields: dict[str, object] = {**request_fields(content.key())}
+        if content.origin is PageNoticeOrigin.OWNER_MOVE:
+            del fields["form_words"]
         fields.update(state=content.state, alerted_to=content.alerted_to)
         if isinstance(content.read_update, UnreadUpdate):
             fields["read_update"] = content.read_update.fingerprint
@@ -5748,6 +5750,8 @@ def _filing_destination(rows: tuple[ScannedListRow, ...], report: ListReport, *,
     key = report.evidence_key
     if not _changes_moved():
         return _report_destination(rows, key, report.submission_scope, requires_closed_link=requires_closed_link)
+    if report.kind is ReportKind.VALIDATION:
+        rows = tuple(row for row in rows if row.item.state is not ItemState.CLOSED)
     if report.kind in (ReportKind.CHANGE, ReportKind.VALIDATION):
         linked = [row for row in rows if key in row.item.reviews and (
             row.item.state is not ItemState.CLOSED or key in row.item.record_details)]
@@ -11933,11 +11937,13 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
             request = kind.request.removeprefix("turn-into/")
             if isinstance(assignment, TaskAssignment):
                 request += "-former"
-            author = "nate" if source == PAGE_SOURCE else f"The {source.lower()}"
-            words = f"{author} changed {identity} to a {item_type.value}. You no longer own this item."
+            page_change = source == PAGE_SOURCE
+            author = "nate" if page_change else f"The {source.lower()}"
+            words = f"{author} changed List {identity[1:]} to a {item_type.value}. You no longer own this item."
             notice = PageFeedback(request, words, action="action-words", recipient=before.owner,
-                                  origin=PageNoticeOrigin.STUDIO, carries_action_words=True, form_words=words)
-            former = (ItemChange(moment, notice, PAGE_SOURCE),)
+                                  origin=PageNoticeOrigin.STUDIO if page_change else PageNoticeOrigin.OWNER_MOVE,
+                                  carries_action_words=page_change, form_words=words if page_change else "")
+            former = (ItemChange(moment, notice, source if page_change else list_records.OWNER_MOVE_SOURCE),)
         if not isinstance(assignment, TaskAssignment):
             return former
         # Each part names its author. A question that an agent filed is not Nate's words (List 5767).
@@ -15162,7 +15168,8 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             moment = now()
             if result.typed_words and result.state == "sent" and not result.action_words_unconfirmed:
                 result = replace(result, delivered_at=moment)
-            if result.typed_words or result.state == "pending" or latest.action in (ReportVerdict.NOT_FIXED, "unpause", "not-applied") or latest.studio_save_notice or latest.start_message:
+            if (result.typed_words or result.state == "pending" or latest.studio_save_notice or latest.automatic_message
+                    or latest.action in (ReportVerdict.NOT_FIXED, "unpause", "not-applied")):
                 log = tuple(replace(entry, what=result) if entry.what == latest else entry for entry in current.log)
             else:
                 log = (*current.log, ItemChange(moment, result, PAGE_SOURCE))

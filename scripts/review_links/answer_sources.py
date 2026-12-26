@@ -2810,7 +2810,7 @@ def _change_handoff(item: list_records.ListItem, key: str, source: review_items.
     """A publication alone does not transfer a fault or validation."""
     cells = item_changes.cells(item, key)
     if not cells:
-        return False
+        return the_list.has_report(item, list_records.ReportKind.VALIDATION, key)
     validation = source.slots.validation
     if not isinstance(validation, delivery_state.NoDelivery):
         details = cast(new_records.ChangeDetails, item.record_details[key])

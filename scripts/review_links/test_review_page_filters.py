@@ -44,7 +44,7 @@ from scripts.review_links import (
     efficiency_reviews, new_item_dialog, review_actions, review_events, review_later, review_save_bug,
     review_submissions,
 )
-from scripts.review_links.change_answer_test_support import answer_as_owner, calling_as_owner
+from scripts.review_links.change_answer_test_support import answer_as_owner, calling_as, calling_as_owner
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
@@ -499,7 +499,8 @@ class ReviewPageTests(ReviewPageFixture):
         renamed = replace(members, rows=tuple(replace(member, name='new-owner') if member.id == self.fixture.showrunner_id
                                               else member for member in members.rows))
         retired = replace(members, rows=tuple(member for member in members.rows if member.id != self.fixture.unit.id))
-        for row, moved, current in (('C1', False, renamed), ('C2', True, retired)):
+        # The unit of C2 left the staff, so the List producer answers.
+        for row, moved, current, answerer in (('C1', False, renamed, self.fixture.showrunner_id), ('C2', True, retired, keeper)):
             with self.subTest(row=row, moved=moved):
                 key = 'page-owner/' + row
                 words = f'The margin in {row} is wider now.'
@@ -520,7 +521,7 @@ class ReviewPageTests(ReviewPageFixture):
                     list_settings.write_routes(list_records.folder(keeper), routes)
                 _ = change_review.record_verdict(path, row, verdict, day, self.fixture.production)
                 before = list_records.load(keeper, item.id)
-                with staff.supplied_snapshot(current):
+                with staff.supplied_snapshot(current), calling_as(answerer):
                     self.assertTrue(change_page.answer_item(key, words, request.question_id, self.status))
                     self.assertEqual(self.status.slots(delivery.page, row).question,
                                      change_page.CompletedFeedback(request.question_id, request.text, words))

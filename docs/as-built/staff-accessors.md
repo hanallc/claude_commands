@@ -654,6 +654,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
 | `scripts/production/repair_list_requesters.py` | read | `snapshot` maps each producer name to its staff ID; `caller_identity` and `by_current_session` verify the caller (List 3016). |
+| `scripts/production/repair_move_history.py` | read | `caller_identity` and `by_current_session` verify that the caller is the List producer (List 6608). |
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name, StaffRow, StaffSnapshot, LiveDoc, PresentWorktree. Retirement checks authority_snapshot, StaffCompleteness, by_id, all_rows, ProducerClone, WrappedDoc and RemovedWorktree before it removes test documents. require_list_producer_id blocks rename and retirement when page.list.owner names no producer row. add-producer checks the name and the free row before the first start. list_keeper_id names the List producer for the notice. |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
@@ -726,6 +727,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/picture_saves.py` | read | `snapshot` finds the item of a Review reply that gets a picture. `StaffId` names the recipient of a picture or of the alert for a missing picture. |
 | `scripts/review_links/receipt_alert.py` | read | `delivery_recorded` checks each receipt. `snapshot`, `by_id` and `active` identify the producer or the duty holder for an alert. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
+| `scripts/review_links/change_answer_test_support.py` | read | `snapshot` and `by_id` find the session of the agent that answers. StaffId (type) names it. |
 | `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
 | `scripts/review_links/review_save_bug.py` | read | `duty_alert.recipient` routes alert 79. `staff.snapshot` supplies the recipient name at send time. |

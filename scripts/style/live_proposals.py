@@ -1,6 +1,6 @@
 """Give cargo style the live proposals when the List holds them.
 
-natedev holds the List. The Mac asks natedev for each read.
+natedev holds the List. The Mac can use one answer for several reads.
 Usage: live_proposals.py all | named [<proposal>...] | records [<proposal>...] | store <folder> <owner or ""> |
        find <owner or ""> <decisions as JSON>
 """
@@ -77,7 +77,7 @@ def named_proposals(issues: Iterable[Path]) -> LiveProposals:
 
 
 class ProposalReader:
-    """Read proposals by the paths that the ledger keeps. The Mac asks natedev one time for all the paths."""
+    """Read proposals by the paths that the ledger keeps. The Mac asks once for each nonempty group of paths."""
 
     def __init__(self, issues: Iterable[Path]) -> None:
         self._fields: Mapping[str, ProposalFields] | ProposalFiles = ProposalFiles.LIVE
@@ -94,6 +94,20 @@ class ProposalReader:
         if (fields := self._fields.get(staff.owner_path(path))) is None:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
         return Issue(path, _local_fields(fields))
+
+
+class SavedApprovals:
+    """The approvals that natedev gave to the Mac. They stay the same until the Mac asks again."""
+
+    def __init__(self, ask: Callable[[], Callable[[Path], bool]]) -> None:
+        self._ask: Callable[[], Callable[[Path], bool]] = ask
+        self._approved: Callable[[Path], bool] = ask()
+
+    def __call__(self, issue: Path) -> bool:
+        return self._approved(issue)
+
+    def ask_again(self) -> None:
+        self._approved = self._ask()
 
 
 def read_proposal(path: Path) -> Issue:

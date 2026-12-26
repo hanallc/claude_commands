@@ -6,9 +6,29 @@ from scripts.review_links import save_fault, send_hold
 
 UNREADABLE_SAVE = "The server response is unreadable."
 UNCONFIRMED_SAVE = "The server did not confirm the save."
+# A full browser store has space for the words of a refused save, but not for a long reason.
+LONG_REFUSAL = "The server refused the save. The browser had no space for the reason."
+# The List page puts the words of a refused Tell or Ask back in their box. An Accounts save has no words.
+KEPT_WORDS = " Your words are still in the box."
+
+IMAGE_PREFIX = "Image: "
+IMAGE_LINES = "const PREFIX = " + repr(IMAGE_PREFIX) + r""";
+const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
+const pictureOnly = PREFIX.trimEnd();
+function imageLine(line) {
+ return line.startsWith(PREFIX) && NAME.test(line.slice(PREFIX.length).trim());
+}
+"""
+
+# The List frame can use an older outbox from the console window.
+TYPED_WORDS = IMAGE_LINES + r"""
+function hasTypedWords(value){
+ return (value ?? '').split('\n').some(line=>line.trim() && line.trim()!==pictureOnly && !imageLine(line));
+}
+"""
 
 SCRIPT = r'''window.saveOutbox || (() => {
- const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
+''' + TYPED_WORDS + r''' const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
  const delays=[1000,2000,5000,10000,15000],olderTries=3;
  const wakeups=new Set();
  let consoleView=window;
@@ -484,7 +504,14 @@ SCRIPT = r'''window.saveOutbox || (() => {
    // The browser store is full. The refusal takes the space of its press, which is larger.
    try{
     localStorage.removeItem(key);
-    save({...reply,headers:reply.headers.filter(([name])=>name.toLowerCase()==='content-type')});
+    const headers=reply.headers.filter(([name])=>name.toLowerCase()==='content-type');
+    try{save({...reply,headers});}
+    catch{
+     const fields=new URLSearchParams(body);
+     const message=!fields.has('question_id') && ['tell','question'].includes(fields.get('action')) && hasTypedWords(fields.get('words'));
+     const reason=LONG_REFUSAL+(message ? KEPT_WORDS : '');
+     save({status:reply.status,headers,body:JSON.stringify({reason})});
+    }
    }catch{if(entry.stored) write(entry);}
   }
   if(!handlesRefusal(id) && !handlesRefusal(hold)) queueMicrotask(offerRefusal);
@@ -713,15 +740,18 @@ SCRIPT = r'''window.saveOutbox || (() => {
   for(const older of saves){
    const {id,path,headers,body,timeout}=older;
    let {hold}=older;
-   const signal=AbortSignal.timeout(timeout);
+   const signal=AbortSignal.timeout(timeout),post=()=>window.fetch(path,{method:'POST',headers,body,signal});
    if(!hold){
-    const response=await window.fetch(path,{method:'POST',headers,body,signal});
+    const response=await post();
     if(response.status>=500) return {accepted:false,fault:faultOf(response)};
     if(response.headers.get('X-Send-Hold')==='held') ({hold}=await response.json());
    }
    // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
    if(hold && !hasUndoHere(older)){
-    const release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
+    let release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
+    // The server did not end the Undo time: the save already runs or ended, waits for a new read of its file, or its file is damaged.
+    // The server repeats no save that it knows, and the complete save replaces a damaged file.
+    if(release.status===409) release=await post();
     if(release.status>=500) return {accepted:false,fault:faultOf(release)};
    }
   }
@@ -799,4 +829,5 @@ SCRIPT = r'''window.saveOutbox || (() => {
 })();
 '''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace(
     "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("FAULT_HEADER", repr(save_fault.HEADER)).replace(
-    "UNREADABLE_SAVE", json.dumps(UNREADABLE_SAVE)).replace("UNCONFIRMED_SAVE", json.dumps(UNCONFIRMED_SAVE))
+    "UNREADABLE_SAVE", json.dumps(UNREADABLE_SAVE)).replace("UNCONFIRMED_SAVE", json.dumps(UNCONFIRMED_SAVE)).replace(
+    "LONG_REFUSAL", json.dumps(LONG_REFUSAL)).replace("KEPT_WORDS", json.dumps(KEPT_WORDS))

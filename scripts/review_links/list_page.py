@@ -38,6 +38,7 @@ from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import item_changes as change_store
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
+from scripts.production.list_records import short_list_time
 from scripts.production.the_list import list_time
 from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.review_links import for_you, for_you_page, form_nonce, list_question_delivery, needs_me_items
@@ -46,7 +47,7 @@ from scripts.review_links import change_browser, change_page, console, console_t
 from scripts.review_links import former_owner, history_links, image_store, images, item_details, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
-from scripts.review_links import review_save_bug, review_submissions, search_fold, settings_page, staff_names, studio_page
+from scripts.review_links import review_save_bug, review_submissions, save_outbox, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import picture_links, plan_panel, question_record, schedule_controls, sequence_view, waiting_presses
 from scripts.review_links.sequence_view import SequenceGroup
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
@@ -676,11 +677,6 @@ def eta_text(eta: list_records.Eta | list_records.LegacyEtaWord, today: datetime
     return list_records.eta_text(eta)
 
 
-def short_list_time(moment: datetime, zone: tzinfo | None) -> str:
-    local = moment.astimezone(zone)
-    return f"{local:%b} {local.day} {local:%H:%M %Z}"
-
-
 def item_created_text(opened: list_records.Timestamp, zone: tzinfo | None) -> str:
     if not isinstance(opened, datetime):
         return ""
@@ -984,7 +980,8 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 or (content.state == "sent" and (content.action == "follower-start" or the_list.question_picture(content)))):
             return ""
         label = ("Words for" if content.studio_save_notice else
-                 ("Start message" if content.start_message else "Feedback")
+                 ("Start message" if content.start_message else
+                  "Message" if content.origin is list_records.PageNoticeOrigin.OWNER_MOVE else "Feedback")
                  + {"pending": " for", "sent": " sent to", "alerted": " could not reach"}[content.state])
         if content.action_words_unconfirmed:
             label = "Feedback delivery unconfirmed to"
@@ -1515,7 +1512,7 @@ def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, l
     for notice in the_list.feedback_requests(item).values():
         if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
-        if notice.start_message or notice.state == "sent" and not notice.action_words_unconfirmed:
+        if notice.automatic_message or notice.state == "sent" and not notice.action_words_unconfirmed:
             continue
         if notice.carries_action_words or notice.typed_words and notice.action != "action-words":
             yield notice.request, notice
@@ -1773,7 +1770,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                                      words_recipient=words_recipient)
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4).replace('<textarea', '<div class="list-composer"><textarea', 1)
-                + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
+                + page_frame.SAVE_WAIT + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
                 + (CLOSE_ITEM_BUTTON if the_list.is_refusal_question(entry.item) else '')
                 + menu + '</div></div></div></form>')
@@ -1838,7 +1835,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden
             + mockup_setting(entry) + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" {pasted_image.ATTRIBUTE}="words-{key}" '
-            + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
+            + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>' + page_frame.SAVE_WAIT
             + '<div class="list-composer-bar"><div class="list-actions">' + (approval_buttons or work_buttons(entry))
             + close + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
@@ -3685,7 +3682,8 @@ def investigation_history(entry: ListRecord, key: str, today: datetime, names: s
     if record.answer and record.answer not in filed_answers:
         sections.append(review_page.answer_section(record.answer))
     if isinstance(record.submission, new_item_dialog.ReviewSubmission):
-        sections.append(review_page.submission_assets(key, record.submission))
+        sections.append(review_page.submission_assets(
+            key, record.submission, failure=item_details.screenshot_failure(item, key)))
     if record.state is investigation.InvestigationState.OPEN and (
             reason := shown_reason(record.waiting_why, record.submission, key, reasons)):
         sections.append(review_page.waiting_reason_html(reason))
@@ -4079,7 +4077,7 @@ def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
         if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
                                        for key in investigation.moved_keys(item)):
             return ""
-        return review_page.list_report_evidence(report, reviews)
+        return review_page.list_report_evidence(report, reviews, item_details.screenshot_failure(item, report.evidence_key))
     return ''
 
 
@@ -4873,6 +4871,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if model is list_settings.Model.NEW:
         cells = (*cells[:2], str(rank) if rank is not None else "", *cells[2:])
         version_data = (*version_data, rank, waits)
+    version_data += item_details.screenshot_version(item)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""
@@ -7994,6 +7993,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     prose_version = prose_links_version(targets, (), row.studio.facts)
     sequence = links.sequence_version(item, today, model=model)
     version_data = (display["revision"], sequence, picture_versions(pictures, item.keeper, item.id, display["picture_urls"]), prose_version)
+    version_data += item_details.screenshot_version(row.studio.display)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     if model is list_settings.Model.NEW:
         cells = (*cells[:2], "", *cells[2:])
@@ -8955,6 +8955,8 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
 .list-composer :is(.paste-image-previews,.paste-image-status){margin:0 14px 8px}
 .list-composer .paste-image-errors>div{margin:0 14px 8px}
+.list-composer>[data-save-wait]{margin:0 14px 8px}
+[data-feedback-form][data-saved-answer] [data-save-wait]{display:none}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
 .list-composer-bar .list-actions{margin:0;gap:8px}
@@ -9712,7 +9714,7 @@ def list_script_parts(definition: workflow.Definition) -> tuple[str, ...]:
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + waiting_presses.script((PAGE_PATH, studio_page.PAGE_PATH)) + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
+''' + save_outbox.TYPED_WORDS + waiting_presses.script((PAGE_PATH, studio_page.PAGE_PATH)) + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(new_answer_html(definition)) + ''';
 const etaLines=new RegExp(''' + json.dumps("^" + ETA_LINES.pattern + "$") + r''');
 function showEtaLines(span,text){
@@ -10352,7 +10354,7 @@ async function readStudioBatches(){
  const height=studioTable(list).querySelector('.list-row')?.getBoundingClientRect().height || desktopRowHeight;
  const size=Math.max(1,Math.ceil(innerHeight/height));
  while(list===content && pendingStudioRows.size){
-  const priority=[tableView.linkedItem,...tableView.opened,pendingQuestionFocus?.key];
+  const priority=[tableView.linkedItem,...tableView.opened,pendingQuestionFocus?.key,activeDialogCard?.waitsFor];
   const batch=new Set(priority.map(key=>pendingStudioRows.get(key)).filter(Boolean));
   for(const item of studioQueue){
    if(!item.hidden && pendingStudioRows.has(item.dataset.key)) batch.add(item);
@@ -10715,6 +10717,23 @@ function studioCopies(key){
  return [...new Set([rowIn(content,key),activeListCard()?.item,activeDialogCard?.returnEditor?.card.item,
   activeDialogCard?.previousList?.card.item])].filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
 }
+// A request can outlive the window that sent it. A row and a window can also send at the same time.
+const waitingForWords=new Set();
+function drawWordsWait(key,form,question=''){
+ const waiting=[...waitingForWords].some(send=>send.key===key && send.question===question);
+ const selector=question ? '[data-studio-question-card="'+CSS.escape(question)+'"] [data-review-form]' : '[data-feedback-form]';
+ const copies=studioCopies(key).map(item=>recordDetails(item).querySelector(selector));
+ for(const copy of new Set([form,...copies])){
+  const line=copy?.querySelector('[data-save-wait]');
+  if(line) showActionFailure(line,waiting ? heldFetch.closedText : '');
+ }
+}
+function startWordsWait(key,form,question=''){
+ const send={key,question};
+ waitingForWords.add(send);
+ drawWordsWait(key,form,question);
+ return ()=>{waitingForWords.delete(send);drawWordsWait(key,form,question);};
+}
 function returnStudioWords([id,sent,kind],message){
  const key=sent.itemKey ?? (kind==='agents' ? id.slice(0,id.lastIndexOf('/')) : id);
  const copies=studioCopies(key);
@@ -10982,8 +11001,10 @@ const repairRequests=(()=>{
     undoEndsRequest=false;
     update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
+   const hasWords=Boolean(record.payload.words.trim());
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
-    group:'item/'+key,itemName:listItemName(key),buttonName:'Not fixed',hasWords:Boolean(record.payload.words.trim()),allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
+    group:'item/'+key,itemName:listItemName(key),buttonName:'Not fixed',hasWords,
+    allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -11878,6 +11899,7 @@ async function loadStudioQuestion(item,card,view){
 }
 function bindStudioQuestion(item,card,form,view){
  const questionKey=card.dataset.studioQuestionCard;
+ drawWordsWait(item.dataset.key,form,questionKey);
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
  showNotice(reviewDrafts.get(questionKey)?.message || tableView.actionNotice(item,questionKey));
  const send=async(action,data,_label,button)=>{
@@ -11949,11 +11971,18 @@ function bindStudioQuestion(item,card,form,view){
     await refreshRefusedListOverlay(item,view,{questionKey});
    }
   };
+  let endWait;
+  const feedback=data.get('feedback'),choice=card.querySelector('input[name=choice]:checked');
+  const typed=action==='answer' && !button?.hasAttribute('data-refusal-answer') &&
+   feedback!==choice?.value && hasTypedWords(feedback);
   await saveReviewAction(data,{
-   url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
+   url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',postFinished:()=>endWait?.(),
    sending:stored=>{
     setCardSubmitting(form,true);
-    if(!stored) return;
+    if(!stored){
+     if(typed) endWait=startWordsWait(key,form,questionKey);
+     return;
+    }
     if(staysInPlace) showAnswer();
     else{hold.hide();preview?.hide();}
    },
@@ -12924,6 +12953,7 @@ function bindAgentReply(form,item,view){
 function bindFeedbackForm(form,view=tableView){
   let item=recordFromDetail(form);
   const key=item.dataset.key;
+  drawWordsWait(key,form);
   const notice=form.querySelector('[data-send-status]');
   const unpark=form.querySelector('[value="unpark"]'),parkedDetail=form.querySelector('[data-parked-detail]');
   showActionFailure(notice,view.actionNotice(item));
@@ -13261,6 +13291,7 @@ function bindFeedbackForm(form,view=tableView){
   // A refusal can return words to the draft while the form is not on the page.
   form.readDraft=()=>{const latest=drafts.get(key);if(latest) form.restoreWords(latest);};
   form.restoreWords=latest=>{
+   drawWordsWait(key,form);
    draftStamp=latest.stamp;
    showWords(words,latest.words);
    syncUnsavedWords();
@@ -13864,6 +13895,7 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
+    const tellOrAsk=action==='tell' || asksQuestion;
     const options={method:'POST',body:data,onRequestId:id=>{
      const draft=drafts.get(key);
      if(draft?.stamp!==stampAtSubmit) return;
@@ -13873,11 +13905,17 @@ function bindFeedbackForm(form,view=tableView){
     }};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
+    let endWait;
+    const onStored=stored=>{
+     if(!stored && tellOrAsk && hasTypedWords(data.get('words'))) endWait=startWordsWait(key,form);
+     previewSave(stored);
+    };
+    const hasWords=Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim());
 ''', WorkPreview(r'''    if(action==='approve-plan') options.onPending=pendingPlan;
-'''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored:previewSave,
+'''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
-     hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
-     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+     hasWords,
+     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver).finally(()=>endWait?.());
     if(response.ok) endUnsaved?.();
     applied=response.ok;
     if(!questionRead){
@@ -16064,6 +16102,7 @@ function finishDialogCard(card){
   reviewTitle.textContent=previous.title;
   reviewClose.disabled=false;
   listOverlay.hidden=false;
+  markSavedAnswers([previous.card.item]);
   listOverlay.scrollTop=previous.scroll;
   placeListNotices();
   return;
@@ -16104,6 +16143,7 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
  activeDialogCard=card;
  listOverlay.hidden=false;
  listOverlay.replaceChildren(...nodes);
+ markSavedAnswers([card.item]);
  listOverlay.scrollTop=scrollTop;
  reviewTitle.textContent=title;
  reviewClose.disabled=false;
@@ -16294,6 +16334,15 @@ function focusAfterAsk(key){
  if(row && !row.hidden) visibleRowControl(row)?.focus({preventScroll:true});
  else focusAfterQuestion(row);
 }
+/** Wait until the batches load this row, or until all rows are loaded. */
+async function loadedListRow(key,wanted){
+ while(wanted()){
+  const row=rowIn(content,key);
+  if(row || !pendingStudioRows.size) return row;
+  await new Promise(resolve=>setTimeout(resolve,50));
+ }
+ return null;
+}
 async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}={}){
  const previous=activeDialogCard,previousReview=activeReview();
  if(previousReview?.frame.hasAttribute('data-saving')) return;
@@ -16324,13 +16373,16 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
  showListReviewDialog();
  if(ask) startAskBox(ask);
  reviewClose.focus({preventScroll:true});
- if(!source && (readMissing || closedKeys.has(resolveListKey(content,key)))){
+ const readItem=readMissing || closedKeys.has(resolveListKey(content,key));
+ if(!source && (readItem || pendingStudioRows.size)){
   const status=document.createElement('p');
   status.role='status';
   status.textContent='Loading the item…';
   listOverlay.append(status);
   const current=()=>activeDialogCard===card && status.isConnected;
-  source=await readUntilLoaded(()=>readListRow(key),current);
+  // The next batch reads the row of this item first.
+  card.waitsFor=resolveListKey(content,key);
+  source=await (readItem ? readUntilLoaded(()=>readListRow(key),current) : loadedListRow(key,current));
   if(!current()) return;
   status.remove();
  }
