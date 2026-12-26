@@ -433,7 +433,8 @@ Only a complete successful sync updates `CODEX_CATALOG_SYNC_STATE_FILE`.
 `--check` skips the lock and writes nothing. It returns 1 for stale catalog data.
 `--registry PATH` selects the registry for a write.
 
-The launchd job `com.natemccoy.codex-agent-catalog-sync.plist` runs at login and every 300 seconds.
+The job `codex-catalog-sync` runs the synchronization on natedev and on the Mac when `config.toml` or `models_cache.json` changes, and each hour.
+The NixOS repository defines it in `modules/common/codex-catalog-sync.nix`.
 Fresh `launch_configuration` and `edit_base` reads also check catalog freshness before taking their snapshot.
 This synchronization is a separate edit operation.
 An inherited snapshot skips synchronization. `MODELS_CONFIG_TIER_ONLY=1` also skips it.
