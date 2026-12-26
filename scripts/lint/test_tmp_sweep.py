@@ -38,6 +38,7 @@ from scripts.lib.removal_bwrap_test_support import (
     HOLD, LINUX_CHECKOUT, RemovalSandbox, approval_fault_line, inventory, set_removal_mode,
 )
 from scripts.lint import astra_sweep, ended_work, scratch_references, session_sweep, sweep, tmp_sweep
+from scripts.lint.test_scratch_references import PRIVATE_DOCS, configure_folder_references
 from scripts.mac_test import nextest_log
 from scripts.direct import phase_reservation, recorder_state, work_record
 from scripts.copies.copies_test_support import copies_environment
@@ -193,7 +194,15 @@ class TmpSweepCase(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(tmp_sweep, "SESSION_TEMP_ROOT", str(default_session)))
         self.live = frozenset({LIVE_SESSION})
         _ = self.enterContext(mock.patch.object(tmp_sweep, "running_session_ids", side_effect=lambda: self.live))
+        docs = self.tmp.parent / "docs"
+        docs.mkdir()
+        _ = self.enterContext(mock.patch.object(scratch_references, "DOCS", docs))
         self.enterContext(mock.patch.dict(scratch_references.read_files, clear=True))
+        self.enterContext(mock.patch.dict(scratch_references.live_files, clear=True))
+        self.enterContext(mock.patch.dict(scratch_references.main_trees, clear=True))
+        _ = self.enterContext(mock.patch.object(scratch_references, "repositories", return_value=()))
+        self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(base / ".claude"),
+                                                      "UNIT_QUEUE_STATE_DIR": str(base / "queues")}))
         # Without an issue folder and a List, the sweep keeps every session folder.
         self.issues.mkdir(parents=True)
         _ = write_list_item(record_store.list_root(), "no path")
@@ -2571,9 +2580,6 @@ class AstraReviewTests(RunDataCase):
         super().setUp()
         self.now += 6 * DAY
         self.root = self.tmp / "astra"
-        docs = self.tmp.parent / "docs"
-        docs.mkdir()
-        _ = self.enterContext(mock.patch.object(scratch_references, "DOCS", docs))
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
 
     def job(self, folder: Path) -> astra_work.DocumentJob:
@@ -3095,6 +3101,7 @@ import time
 now = time.time
 time.time = lambda: now() + 8 * 86400
 sys.argv = sys.argv[1:]
+""" + PRIVATE_DOCS + """
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
 APPROVED_RUN = "the run with the approval"
@@ -3161,6 +3168,7 @@ class ScratchCommandProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="scratch-command-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
+        configure_folder_references(sandbox)
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
         sandbox.write_proof(tmp_sweep.ENDED_SCRATCH_RULE.record)
         tree = Path(f"claude-{os.getuid()}") / PROJECT

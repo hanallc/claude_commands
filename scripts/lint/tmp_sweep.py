@@ -94,7 +94,8 @@ A whole session scratch folder must have a full session id and stay idle for `tm
 A folder that holds a file, a link or a socket at any depth gets no row of the kind `scratch` (List 748).
 A running session keeps the folder. A staff row with that id or that current session keeps it too.
 A worker or a process also keeps it.
-A path into the folder in an issue, a note or a List record keeps it too (scratch_references.py, List 6245).
+A path in the vault, a List record, origin/main, memory, session state, a unit note or a queue keeps the folder.
+The same reader checks Astra names and also reads repository documents for them (scratch_references.py, List 6591).
 If the sweep cannot read these files, it keeps every session folder.
 The sweep checks again under the removal locks and records each removal as `ended session scratch`.
 Idle entries in a live scratchpad keep their session id and tier B or clone label. The sweep only lists them.
@@ -2027,7 +2028,7 @@ def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | Pane
 
 
 def read_references() -> scratch_references.References:
-    """Read which folders the notes and the List name."""
+    """Find each session or Astra folder that a reference source names."""
     from scripts.lint import scratch_references
 
     found = scratch_references.read()

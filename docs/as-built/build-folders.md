@@ -906,6 +906,14 @@ The launcher skips retries when it borrows a publication hold.
 If an interactive start cannot get a folder, Accounts records a fixed reason in `~/.local/state/accounts/launch_warnings.json`.
 A successful start prints no warning about a held publication name.
 
+The sweep checks paths under the configured session root when it lists folders and before it removes them.
+Rule A keeps the whole folder if a source names the folder or any path below it.
+Rule B keeps a clone target if a source names the target or any path below it.
+A path elsewhere in the same folder does not protect the target.
+A path with the recorded session ID or a failure in a shared source keeps the folder and all its targets.
+The reader removes backslashes and expands a brace list immediately below the root, such as `/session/{first,second}/work`.
+It does not expand wildcards or nested braces.
+
 Rule A: an ended session folder goes whole. The session ended when all of these are true:
 
 1. No process holds the folder lock.
@@ -1102,8 +1110,13 @@ The sweep lists a folder only after `change_image_unclaimed_days` days and only 
 - Saved List items
 - Pending and reviewed rows in review lists
 - Full commit messages from `git log --all` in each configured repository, including `origin/main` and local branches
+- Text files on each local `origin/main`
+- Account memory, showrunner and unit session state, direct Markdown notes in unit folders and unit queues
 - Publication plans
 - Review lists that local production documents name
+
+The shared reader checks overlapping groups of 12 hexadecimal digits against existing picture names.
+It reuses each commit tree result and reads only changed live files on later checks in the same process.
 
 Only the full sweep can remove these folders. Removal needs the proof of three lists and nate's approval for this kind.
 Before the first removal, the sweep reads all sources again without the lock. A damaged List item stops removal here.
@@ -1240,8 +1253,8 @@ Remove mode requires `ended-work-folder-removal-proof.json` and nate's approval 
 The sweep reads the record, the List and the uses of the folder again before removal.
 
 The approval words for `astra-review` are `folders of old Astra reviews`.
-The sweep removes a folder in `/tmp/claude/astra` 7 days after its last change if no document or List item names it.
-The sweep reads the repository documents, the vault and the List.
+The sweep can remove a folder in `/tmp/claude/astra` seven days after its last change if no source names it.
+It reads `~/.claude/docs` and the shared folder sources below. An unreadable repository document keeps every Astra folder.
 It keeps open reviews, questions that await Nate's answer and open passes.
 A review that broke off without an end record goes, because nothing can end it later.
 A worker dispatch, a pending document job or a staff launch folder keeps the review.
@@ -1266,12 +1279,25 @@ The folder must stay idle for `tmp_sweep.task_idle_seconds` (seven days by defau
 A running session keeps it. A staff row with that `id` or `current_session` keeps it, even if the staff member paused or exited.
 A member keeps its staff id when it moves to a new conversation, so the folder with that id stays.
 Unreadable records, worker use and process use also keep it.
-A path into the folder in an issue, a note or a List record keeps it. The reason names the file: `a note names a path in this folder: <file>`.
+A path into the folder in any shared folder source keeps it. The reason gives the file or the repository and path.
 A path has the session id as one component, also when the path is cut to `<id>/scratchpad/...`. The id alone keeps nothing.
 Quotes, `*`, a backslash or a brace list can be between the id and the slash. The id can have upper case letters.
-`scripts/lint/scratch_references.py` reads each file under `vault_root` (`issue_score.conf`) except `.git`, and the records of the List.
+The shared reader in `scripts/lint/scratch_references.py` checks these sources for session paths and Astra names.
+
+1. The vault under `vault_root` in `issue_score.conf`, except `.git`, and the List records.
+2. Text files in `refs/remotes/origin/main` for every repository from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
+   The reader searches each commit once per process. A shallow tree suffices. A missing ref or Git error keeps all folders.
+3. Each account's `projects/*/memory`. Accounts can share the same projects folder.
+4. All files under `~/.local/state/showrunner/*/session`. The reader skips `behavior_checks` and `family-moves`.
+5. Only direct `*.md` files in `<session root>/*/unit`. On natedev the root is `/session`.
+6. All files under `~/.local/state/unit-queue`.
+
+Pictures use sources 2 through 6 in addition to the picture sources above.
+For sources 3 through 6 the reader reads each linked file by real path once and skips linked folders and broken links.
+A live file can change or disappear. The reader tries up to three times and retains names from every read.
+A read or directory error in sources 2 through 6 keeps all four kinds.
 In the vault, it reads a linked file and skips a linked folder and a broken link. A link in a List folder keeps every session folder.
-A missing root, an unreadable file or folder, or a damaged List item keeps every session folder. The reason names the file.
+A missing vault or List root, an unreadable file or folder, or a damaged List item keeps every session folder. The reason names the file.
 A sweep reads the files once, when the first folder qualifies. Before each removal, it reads the changed files again.
 A name that the sweep read one time stays for that run, also when the note moves or changes.
 The sweep does not see a path that a file gets after that check, an id that is cut short, a path to a parent folder, or text in a compressed file.

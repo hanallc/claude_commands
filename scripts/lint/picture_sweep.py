@@ -1,4 +1,4 @@
-"""List and remove old change pictures that no List item or review row names."""
+"""List and remove old change pictures that no reference source names."""
 from __future__ import annotations
 
 import sys

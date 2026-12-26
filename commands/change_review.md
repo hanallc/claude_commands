@@ -218,20 +218,28 @@ The default is 14 days.
 The command checks these sources in order, even when no picture qualifies.
 
 1. It checks the full message of each commit that `git log --all` finds. This includes `origin/main` and branches in linked worktrees.
-2. It reads the text of each file in `.change-publication/` under the review root.
-3. It reads the saved text of each open or closed List item, including its changes.
-4. It reads pending and reviewed rows with or without an Item.
+2. It searches text files in each local `refs/remotes/origin/main` tree.
+3. It reads each account's `projects/*/memory` and `~/.local/state/showrunner/*/session` at all levels.
+4. It reads only direct `*.md` files in each `<session root>/*/unit` folder.
+5. It reads all files under `~/.local/state/unit-queue`.
+6. It reads each file in `.change-publication/` under the review root.
+7. It reads the saved text of each open or closed List item, including its changes.
+8. It reads pending and reviewed rows with or without an Item.
    It checks each list in the review folder and each list that a showrunner's production document on this machine names.
 
 The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
 It makes no fetch. It cannot see a commit that exists only on another machine.
+The shared reader searches each commit tree once per process. It reads changed live files again and retains names from each read.
+It checks overlapping groups of 12 hexadecimal digits against existing picture names.
+It skips linked folders, broken links and the showrunner folders `behavior_checks` and `family-moves`.
 A missing plan folder means no saved plans. The command skips a plan that disappears before the read.
 It skips a named list without a file if the list folder exists.
 
 The command returns 1 with one line on stderr and nothing on stdout for these errors.
 
 - The picture folder is missing or is a symlink. The command cannot read it or a candidate folder.
-- A checkout is missing. A repository is shallow. Git fails or exceeds its time limit.
+- A checkout or its `origin/main` is missing. The commit history is shallow. Git fails or exceeds its time limit.
+- The command cannot read a memory, state file, unit note, queue or source folder.
 - The command cannot read the plan folder or a saved plan.
 - The List root or review folder is missing or has no items or lists.
 - The command cannot read an item, review list, staff record or production document.

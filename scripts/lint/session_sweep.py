@@ -3,6 +3,10 @@
 A session folder is <session root>/<folder> (scripts/lib/session_folder.py). The sweep does not read a dot name,
 claude-<uid> (tmp_sweep) or run (unit_runs). An unreadable folder is skipped.
 
+Rule A keeps a folder if a source names it or a path below it.
+Rule B checks only paths at or below each clone target.
+A recorded session ID in a path or a reference read fault keeps both the folder and its targets.
+
 Rule A: an ended session folder goes whole. The session ended when all of these hold:
 1. No process holds the folder lock.
 2. The folder record in .holds is readable and older than build_folders.conf folders.unused_days.
@@ -48,7 +52,7 @@ from enum import Enum
 from pathlib import Path
 
 from scripts.lib import build_folder_lock, build_folders, conf, copy_record, finished_output, git_files, removal_guard, removal_proof, scratch, session_folder
-from scripts.lint import tmp_sweep
+from scripts.lint import scratch_references, tmp_sweep
 from scripts.message import session_records
 from scripts.production import staff
 
@@ -424,6 +428,13 @@ def old_target(row: SessionTarget, cutoff: float, use: str) -> str | int:
         return locks if isinstance(locks, str) else target_age(row.path, cutoff)
 
 
+def _reference_reason(folder: Path, path: Path, references: scratch_references.References) -> str:
+    if reason := references.path_reason(path):
+        return reason
+    record = session_folder.read_record(folder)
+    return references.keep_reason(record["session_id"].lower()) if record else ""
+
+
 def session_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float) -> SessionRows:
     """List each ended session folder and each other old clone target, and print why each other one stays."""
     rows = SessionRows()
@@ -438,8 +449,9 @@ def session_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutof
         print(f"kept every session folder: {uses}")
         return rows
     owners = SessionOwners.read()
+    references = scratch_references.read()
     for folder in folders:
-        ended = ended_folder(folder, owners, uses, cutoff)
+        ended = _reference_reason(folder, folder, references) or ended_folder(folder, owners, uses, cutoff)
         if isinstance(ended, int):
             rows.folders.append(folder)
             print(f"kept for a manual removal list: {folder} (sweep, {ENDED_REASON})")
@@ -448,7 +460,8 @@ def session_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutof
             continue
         print(f"kept {folder}: {ended}")
         for row in clone_targets(folder):
-            old = old_target(row, cutoff, finished_output.path_use(uses, row.clone))
+            old = (_reference_reason(folder, row.path, references)
+                   or old_target(row, cutoff, finished_output.path_use(uses, row.clone)))
             if isinstance(old, str):
                 print(f"kept {row.path}: {old}")
                 continue
@@ -483,6 +496,8 @@ def remove_ended_folder(folder: Path, cutoff: float) -> Removed | str:
             return size
         if reason := scratch.borrower_reason(folder):
             return reason
+        if named := _reference_reason(folder, folder, scratch_references.read()):
+            return named
         with guard.check_session(folder, removal_guard.SessionForm.FOLDER) as checked:
             removal_guard.remove_session_folder(checked)
     return Removed(size)
@@ -502,6 +517,8 @@ def remove_old_target(row: SessionTarget, cutoff: float) -> Removed | str:
         size = target_age(row.path, cutoff)
         if isinstance(size, str):
             return size
+        if named := _reference_reason(row.folder, row.path, scratch_references.read()):
+            return named
         with guard.check_session(row.path, removal_guard.SessionForm.TARGET) as checked:
             removal_guard.remove(checked)
     return Removed(size)

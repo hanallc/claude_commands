@@ -1584,6 +1584,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         ]}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, **GIT_ENVIRONMENT, "HOME": str(self.base), "STAFF_FILE": str(staff),
+            session_folder.ROOT_ENV: str(self.base / "session"),
             "LINT_SWEEP_STATE_DIR": str(self.base / "sweep"),
             "BUILDLOG_DIR": str(self.base / "buildlog"),
             "BUILD_HOLD_DIR": str(self.base / "holders"),

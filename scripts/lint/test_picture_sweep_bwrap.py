@@ -14,6 +14,7 @@ from scripts.lib import removal_guard
 from scripts.lib.removal_approval import RemovalKind
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, PRODUCER, RemovalSandbox, inventory, set_removal_mode
 from scripts.lint import picture_sweep, sweep
+from scripts.lint.test_scratch_references import configure_reference_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_routing
 from scripts.review_links import image_store
@@ -58,11 +59,8 @@ class PictureCase(unittest.TestCase):
         sandbox.configure()
         config = sandbox.host_path(sandbox.home / "config")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={PRODUCER}\n")
-        _ = write_config_fixture(config / "build_targets.conf", "repositories=proof\n")
+        _ = configure_reference_repository(sandbox)
         settings = config / "build_folders.conf"
-        lines = settings.read_text().splitlines(keepends=True)
-        _ = settings.write_text("".join(line for line in lines if not line.startswith("main_checkout.")
-                                        or line.startswith("main_checkout.proof=")))
         sandbox.write_proof(picture_sweep.RULE.record)
         set_removal_mode(settings, "remove")
         self.root = sandbox.host_path(sandbox.home / ".local/share/review-links")

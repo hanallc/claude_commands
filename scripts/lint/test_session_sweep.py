@@ -19,9 +19,10 @@ from unittest import mock
 from scripts.lib import build_folder_lock, build_folders, cargo_output, copy_record, finished_output, removal_guard, scratch, session_folder
 from scripts.lib.python_startup import sitecustomize as startup
 from scripts.lib.removal_bwrap_test_support import HOLD, LINUX_CHECKOUT, RemovalSandbox, set_removal_mode
-from scripts.lint import session_sweep, sweep, tmp_sweep
+from scripts.lint import scratch_references, session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.lint.test_sweep_finished import output
+from scripts.lint.test_scratch_references import PRIVATE_DOCS, configure_folder_references
 from scripts.mac_test import floor_claims
 
 LOCK = """
@@ -66,6 +67,7 @@ def read(path=".", *arguments):
 
 os.scandir = read
 sys.argv = sys.argv[1:]
+""" + PRIVATE_DOCS + """
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
 os.environ["PATH"] = tools + ":" + os.environ["PATH"]
@@ -142,8 +144,6 @@ if records == "order":
     from scripts.lib import build_copies, build_folders
 
     source = home / "rust/proof"
-    git(source, "commit", "-q", "--allow-empty", "-m", "Start")
-    git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
     commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     with build_copies.take_copy(source, commit, showrunner="proof", unit="unit", work="sweep", purpose="test",
                                 selection=build_copies.ExactCopyRequest(7)) as copy:
@@ -254,6 +254,7 @@ class SessionSweepProofTests(unittest.TestCase):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-session-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
+        configure_folder_references(sandbox)
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         if records == "order":
             for rule in (session_sweep.SESSION_RULE, sweep.IDLE_COPY_RULE):
@@ -334,6 +335,18 @@ class EndedFolderTests(unittest.TestCase):
         self.folder = self.root / "ended"
         self.folder.mkdir()
         self.cutoff = time.time()
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="session-home-"))).resolve()
+        (home / "rust/hanadocs/issues").mkdir(parents=True)
+        (home / "state/owner/list").mkdir(parents=True)
+        (home / "docs").mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(home), "SHOWRUNNER_STATE_DIR": str(home / "state"),
+            "UNIT_QUEUE_STATE_DIR": str(home / "queues"), "CLAUDE_CONFIG_DIR": str(home / ".claude")}))
+        _ = self.enterContext(mock.patch.object(scratch_references, "DOCS", home / "docs"))
+        _ = self.enterContext(mock.patch.object(scratch_references, "repositories", return_value=()))
+        self.enterContext(mock.patch.dict(scratch_references.read_files, clear=True))
+        self.enterContext(mock.patch.dict(scratch_references.live_files, clear=True))
+        self.enterContext(mock.patch.dict(scratch_references.main_trees, clear=True))
         _ = self.enterContext(mock.patch.object(session_sweep.SessionOwners, "keep", return_value=None))
         self.enterContext(mock.patch.dict(os.environ, {
             session_folder.ROOT_ENV: str(self.root), session_folder.FORMER_ROOT_ENV: str(self.root / "former")}))
@@ -518,6 +531,34 @@ class EndedFolderTests(unittest.TestCase):
 
         with mock.patch.object(os, "open", side_effect=open_directory):
             self.assertEqual(self.ended(), tmp_sweep.UNREADABLE)
+
+    def test_a_unit_note_keeps_the_recorded_session_at_removal(self) -> None:
+        session = "12345678-abcd-4444-8888-123456789abc"
+        record = session_folder.record_path(self.folder)
+        record.parent.mkdir(exist_ok=True)
+        _ = record.write_text(json.dumps({"owner": session, "session_id": session}))
+        note = self.root / "example/unit/handoff.md"
+        note.parent.mkdir(parents=True)
+        _ = note.write_text(f"/{session}/trace")
+        self.assertIn(str(note), str(self.remove()))
+
+    def test_named_folder_and_clone_targets(self) -> None:
+        note = Path.home() / "rust/hanadocs/note.md"
+        _ = note.write_text(f"{self.folder}/work/log")
+        with self.subTest(rule="whole folder"):
+            self.assertIn(str(note), str(self.remove()))
+        for clone in ("named", "sibling"):
+            _ = self.write(f"{clone}/.git/HEAD")
+            _ = self.write(f"{clone}/Cargo.toml")
+            _ = self.write(f"{clone}/target/CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE)
+        named = self.folder / "named/target"
+        sibling = self.folder / "sibling/target"
+        _ = note.write_text(f"{named}/debug/output {sibling.parent}/work/log")
+        with (mock.patch.object(session_sweep.SessionOwners, "read", return_value=self.owners),
+              mock.patch.object(finished_output, "user_process_uses", return_value=self.uses),
+              redirect_stdout(io.StringIO())):
+            rows = session_sweep.session_rows(removal_guard.ListMode.PRINT_ONLY, time.time() + 60)
+        self.assertEqual([row.path for row in rows.targets], [sibling])
 
     def test_a_folder_of_empty_folders_can_go(self) -> None:
         (self.folder / "one/two/three").mkdir(parents=True)

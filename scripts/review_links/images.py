@@ -36,6 +36,7 @@ from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
 
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lint import scratch_references
 from scripts.lib.user_zone import shown_time
 from scripts.message import send_result
 from scripts.message.address import STAFF_PREFIX
@@ -2810,16 +2811,8 @@ class UnclaimedChangeImages:
 
 
 def _commit_images(names: re.Pattern[str]) -> Iterable[str]:
-    from scripts.worktree import worktree_records
-
-    words = (*worktree_records.built_repository_words(), *worktree_records.main_checkout_words())
-    seen: set[Path] = set()
-    for word in dict.fromkeys(words):
+    for repo in scratch_references.repositories():
         try:
-            repo = worktree_records.main_checkout_for_word(word)
-            if repo in seen:
-                continue
-            seen.add(repo)
             shallow = change_review.git_step("-C", str(repo), "rev-parse", "--is-shallow-repository")
             if shallow.returncode:
                 raise ValueError(f"{repo}: {shallow.stderr.strip() or 'git rev-parse failed'}")
@@ -2832,8 +2825,8 @@ def _commit_images(names: re.Pattern[str]) -> Iterable[str]:
                                  timeout=change_review.git_step_timeout())
             if log.returncode:
                 raise ValueError(f"{repo}: {log.stderr.strip() or 'git log failed'}")
-        except (OSError, ValueError, worktree_records.Refused, subprocess.TimeoutExpired, change_review.ChangeReviewError) as error:
-            raise ValueError(f"{word}: {error}") from error
+        except (OSError, ValueError, subprocess.TimeoutExpired, change_review.ChangeReviewError) as error:
+            raise ValueError(f"{repo}: {error}") from error
         yield from names.findall(log.stdout)
 
 
@@ -2865,6 +2858,7 @@ def unclaimed_change_images(root: Path, now: float, *, folder_names: tuple[str, 
     names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
     # A row can move from a commit or plan to an item during the scan, never back.
     candidates.difference_update(_commit_images(names))
+    candidates.difference_update(scratch_references.named_pictures(frozenset(candidates)))
     try:
         plans = list((root / ".change-publication").iterdir())
     except FileNotFoundError:

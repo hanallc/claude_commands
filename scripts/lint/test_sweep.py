@@ -633,6 +633,7 @@ class MacSweepProofTests(unittest.TestCase):
     def test_proof_enables_the_configured_removal_mode(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-sweep-proof-")))
         environment = config_environment(root)
+        environment["SESSION_TEMP_ROOT"] = str(root / "session")
         with mock.patch.dict(os.environ, {**environment, "HOME": str(root), "LINT_SWEEP_STATE_DIR": str(root),
                                           "BUILD_HOLD_DIR": str(root / "holders")}):
             proof = sweep.mac_sweep_proof_path()

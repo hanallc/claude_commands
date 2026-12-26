@@ -8672,6 +8672,14 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
 
     def picture_repository(self, main_message: str) -> Path:
+        from scripts.lint import scratch_references
+
+        self.enterContext(patch.dict(scratch_references.live_files, clear=True))
+        self.enterContext(patch.dict(scratch_references.main_trees, clear=True))
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.root), "CLAUDE_CONFIG_DIR": str(self.root / ".claude"),
+            "SESSION_TEMP_ROOT": str(self.root / "sessions"), "UNIT_QUEUE_STATE_DIR": str(self.root / "queues")}))
+        (self.root / "queues").mkdir()
         repo = self.root / "pictures-repo"
         repo.mkdir()
         _ = cast(object, self.enterContext(patch.dict(os.environ, fixture_git_environment(self.root), clear=True)))
@@ -8767,6 +8775,15 @@ window.fetch=()=>new Promise(resolve=>{
         selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(legacy, main))
         self.assertEqual(selected.folders, ())
 
+        queued = registered_fixture_image(root)
+        os.utime(pictures / queued, (1, 1))
+        note = self.root / "queues/queue.json"
+        _ = note.write_text("{}")
+        self.assertEqual(images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(queued,)).folders,
+                         (pictures / queued,))
+        _ = note.write_text(f"a{queued}b")
+        self.assertEqual(images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(queued,)).folders, ())
+
     def test_unclaimed_change_images_requires_all_sources_even_without_candidates(self) -> None:
         from scripts.review_links import images
 
@@ -8789,6 +8806,7 @@ window.fetch=()=>new Promise(resolve=>{
             row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
         state = self.root / "state"
         for fault, path, replacement in (
+                ("unreadable queue", self.root / "queues", "denied"),
                 ("shallow repository", shallow, "head"),
                 ("unreadable repository", config, "broken"), ("missing production document", doc, "none"),
                 ("unreadable saved plan", plan, "broken"),
@@ -8803,6 +8821,8 @@ window.fetch=()=>new Promise(resolve=>{
                     _ = path.rename(saved)
                 if replacement == "folder":
                     path.mkdir()
+                elif replacement == "denied":
+                    path.mkdir(mode=0)
                 elif replacement == "head":
                     _ = path.write_bytes((repo / ".git/refs/heads/main").read_bytes())
                 elif replacement == "broken":
@@ -8813,7 +8833,7 @@ window.fetch=()=>new Promise(resolve=>{
                     code = images.main(["unclaimed"])
                 with self.assertRaises((OSError, ValueError, change_review.ChangeReviewError)):
                     _ = images.unclaimed_change_images(pictures.parent, NOW.timestamp(), folder_names=("abcd01234567",))
-                if replacement == "folder":
+                if replacement in ("folder", "denied"):
                     path.rmdir()
                 elif replacement != "none":
                     path.unlink()
