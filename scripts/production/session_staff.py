@@ -638,42 +638,6 @@ class RowResolver:
         requests = self._requests(machine, production_documents_only=True)
         return ProductionDocumentFacts(machine, _read_facts(requests))
 
-    def read_other_machine(self) -> None:
-        """Read all facts of the other machine with one question. The later reads of this resolver ask nothing."""
-        if self._remote_read:
-            return
-        self._remote_read = True
-        machine = remote.other_machine()
-        requests = self._requests(machine)
-        if not requests:
-            return
-        code = (
-            "import json,sys; "
-            "from scripts.production.session_staff import _read_facts; "
-            "requests=json.load(sys.stdin); "
-            "print(json.dumps(_read_facts(requests)))"
-        )
-        try:
-            result = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", machine,
-                 "~/.claude/scripts/lib/py -B -c " + shlex.quote(code)],
-                input=json.dumps(requests), capture_output=True, text=True, check=False,
-            )
-            if result.returncode:
-                raise OSError(result.stderr.strip() or f"ssh exited {result.returncode}")
-            value = cast(object, json.loads(result.stdout))
-            if not isinstance(value, dict):
-                raise ValueError("remote facts are not an object")
-            for key, item in cast(dict[str, object], value).items():
-                if (not isinstance(item, list) or len(cast(list[object], item)) != 2
-                        or not all(isinstance(part, str) for part in cast(list[object], item))):
-                    raise ValueError("remote fact is invalid")
-                parts = cast(list[str], item)
-                self._remote_facts[key] = (parts[0], parts[1])
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            self._remote_facts = {kind + ":" + name: ("unavailable", f"{machine}: {error}")
-                                  for kind, name in requests}
-
     def _fact(self, machine: str, kind: str, path: Path) -> tuple[str, str]:
         if self.dependencies is not None:
             self.dependencies(path)
@@ -689,7 +653,35 @@ class RowResolver:
             return self._local_facts[key]
         if machine != remote.other_machine():
             return "unavailable", f"machine {machine} has no configured connection"
-        self.read_other_machine()
+        if not self._remote_read:
+            self._remote_read = True
+            requests = self._requests(machine)
+            code = (
+                "import json,sys; "
+                "from scripts.production.session_staff import _read_facts; "
+                "requests=json.load(sys.stdin); "
+                "print(json.dumps(_read_facts(requests)))"
+            )
+            try:
+                result = subprocess.run(
+                    ["ssh", "-o", "BatchMode=yes", machine,
+                     "~/.claude/scripts/lib/py -B -c " + shlex.quote(code)],
+                    input=json.dumps(requests), capture_output=True, text=True, check=False,
+                )
+                if result.returncode:
+                    raise OSError(result.stderr.strip() or f"ssh exited {result.returncode}")
+                value = cast(object, json.loads(result.stdout))
+                if not isinstance(value, dict):
+                    raise ValueError("remote facts are not an object")
+                for key, item in cast(dict[str, object], value).items():
+                    if (not isinstance(item, list) or len(cast(list[object], item)) != 2
+                            or not all(isinstance(part, str) for part in cast(list[object], item))):
+                        raise ValueError("remote fact is invalid")
+                    parts = cast(list[str], item)
+                    self._remote_facts[key] = (parts[0], parts[1])
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self._remote_facts = {kind + ":" + name: ("unavailable", f"{machine}: {error}")
+                                      for kind, name in requests}
         return self._remote_facts.get(kind + ":" + str(path), ("unavailable", f"{machine}: fact was not returned"))
 
     def unit_config(self, row: staff.StaffRow) -> UnitConfig | ConfigMissing | NoUnitConfig | LocationUnfilled | RetiredFactsUnavailable:

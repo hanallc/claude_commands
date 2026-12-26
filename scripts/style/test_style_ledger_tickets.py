@@ -43,7 +43,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.style import coverage_report
 from scripts.style import live_proposals, style_proposals, style_next_adapter
 from scripts.style import unit_files
-from scripts.production import proposal_issue, session_staff, staff
+from scripts.production import proposal_issue, staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 
@@ -4977,6 +4977,46 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertEqual(connection.execute("SELECT id,unit FROM tickets").fetchall(), [("14", str(first.id))])
         self.assertEqual(staff.snapshot().rows, before.rows)
 
+    def test_the_migration_on_the_mac_refuses_an_owner_name_that_moved_to_a_different_unit(self) -> None:
+        first, second = self.fixed_style_units()[:2]
+        ledger = self.ledger()
+        ledger.ticket_add("14", str(first.id), "read", "names", "crates/alpha", list(self.sources[:2]), [self.rule("read")])
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE tickets SET unit=?", (first.name,))
+        before = staff.snapshot()
+        names = {first.id: "renamed", second.id: first.name}
+        after = replace(before, rows=tuple(replace(row, name=names.get(row.id, row.name)) for row in before.rows))
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", side_effect=[before, after]),
+              self.assertRaises(style_ledger.LedgerError)):
+            _ = ledger.migrate_staff_ids()
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(connection.execute("SELECT unit FROM tickets").fetchall(), [(first.name,)])
+
+    def test_a_worker_without_a_parent_does_not_stop_an_empty_migration_on_the_mac(self) -> None:
+        parent = self.fixed_style_units()[0]
+        worker = fixture_member("worker", name="orphan", parent=parent.id)
+        record = staff.snapshot()
+        rows = tuple(row for row in record.rows if row.id != parent.id)
+        self.assertIn(worker.id, {row.id for row in rows})
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(remote, "other_machine", return_value="natedev"),
+              mock.patch.object(staff, "authority_snapshot", return_value=replace(record, rows=rows))):
+            self.assertEqual(self.ledger().migrate_staff_ids(), ())
+
+    def test_an_unreadable_staff_record_stops_no_command_that_does_not_use_it(self) -> None:
+        _ = self.yield_proposal((self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"))
+        ledger = self.ledger()
+        self.assertTrue(ledger.ticket_yield("7001", self.sources[2]))
+        configuration = self.root / "config/style_ledger.conf"
+        _ = write_config_fixture(configuration, "# whole: 1..\nwrite.lock_attempts=1\n")
+        with (mock.patch.dict(os.environ, config_environment(configuration.parent)),
+              mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("the staff record is not JSON"))):
+            self.assertEqual(ledger.ticket_yield("7001", self.sources[2]), ())
+            with self.assertRaisesRegex(staff.StaffUnreadable, "not JSON"):
+                _ = ledger.staff_resolver()
+
     def test_bulk_tickets_share_the_showrunner_without_unit_predecessors(self) -> None:
         ledger, rule, first = self.site_fixture()
         holder = ledger.bulk_holder()
@@ -5080,7 +5120,6 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             ("ticket widen", False, widen),
             ("ticket refuse", False, lambda ledger: ledger.ticket_refuse("2", ids[:1], "Nate", "blocked")),
             ("ticket refuse, last attempt", True, lambda ledger: ledger.ticket_refuse("2", ids[1:2], "Nate", "blocked")),
-            ("migrate staff ids", False, lambda ledger: ledger.migrate_staff_ids()),
             ("ticket drop", False, lambda ledger: ledger.ticket_drop("2")),
             ("withdraw superseded", False, lambda ledger: ledger.withdraw_superseded(definitions)),
         )
@@ -5109,28 +5148,6 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
               mock.patch.object(style_ledger, "retry_on_change", new=last_attempt)):
             ledger.ticket_assign("3", "main")
         self.assertIn("staff", questions)
-
-        # A unit without a worktree and a production document also have facts on natedev.
-        document = staff.LiveDoc("natedev", self.root / "production.md")
-        for name, rows in (
-            ("removed worktree", tuple(replace(row, worktree=staff.RemovedWorktree("natedev", self.root / "removed"))
-                                       for row in record.rows)),
-            ("production document", tuple(replace(row, worktree=staff.WorktreeUnfilled(), doc=document)
-                                          for row in record.rows)),
-        ):
-            def remote_facts(_arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-                ask("facts")
-                return subprocess.CompletedProcess([], 0, "{}", "")
-
-            questions.clear()
-            with (self.subTest(remote=name), closing(style_ledger.open_ledger(self.repo)) as ledger,
-                  mock.patch.object(staff, "is_owner", return_value=False),
-                  mock.patch.object(staff, "authority_snapshot", return_value=replace(record, rows=rows)),
-                  mock.patch.object(remote, "local_machine", return_value="mac"),
-                  mock.patch.object(remote, "other_machine", return_value="natedev"),
-                  mock.patch.object(session_staff, "subprocess", mock.Mock(wraps=subprocess, run=remote_facts))):
-                _ = ledger.migrate_staff_ids()
-                self.assertEqual(questions, ["facts"])
 
     def test_a_refusal_on_the_mac_succeeds_with_one_permitted_attempt(self) -> None:
         ledger, issue, ids = self.refusal_ticket()

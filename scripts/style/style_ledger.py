@@ -2289,7 +2289,7 @@ class Ledger:
         self._test_file_destinations: dict[str, dict[str, TestFileDestination]] = {}
         if access == LedgerAccess.READ_WRITE:
             database.parent.mkdir(parents=True, exist_ok=True)
-        self._staff_resolver: session_staff.RowResolver | staff.StaffUnreachable | None = resolver
+        self._staff_resolver: session_staff.RowResolver | staff.StaffUnreadable | None = resolver
         self._reported_missing_holders: set[tuple[Path, str]] = set()
         self._connection: sqlite3.Connection = (
             sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_TIMEOUT_SECONDS)
@@ -3017,7 +3017,7 @@ class Ledger:
 
     def staff_resolver(self) -> session_staff.RowResolver:
         """Share one staff snapshot across the ledger command."""
-        if isinstance(self._staff_resolver, staff.StaffUnreachable):
+        if isinstance(self._staff_resolver, staff.StaffUnreadable):
             raise self._staff_resolver
         if self._staff_resolver is None:
             self._staff_resolver = session_staff.RowResolver(staff.snapshot())
@@ -3031,13 +3031,8 @@ class Ledger:
         if self._staff_resolver is None and not self._connection.in_transaction and not staff.is_owner():
             try:
                 _ = self.staff_resolver()
-            except staff.StaffUnreachable as error:
+            except staff.StaffUnreadable as error:
                 self._staff_resolver = error
-
-    def _read_remote_facts_before_lock(self) -> None:
-        """Read the unit settings and production documents on natedev now."""
-        if not staff.is_owner() and isinstance(self._staff_resolver, session_staff.RowResolver):
-            self._staff_resolver.read_other_machine()
 
     def unit_row(self, reference: str) -> staff.StaffRow:
         """Resolve a ticket holder through the staff join."""
@@ -3071,10 +3066,7 @@ class Ledger:
     def migrate_staff_ids(self, *, references: tuple[Path, ...] = (),
                           stop_after_first: bool = False) -> tuple[str, ...]:
         """Publish ticket references before replacing ledger keys; never change staff."""
-        # A migration cannot reuse ownership from before a clear or a rename.
-        self._staff_resolver = None
-        self._read_staff_before_lock()
-        self._read_remote_facts_before_lock()
+        # A person runs this command once. It asks natedev under the lock, because an old owner name must not get a wrong id.
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             return self._migrate_staff_ids(references, stop_after_first)
@@ -3112,6 +3104,8 @@ class Ledger:
         return self._staff_owners(writer, record, report)
 
     def _migrate_staff_ids(self, references: tuple[Path, ...], stop_after_first: bool) -> tuple[str, ...]:
+        # A migration cannot reuse ownership from before a clear or a rename.
+        self._staff_resolver = None
         writer = self._ticket_writer
         updates: list[tuple[str, str]] = []
         phases: list[tuple[str, str]] = []
@@ -3210,8 +3204,7 @@ class Ledger:
             return (*changes, str(self.database))
 
     def _check_migration_owners(self, owners: Mapping[str, str]) -> None:
-        if staff.is_owner():
-            self._staff_resolver = None
+        self._staff_resolver = None
         current = self._migration_owners(report=False)
         _ = _decision(self._ticket_writer, "staff-ownership", owners, current)
 
@@ -4790,9 +4783,8 @@ class Ledger:
         """Get the worktree from the staff record for a ticket that predates worktree recording."""
         from scripts.direct import phase_reservation
 
-        # natedev reads the record again under the lock. The Mac uses the record from before the lock.
-        record = staff.snapshot() if staff.is_owner() else self.staff_resolver().record
-        row = ticket_holder(unit, record).worktree
+        # The Mac also asks natedev under the lock. An old record can hide a live ticket, and Berth then releases its claim.
+        row = ticket_holder(unit, staff.snapshot()).worktree
         selected = str(_decision(self._ticket_writer, "claim-staff-tree", True,
                                  str(row.path) if isinstance(row, staff.PresentWorktree) else "",
                                  str(row.path) if isinstance(row, staff.RemovedWorktree) else ""))
@@ -4988,7 +4980,6 @@ class Ledger:
                 releases.append(release)
         holders = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "claim-holders", id))
         for ticket, reservation, worktree, unit in holders:
-            self._read_staff_before_lock()
             with self._connection:
                 # Keep assignment from changing the result until Berth answers.
                 _ = self._connection.execute("BEGIN IMMEDIATE")

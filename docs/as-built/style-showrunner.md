@@ -376,7 +376,7 @@ The Rust extension applies every ledger change on that connection. It can see ch
 It covers the board read, the selector call and publication of its effects.
 A new selection retry for a refused assignment uses the same lock.
 `Ledger.selection_write` holds the ledger write lock during reply verification and the ledger effects.
-No style command on the Mac asks natedev a question while it holds the ledger write lock.
+A style command on the Mac asks natedev before it takes the ledger write lock. The three exceptions are below: `ticket refuse`, the staff id migration, and the release of a pending Berth claim.
 `Ledger._read_staff_before_lock` reads the staff record before the lock. An approval is also read before the lock.
 `ticket widen` and `ticket refuse` compare the ticket again under the lock. If it changed, they start again.
 This order has two known limits. List 1684 Part 5 closes them in Rust.
@@ -387,11 +387,14 @@ This order has two known limits. List 1684 Part 5 closes them in Rust.
 `ticket refuse` asks under the lock only if its last attempt is the first attempt that needs the answer.
 This is always so with `write.lock_attempts=1`. The value is 3.
 
-`ticket widen` has no attempt that reads under the lock, because its approval read can wait for natedev.
+`ticket widen` reads its approval before the lock in each attempt, also in the last one.
 If the ledger changes during each attempt, it stops with "the ticket changed before widening" and writes nothing. Run it again.
 
-The staff id migration on the Mac reads the staff record before the lock and does not read it again under the lock.
-If an owner changes during the command, the ledger can get the old owner.
+The staff id migration (`migrate_staff_ids`) asks natedev under the lock. A person runs it once for a ledger with old owner names.
+It reads the owners again before it writes, because an old name must not get the id of a different unit.
+
+The release of a pending Berth claim asks natedev under the lock for each open ticket that has no recorded worktree (`_legacy_berth_worktree`).
+An old staff record can hide such a ticket, and Berth can then release its claim.
 
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
 These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.
