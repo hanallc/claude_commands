@@ -535,7 +535,7 @@ class PageCapture:
             | new_item_dialog.PageScreenshot | new_item_dialog.FiledPageScreenshot | UnavailableScreenshot)
     target: (new_item_dialog.ScopedSubmissionKey
              | new_item_dialog.NoBoundCaptureTarget) = new_item_dialog.NoBoundCaptureTarget.UNBOUND
-    other_missing_items: tuple[new_item_dialog.ScopedSubmissionKey, ...] = ()
+    failure_items: tuple[new_item_dialog.ScopedSubmissionKey, ...] = ()
     completed: threading.Event = field(default_factory=threading.Event)
     sent: bool = False
     filing: bool = False
@@ -582,13 +582,16 @@ class PageCaptures:
                         raise ValueError("Expired capture record.")
                     state: (PageCaptureToResume | new_item_dialog.PageScreenshot
                             | new_item_dialog.FiledPageScreenshot | UnavailableScreenshot)
-                    other_missing_items: tuple[new_item_dialog.ScopedSubmissionKey, ...] = ()
+                    failure_items: tuple[new_item_dialog.ScopedSubmissionKey, ...] = ()
                     match values.get("kind"):
                         case "pending":
                             request = new_item_dialog.read_page_capture(
                                 values.get("request"), limits=new_item_dialog.read_saved_item_limits().capture)
                             limit = new_item_dialog.read_stored_capture_document_limit()
-                            document = stream.read(limit + 1)
+                            size = values.get("document_bytes", limit + 1)
+                            if type(size) is not int or not 0 < size <= limit + 1:
+                                raise ValueError("Invalid saved document length.")
+                            document = stream.read(size)
                             if len(document) > limit or not document.strip():
                                 raise ValueError("Invalid saved live page.")
                             capture = new_item_dialog.LivePageCapture(request, document.decode("utf-8"))
@@ -615,12 +618,12 @@ class PageCaptures:
                             if cause is ScreenshotFailure.TIMEOUT and (type(seconds) is not int or seconds <= 0):
                                 cause = ScreenshotFailure.UNKNOWN
                             state = UnavailableScreenshot(cause, seconds if type(seconds) is int else 0)
-                            if cause is ScreenshotFailure.BROWSER_SENT_NO_COPY:
-                                other_missing_items = tuple(new_item_dialog.read_submission_key(line.decode().strip())
-                                                            for line in stream)
                         case _:
                             raise ValueError("Invalid capture state.")
-                capture = PageCapture(cast(float, expires), state, other_missing_items=other_missing_items,
+                    if isinstance(state, (PageCaptureToResume, UnavailableScreenshot)):
+                        failure_items = tuple(new_item_dialog.read_submission_key(line.decode().strip())
+                                              for line in stream)
+                capture = PageCapture(cast(float, expires), state, failure_items=failure_items,
                                       sent=values.get("sent") is True)
                 if values.get("filed") and isinstance(state, new_item_dialog.PageScreenshot):
                     capture.filed_image = state
@@ -648,7 +651,7 @@ class PageCaptures:
 
     def _record_failure(self, capture: PageCapture, state: UnavailableScreenshot) -> None:
         if isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
-            for item in (capture.target, *capture.other_missing_items):
+            for item in (capture.target, *capture.failure_items):
                 evidence = capture_evidence_key(item)
                 if state.cause is not ScreenshotFailure.BROWSER_SENT_NO_COPY or evidence not in self._failures:
                     self._failures[evidence] = state
@@ -682,13 +685,16 @@ class PageCaptures:
                     # A render can still use the previous snapshot.
                     self._failures = self._failures.copy()
                     self._record_failure(capture, state)
-                    # Keep additional items outside the fixed-size header.
-                    payload = b"".join(new_item_dialog.submission_key(
-                        item.kind, item.recipient_id, item.item_id, item.request_id).encode() + b"\n"
-                        for item in capture.other_missing_items)
             case PageCaptureForSavedItem():
                 self._forget(key)
                 return
+        # Keep the items outside the fixed-size header, after any pending document.
+        if capture.failure_items and isinstance(state, (PageCapturePending, PageCaptureToResume, UnavailableScreenshot)):
+            if payload:
+                header["document_bytes"] = len(payload)
+            payload += b"".join(new_item_dialog.submission_key(
+                item.kind, item.recipient_id, item.item_id, item.request_id).encode() + b"\n"
+                for item in capture.failure_items)
         try:
             self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_file.write_bytes_atomic(self._folder / key, json.dumps(header).encode() + b"\n" + payload, mode=0o600)
@@ -737,20 +743,31 @@ class PageCaptures:
         return key if self.reserve(key, PageCapturePending(capture), limit=limit) is CaptureReservation.STARTED else ""
 
     def reserve(self, key: str, pending: PageCapturePending | PageCaptureToResume, *,
-                limit: int) -> CaptureReservation:
+                limit: int, failure_items: tuple[new_item_dialog.ScopedSubmissionKey, ...] = ()) -> CaptureReservation:
         """Reserve one worker for the key from the dialog."""
         with self._lock:
             self._expire()
             if key in self._sessions:
+                current = self._sessions[key]
+                if (failure_items and current.failure_items != failure_items
+                        and isinstance(current.state, (PageCapturePending, PageCaptureToResume))):
+                    current.failure_items = failure_items
+                    self._save(key, current)
                 if isinstance(pending, PageCaptureToResume):
-                    self._sessions[key].sent = True
+                    current.sent = True
                 return CaptureReservation.PRESENT
             active = sum(1 for capture in self._sessions.values() if not isinstance(
                 capture.state, (new_item_dialog.FiledPageScreenshot, UnavailableScreenshot)))
             if active >= limit:
+                if failure_items:
+                    failed = PageCapture(time.time(), UnavailableScreenshot(ScreenshotFailure.FULL),
+                                         failure_items[0], failure_items[1:])
+                    failed.completed.set()
+                    self._sessions[key] = failed
+                    self._save(key, failed)
                 return CaptureReservation.FULL
             capture = self._sessions[key] = PageCapture(time.time() + PAGE_CAPTURE_TTL_SECONDS, pending,
-                                                        sent=isinstance(pending, PageCaptureToResume))
+                                                        failure_items=failure_items, sent=isinstance(pending, PageCaptureToResume))
             self._save(key, capture)
             return CaptureReservation.STARTED
 
@@ -782,15 +799,16 @@ class PageCaptures:
     def missing_copy(self, key: str, submission: str) -> None:
         self.unavailable(key, new_item_dialog.read_submission_key(submission), ScreenshotFailure.BROWSER_SENT_NO_COPY)
 
-    def picture_arrived(self, key: str, submission: str = "") -> None:
+    def picture_arrived(self, key: str, submission: str = "", *, retry: bool = False) -> None:
         """Clear the reason for one picture or for all items that share the page copy."""
         with self._lock:
             capture = self._sessions.get(key)
             if (not capture or not isinstance(capture.state, UnavailableScreenshot)
-                    or capture.state.cause is not ScreenshotFailure.BROWSER_SENT_NO_COPY
                     or not isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
                 return
-            items = (capture.target, *capture.other_missing_items)
+            if not (submission or retry) and capture.state.cause is not ScreenshotFailure.BROWSER_SENT_NO_COPY:
+                return
+            items = (capture.target, *capture.failure_items)
             if submission:
                 item = new_item_dialog.read_submission_key(submission)
                 if item not in items:
@@ -806,7 +824,7 @@ class PageCaptures:
                 if self._failures.get(evidence) == capture.state:
                     del self._failures[evidence]
             if remaining:
-                capture.target, capture.other_missing_items = remaining[0], remaining[1:]
+                capture.target, capture.failure_items = remaining[0], remaining[1:]
                 self._save(key, capture)
             else:
                 self._remove(key)
@@ -821,11 +839,10 @@ class PageCaptures:
             if capture is None:
                 capture = self._sessions[key] = PageCapture(time.time(), UnavailableScreenshot(cause), target)
             elif cause is ScreenshotFailure.BROWSER_SENT_NO_COPY:
-                # Only a missing copy can have more than one item.
                 if (not isinstance(capture.state, UnavailableScreenshot)
                         or capture.state.cause is not ScreenshotFailure.BROWSER_SENT_NO_COPY):
                     return
-                capture.other_missing_items += (target,)
+                capture.failure_items += (target,)
             elif capture.target in (target, new_item_dialog.NoBoundCaptureTarget.UNBOUND):
                 if isinstance(capture.state, new_item_dialog.FiledPageScreenshot):
                     return
@@ -1011,6 +1028,9 @@ class PageCaptures:
             if capture is None or not isinstance(capture.state, (PageCapturePending, PageCaptureForSavedItem)):
                 return None
             if not isinstance(image, new_item_dialog.PageScreenshot):
+                # The outbox owns the picture. Use its first item as the target only on failure.
+                if capture.failure_items and capture.target is new_item_dialog.NoBoundCaptureTarget.UNBOUND:
+                    capture.target, capture.failure_items = capture.failure_items[0], capture.failure_items[1:]
                 if capture.sent or isinstance(capture.target, new_item_dialog.ScopedSubmissionKey):
                     capture.state = image if isinstance(image, UnavailableScreenshot) else UnavailableScreenshot()
                     capture.completed.set()
@@ -4818,13 +4838,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if len(key) <= 32:
                 raise record_store.SubmissionError("Use a key for this draft.")
             try:
-                server.send_holds.record_page_copy(key)
+                submissions = server.send_holds.record_page_copy(key)
             except OSError as error:
                 print(f"review-links page copy receipt: {error}", file=sys.stderr)
                 self.json_response(503, {"error": "The page screenshot is unavailable."})
                 return
-            server.page_captures.picture_arrived(key)
-            if server.ensure_page_capture(key, capture, limit=limit):
+            if server.ensure_page_capture(key, capture, submissions, limit=limit):
                 self.json_response(202, {"capture_key": key})
             else:
                 self.json_response(503, {"error": "The page screenshot is unavailable."})
@@ -9506,13 +9525,19 @@ class ReviewLinksServer(ThreadingHTTPServer):
             return cache.linked_records(fresh_for=fresh_for)
         return list_page.LinkedReviewRead.FROM_DISK
 
-    def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture, *, limit: int) -> bool:
+    def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture,
+                            submissions: tuple[str, ...], *, limit: int) -> bool:
         """Start the capture once, even if Send arrives first."""
+        items = tuple(new_item_dialog.read_submission_key(submission) for submission in submissions)
+        self.page_captures.picture_arrived(key, retry=bool(items))
         firefox = shutil.which("firefox")
-        if not firefox:
+        if not firefox and not items:
             return False
-        match self.page_captures.reserve(key, PageCapturePending(capture), limit=limit):
+        match self.page_captures.reserve(key, PageCapturePending(capture), limit=limit, failure_items=items):
             case CaptureReservation.STARTED:
+                if not firefox:
+                    _ = self.page_captures.complete(key, UnavailableScreenshot(ScreenshotFailure.START))
+                    return False
                 return self.launch_page_capture(key, firefox, capture, queued=not self.capture_slot.acquire(blocking=False))
             case CaptureReservation.PRESENT:
                 self.resume_page_capture(key)

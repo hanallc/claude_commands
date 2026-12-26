@@ -1455,7 +1455,10 @@ Closing the draft aborts the preview upload and polling. The browser asks the se
 Expiry removes an unfiled capture if the discard request reaches the server before it reserves the key.
 A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
-Send uses page data if the preview is still pending.
+Send keeps the page data if the preview is pending or fails.
+If you select a screenshot and it fits, Send includes the prepared copy and its capture key.
+After a failed preview, the server tries again for the saved item.
+The item shows the picture or the reason that this attempt failed.
 If you press Send while the browser still compresses the copy of the page, the words go first.
 The words give the capture key in `X-Save-Page-Copy`. The last picture in the batch is the screenshot.
 The outbox keeps the compressed copy in IndexedDB.
@@ -1464,6 +1467,10 @@ A failed image gets one more try.
 If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
 The browser marks the empty picture with `X-No-Page-Copy` only if it has no copy.
 The server records the arrival of the page copy in the picture batch before Firefox starts.
+It keeps the key so each attempt can find the items that still need the picture.
+If Firefox fails, each item shows the reason under **Attachments**, even if the page closes.
+An empty picture without `X-No-Page-Copy` keeps that reason.
+A new attempt clears the previous reason. Only the outbox sends the picture to the item.
 The receipt survives a restart and the expiry of the preview.
 At the picture alert time, the server checks the batch for a missing last picture and a missing page copy.
 The alert stays the same.
