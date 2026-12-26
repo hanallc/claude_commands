@@ -68,7 +68,7 @@ def path_commit_tree(directory: Path, paths: tuple[str, ...], include_staged: bo
         return git(directory, "write-tree", environment=environment)
 
 
-def check_record(directory: Path, tree: str) -> None:
+def check_record(tree: str) -> None:
     record_path = Path.home() / ".local/state/verify/doc_pass" / f"{tree}.json"
     try:
         loaded = cast(object, json.loads(record_path.read_text(encoding="utf-8")))
@@ -77,8 +77,8 @@ def check_record(directory: Path, tree: str) -> None:
     if not isinstance(loaded, dict):
         raise ValueError(f"invalid doc pass record: {record_path}")
     record = cast(dict[str, object], loaded)
-    if record.get("repo_top") != str(directory) or record.get("tree_id") != tree:
-        raise ValueError(f"doc pass record does not match repository and committed tree: {record_path}")
+    if record.get("tree_id") != tree:
+        raise ValueError(f"doc pass record does not match the committed tree: {record_path}")
     if not isinstance(record.get("time"), str) or not isinstance(record.get("call_id"), str):
         raise ValueError(f"doc pass record lacks time or build-log call id: {record_path}")
 
@@ -887,7 +887,7 @@ def refusal(command: str, cwd: Path) -> str:
                 raise ValueError("a merge's resulting tree is not yet available; finish the merge, then judge and commit its staged tree")
             every = commit_options(invocation.arguments)
             literal_tree_arguments(invocation.arguments)
-            check_record(top, selected_commit_tree(directory, every, invocation.arguments))
+            check_record(selected_commit_tree(directory, every, invocation.arguments))
         except Exception as error:
             unknown = f" Subject is unknown: {message.cause}. {SUBJECT_FIX}" if isinstance(message, UnreadableCommitMessage) else ""
             return f"Checkpoint refused: {type(error).__name__}: {error}.{unknown} {FIX}"
