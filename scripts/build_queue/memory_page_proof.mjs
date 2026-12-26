@@ -4108,7 +4108,7 @@ try {
         // Chrome can hold back its answer to the close, so the proof sends the close and does not wait for it.
         if (targetId && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:-1,method:'Target.closeTarget',params:{targetId}}));
         // This close also ends the requests that still wait. Their errors must not hide the fault that stopped the proof.
-        process.on('unhandledRejection', error => { if (error !== debuggerError) throw error; });
+        process.on('unhandledRejection', error => { if (!debuggerError || error !== debuggerError) throw error; });
         ws?.close();
       }
 
