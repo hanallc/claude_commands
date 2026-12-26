@@ -132,7 +132,10 @@ On a test role row, **Move** shows the saved **Next** setting when it uses the p
 The message beside **Next** of the workers opens the **Next** window.
 Select the same values to continue an open move.
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
-If publication is interrupted, the same request resumes from the verified account.
+An open request can resume publication from the verified account.
+After an interrupted worker **Save**, **Saved** means the stored settings match the request.
+The row columns show the current session. **Not moved** includes the reason.
+A new **Save** leaves an idle worker stopped. An open move with an unconfirmed continuation can cause **Save** to resume the worker.
 A paused member stays paused while the controller publishes the profile and account pin.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 After publication, **Resume** starts the member with the new profile.

@@ -27,7 +27,7 @@ from scripts.production.development_roles import base_kind
 from scripts.accounts import role_map, worker_names
 from scripts.agents.stop_results import MoveHandedOff, StopFailed
 from scripts.lib import conf, file_lock, machines, process_start
-from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_records
 from scripts.production import development_roles, staff
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
@@ -349,6 +349,15 @@ def _pin_label(label: object, group: role_map.Role) -> NumberedAccountLabel:
 def development_pin_command_unsupported(error: role_map.RemoteCommandRefused) -> bool:
     """Recognize the base authority response to a test pin command."""
     return str(error) in ("accounts: invalid member pin request", "accounts: invalid member move claim request")
+
+
+def stored_worker_pin(row: staff.StaffRow, group: role_map.Role) -> NumberedAccountLabel | FollowMemberGroup:
+    """Use the page's staff record. A staged publication blocks the pin read."""
+    test = development_roles.is_test_kind(row.kind)
+    if role_map.is_role_map_host():
+        return _local_member_pin(row.id, group, test_member=test)
+    label = role_map.ssh_role_map(("member-pin-read", row.id, group), record_timeout=False).strip()
+    return test_member_account(group) if test else _pin_label(label, group) if label else FollowMemberGroup()
 
 
 def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
@@ -1105,9 +1114,12 @@ def _record_continuation_delivery(member: staff.StaffId, claim: MemberMoveClaim,
         return updated
 
 
-def finish_member_move(member: staff.StaffId, claim: MemberMoveClaim) -> bool:
-    """Clear the admitted operation after an account check proves the outcome."""
+def finish_member_move(member: staff.StaffId, claim: MemberMoveClaim, *, expired_save: ProfileSubmission | None = None) -> bool:
+    """Release a completed move or an expired Save that a new Save replaces."""
     with claim_lock():
+        if expired_save is not None and (not member_move_claim_expired(member) or
+                                          profile_submission_for_request(expired_save.request_id) != expired_save):
+            return False
         claims = read_member_move_claims(member)
         current = claims.admitted
         if (not isinstance(current, MemberMoveClaim) or (current.request, current.generation) != (claim.request, claim.generation)
@@ -1290,6 +1302,7 @@ class ProfileSubmission:
     progress: str = ""
     registry: str = ""
     pilot: bool | None = None
+    reason: str = ""
 
     def request_target(self) -> tuple[ProfileMoveScope, ProfileMoveTarget]:
         """Read the original scope and target from a receipt."""
@@ -1338,13 +1351,13 @@ def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, di
 def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
     saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
     operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
-    progress = fields.get("progress", "")
+    progress, reason = fields.get("progress", ""), fields.get("reason", "")
     registry, pilot = fields.get("registry", ""), fields.get("pilot")
     pid, start = fields.get("pid"), fields.get("start")
     if (not isinstance(saved_id, str) or not isinstance(saved_inputs, str) or not isinstance(saved_preview_id, str)
             or not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)
             or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)
-            or not isinstance(registry, str) or pilot is not None and not isinstance(pilot, bool)):
+            or not isinstance(reason, str) or not isinstance(registry, str) or pilot is not None and not isinstance(pilot, bool)):
         raise ValueError("invalid profile move submission")
     if type(pid) is int and isinstance(start, str):
         owner = ClaimOwner(pid, start)
@@ -1353,7 +1366,7 @@ def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
     else:
         raise ValueError("invalid profile move owner")
     return ProfileSubmission(saved_id, saved_inputs, saved_preview_id, operation, preview, result, owner, progress,
-                             registry, pilot)
+                             registry, pilot, reason)
 
 
 def profile_submissions() -> Generator[ProfileSubmission]:
@@ -1428,26 +1441,21 @@ def find_open_profile_submission(operation: str, inputs: str) -> ProfileSubmissi
     return None
 
 
-def _write_profile_submission(saved: ProfileSubmission, *, preserve_order: bool = False) -> None:
+def _write_profile_submission(saved: ProfileSubmission) -> None:
     fields: dict[str, str | int] = {
         "request_id": saved.request_id, "inputs": saved.inputs, "preview_id": saved.preview_id,
         "operation_id": saved.operation_id, "preview": saved.preview, "result": saved.result}
     if saved.owner is not None:
         fields.update(pid=saved.owner.pid, start=saved.owner.start)
+    if saved.reason:
+        fields["reason"] = saved.reason
     if saved.progress:
         fields["progress"] = saved.progress
     if saved.registry:
         fields["registry"] = saved.registry
     if saved.pilot is not None:
         fields["pilot"] = saved.pilot
-    path = _profile_submission_path(saved.request_id)
-    if not preserve_order:
-        return write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
-    before = path.stat()
-    with prepared_replacement(path, json.dumps(fields), mode=0o600) as temporary:
-        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
-        _ = temporary.replace(path)
-        sync_folder(path.parent)
+    write_text_atomic(_profile_submission_path(saved.request_id), json.dumps(fields), new_file_mode=0o600)
 
 
 def profile_submission_is_running(saved: ProfileSubmission) -> bool:
@@ -1457,8 +1465,8 @@ def profile_submission_is_running(saved: ProfileSubmission) -> bool:
 
 @contextmanager
 def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str, *, operation_id: str = "",
-                             digest: bool = False, admission: AbstractContextManager[None] | None = None
-                             ) -> Generator[ProfileSubmission]:
+                             digest: bool = False, admission: AbstractContextManager[None] | None = None,
+                             report: ModelPreview | None = None) -> Generator[ProfileSubmission]:
     """Claim one submission and release the filesystem lock before executing it."""
     path = _profile_submission_path(request_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1473,29 +1481,32 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
         if not saved.result:
             if profile_submission_is_running(saved):
                 raise ValueError("the profile move request is in progress")
-            saved = replace(saved, owner=own_claim_owner())
+            saved = replace(saved, owner=own_claim_owner(), reason="")
             _write_profile_submission(saved)
+    reason = ""
     try:
         with profile_move_claim_renewals():
             yield saved
+        if report is not None:
+            reason = report["reason"]
+    except Exception as error:
+        reason = str(error)
+        raise
     finally:
         if saved.owner is not None:
             with claim_lock():
                 current = read_profile_submission(request_id, inputs, saved.preview_id)
                 if current is not None and current.owner == saved.owner:
-                    _write_profile_submission(replace(current, owner=None))
+                    _write_profile_submission(replace(current, owner=None, reason=move_failure_reason(reason)))
 
 
-def finish_profile_submission(submission: ProfileSubmission, result: str, *, interrupted: bool = False) -> None:
+def finish_profile_submission(submission: ProfileSubmission, result: str) -> None:
     """Save the terminal result before returning the reply."""
     with claim_lock():
         current = read_profile_submission(submission.request_id, submission.inputs, submission.preview_id)
-        if interrupted:
-            if current != submission or submission.result or profile_submission_is_running(submission):
-                return
-        elif current != submission or submission.owner is None:
+        if current != submission or submission.owner is None:
             raise ValueError("the profile move no longer owns this request")
-        _write_profile_submission(replace(submission, result=result, owner=None), preserve_order=interrupted)
+        _write_profile_submission(replace(submission, result=result, owner=None))
 
 
 def record_profile_submission_progress(submission: ProfileSubmission, progress: str) -> ProfileSubmission:
@@ -2599,6 +2610,11 @@ def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim |
             and member_move_claim_is_fresh(member)):
         return claim
     return NoAdmittedMemberMove.NONE
+
+
+def member_move_claim_expired(member: staff.StaffId) -> bool:
+    """Require a readable lease before a Save can replace a claim."""
+    return not _read_admitted_claim_lease(_member_move_claim_path(member)).is_fresh()
 
 
 def member_move_claim_is_fresh(member: staff.StaffId) -> bool:

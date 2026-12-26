@@ -2010,10 +2010,12 @@ A model of the other program starts the [program change](shutdown-and-restart.md
 A live worker with no open task changes its account or its program at its next assignment.
 Its open pane takes a new model or effort of the same program at once.
 An account change alone is also saved for a worker that has no open pane.
-The next **Save** checks an interrupted request for an idle worker on either machine. Only natedev also checks on a timer.
-If the check cannot read the staff record, the request stays **Pending** until the next check.
-Recovery starts no worker. It shows **Saved** only for a closed pane with the requested settings for the next task.
-An older request or a change that the check cannot confirm shows “Not moved: The save did not finish. Select Move and save again.”
+After an interrupted worker **Save**, the page compares stored settings without changing the receipt.
+A Claude account change requires the worker's pin. A test worker uses the configured test account.
+Matching settings give **Saved** even if the receipt has a reason.
+Otherwise, **Not moved** shows that reason or “The save did not finish. Select Move and save again.”
+A live owner, a fresh claim, a queue entry, a staged publication or a read error keeps the row **Pending**.
+A new account **Save** can replace an expired account claim for an idle worker.
 For a change that waits, the window does not show **When**.
 Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
 For a live worker, the window does not show **When** and does not say "now" in these cases:
@@ -2177,7 +2179,7 @@ It answers 409, and the page shows **The console did not finish this action. Rea
 If one of these actions or **Clear** of a group's next move fails, the 409 reply has `"fault": true`. The page then sends one report to the `save-faults` duty.
 A refusal, such as no capacity or a move in progress, has no `fault` and sends no report.
 The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
-Move results stay pending until the controller can verify the destination or record a final result.
+The controller keeps the receipt open until it records a final result. The page can show an interrupted worker **Save** before then.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.
 If the receipt is missing, is on another host, or names a different registry, the member stays paused.
