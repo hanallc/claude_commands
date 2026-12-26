@@ -46,9 +46,9 @@ from typing import IO, TYPE_CHECKING, Final, Literal, TypedDict, TypeGuard, cast
 from scripts.production.development_roles import base_kind
 from scripts.agents import detached_results, detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
-    CONFIRMED_STOP_SUFFIX, RunRecord as CommandRunRecord,
-    clear_committed_stop, is_detached_run_record, read_detached_record_if_present, stop_committed,
-    read_detached_stop_fields as _read_stop_fields, with_confirmed_detached_stop,
+    CONFIRMED_STOP_SUFFIX, CommandResult, CompletedCommand, RunRecord as CommandRunRecord, SupervisorLost,
+    clear_committed_stop, command_result, exit_words, is_detached_run_record, read_detached_record_if_present,
+    read_detached_stop_fields as _read_stop_fields, stop_committed, with_confirmed_detached_stop,
 )
 from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, unit_runs,
                          verify_script_pin)
@@ -2229,7 +2229,7 @@ def _resume_run_context(runs: Path, record: RunRecord) -> str:
     command = shlex.join(["cat", "--", str(path), log])
     if record.get("memory_limit_hit"):
         result = command_result(record)
-        return (f"Detached run {record['run_id']} saved {_exit_words(result)}. "
+        return (f"Detached run {record['run_id']} saved {exit_words(result)}. "
                 f"Result: {result_verdict(record, result)}. Log: {log}. Read it with: `{command}`.")
     try:
         status = _saved_exit_status(path)
@@ -2794,28 +2794,6 @@ def _tail(path: Path, count: int, budget: int) -> list[str]:
     return kept[::-1]
 
 
-@dataclass(frozen=True)
-class CompletedCommand:
-    code: int
-
-
-@dataclass(frozen=True)
-class SupervisorLost:
-    """The supervisor disappeared before it reported an exit status."""
-
-
-CommandResult = CompletedCommand | SupervisorLost
-
-
-def command_result(record: CommandRunRecord) -> CommandResult:
-    code = record.get("exit_code")
-    return CompletedCommand(code) if isinstance(code, int) else SupervisorLost()
-
-
-def _exit_words(result: CommandResult) -> str:
-    return f"exit {result.code}" if isinstance(result, CompletedCommand) else "no exit status"
-
-
 def _last_log_line(log: str) -> str:
     """Read the last line with text in the run log, or '' when the log is unreadable."""
     try:
@@ -2859,11 +2837,11 @@ def result_verdict(record: CommandRunRecord, result: CommandResult) -> str:
     exit_code = result.code if isinstance(result, CompletedCommand) else result
     end = run_end(record, result)
     if end is RunEnd.STOPPED:
-        verdict = f"STOPPED ({_exit_words(result)})"
+        verdict = f"STOPPED ({exit_words(result)})"
     elif end is RunEnd.MEMORY_LIMIT:
         verdict = f"FAIL (stopped at the memory limit of {_integer(record.get('command_memory_max')) / GIB:g} GiB)"
     elif end is RunEnd.CLEANUP_FAILED:
-        verdict = f"FAIL (cleanup; {_exit_words(result)})"
+        verdict = f"FAIL (cleanup; {exit_words(result)})"
     elif end is RunEnd.REPLACED:
         verdict = "SUPERSEDED (exit 76)"
     elif isinstance(exit_code, SupervisorLost):

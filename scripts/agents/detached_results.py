@@ -10,7 +10,9 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Literal, cast
 
-from scripts.agents.detached_run_record import RunRecord as CommandRunRecord, read_detached_record_if_present
+from scripts.agents.detached_run_record import (
+    RunRecord as CommandRunRecord, command_result, exit_words, read_detached_record_if_present,
+)
 from scripts.agents.worker_lifecycle import DETACHED_RUNS_DIR
 from scripts.production import staff
 
@@ -136,6 +138,4 @@ def retry_pane_change(reason: str, start: float) -> bool:
 
 
 def resume_details(record: CommandRunRecord) -> str:
-    code = record.get("exit_code")
-    status = f"exit {code}" if isinstance(code, int) else "no exit status"
-    return f"{status}\nLog: {record['log']}"
+    return f"{exit_words(command_result(record))}\nLog: {record['log']}"
