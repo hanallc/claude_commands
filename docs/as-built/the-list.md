@@ -1079,7 +1079,8 @@ A Plan belongs to the producer and needs a plan document first.
 A Bug or Enhancement needs a mockup first.
 An owner change sends a message to the former owner. A Queued item leaves its queue.
 
-The menu changes only the selected item. The owner move calls `make_plan` with the item numbers in sequence order.
+The menu changes only the selected item. The owner move can also turn a Feature or a Task into a Plan.
+The owner move calls `make_plan` with the item numbers in sequence order.
 An empty sequence leaves the Plan **New**.
 For each item, including Delivered and Closed items, `make_plan` sets `part_of`.
 In the same save, it removes any After link to the Plan and records the reason in the item log.
