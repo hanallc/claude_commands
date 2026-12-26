@@ -6,7 +6,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from scripts.production import list_records, the_list
-from scripts.review_links import history_links, list_page, staff_names
+from scripts.review_links import change_page, history_links, list_page, staff_names
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW
 
 
@@ -54,6 +54,15 @@ class HistoryLinkTests(ListPageFixture):
         self.assertIn(f"Linked: List {holder.number} A long title that must fit the space on a single line of the history…",
                       self.markup(item, holders))
         self.assertEqual(the_list.review_holders(frozenset({"proposal/2"}), holder.number), {})
+
+    def test_open_item_names_the_other_item(self) -> None:
+        item, holder = self.add("Check the window"), self.add("Read the proposal")
+        for row in (item, holder):
+            _ = the_list.link(MORTY.id, row.id, ("proposal/2",), source="test source")
+        detail = list_page.render_item_detail(
+            self.root / "reviews", list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id)),
+            status=change_page.DeliveryStatus(self.root / "reviews"), review_records={}).decode()
+        self.assertIn(f"Linked: List {holder.number} Read the proposal", detail)
 
     def test_counts_before_other_items(self) -> None:
         link = linked("proposal/1", "runner/C2", "investigation/1", "runner/C3", "question/2",

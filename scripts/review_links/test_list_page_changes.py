@@ -1228,7 +1228,7 @@ class ListPageTests(ListPageFixture):
             log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
             # The page has no plain review link to the change.
             self.assertEqual(after.count('sdlc/C2'), log.count('sdlc/C2'))
-            self.assertIn('sdlc/C2', log)
+            self.assertIn('Linked: 5 changes', log)
             self.assertIn(change_review.WITHDRAWAL_PREFIX + reason, html.unescape(log))
             self.assertEqual(dict(saved.log[-1].extra_keys).get('change'), 'sdlc/C2')
 
