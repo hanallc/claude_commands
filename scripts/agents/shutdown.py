@@ -5174,7 +5174,12 @@ def complete_from_retirement_receipt(name: str, record: staff.StaffSnapshot) -> 
 
 def complete_already_retired_unit(identity: staff.StaffId, name: str, record: staff.StaffSnapshot) -> int:
     print(f"{name} is already retired.")
-    _ = retirement_completion_for_reference(identity, record)
+    try:
+        _ = retirement_completion_for_reference(identity, record)
+    except RetirementRace as error:
+        print(error)
+    except RETIREMENT_IO_ERRORS as error:
+        report_retirement_journal(identity, "Cleanup is incomplete", str(error), remote_retry=True)
     return 0
 
 
@@ -5182,10 +5187,14 @@ def complete_missing_unit(name: str, record: staff.StaffSnapshot) -> int | None:
     identity = staff.StaffId(name)
     receipt = record.retirement_cleanup.get(identity)
     if isinstance(receipt, staff.RetirementCheckoutClaim) and not unit_retirement.unit_machine_is_local(receipt.machine):
-        with forwarding_lock(identity, name) as waited:
-            if waited:
-                return complete_already_retired_unit(identity, name, staff.authority_snapshot())
-            return retirement_completion_for_reference(name, record)
+        try:
+            with forwarding_lock(identity, name) as waited:
+                if waited:
+                    return complete_already_retired_unit(identity, name, staff.authority_snapshot())
+                return retirement_completion_for_reference(name, record)
+        except RETIREMENT_IO_ERRORS as error:
+            report_retirement_journal(identity, "Cleanup is incomplete", str(error), remote_retry=True)
+            return 0
     return retirement_completion_for_reference(name, record)
 
 

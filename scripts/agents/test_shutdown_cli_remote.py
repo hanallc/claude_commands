@@ -926,6 +926,24 @@ class RetireUnitTests(RetireUnitFixture):
             + f"This attempt removed no branch refs. Run agents retire {row.id} again.",
         ])
 
+    def test_retry_of_a_retired_unit_succeeds_when_the_cleanup_cannot_start(self) -> None:
+        row = self.move_to_other_machine()
+
+        def leave_checkout() -> None:
+            with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+                self.finish_remote_retirement(row)
+
+        incomplete = "Cleanup is incomplete: fixture failure. " \
+            + f"Cleanup journal retained. Run agents retire {row.id} again."
+        with mock.patch.object(shutdown, "run_remote", side_effect=ValueError("fixture failure")):
+            code, output = self.second_retirement(row, leave_checkout)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines()[1:], [f"{row.name} is already retired.", incomplete])
+        with mock.patch.object(shutdown, "forwarding_lock", side_effect=PermissionError("fixture failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines(), [incomplete])
+
     def test_second_retirement_uses_the_staff_record_after_the_duty_moves(self) -> None:
         row = self.move_to_other_machine()
         duty = staff.Duty.SCRATCH_FOLDER_CLEANER
