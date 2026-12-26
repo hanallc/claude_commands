@@ -185,7 +185,7 @@ class StandingTests(StandingCopyFixture):
                     date = self.git(tree, "show", "-s", "--format=%cI", commit)
                     self.assertIn(f"only in {tree}: {commit} {date} {subject}\n", result.stdout)
                 self.assertRegex(result.stdout + result.stderr,
-                                 f"kept {tree}: the reflog of the copy names commits made in the copy that no branch or other ref holds: "
+                                 f"kept {tree}: the reflog of the copy names commits that no branch or other ref holds: "
                                  + rf"\w{{12}}, \w{{12}}; owner: {tree.parent.name}; put each commit on a branch")
                 self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)
 
@@ -267,7 +267,7 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(tree.exists())
 
-    def test_a_commit_that_a_checkout_put_in_the_copy_does_not_keep_it(self) -> None:
+    def test_a_commit_that_only_a_checkout_names_keeps_the_copy(self) -> None:
         self.publish_head()
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
             pass
@@ -275,6 +275,10 @@ class StandingTests(StandingCopyFixture):
         for checkout in (commit, self.head):
             _ = self.git(tree, "checkout", "-q", "--detach", checkout)
         result = self.cli("remove", "--copy", str(tree))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"only in {tree}: {commit} ", result.stdout)
+        self.assertTrue(tree.is_dir())
+        result = self.cli("remove", "--copy", str(tree), "--not-needed", commit)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertFalse(tree.exists())
 
@@ -296,6 +300,8 @@ class StandingTests(StandingCopyFixture):
                                    ("damaged", entries + "damaged\n", "Git could not check the reflog of the copy"),
                                    ("unreadable commit", f"{entries}{self.head} {unreadable} Name <n@example.invalid> 1 +0000\tcommit: x\n",
                                     "Git could not check the reflog of the copy"),
+                                   ("first entry", f"{'0' * 40} {commit} Name <n@example.invalid> 1 +0000\n",
+                                    f"no branch or other ref holds: {commit[:12]}; "),
                                    ("no message", f"{entries}{entry}\n", f"no branch or other ref holds: {commit[:12]}; ")):
             with self.subTest(case=case):
                 reflog.unlink(missing_ok=True)

@@ -221,8 +221,8 @@ When HEAD is on `origin/main`, the command refuses its hash.
 
 Also name each commit in these groups that no shared ref reaches.
 
-- Commits from `logs/HEAD` that the copy made. The check skips checkout entries and the initial entry without a message.
-  A later entry without a message counts. The check skips a commit if the repository no longer contains its object.
+- The new commit in each entry of `logs/HEAD`. This includes the first entry, checkout entries and entries without a message.
+  The check skips a commit if the repository no longer contains its object.
 - When HEAD is outside `origin/main`, all ancestors of HEAD. This includes commits that a checkout brought into the copy.
 
 The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
@@ -231,7 +231,9 @@ The refusal names the short hashes and the unit that owns the copy.
 If the owner gives a hash that is not in this list, the refusal names only that extra hash.
 The owner can save these commits on a branch instead. All other checks still apply.
 The disk cleanup supplies no hashes, so it keeps ordinary copies with HEAD outside `origin/main`.
-Retired copies have a separate rescue procedure.
+The sweep and the hand commands use the same reflog check.
+The sweep also checks the reflog before it rescues HEAD for a retired unit.
+Git status and the file list check use `--no-optional-locks` to keep the index unchanged.
 The sweep of finished worktrees reads the HEAD reflog to identify worktrees where work has not started.
 `worktrees.py finish --discard` can read the HEAD reflog to verify a switch from the recorded branch to another branch.
 Neither operation uses the numbered copy check for commits in the reflog.
@@ -335,7 +337,8 @@ A scratch retry keeps the intent if it cannot prove that the recorded Git regist
 
 Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
-In report mode, the two-day sweep lists idle numbered copies with expired use stamps.
+In report mode, the two-day sweep lists idle numbered copies.
+It checks the use stamp and the modification times of `target` and its direct entries.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.
 
 `RemoteMirror` records the owner, repository, host, mirror path, and holder session.

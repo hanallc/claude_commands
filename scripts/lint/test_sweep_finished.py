@@ -2397,6 +2397,9 @@ class FinishedWorktreeTests(unittest.TestCase):
         marker = sweep.worktree_end_marker(landed)
         marker.parent.mkdir(parents=True, exist_ok=True)
         gone = "the checkout is gone, and no started removal of a sweep is open"
+        lines, measured = self.first_run_of("absent", kind=plain)
+        self.assertIn(f"\tstays: {gone}", lines)
+        self.assertEqual(measured, [])
         for case, started, kind, reason in (
             ("same kind", plain, plain, ""), ("same kind", equal, equal, ""),
             ("other kind", plain, equal, f"a sweep started its removal as the kind {plain.value}"),
@@ -3011,7 +3014,56 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             path = copy.path
         old = self.now - 10 * sweep.DAY_SECONDS
         os.utime(path / build_folders.COPY_USE_STAMP, (old, old))
+        self.age_copy_target(path)
         return path
+
+    def age_copy_target(self, path: Path) -> None:
+        target = path / "target"
+        old = self.now - 10 * sweep.DAY_SECONDS
+        for entry in (target, *target.iterdir()):
+            os.utime(entry, (old, old), follow_symlinks=False)
+
+    def test_copy_age_includes_only_target_and_its_direct_entries_beside_the_stamp(self) -> None:
+        cases = (("old target", True), ("new test-runs", False), ("new target", False),
+                 ("new index", True), ("absent target", True), ("target link", False))
+        for number, (case, expired) in enumerate(cases, 1):
+            with self.subTest(case=case):
+                path = self.idle_copy(number)
+                target = path / "target"
+                if case in ("absent target", "target link"):
+                    target.rmdir()
+                if case == "target link":
+                    target.symlink_to(path / "missing")
+                elif case != "absent target":
+                    runs = target / "test-runs"
+                    runs.mkdir(parents=True)
+                    _ = (runs / "recent").write_text(CANARY)
+                    self.age_copy_target(path)
+                    if case == "new test-runs":
+                        _ = (runs / "another").write_text(CANARY)
+                    elif case == "new target":
+                        os.utime(target)
+                    elif case == "new index":
+                        directory = worktree_records.git(path, "rev-parse", "--absolute-git-dir").stdout.strip()
+                        os.utime(Path(directory) / "index")
+                old = build_folders.folders_with_old_use((path,), cutoff=self.now - 2 * sweep.DAY_SECONDS)
+                self.assertEqual(old, (path,) if expired else ())
+
+    def test_listing_an_idle_copy_preserves_the_git_index(self) -> None:
+        path = self.idle_copy(1)
+        index = Path(worktree_records.git(path, "rev-parse", "--absolute-git-dir").stdout.strip()) / "index"
+        old = self.now - 10 * sweep.DAY_SECONDS
+        os.utime(path / "source.txt", (old, old))
+        os.utime(index, (old, old))
+        before = index.read_bytes(), index.stat().st_mtime_ns
+        status, printed = self.run_sweep("report")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept for a manual removal list: {path} (sweep, expired build folder)", printed)
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+        _ = subprocess.run(["git", "status"], cwd=path, env=fixture_git_environment(self.root),
+                           capture_output=True, timeout=30, check=True)
+        self.assertNotEqual(index.read_bytes(), before[0])
+        self.assertGreater(index.stat().st_mtime_ns, before[1])
 
     def run_sweep(self, mode: str, *, dry_run: bool = False) -> tuple[int, str]:
         _ = write_config_fixture(self.settings, f"removal.mode={mode}\n")
@@ -3294,6 +3346,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         (path / "target").mkdir(exist_ok=True)
         _ = (path / "target/generated").write_text(CANARY)
+        self.age_copy_target(path)
         with mock.patch.object(build_copies, "remove_numbered_copy", wraps=build_copies.remove_numbered_copy) as remove:
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
@@ -3345,10 +3398,13 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         nested_copy = "target/alt/target/package/verify-lint-copy"
         (listed / lint_copy).mkdir(parents=True)
         (nested / nested_copy).mkdir(parents=True)
+        self.age_copy_target(listed)
+        self.age_copy_target(nested)
         claim = build_copies.claim_unused_build_folder
 
         def add_lint_copy(candidate: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             (candidate / lint_copy).mkdir(parents=True, exist_ok=True)
+            self.age_copy_target(candidate)
             return claim(candidate)
 
         with mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=add_lint_copy):
@@ -3374,6 +3430,21 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
         self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
         self.assertNotIn('"copy release"', self.records())
+
+    def test_expired_copy_whose_checkout_alone_names_a_commit_stays(self) -> None:
+        path = self.idle_copy(1)
+        git = worktree_records.git
+        commit = git(self.source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Made elsewhere",
+                     environment=fixture_git_environment(self.root)).stdout.strip()
+        for revision in (commit, self.commit):
+            _ = git(path, "checkout", "--detach", revision)
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        reason = finished_worktrees.WorktreeKeepReason.OWN_COMMITS.value
+        self.assertIn(f"kept {str(path)!r}: {reason}: {commit[:12]}; owner: unit; ", printed)
+        send.assert_called_once_with(((path, reason),), mock.ANY)
+        self.assertTrue(path.is_dir())
 
     def test_expired_copy_whose_reflog_alone_names_a_commit_stays(self) -> None:
         path, commit = self.unpublished_copy(1)
@@ -3842,6 +3913,25 @@ exec "$real_git" "$@"
         records = self.records()
         self.assertIn(str(free), records)
         self.assertNotIn(str(busy), records)
+
+    def test_remove_mode_keeps_a_copy_after_a_write_in_test_runs_after_listing(self) -> None:
+        path = self.idle_copy(1)
+        runs = path / "target/test-runs"
+        runs.mkdir(parents=True)
+        self.age_copy_target(path)
+        claim = build_copies.claim_unused_build_folder
+
+        def claim_after_write(candidate: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
+            _ = (runs / "result").write_text(CANARY)
+            return claim(candidate)
+
+        with mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=claim_after_write):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"listed for removal: {path}", printed)
+        self.assertIn("expiry cutoff", printed)
+        self.assertEqual((runs / "result").read_text(), CANARY)
+        self.assertNotIn('"copy release"', self.records())
 
     def test_remove_mode_keeps_a_copy_used_after_listing(self) -> None:
         path = self.idle_copy(1)
