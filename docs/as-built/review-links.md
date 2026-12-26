@@ -1494,7 +1494,12 @@ Each item that needs the same missing page copy shows the message.
 A late page copy removes the message from all those items.
 A late picture removes the message only from its item.
 The server keeps the result after a restart.
-Questions do not show the message.
+A Question from New item shows the screenshot and pasted pictures under **Attachments**.
+If the screenshot fails, the Question shows the same message there.
+A late screenshot replaces the message, even when the agent receives the screenshot in a separate message.
+Without pictures or a failure reason, the Question has no **Attachments** section.
+If the server cannot read the saved submission, it logs the item number and shows the Question without **Attachments**.
+If the Review copy lacks a picture, the server reads the current Question for that picture.
 When Send includes `defer_capture`, the server saves the capture intent with the native item.
 It links the List draft to that item.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
