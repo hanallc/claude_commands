@@ -819,6 +819,8 @@ class ChangeMoveTests(ListPageFixture):
             ("staff note before the reply", (feedback, log(1, OWNER.name, "Checked."), reply), {}, answered),
             ("two replies", (feedback, log(1, OWNER.name, "Answer: Wait."), reply), {}, closed),
             ("next entry of nate", (feedback, log(1, "nate", "works"), reply), {}, closed),
+            ("next entry recorded for nate",
+             (feedback, log(1, review_events.RECORDED_ANSWER_PREFIX + OWNER.name, "works"), reply), {}, closed),
             ("reply with a request", (feedback, replace(reply, feedback_request_id="answer:other")), {}, closed),
             ("reply of the slot", (log(-1, "nate", "question: " + QUESTION), feedback, reply), slot, closed))
         for case, events, question, expected in cases:
