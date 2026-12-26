@@ -47,6 +47,17 @@ A held target admits only work that its hold rules permit.
   Cloud gates and teardown read the AWS state folder without target registration.
   [AWS cloud gates and the former build target](builds-aws-target.md) describes that state.
 
+### Temporary files for Cargo and hand commands
+
+On `mac-linux`, the private `/tmp` uses at most half the guest memory, with an upper limit of 8 GiB.
+The command handles write errors when `/tmp` fills.
+After a command fails, the guest prints the memory limit for `/tmp` and keeps the exit status.
+
+Before the first command, the AWS Cargo box checks that `/dev/shm` has at least `gate_box_module_memory_gib` GiB free.
+The box reports an error if the folder is missing, lacks space or refuses writes.
+It counts program memory and temporary files together against the same limit.
+The log gives peak temporary storage, peak program memory and the capacity of the memory file system in bytes.
+
 ### Gate placement
 
 A Claude gate keeps its configured targets in registry order, including targets with a closed switch or lane.

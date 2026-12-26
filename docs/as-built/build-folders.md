@@ -88,6 +88,8 @@ It does not read or move a target from an old mirror under `mirror_root`.
 The Mac Linux guest uses the default build root `~/build` and the main checkout `~/.claude` for the `gate-runner` user.
 The guest gate and hand-made commands hold the fixed folder lease during the run.
 The guest gate replaces source from SSH offload and retains its Cargo output.
+For each Cargo or hand command, bubblewrap mounts a private memory file system at `/tmp` and sets `TMPDIR=/tmp`.
+The kernel removes the mount when the sandbox ends.
 Recovery clears the keep file for the saved folder after the guest proves the run ended.
 The route takes the Mac's repository claim through `mac_run.held` before it contacts the guest.
 The guest run holds a separate lock.
@@ -1358,6 +1360,10 @@ A claim or removal check of a path outside the root does not use the root, so it
 A claim or removal check of a path in the test run folder or the gate module folder (`MERGE_GATE_MODULE_DIR`) gets no refusal either. On natedev both folders, and the `TMPDIR` in them, are under `/build`. A direct run uses the run folder; a queue gate run gives each module its own folder.
 The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
 The gate keeps the folders and recovery records of earlier runs.
+The AWS Cargo box creates one private `TMPDIR` folder with mode `0700` under `roots.gate`.
+The build and the tests share this folder.
+The box removes it when the run ends.
+The home folders and Cargo output stay on disk.
 The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).
 `send.py` makes the private folder of each relay socket in `claude-send` under `roots.system`, because a socket address must stay short.
 A helper process removes that folder when the sender ends or stops.

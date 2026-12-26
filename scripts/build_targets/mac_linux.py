@@ -135,8 +135,7 @@ TEMP = Path('/tmp')
 CARGO_LOCKS = ('.package-cache', '.package-cache-mutate', '.global-cache')
 # The key of the bwrap status line that gives the exit status of the program.
 EXIT_STATUS = re.compile(rb'"exit-code"\s*:')
-# The guest starts the argv with this shell in the limit: it prints the start line ($0), then runs the argv. So a
-# limit that bwrap does not set up prints no start line.
+# Print the start line only after bubblewrap sets up the sandbox.
 START_SHELL = 'printf "%s\\n" "$0" && exec "$@"'
 BWRAP_MISSING = 'bwrap is not on PATH, so the run cannot start under the read limit; the program did not start'
 BWRAP_FAILED = ('bwrap did not start the program under the read limit (status {status}); the program did not start, '
@@ -3919,17 +3918,32 @@ def written_paths(checkout: Path, environment: Mapping[str, str]) -> list[Path]:
     return [checkout, cargo_home / 'registry', cargo_home / 'git', *(cargo_home / name for name in CARGO_LOCKS)]
 
 
-def limit_words(bwrap: str, status_fd: int, temp: Path, checkout: Path, home: Path, read: Iterable[Path],
+@dataclass(frozen=True)
+class GuestTemporaryStorage:
+    limit_bytes: int
+
+
+def guest_temporary_storage() -> GuestTemporaryStorage:
+    # Leave half the guest memory for programs and the kernel.
+    pages = os.sysconf('SC_PHYS_PAGES')
+    return GuestTemporaryStorage(min(8 * 1024**3, (pages // 2) * os.sysconf('SC_PAGE_SIZE')))
+
+
+def limit_words(bwrap: str, status_fd: int, temp: Path | GuestTemporaryStorage, checkout: Path, home: Path, read: Iterable[Path],
                 write: Iterable[Path]) -> list[str]:
     """The bwrap words that start a program in its checkout under the read limit; the argv comes after them.
 
-    The attempt temp folder is /tmp, and its bind comes first, so a later bind under /tmp stays visible. A read
+    Mount /tmp first so that later mounts below it stay visible. A read
     and write bind comes after each read only bind, so a read and write folder in a read only folder stays
     writable. Only a path that is bindable with the home folder is bound. bwrap writes its status lines to
     status_fd.
     """
     words = [bwrap, '--json-status-fd', str(status_fd), '--die-with-parent', '--unshare-pid', '--unshare-net',
-             '--dev', '/dev', '--proc', '/proc', '--bind', str(temp), str(TEMP)]
+             '--dev', '/dev', '--proc', '/proc']
+    if isinstance(temp, GuestTemporaryStorage):
+        words += ['--size', str(temp.limit_bytes), '--tmpfs', str(TEMP)]
+    else:
+        words += ['--bind', str(temp), str(TEMP)]
     for system in SYSTEM_FOLDERS:
         words += ['--ro-bind-try', str(system), str(system)]
     words += hidden_words()
@@ -3962,16 +3976,11 @@ def setup_failed(status: int, status_fd: int) -> bool:
     return EXIT_STATUS.search(data) is None
 
 
-def limited_command(bwrap: str, status_fd: int, tmp: Path, copy: Path, environment: Mapping[str, str], home: Path,
+def limited_command(bwrap: str, status_fd: int, storage: GuestTemporaryStorage, copy: Path, environment: Mapping[str, str], home: Path,
                     attempt: str, argv: Sequence[str]) -> list[str]:
-    """Start the command in the leased folder under the read limit.
-
-    The program writes the copy and its Cargo folders. The copy holds the run home and the build output.
-    The program sees the attempt temp folder as /tmp.
-    The limit binds no path that holds the guest account home. START_SHELL prints the start line in the limit.
-    """
+    """Run the command with a private /tmp and writable Cargo output."""
     write = [*written_paths(copy, environment), output_folder(copy, environment)]
-    words = limit_words(bwrap, status_fd, tmp, copy, home, read_paths(environment, [tmp, copy]), write)
+    words = limit_words(bwrap, status_fd, storage, copy, home, read_paths(environment, [TEMP, copy]), write)
     return [*words, '/bin/sh', '-c', START_SHELL, run_start_line(attempt), *argv]
 
 
@@ -3982,7 +3991,7 @@ def refuse_run(reason: str, attempt: str) -> int:
     return 1
 
 
-def run_limited(tmp: Path, argv: Sequence[str], copy: Path, environment: dict[str, str], attempt: str) -> int:
+def run_limited(storage: GuestTemporaryStorage, argv: Sequence[str], copy: Path, environment: dict[str, str], attempt: str) -> int:
     """Run the argv of a hand made run under the read limit, with its output on the stream standard output.
 
     When bwrap is missing or does not set up the limit, the program does not start, and the guest refuses the run.
@@ -3993,13 +4002,16 @@ def run_limited(tmp: Path, argv: Sequence[str], copy: Path, environment: dict[st
     status_read, status_write = os.pipe()
     try:
         try:
-            command = limited_command(bwrap, status_write, tmp, copy, environment, Path.home(), attempt, argv)
+            command = limited_command(bwrap, status_write, storage, copy, environment, Path.home(), attempt, argv)
             status = subprocess.run(command, cwd=copy, env=environment, stdin=subprocess.DEVNULL, check=False,
                                     pass_fds=(*build_folders.held_build_folder_descriptors(), status_write)).returncode
         finally:
             os.close(status_write)
         if setup_failed(status, status_read):
             return refuse_run(BWRAP_FAILED.format(status=status), attempt)
+        if status:
+            with suppress(BrokenPipeError):
+                _ = os.write(1, f'\n/tmp was in memory with a limit of {storage.limit_bytes / 2**30:g} GiB.\n'.encode())
         return status
     finally:
         os.close(status_read)
@@ -4148,13 +4160,11 @@ def run_guest(request_path: Path) -> int:
             (binaries / 'google-chrome').symlink_to(browser)
             runtime_dir = runtime / 'xdg'
             runtime_dir.mkdir(mode=0o700)
-            tmp = runtime / 'tmp'
-            tmp.mkdir()
             environment = {**os.environ, 'CARGO_TARGET_DIR': str(target),
                            'CARGO_BUILD_BUILD_DIR': str(target),
                            GUEST_FOLDER_LOCK_ENV: str(build_folders.build_folder_lock_fd(checkout)),
                            'HOME': str(home), 'XDG_RUNTIME_DIR': str(runtime_dir),
-                           'XDG_CACHE_HOME': str(home / '.cache'), 'TMPDIR': str(tmp),
+                           'XDG_CACHE_HOME': str(home / '.cache'), 'TMPDIR': str(TEMP),
                            'CARGO_HOME': str(home / '.cargo'), 'RUSTUP_HOME': str(home / '.rustup'),
                            'PATH': str(binaries) + os.pathsep + os.environ['PATH']}
             if 'argv' in request:
@@ -4163,7 +4173,10 @@ def run_guest(request_path: Path) -> int:
                 if refusal:
                     return refuse_run(refusal, request['attempt'])
                 with _guest_fact_cache(repository, environment):
-                    return run_limited(tmp, command, checkout, environment, request['attempt'])
+                    return run_limited(guest_temporary_storage(), command, checkout, environment, request['attempt'])
+            tmp = runtime / 'tmp'
+            tmp.mkdir()
+            environment['TMPDIR'] = str(tmp)
             if request['type_dirs']:
                 environment['GATE_STATE_DIR'] = str(runtime / 'gate-state')
             account_home = Path.home()

@@ -121,6 +121,8 @@ else:
         assert args[-4:] == ['--workspace','--','--exact','check']
     else:
         assert args[-1] == '--workspace'
+    tmp = os.environ['TMPDIR']
+    assert os.stat(tmp).st_mode & 0o777 == 0o700
     with open('environment', 'w') as output:
         json.dump(dict(os.environ), output)
     if case in ('timeout', 'orphan'):
@@ -179,7 +181,12 @@ else:
     if case == 'network':
         print('download failed', file=sys.stderr)
         sys.exit(101)
+    if case == 'peaks':
+        with open(os.path.join(tmp, 'test'), 'wb') as file:
+            file.write(bytes(2 * 1024**2))
     print('Starting 2 tests across 2 binaries', file=sys.stderr)
+    if case == 'failure':
+        print('No space left on device', file=sys.stderr)
     for name in ('alpha','beta'):
         if name == 'beta' and case == 'missing':
             break
@@ -203,7 +210,12 @@ from scripts.aws_target.test_cargo_box import run_fixture
 
 source = Path(sys.argv[1])
 report = run_fixture(source, json.load(sys.stdin))
-print((source / 'child').read_text())
+if report['verdict'] == 'pass' and source.parent.name != 'allowed':
+    tmp = Path(json.loads((source / 'environment').read_text())['TMPDIR'])
+    assert tmp.parent == Path('/dev/shm')
+    assert tmp.name not in {entry.name for entry in tmp.parent.iterdir()}
+if source.parent.name in ('orphan', 'timeout', 'prepare-memory-output', 'prepare-timeout-output'):
+    print((source / 'child').read_text())
 print(json.dumps(report))
 """
 
@@ -288,6 +300,40 @@ class CargoBoxTests(unittest.TestCase):
         with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
             _ = restore_cargo(root / 'bad-cargo-box', 'bad')
 
+    def test_programs_and_temporary_files_share_the_limit(self) -> None:
+        program = """
+from pathlib import Path
+import os
+from scripts.aws_target.cargo_box import CargoMemory
+
+root = Path('/dev/shm')
+memory = CargoMemory(root, 3 * 1024**2, os.statvfs(root))
+memory.check_capacity()
+(root / 'temporary').write_bytes(bytes(2 * 1024**2))
+try:
+    memory.sample(2 * 1024**2)
+except RuntimeError as error:
+    print(error)
+"""
+        result = subprocess.check_output(['bwrap', '--bind', '/', '/', '--size', str(4 * 1024**2),
+                                          '--tmpfs', '/dev/shm', '--', sys.executable, '-c', program],
+                                         cwd=Path(__file__).resolve().parents[2], text=True)
+        self.assertRegex(result, r'Programs .* GiB, temporary files .* GiB, limit .* GiB')
+
+    def test_memory_log_write_failure_keeps_the_preparation_error(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / 'repo'
+        source.mkdir()
+        (root / 'gate.log').mkdir()
+        task = dict(cargo_commit='local', cargo_tree='tree', nextest_version='0.9.143',
+                    arguments=['--workspace'], test_environment={})
+        output = subprocess.check_output(['bwrap', '--bind', '/', '/', '--size', str(9 << 30), '--tmpfs', '/dev/shm',
+                                          '--bind', str(root), str(root), '--', sys.executable, '-c', CHILD_CASE, str(source)],
+                                         cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True)
+        report = ledger.mapping(cast(object, json.loads(output)))
+        self.assertEqual(report['verdict'], 'error')
+        self.assertIn(str(source / 'rust-toolchain.toml'), ledger.text(report, 'error'))
+
     def test_nextest(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
         tool = root / 'tool'
@@ -297,9 +343,13 @@ class CargoBoxTests(unittest.TestCase):
             (root / name).symlink_to(tool)
         task: dict[str, object] = dict(attempt='fixture', commit='guest', tree='source', cargo_commit='local',
             cargo_tree='tree', nextest_version='0.9.143', arguments=['--workspace'], test_environment={'CASE': 'yes'})
+        bwrap = shutil.which('bwrap')
+        if not bwrap:
+            self.fail('The Cargo memory tests require bubblewrap.')
         lost = cargo_box.outcome(root, task, {'status': 'machine-lost', 'reason': 'lost'})
         self.assertEqual(lost, cargo_box.NotRun('lost'))
-        for case, verdict in (('off', 'pass'), ('on', 'pass'), ('prepare', 'error'), ('version', 'error'),
+        for case, verdict in (('absent', 'error'), ('capacity', 'error'), ('peaks', 'pass'),
+                              ('off', 'pass'), ('on', 'pass'), ('prepare', 'error'), ('version', 'error'),
                               ('missing', 'error'), ('compile', 'fail'), ('failure', 'fail'), ('network', 'error'),
                               ('bare-killed', 'error'), ('bare-disk', 'error'), ('bare-io', 'error'),
                               ('bare-oom', 'error'), ('bare-process', 'error'), ('long', 'pass'), ('live', 'pass'),
@@ -353,10 +403,17 @@ class CargoBoxTests(unittest.TestCase):
                     task['test_environment'] = {'TEST_API_KEY': 'e\n'*30}
                 if case in ('multiline', 'prepare-timeout-output'):
                     task['test_environment'] = {'TEST_API_KEY': 'first-private\nsecond-private'}
+                # The size caps the mount. Only the pages that the tool writes use memory.
+                size = (1 if case == 'capacity' else 9) << 30
+                mount = (['--tmpfs', '/dev', '--dev-bind', '/dev/null', '/dev/null'] if case == 'absent'
+                         else ['--size', str(size), '--tmpfs', '/dev/shm'])
+                tools = Path('/dev') / root.name if case == 'absent' else root
+                child = subprocess.run([bwrap, '--bind', '/', '/', *mount, '--bind', str(root), str(tools),
+                                        '--setenv', 'PATH', str(tools), '--', sys.executable, '-c',
+                                        CHILD_CASE, str(tools / case / 'repo')],
+                                       cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True,
+                                       stdout=subprocess.PIPE, check=True, timeout=60)
                 if case in ('orphan', 'timeout', 'prepare-memory-output', 'prepare-timeout-output'):
-                    child = subprocess.run([sys.executable, '-c', CHILD_CASE, str(source)],
-                        cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True,
-                        stdout=subprocess.PIPE, check=True, timeout=60)
                     pid = int(child.stdout.splitlines()[0])
                     self.assertGreater(pid, 0)
                     self.assertFalse(Path(f'/proc/{pid}').exists())
@@ -364,9 +421,16 @@ class CargoBoxTests(unittest.TestCase):
                         status = Path(f'/proc/{pid}/stat')
                         if status.exists():
                             self.assertEqual(status.read_text().split()[2], 'Z')
-                    report = ledger.mapping(cast(object, json.loads(child.stdout.splitlines()[1])))
-                else:
-                    report = run_fixture(source, task)
+                report = ledger.mapping(cast(object, json.loads(child.stdout.splitlines()[-1])))
+                if case == 'peaks':
+                    self.assertRegex(log.read_text(), r'Cargo memory bytes tmp_peak=2097152 root_size=9663676416 program_peak=[1-9][0-9]*')
+                if case == 'capacity':
+                    self.assertIn('/dev/shm has 1 GiB free', str(report['error']))
+                    self.assertIn('limit is 8 GiB', str(report['error']))
+                if case == 'absent':
+                    self.assertIn('/dev/shm', str(report['error']))
+                if case == 'prepare':
+                    self.assertEqual(log.read_text().count('Cargo memory bytes'), 1)
                 if case == 'long':
                     text = log.read_text()
                     self.assertTrue('a'*65530 + ' TEST_API_KEY =[redacted]' in text)
@@ -466,7 +530,7 @@ class CargoBoxTests(unittest.TestCase):
                     else:
                         self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', env)
                     self.assertEqual(env.get('CARGO_PROFILE_DEV_DEBUG'), '0' if case == 'off' else None)
-                    for key in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR'):
+                    for key in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR'):
                         self.assertEqual(env[key], str(box / key))
                     self.assertEqual((env['CASE'], env['LIBRARY_PATH']), ('yes', 'fixture'))
                     self.assertNotIn('build-tool-tripwires', str(env['PATH']))

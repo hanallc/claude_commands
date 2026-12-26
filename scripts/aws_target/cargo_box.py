@@ -19,7 +19,7 @@ from typing import BinaryIO, cast
 from scripts.aws_target import gate_box, gate_source, ledger
 from scripts.aws_target.gpu_command_policy import nextest_name_filters
 from scripts.aws_target.gpu_trial_records import string_list
-from scripts.lib import conf, process_supervisor
+from scripts.lib import build_folders, conf, process_supervisor
 from scripts.production.gate import process_memory_mib
 
 
@@ -219,6 +219,43 @@ def secret_suffix(text: bytearray, secret: bytes) -> int:
     return matched
 
 
+@dataclass
+class CargoMemory:
+    root: Path
+    limit: int
+    initial: os.statvfs_result
+    peak: int = 0
+    program_peak: int = 0
+    temporary_peak: int = 0
+    error: str = ''
+
+    def check_capacity(self) -> None:
+        free = self.initial.f_bavail * self.initial.f_frsize
+        if free < self.limit:
+            raise RuntimeError(f'The temporary memory folder {self.root} has {free / 2**30:.6g} GiB free. '
+                               + f'The Cargo box limit is {self.limit / 2**30:.6g} GiB.')
+
+    def sample(self, programs: int) -> None:
+        if self.error:
+            raise RuntimeError(self.error)
+        space = os.statvfs(self.root)
+        # Each box runs one job. This includes open files that the job already unlinked.
+        files = max(0, self.initial.f_bavail - space.f_bavail) * space.f_frsize
+        self.program_peak = max(self.program_peak, programs)
+        self.temporary_peak = max(self.temporary_peak, files)
+        self.peak = max(self.peak, programs + files)
+        if self.peak > self.limit:
+            self.error = (f'The Cargo box reached its memory limit. Programs {programs / 2**30:.4g} GiB, '
+                          f'temporary files {files / 2**30:.4g} GiB, limit {self.limit / 2**30:.4g} GiB')
+        if self.error:
+            raise RuntimeError(self.error)
+
+    def summary(self) -> str:
+        capacity = self.initial.f_blocks * self.initial.f_frsize
+        return (f'Cargo memory bytes tmp_peak={self.temporary_peak} '
+                f'root_size={capacity} program_peak={self.program_peak}')
+
+
 def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, seconds: float,
         memory_mib: float) -> dict[str, object]:
     from scripts.aws_target.gpu_size_trial import check_nextest_pass, nextest_options
@@ -227,13 +264,13 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
     deadline = started + seconds
     prepared: float | None = None
     report = {key: task[key] for key in ('cargo_commit', 'cargo_tree', 'arguments', 'nextest_version')}
-    report.update(gate_started_at=time.time(), verdict='error', exit_code=-1, passed=0, failed=0, skipped=0,
+    report.update(gate_started_at=time.time(), verdict='error', memory_peak_bytes=0, exit_code=-1, passed=0, failed=0, skipped=0,
                   crates={}, preparation_s=0., build_s=0., test_s=0.)
     sessions: set[int] = set()
     sampling = Lock()
-    peak = 0.
+    limit = int(memory_mib * 1024**2)
     next_sample = 0.
-    private = {name: str(root / name) for name in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR')}
+    private = {name: str(root / name) for name in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR')}
     env = {name: os.environ[name] for name in ('PATH', 'LANG', 'LC_ALL', 'LOCALE_ARCHIVE', 'USER', 'LOGNAME',
            'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'NIX_PATH', 'NIX_REMOTE', 'NIX_SSL_CERT_FILE',
            'SSL_CERT_FILE', 'TZDIR') if name in os.environ}
@@ -323,8 +360,11 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
         _ = file.seek(0)
         return b''.join(iter(lambda: file.read(65536), b'')).decode(errors='replace')
 
+    def sample() -> None:
+        memory.sample(int(sum(process_memory_mib(sessions).values()) * 1024**2))
+
     def command(words: list[str], *, test: bool = False) -> tuple[str, str]:
-        nonlocal peak, next_sample
+        nonlocal next_sample
         if time.monotonic() >= deadline:
             raise TimeoutError('The Cargo box reached its time limit')
         with tempfile.TemporaryFile(dir=root) as output, tempfile.TemporaryFile(dir=root) as errors:
@@ -338,15 +378,15 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
                         while True:
                             with sampling:
                                 if time.monotonic() >= next_sample:
-                                    peak = max(peak, sum(process_memory_mib(sessions).values()))
+                                    sample()
                                     next_sample = time.monotonic() + .1
-                            if peak > memory_mib:
-                                raise RuntimeError('The Cargo box reached its memory limit')
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
                                 raise TimeoutError('The Cargo box reached its time limit')
                             try:
-                                code = child.wait(timeout=min(remaining, .2))
+                                code = child.wait(timeout=min(remaining, .1))
+                                with sampling:
+                                    sample()
                                 break
                             except subprocess.TimeoutExpired:
                                 if test:
@@ -379,7 +419,8 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
                 return raw(output), raw(errors)
             return raw(output) if '--version' in words else '', ''
 
-    try:
+    def execute(tmp: str) -> None:
+        nonlocal secret_bytes, known, prepared
         entries = ledger.mapping(task['test_environment'])
         secrets = sorted({part for k, v in entries.items() if CREDENTIAL.fullmatch(k) and isinstance(v, str)
                           for part in v.splitlines() if part},
@@ -394,6 +435,8 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
             raise ValueError('Invalid cargo-nextest version')
         for folder in private.values():
             Path(folder).mkdir(mode=0o700)
+        private['TMPDIR'] = tmp
+        env['TMPDIR'] = tmp
         toolchain = ledger.mapping(cast(object, tomllib.loads((source / 'rust-toolchain.toml').read_text())['toolchain']))
         install = ['rustup', 'toolchain', 'install', ledger.text(toolchain, 'channel'), '--profile', 'minimal', '--no-self-update']
         for component in string_list(toolchain.get('components', [])):
@@ -473,7 +516,9 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
             report['verdict'] = 'fail'
         else:
             raise RuntimeError(f'Cargo nextest stopped without a test verdict (exit {code})')
-    except (OSError, ValueError, RuntimeError, KeyError, StopIteration, TypeError) as error:
+
+    def record_error(error: Exception) -> None:
+        report['verdict'] = 'error'
         if prepared is None:
             report['preparation_s'] = time.monotonic() - started
         elif not report['build_s'] and not report['test_s']:
@@ -485,6 +530,24 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
                 write_log(reason)
         except OSError as log_error:
             error.add_note(f'Cannot write the Cargo log. {log_error}')
-    report.update(gate_finished_at=time.time(), gate_s=time.monotonic() - started,
-                  memory_peak_bytes=int(peak * 1024**2))
+
+    try:
+        memory_root = build_folders.configured_gate_root()
+        memory = CargoMemory(memory_root, limit, os.statvfs(memory_root))
+        try:
+            memory.check_capacity()
+            with tempfile.TemporaryDirectory(dir=memory_root) as tmp:
+                execute(tmp)
+        finally:
+            report['memory_peak_bytes'] = memory.peak
+            original = sys.exception()
+            try:
+                write_log(memory.summary())
+            except OSError as log_error:
+                if original is None:
+                    raise
+                original.add_note(f'Cannot write the Cargo memory log. {log_error}')
+    except (OSError, ValueError, RuntimeError, KeyError, StopIteration, TypeError) as error:
+        record_error(error)
+    report.update(gate_finished_at=time.time(), gate_s=time.monotonic() - started)
     return report

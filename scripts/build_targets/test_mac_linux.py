@@ -661,7 +661,6 @@ class GuestLimitTests(unittest.TestCase):
     home: Path = Path()
     copy: Path = Path()
     sibling: Path = Path()
-    tmp: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -671,23 +670,23 @@ class GuestLimitTests(unittest.TestCase):
         self.home = self.root / 'home'
         self.copy, self.sibling = self.home / 'build/claude/unit/1', self.home / 'build/claude/unit/2'
         # The runner makes the run tool folder in the copy target folder.
-        self.tmp = self.copy / 'target/runtime/tmp'
-        for folder in (self.home / '.ssh', self.sibling, self.tmp):
+        for folder in (self.home / '.ssh', self.sibling, self.copy / 'target/runtime'):
             folder.mkdir(parents=True)
         _ = (self.home / '.ssh/id_fixture').write_text('key\n')
         for folder in (self.copy, self.sibling):
             _ = (folder / 'source.txt').write_text(f'copy {folder.name}\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'HOME': str(self.home)})))
 
-    def run_limited(self, argv: list[str], tmp: Path | None = None) -> tuple[int, str, str]:
+    def run_limited(self, argv: list[str], size: int = 2 * 1024**2) -> tuple[int, str, str]:
         """Run the argv as the runner does: the status, the stream standard output and the runner stderr."""
         runtime = self.copy / 'target/runtime'
-        environment = {**os.environ, 'HOME': str(runtime / 'home'), 'TMPDIR': str(self.tmp),
+        environment = {**os.environ, 'HOME': str(runtime / 'home'), 'TMPDIR': '/tmp',
                        'CARGO_HOME': str(runtime / 'home/.cargo'), 'RUSTUP_HOME': str(runtime / 'home/.rustup'),
                        'CARGO_TARGET_DIR': str(self.copy / 'target')}
         output, errors = self.root / 'output', io.StringIO()
         with standard_output(output), redirect_stderr(errors):
-            status = mac_linux.run_limited(tmp or self.tmp, argv, self.copy, environment, 'fixture')
+            status = mac_linux.run_limited(mac_linux.GuestTemporaryStorage(size), argv, self.copy,
+                                           environment, 'fixture')
         return status, output.read_text(), errors.getvalue()
 
     def test_a_hand_made_argv_reads_and_writes_only_its_copy_and_has_no_network(self) -> None:
@@ -703,13 +702,50 @@ class GuestLimitTests(unittest.TestCase):
         # The sibling copy and the key do not exist for the program. It writes its copy, its output folder and its
         # own /tmp, and not the root of the limit; and it reaches no port outside.
         self.assertEqual(output, f'{mac_linux.run_start_line("fixture")}\ncopy 1 no no yes yes yes no no\n')
-        self.assertEqual([(self.copy / 'written').exists(), (self.copy / 'target/built').exists(),
-                          (self.tmp / 'written').exists()], [True, True, True])
+        self.assertEqual([(self.copy / 'written').exists(), (self.copy / 'target/built').exists()], [True, True])
         self.assertEqual([path for path in outside if path.exists()], [])
+
+    def test_private_tmp_survives_only_until_the_command_ends(self) -> None:
+        program = """
+import errno, os, signal, sys
+with open(os.environ['TMPDIR'] + '/payload', 'xb', buffering=0) as file:
+    file.write(bytes(1024**2))
+    if sys.argv[1] == 'kill':
+        print(os.readlink('/proc/self/ns/mnt'), flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+    if sys.argv[1] == 'full':
+        file.write(bytes(1024**2))
+        try:
+            file.write(b'x')
+        except OSError as error:
+            if error.errno == errno.ENOSPC:
+                sys.exit(42)
+            raise
+"""
+        for case, expected in (('kill', 137), ('fits', 0), ('full', 42), ('missing', 127), ('no-newline', 7)):
+            with self.subTest(case=case):
+                argv = [os.path.realpath(sys.executable), '-IS', '-c', program, case]
+                if case == 'missing':
+                    argv = ['/missing-command']
+                elif case == 'no-newline':
+                    argv = ['/bin/sh', '-c', 'printf failed; exit 7']
+                status, output, errors = self.run_limited(argv)
+                self.assertEqual(status, expected, output + errors)
+                if expected:
+                    last = 'failed' if case == 'no-newline' else ''
+                    self.assertTrue(output.endswith(last + '\n/tmp was in memory with a limit of 0.00195312 GiB.\n'), output)
+                else:
+                    self.assertEqual(output, mac_linux.run_start_line('fixture') + '\n')
+                if case == 'kill':
+                    namespace = output.splitlines()[1]
+                    self.assertRegex(namespace, r'^mnt:\[\d+\]$')
+                    for link in Path('/proc').glob('[0-9]*/ns/mnt'):
+                        with suppress(FileNotFoundError, PermissionError, ProcessLookupError):
+                            self.assertNotEqual(os.readlink(link), namespace, str(link))
 
     def test_a_limit_that_bwrap_cannot_set_up_starts_nothing_and_refuses_the_run(self) -> None:
         mark = self.copy / 'ran'
-        status, output, errors = self.run_limited(['touch', str(mark)], tmp=self.root / 'missing-tmp')
+        status, output, errors = self.run_limited(['touch', str(mark)], size=0)
         self.assertEqual((status, output), (1, f'{mac_linux.run_refused_line("fixture")}\n'))
         self.assertIn(mac_linux.BWRAP_FAILED.format(status=1), errors)
         self.assertFalse(mark.exists())

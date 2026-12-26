@@ -249,13 +249,16 @@ The guest prints a lock line with the attempt to stderr when it has taken the ru
 A failed lock step exits with `GUEST_NOT_LOCKED_STATUS`.
 The guest runs the argv under the read limit (`run_limited`), not in the gate sandbox.
 The limit binds the system folders, the guest PATH folders, the fixed checkout, and the Cargo folders.
-It binds the run temp folder as `/tmp`.
+The guest mounts a private memory file system at `/tmp` and sets `TMPDIR=/tmp`.
+Its size limit is half the guest memory, up to 8 GiB.
 The program environment puts the run home, `CARGO_HOME`, `RUSTUP_HOME` and `CARGO_TARGET_DIR` in the copy, so the rest of the guest home, the other numbered copies and the main checkout are hidden.
 The limit binds no path that holds the guest home (`Path.home()` of the runner).
 When `bwrap` is missing or does not set up the limit (`setup_failed`), the guest prints the cause and the refused line, so `wait_for_start` raises `GuestRefusedCommand` and the attempt ends as a refusal that names `bwrap`.
 Natedev keeps the end of the guest output, and a cargo failure from offline mode ends the attempt as the natedev no network refusal.
-`/bin/sh` in the limit prints the start line with the attempt, then runs the argv (`START_SHELL`), so a limit that `bwrap` does not set up prints no start line.
-`GuestCommand.start` returns at that line, and a stream that ends before it is a start failure with the guest output.
+After bubblewrap prepares the sandbox, `START_SHELL` prints the start line with the attempt ID.
+The shell uses `exec` to start the command.
+If the command exits with a nonzero status, the guest adds the `/tmp` limit to the output and returns that status.
+`GuestCommand.start` returns when it reads the start line. If the stream ends earlier, the runner reports a start failure with the guest output.
 A stream that ends before the lock line with `GUEST_NOT_LOCKED_STATUS` raises `GuestNotLocked`, and `finish` proves no end.
 The gate route still proves the end after a failed lock step.
 The guest runs the argv in its fixed checkout and streams the output to the caller.
