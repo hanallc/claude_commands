@@ -1,6 +1,7 @@
 """Test the review lines in List history."""
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from unittest.mock import patch
@@ -62,7 +63,10 @@ class HistoryLinkTests(ListPageFixture):
         detail = list_page.render_item_detail(
             self.root / "reviews", list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id)),
             status=change_page.DeliveryStatus(self.root / "reviews"), review_records={}).decode()
-        self.assertIn(f"Linked: List {holder.number} Read the proposal", detail)
+        self.assertIn(f"Linked: List {holder.number} Read the proposal", re.sub(r"<[^>]+>", "", detail))
+        # The number opens the other item, as in each text of an item.
+        line = detail.split("Linked: List ", 1)[1].split("</div>", 1)[0]
+        self.assertIn(f'data-list-linked-card aria-haspopup="dialog" href="{list_page.item_card_href(list_page.ListRecord(MORTY.id, holder))}"', line)
 
     def test_counts_before_other_items(self) -> None:
         link = linked("proposal/1", "runner/C2", "investigation/1", "runner/C3", "question/2",

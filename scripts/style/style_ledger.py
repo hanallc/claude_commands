@@ -902,8 +902,8 @@ class BareDuplicate:
 @dataclass(frozen=True)
 class SupersedingJudgment:
     """The newest judgment at a finding's cell under the rule's current text, also newer than its own: an exception
-    for a filed finding, any verdict for an unfiled one. Under the text the finding was judged under, it is another
-    ticket's judgment of a changed file, which did not hold the finding."""
+    for a filed finding, any verdict except held for an unfiled one. Under the text the finding was judged under, it
+    is another ticket's judgment of a changed file. A held judgment never settles an older finding."""
 
     judgment_id: int
     verdict: Verdict
@@ -3278,9 +3278,10 @@ class Ledger:
     def ticket_yield(self, id: str, path: str) -> tuple[str, ...]:
         """Give up the assigned ticket's work on path, and return the proposal findings that the yield frees.
 
-        The ticket's verdicts and unfiled held findings on path go. A proposal ticket also yields its findings at path:
-        each stays filed under its decision with no build ticket, so a later proposal ticket takes it, and this ticket
-        no longer lists it. It refuses a path with no finding of the ticket, a path that holds every finding the ticket
+        The ticket's verdicts on path go, so path is read again. Every finding stays, and each finding that such a
+        verdict withdrew opens first. A proposal ticket also yields its findings at path: each stays filed under its
+        decision with no build ticket, so a later proposal ticket takes it, and this ticket no longer lists it. It
+        refuses a path with no finding of the ticket, a path that holds every finding the ticket
         has left, and a yield that a kept finding can need. A structure ticket refuses. A recorded
         yield changes nothing. The git reads run before the write lock; if the ticket, its findings or the commit they
         read change before the lock, the yield starts again.
@@ -5620,8 +5621,7 @@ class Ledger:
         """The newest judgment at the cell under the finding's rule text, when another ticket recorded it after the
         finding was held (or followed), reading the cell's inputs at tip, which the holding ticket never judged there;
         for a followed finding whose holding ticket never judged its new cell, any such judgment of the inputs at tip.
-        A ticket that holds the finding again takes it over, so that judgment read the changed file and did not hold
-        it."""
+        A held judgment never settles an older finding. A ticket that holds the finding again takes it over."""
         request: dict[str, object] = {
             "id": finding.finding_id, "rule": finding.rule, "path": finding.path, "ticket": finding.ticket,
             "pin": finding.rule_blob, "current": definition.blob, "tier": definition.tier,
@@ -6882,7 +6882,10 @@ class Ledger:
                 return CleanCellHeldCorrection(ticket, rule, path, judgment_id, tuple(_json_strings(previous)),
                                                HeldCellCorrectionState.ALREADY_CORRECTED)
             identities = self._open_cell_finding_ids(rule, path, self.synced_commit())
-            _ = _decision(self._ticket_writer, "record-correctable", ticket, rule, path, identities)
+            # The reply adds each finding that this judgment, or an earlier clean or waived judgment
+            # of the ticket for the cell, withdrew. The correction opens these.
+            identities = tuple(cast(list[str], _decision(
+                self._ticket_writer, "record-correctable", ticket, rule, path, identities)))
             state = HeldCellCorrectionState.WOULD_CORRECT
             if mode == HeldCellCorrectionMode.APPLY:
                 self._apply_rust_ticket("correct", {

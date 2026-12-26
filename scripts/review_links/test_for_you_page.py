@@ -314,6 +314,7 @@ class ForYouStudioTests(ListPageFixture):
         refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
         action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
         target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
+        links = item_links.LinkTargets({3184: target}, frozenset())
         ask = list_records.Ask("A2", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
         go = list_page.go_request_row(list_page.ListRecord(MORTY.id, item), ask, requesters)
         for kind, row in (
@@ -326,7 +327,7 @@ class ForYouStudioTests(ListPageFixture):
             ("Go", go),
         ):
             with self.subTest(kind=kind):
-                card = for_you_page.card(row, names=names, requesters=requesters, targets={3184: target})
+                card = for_you_page.card(row, names=names, requesters=requesters, targets=links)
                 chain = chain_of(card)
                 for role, member in (("Unit", unit), ("Showrunner", OWNER), ("Producer", MORTY)):
                     self.assertIn(f"{role} ", chain)
@@ -341,9 +342,57 @@ class ForYouStudioTests(ListPageFixture):
                 if kind == "refusal":
                     self.assertIn("<dt>Then</dt><dd>Workshop continues its work</dd>", facts)
                 self.assertIn(href.replace("&", "&amp;"), card)
+        tagged = replace(links, tags=frozenset({"gpuhana"}))
+        words = "See #3184 and #gpuhana, not #other."
+        linked = item_links.link_html(words, tagged, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        self.assertEqual(linked.count("<a "), 2)
+        decision = WordDecision(words, words, words)
+        request = RebuildRequest("mac", words, unit.name, "2026-11-19T01:00:00+00:00", "", unit.id)
+        effect = update_registration.RefusalAnswer("Keep #3184", words)
+        for kind, row, fields, texts in (
+            ("manual", action, "", 3),
+            ("word", replace(action, tab="Release", decision=decision), "", 5),
+            ("rebuild", replace(action, key="rebuild/mac", kind="rebuild", requests=(request,)), "", 4),
+            ("legacy", question, "", 3),
+            ("refusal", replace(question, refusal=replace(refusal, context=words, answers=(effect,))), "", 4),
+            ("Go", go, "<input>", 3),
+        ):
+            with self.subTest(kind=kind, check="links"):
+                named = replace(row, title=words, reason=words, waits=words, command="echo #3184 #gpuhana")
+                card = for_you_page.card(named, names=names, requesters=requesters, targets=tagged, go_fields=fields)
+                self.assertEqual(card.count(linked), texts)
+                self.assertEqual(card.count("#gpuhana</a>"), texts)
+                if kind in ("manual", "word", "rebuild"):
+                    self.assertIn("echo #3184 #gpuhana</code>", card)
+        _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+        plain = (action.title, action.waits)
+        for (title, waits), reasons, reads, numbers, tags in (
+            (plain, (words,) * 4, 1, 4, 4),
+            (plain, ("See #3184.",) * 4, 0, 4, 0),
+            (plain, ("Open fence ``` text", words, "Other ``` text", "Check the totals."), 1, 1, 1),
+            (("Open fence ``` text", words), (*("Other ``` text",) * 3, "Check the totals."), 1, 3, 3),
+            (plain, ("The key is ` here.\n\nSee #3184 and #gpuhana.\n\nPress ` again.", *("Check the totals.",) * 3), 1, 1, 1),
+            (plain, (*("Check the totals.",) * 3, "The key is ` here. Press ` then see #3184 and #gpuhana or press ` again."), 1, 1, 1),
+        ):
+            with (self.subTest(title=title, reasons=reasons), patch.object(the_list, "known_tags", wraps=the_list.known_tags) as read_tags,
+                  patch.object(the_list, "display_list_references", wraps=the_list.display_list_references) as read_items):
+                rows = tuple(replace(action, key=f"action/{index}", title=title, waits=waits, reason=reason, item=NoActionListItem.ABSENT)
+                             for index, reason in enumerate(reasons[:3]))
+                markup = for_you_page.render(snapshot=for_you.ForYouSnapshot(rows, (), members=names.members),
+                                             go_rows=(for_you_page.GoRow(replace(go, reason=reasons[3]), "<input>"),)).decode()
+                self.assertEqual((read_tags.call_count, read_items.call_count), (reads, 1))
+                # The Item field of the Go row has one more link.
+                self.assertEqual(markup.count(">#3184</a>"), numbers + 1)
+                self.assertEqual(markup.count("#gpuhana</a>"), tags)
+        with self.subTest(check="a second page read"):
+            _ = the_list.refresh_list_projections()
+            with patch.object(the_list, "_load", side_effect=AssertionError("read an unchanged record")):
+                for _ in range(2):
+                    markup = for_you_page.render(snapshot=for_you.ForYouSnapshot((action,), (), members=names.members), go_rows=()).decode()
+                    self.assertIn(">#3184</a>", markup)
         with self.subTest(kind="Go controls"):
             def go_card() -> str:
-                return for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
+                return for_you_page.card(go, names=names, requesters=requesters, targets=links,
                                          go_fields='<input type="hidden" name="ask" value="A2">')
 
             card = go_card()
