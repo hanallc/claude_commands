@@ -911,6 +911,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         with self.list_stop():
             status, _, reply = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
             self.assertEqual((status, reply.get("hold")), (202, hold))
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         self.move_change(case, row)
         self.assertEqual(self.server.review_attempts.start_save(attempt), hold)
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
@@ -919,7 +920,6 @@ class MovedSaveTests(ReviewLinksServerFixture):
             notice, = [event.what for event in saved.log if isinstance(event.what, list_records.PageFeedback)]
             self.assertEqual((notice.request, notice.state), (hold, "sent"))
             self.assertIn(words, notice.words)
-            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
             folder = self.server.store_folder / send_hold.HOLD_FOLDER
             _ = (folder / f"{hold}.json").write_text("{")
             attempts = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
@@ -929,10 +929,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 restarted.recover()
                 path = f"{send_hold.HOLD_PATH}/{hold}"
                 self.assertEqual(self.held_http("GET", path)[0], 404)
-                self.assertEqual(self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers),
-                                 (202, "held", {"hold": hold, "seconds": 0}))
-                status, _, result = self.held_result(path)
-                self.assertEqual((status, result.get("studio_url")), (200, url), result)
+                status, _, result = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
+                self.assertEqual((status, result.get("outcome"), result.get("studio_url")), (200, "saved", url), result)
+                self.assertEqual(notice.action, "moved-form")
                 self.assertEqual(attempts.outcome(attempt, case.status), serve.SavedReviewAttempt(True, hold, studio_url=url))
             send.assert_called_once()
         self.assertEqual(list_records.load(row.keeper, row.item.id), saved)

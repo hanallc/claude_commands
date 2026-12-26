@@ -1720,12 +1720,11 @@ class ReviewSaveAttempts:
         lease = object()
         with self._lock:
             record, receipt = self._record(attempt)
-            if admitting_hold and (isinstance(receipt, HeldReviewSave)
-                                   or isinstance(receipt, ReservedResponseSave) and record not in self._active):
+            if admitting_hold and isinstance(receipt, HeldReviewSave):
                 admitted = ReviewSaveAdmission.ACCEPTED
             elif (record in self._active
                   or isinstance(receipt, (HeldReviewSave, ReservedResponseSave)) and not from_hold
-                  or isinstance(receipt, HeldReviewSave) and receipt.replay_state is not ReviewSaveAttemptState.PENDING
+                  or isinstance(receipt, HeldReviewSave) and receipt.replay_state is ReviewSaveAttemptState.REPLAY_INTERRUPTED
                   or isinstance(receipt, SavedReviewAttempt) and isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress)):
                 admitted = ReviewSaveAttemptState.PENDING
             elif (receipt is ReviewSaveAdmission.UNRECORDED or isinstance(receipt, (HeldReviewSave, ReservedResponseSave))
@@ -1865,8 +1864,8 @@ class ReviewSaveAttempts:
                 with self._lock:
                     del self._active[record]
 
-    def hold(self, attempt: str, request_id: str, submit: Callable[[str], send_hold.HeldFields],
-             damaged_hold: Callable[[str], bool] = lambda _: False) -> send_hold.HeldFields | ReviewSaveOutcome:
+    def hold(self, attempt: str, request_id: str, submit: Callable[[str], send_hold.HeldFields]
+             ) -> send_hold.HeldFields | ReviewSaveOutcome:
         if not attempt:
             return submit(request_id)
         with self._lock:
@@ -1885,13 +1884,10 @@ class ReviewSaveAttempts:
             if isinstance(receipt, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                 return receipt
             if isinstance(receipt, ReservedResponseSave):
-                if receipt.hold_id != hold_id or not damaged_hold(hold_id):
-                    return ReviewSaveAttemptState.PENDING
+                return ReviewSaveAttemptState.PENDING
             if isinstance(receipt, HeldReviewSave) and (receipt.replay_started
                                                        or receipt.replay_state is not ReviewSaveAttemptState.PENDING):
-                # A damaged file makes submit check the action receipt. An absent file starts a new save.
-                if not damaged_hold(hold_id):
-                    return {'hold': hold_id, 'seconds': 0}
+                return {'hold': hold_id, 'seconds': 0}
             try:
                 held = submit(hold_id)
             except OSError as error:
@@ -5583,10 +5579,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                  ReviewSaveAttemptState.MISSING) and self.list_mark_read_saved(server, source, words):
                     outcome = SavedReviewAttempt(True)
             elif (outcome is ReviewSaveAttemptState.PENDING
-                  and isinstance(interrupted := server.review_attempts.interrupted(attempt), InterruptedReviewSave)
-                  and isinstance(saved := self.recover_review(server, key, words, interrupted, attempt), SavedReviewAttempt)):
-                outcome = saved
-                server.review_attempts.finish(attempt, outcome)
+                  and isinstance(interrupted := server.review_attempts.interrupted(attempt), InterruptedReviewSave)):
+                outcome = self.recover_review(server, key, words, interrupted, attempt)
         except (OSError, ValueError) as error:
             print(f"review-links Review save outcome: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The save outcome is unavailable."})
@@ -5617,19 +5611,44 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def recover_review(self, server: ReviewLinksServer, key: str, words: str,
                        interrupted: InterruptedReviewSave, attempt: str
                        ) -> SavedReviewAttempt | Literal[ReviewSaveAttemptState.PENDING]:
-        if not review_items.moved_change(key):
-            if self.review_save_logged(server, key, words, interrupted.since):
-                return SavedReviewAttempt(bool(words.strip()), interrupted.hold_id)
+        if review_items.moved_change(key):
+            request = (interrupted.hold_id if isinstance(interrupted.hold_id, str)
+                       else server.review_attempts.original_request(attempt))
+            decide = cast(Callable[[Path, str, dict[str, str], str, str, str, float], moved_saves.Decision],
+                          import_module("scripts.review_links.save_receipts").decide)
+            result = decide(server.review_cache.root, review_page.PAGE_PATH, {"feedback": words}, key, request, attempt, 0)
+            if not isinstance(result.receipt, send_hold.Done):
+                return ReviewSaveAttemptState.PENDING
+            url = str(result.receipt.response.get("studio_url", ""))
+        elif self.review_save_logged(server, key, words, interrupted.since):
+            url = ""
+        else:
             return ReviewSaveAttemptState.PENDING
-        request = (interrupted.hold_id if isinstance(interrupted.hold_id, str)
-                   else server.review_attempts.original_request(attempt))
-        decide = cast(Callable[[Path, str, dict[str, str], str, str, str, float], moved_saves.Decision],
-                      import_module("scripts.review_links.save_receipts").decide)
-        result = decide(server.review_cache.root, review_page.PAGE_PATH, {"feedback": words}, key, request, attempt, 0)
-        if isinstance(result.receipt, send_hold.Done):
-            return SavedReviewAttempt(bool(words.strip()), interrupted.hold_id,
-                                      studio_url=str(result.receipt.response.get("studio_url", "")))
-        return ReviewSaveAttemptState.PENDING
+        saved = SavedReviewAttempt(bool(words.strip()), interrupted.hold_id, studio_url=url)
+        server.review_attempts.finish(attempt, saved)
+        return saved
+
+    def recover_damaged_hold(self, server: ReviewLinksServer, path: str, body: bytes, hold: str, attempt: str) -> None:
+        """Check the saved action without adding the press to the queue."""
+        try:
+            interrupted = server.review_attempts.interrupted(attempt)
+            if not isinstance(interrupted, InterruptedReviewSave) or interrupted.hold_id != hold:
+                return
+            form = list_page.split_answer_read(body)[0].decode("utf-8")
+            if path in CARD_SAVE_PATHS:
+                fields = review_page.review_fields(form)
+                if self.signed_review_save(fields):
+                    _ = self.recover_review(server, fields["row"][0], fields["feedback"][0], interrupted, attempt)
+            elif path in LIST_ACTION_PATHS:
+                fields = parse_qs(form, keep_blank_values=True)
+                if fields.get("action") != ["read"]:
+                    return
+                fields.setdefault("request", [send_hold.action_id(hold)])
+                address = list_page.ListActionRequest.read(server.root, fields)
+                if self.list_mark_read_saved(server, address, fields.get("words", [""])[0]):
+                    server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold))
+        except (OSError, ValueError) as error:
+            print(f"review-links damaged hold {hold}: {error}", file=sys.stderr)
 
     @staticmethod
     def review_save_logged(server: ReviewLinksServer, key: str, words: str, since: datetime) -> bool:
@@ -8104,11 +8123,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         if request_id and server.send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
                             self.confirmed_reply(key)
                             return
+                        if review_attempt and server.send_holds.damaged_hold(key):
+                            self.recover_damaged_hold(server, route.path, body, key, review_attempt)
                         with server.review_attempts.processing(review_attempt, admitting_hold=True) as admission:
                             if admission is not ReviewSaveAdmission.ACCEPTED:
                                 self.review_attempt_reply(admission, hold_admission=True)
                                 return
-                            held = server.review_attempts.hold(review_attempt, key, submit, server.send_holds.damaged_hold)
+                            held = server.review_attempts.hold(review_attempt, key, submit)
                     if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                         self.review_attempt_reply(held, hold_admission=True)
                     else:
