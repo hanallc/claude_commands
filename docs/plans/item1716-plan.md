@@ -475,12 +475,13 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 
 The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). `docs/as-built/agent-registry.md` describes the result. The code was on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
 
-### Phase 10 — Build the Accounts move form  · status: todo
+### Phase 10 — Build the Accounts move form  · status: merged into List 6250
 
 **Depends on:** Phase 5
-**Waits for:** nate's approval of the move form mockup (sent to brain).
 
 Phase 5 connects the endpoint and its recovery. This phase changes the live page form. The mockup is `mockup/mockup_5c.png` in the phase 5 run folder.
+
+List 6250 (gomez) finishes this phase. Its commit `c2edbfd360` has all of the open rest: the words of the preview, the Cancel outline, "Before move" in a receipt, and the removal of `NextJobProfileRevision`. It is not on main yet (December 26).
 
 #### State on main (December 24)
 
