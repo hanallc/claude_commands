@@ -835,9 +835,7 @@ def await_approval(item: Item, revision: str) -> None:
 
 def notice_waits(item: Item) -> bool:
     """Find a notice that the page server sends again on its timer. It repeats an assignment only at its start."""
-    return any(notice.can_deliver() and not notice.assignment_notice
-               and (notice.state == "pending" or notice.action_words_unconfirmed
-                    or notice.state == "alerted" and notice.retry_after_alert)
+    return any(not notice.assignment_notice and list_page.feedback_waits(notice)
                for notice in the_list.feedback_requests(item.record).values())
 
 
@@ -1305,6 +1303,19 @@ def first_operations(part: Part, first: int) -> tuple[Operation, ...]:
     return part.operations if first == ALL_OPERATIONS else part.operations[:first]
 
 
+def settle_copied_notices() -> None:
+    """Keep server recovery of copied notices out of the first operation."""
+    def sent(item: list_records.ListItem, notice: list_records.PageFeedback) -> list_records.PageFeedback:
+        del item
+        return replace(notice, state="sent", alerted_to="", failed_recipients=(), action_words_unconfirmed=False)
+
+    for row in the_list.display_list_records(include_closed=True):
+        for notice in the_list.feedback_requests(row.item).values():
+            if list_page.feedback_waits(notice):
+                the_list.deliver_feedback(row.keeper, row.item.id, notice.request, sent,
+                                          retry_words=notice.action_words_unconfirmed)
+
+
 def main(revision: str, part: Part, first: int) -> int:
     """Run the first operations of one part in the box."""
     operations = first_operations(part, first)
@@ -1313,6 +1324,7 @@ def main(revision: str, part: Part, first: int) -> int:
     roles = make_roles(part.roles)
     # Only the copy uses the new model. The setting of the real List does not change.
     list_settings.write_model(list_records.folder(staff.list_keeper_id()), list_settings.Model.NEW)
+    settle_copied_notices()
     _ = the_list.refresh_list_projections()
     with PageServer() as server, ExitStack() as resources:
         pages = Pages(server)

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from scripts.list_copy.inside import ScriptedRole
 from scripts.list_copy.proof import Item, Page
 from scripts.list_copy.validation_actions import (
     KEEPER, PRODUCER, AnswerQuestion, BrokenWrite, FailedSend, FileQuestion, MoveUp, OldStep, Operation, Part, Press,
-    Refusal, RestoreFile, Together, Tool, WriteFile,
+    Refusal, RestartPages, RestoreFile, Together, Tool, WriteFile,
 )
 from scripts.list_copy.validation_list import BASE, PARTS
 from scripts.list_copy.validation_plans import Line, approve, stopped
@@ -611,6 +612,61 @@ class RunTests(unittest.TestCase):
                     result = run.run(Operation("take", (), action), validation.START)
                     self.assertEqual(bool(result.failures), failed, result.failures)
                     self.assertEqual(result.refusal, reason if not failed else "")
+
+    def test_a_waiting_notice_of_a_copied_item_is_not_in_the_first_operation(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_the_list.MORTY.id
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+        _ = shutil.copyfile(conf.repository_root() / "config/list_copy.conf", conf.path(manifest.CONFIG))
+
+        def add(title: str) -> list_records.ListItem:
+            notice = list_records.PageFeedback("a" * 32, title, recipient=RUNNER.id, action="owner-assignment")
+            return the_list.add(keeper, title, owner=RUNNER.id, source="nate", assignment_notices=lambda item: (notice,),
+                                changes={"item_type": list_records.ItemType.ENHANCEMENT, "producer": OTHER.id})
+
+        def send(recipient: staff.StaffRow, text: str) -> the_list.AssignmentDelivery:
+            add_outbox_line(root, ("--to", recipient.id, "--text", text), "SENT")
+            return the_list.AssignmentDelivery.ACCEPTED
+
+        class RecoveryServer(inside.PageServer):
+            @override
+            def start(self) -> None:
+                list_page.recover_pending(root / "ledger")
+                if lost:
+                    added.append(add("Test item"))
+
+        @contextmanager
+        def server() -> Generator[RecoveryServer]:
+            # Defer startup recovery until the operation restarts the server.
+            yield RecoveryServer()
+
+        for lost in (False, True):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            added: list[list_records.ListItem] = []
+            operation = Operation("restart", (), RestartPages(), makes=("task",) if lost else ())
+            with (self.subTest(lost=lost), temporary_run(root) as run,
+                  patch.object(staff, "list_keeper_id", return_value=keeper),
+                  patch.object(validation, "make_roles", return_value=run.roles),
+                  patch.object(validation, "PageServer", server),
+                  patch.object(validation.Pages, "read", return_value={}),
+                  patch.object(validation, "work_read", return_value={}),
+                  patch.object(the_list, "_send_assignment_notice", send)):
+                if not lost:
+                    _ = add("Copied item")
+                status = validation.main("revision", Part("notice", (), (operation,)), 1)
+                report = read_report(root / "work/report")
+                self.assertEqual(status, 0, report["failures"])
+                result, = report["operations"]
+                if lost:
+                    item, = added
+                    notices = the_list.feedback_requests(list_records.load(keeper, item.id))
+                    self.assertEqual([(note.action, note.state) for note in notices.values()], [("owner-assignment", "pending")])
+                    self.assertEqual(result["outbox"], [])
+                else:
+                    self.assertEqual((result["records"], result["outbox"]), ({}, []))
+                self.assertEqual(validation.outbox_path().read_text(), "")
 
     def test_a_change_between_two_operations_is_a_failure_of_the_next_one(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
