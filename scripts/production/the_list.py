@@ -5316,6 +5316,7 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
 
 def save_question_registration(record: update_registration.QuestionRecord) -> None:
     keeper = staff.StaffId(record.path.parent.parent.name)
+    _finish_item_answers(keeper, list_records.load_question_item(record.path))
     with (_question_owner_lock(record.path.stem, record.owner),
           _LockedListStore.hold(keeper, store=list_records.question_store(record.path)) as locked):
         store = locked.records()

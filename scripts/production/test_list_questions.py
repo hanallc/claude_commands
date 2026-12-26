@@ -328,14 +328,27 @@ done_when_length: "0"
         self.assertEqual(self.store.path(item.id).read_bytes(), before)
 
     def test_interrupted_answer(self) -> None:
-        from scripts.review_links import list_page
+        from scripts.production import update_registration
+        from scripts.review_links import answer_sources, list_page
 
         write = record_store.NumberedRecords.write
         choices = (r.FoundWorkAnswer.START, r.FoundWorkAnswer.QUEUE)
-        routes = ("owner", "withdraw", "close", "same", "different", "restart", "locked-message")
+        registrations = {"registered-answer": "Use the blue switch.", "registered-close": ""}
+        routes = (*registrations, "owner", "withdraw", "close", "same", "different", "restart", "locked-message")
         for choice, child_saved, route in product(choices, (False, True), routes):
             with self.subTest(choice=choice, child_saved=child_saved, route=route):
-                identity = self.fixture.add().id
+                if route in registrations:
+                    members = staff.snapshot()
+                    path = the_list.allocate_question(RUNNER.id, members)
+                    fields = update_registration.OutstandingItem(
+                        since=START.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch",
+                        asked_by=RUNNER.id, question="Which switch?")
+                    record = update_registration.QuestionRecord(path, KEEPER, RUNNER.id, fields, "open")
+                    answer_sources.create_question(record, members)
+                    identity = path.stem
+                    self.assertIs(r.load(KEEPER, identity).state, r.ItemState.WORKING)
+                else:
+                    identity = self.fixture.add().id
                 key = KEEPER, identity
                 q = the_list.found_work(*key, RUNNER, WORK, request="ask")
                 before = set(self.store.folder().glob("L*.md"))
@@ -350,7 +363,16 @@ done_when_length: "0"
                     _ = the_list.answer_question(*key, q.question_id, choice, "Use Studio.", "original")
                 self.assertEqual(len(set(self.store.folder().glob("L*.md"))), len(before) + int(child_saved))
                 refusal_text = ""
-                if route == "owner":
+                if route in registrations:
+                    registered = update_registration.read_question_record(self.store.path(identity))
+                    outstanding = update_registration.outstanding_path_for_owner(registered.owner)
+                    with update_registration.outstanding_lock(outstanding):
+                        the_list.save_question_registration(replace(
+                            registered, status="closed", closing_action="answer", answer_words=registrations[route]))
+                    closed = r.load(*key)
+                    self.assertIs(closed.state, r.ItemState.CLOSED)
+                    self.assertIsInstance(closed.agent_questions[0].status, r.AgentQuestionAnswer)
+                elif route == "owner":
                     self.assertTrue(the_list.move_owner(*key, RUNNER.id, BOB.id, source="nate"))
                     self.assertEqual(r.load(*key).owner, BOB.id)
                 elif route == "close":
