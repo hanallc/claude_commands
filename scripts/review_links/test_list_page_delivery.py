@@ -2556,7 +2556,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                     def shown() -> str:
                         entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
-                        return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone))
+                        return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0))
 
                     with (patch.object(change_page, "send_to_staff", side_effect=send),
                           patch.object(change_page, "alert_delivery_failures", return_value=True)):
@@ -2590,7 +2591,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                 self.assertEqual(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed())
             entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
-            self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone)))
+            self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)))
 
     def saved_go(self, root: Path, kind: list_records.AskKind = list_records.AskKind.GO) -> tuple[list_records.ListItem, str, Path]:
         """Save one Go for OWNER. The result has the item, the Go id and the alert file."""
@@ -4567,6 +4569,57 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.check_unsaved_press("go", answers=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_other_items_change_while_a_press_is_not_saved(self) -> None:
+        """A refresh keeps the row, the words and the text of the press. After the save, the row gets its new title."""
+        for action, words, opens in (("tell", "Make the line shorter.", True), ("go", "Check the date too.", False),
+                                     ("read", "", True)):
+            with self.subTest(action=action, words=words, opens=opens):
+                line = NOT_SAVED if words else press_not_saved(action)
+                item, press = self.item_to_press(action)
+                other = self.add("Read the plan")
+                title = "document.querySelector('[data-list-item][data-number=\"NUMBER\"] .list-row').textContent.includes(TITLE)"
+
+                def rename(record: list_records.ListItem, name: str) -> str:
+                    _ = the_list.update(MORTY.id, record.id, {"title": name}, source="morty")
+                    return title.replace("NUMBER", str(record.number)).replace("TITLE", json.dumps(name))
+
+                close_item = the_list.close
+                with self.failing_saves() as (origin, errors, _, _):
+                    self.open_studio_review_fixture(origin, "#show=all")
+                    _ = self.studio_evaluate("window.testPage=true")
+                    self.press_on(item.number, press, words)
+                    toggle = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()"
+                    self.wait_for_press(item.number, press, count=1, line=line)
+                    if not opens:
+                        _ = self.studio_evaluate(toggle)
+                    own = rename(item, "Check the wide layout")
+                    # The first refresh replaces each changed row. The second one replaces only the row that changed again.
+                    for name in ("Read the long plan", "Read the short plan"):
+                        if action == "read" and name == "Read the short plan":
+                            # The open item closes while its press is not saved.
+                            _ = close_item(MORTY.id, item.id, "The test is complete.", source="nate")
+                        changed = rename(other, name)
+                        _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-saved'))")
+                        self.studio_wait(changed)
+                    self.assertIs(self.studio_evaluate(own), False)
+                    self.assertEqual(self.studio_evaluate(
+                        f"document.querySelectorAll('[data-list-item][data-number=\"{item.number}\"]').length"), 1)
+                    if not opens:
+                        _ = self.studio_evaluate(toggle)
+                    self.wait_for_press(item.number, press, count=1, line=line)
+                    self.assertEqual(self.studio_evaluate(f"""recordDetails(document.querySelector('[data-list-item][data-number="{item.number}"]'))
+ .querySelector('[data-feedback-form]').elements.words.value"""), words)
+                    errors.clear()
+                    self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                    self.studio_wait(own)
+                    self.assertIs(self.studio_evaluate("window.testPage"), True)
+                current = list_records.load(MORTY.id, item.id)
+                if action == "go":
+                    self.assertEqual([ask.is_open for ask in current.asks], [False])
+                for record in (item, other):
+                    _ = the_list.close(MORTY.id, record.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_go_that_is_not_saved_comes_back_after_a_reload(self) -> None:
         self.check_unsaved_press("go", reloads=True)
 
@@ -4857,7 +4910,10 @@ window.fetch=async(url,options)=>{
                         self.assertIn('data-feedback-form', body)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                         self.assertIn("Feedback for morty", without_role_colors(log))
-                        self.assertIn(html.escape(words.splitlines()[0]), log)
+                        self.assertIn(html.escape(words.splitlines()[0]), re.sub(r"</?a\b[^>]*>", "", log))
+                        if action == "park":
+                            # An item has no link to itself.
+                            self.assertIn("parked item 106 until 2026-12-03.", log)
                         self.assertNotIn(fields["request"], log)
                     list_page.deliver(delivery)
                     self.assertEqual(send.call_args.args[0], MORTY.id)

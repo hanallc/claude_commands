@@ -1647,14 +1647,16 @@ function writePlace(push=false,top){
  placeHash=location.hash;
  if(parent!==window) parent.postMessage('console-place',location.origin);
 }
-function restorePlace(event){
+function restorePlace(event,{keepOpen=false}={}){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
  if(!options.mount) revealKey='';
+ const [openKey]=keepOpen ? opened : [];
  const top=place();
+ if(openKey) openCard(openKey);
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
- apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace});
+ apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace,dismissMissingItem:keepOpen});
  if(options.keepItemOnMissingLink && !history.state?.recordTable && linkedItem && !itemWithKey(linkedItem))
   history.replaceState(placeState(scrollY),'');
  if(Number.isFinite(top)) scrollTo({top,behavior:'instant'});

@@ -557,7 +557,7 @@ def _refusal_command(context: str) -> tuple[str, str]:
 
 
 def question_parts(item: update_registration.OutstandingItem, *,
-                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                   targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
                    location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> tuple[str, str]:
     """Return the question body and its choice buttons; a question stored as one text shows in sections."""
     if "parts" not in item:
@@ -578,10 +578,7 @@ def question_parts(item: update_registration.OutstandingItem, *,
             body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
         choices = choice_list(parts["choices"])
     body += followup_sections(item)
-    if targets:
-        body = item_links.link_html(body, targets.get, location)
-        choices = item_links.link_html(choices, targets.get, location)
-    return body, choices
+    return item_links.link_html(body, targets, location), item_links.link_html(choices, targets, location)
 
 
 ANSWER_HELP = "A choice fills this. Edit it or write your own. Nothing sends until you press Answer."
