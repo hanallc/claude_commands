@@ -3780,8 +3780,10 @@ def staff_field_update(event: LogContent, source: str) -> bool:
 
 
 def own_page_entry(entry: ItemChange) -> bool:
-    """Find nate's own page entries. They do not change the unread update."""
+    """Find nate's own page entries and the messages of the owner move. They do not change the unread update."""
     if entry.source == IMAGE_ANSWER_SOURCE:
+        return True
+    if isinstance(entry.what, PageFeedback) and entry.what.origin is PageNoticeOrigin.OWNER_MOVE:
         return True
     if entry.source == TOP_PRIORITY_SOURCE and isinstance(entry.what, PageFeedback) and entry.what.studio_save_notice:
         return True

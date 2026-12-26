@@ -11327,7 +11327,7 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
             notice = PageFeedback(request, words, action="action-words", recipient=before.owner,
                                   origin=PageNoticeOrigin.STUDIO if page_change else PageNoticeOrigin.OWNER_MOVE,
                                   carries_action_words=page_change, form_words=words if page_change else "")
-            former = (ItemChange(moment, notice, source),)
+            former = (ItemChange(moment, notice, source if page_change else list_records.OWNER_MOVE_SOURCE),)
         if not isinstance(assignment, TaskAssignment):
             return former
         # Each part names its author. A question that an agent filed is not Nate's words (List 5767).
