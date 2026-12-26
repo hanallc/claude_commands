@@ -360,8 +360,12 @@ class ProducerImageRequirementTests(ProducerFixture):
         hidden = (delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE)
         saved = LIST.replace("| not yet | Launch Hana |", f"| not yet | {hidden[0]}. You see: {hidden[1]} |", 1)
         batch_file = self.root / "batch.json"
-        for name, text, (check, see) in (("a visible change gets hidden words", LIST, hidden),
-                                         ("a hidden change gets check steps", saved, ("Open the page", "A green light"))):
+        steps = f"{hidden[0]} on the home page. Open Settings"
+        for name, text, (check, see) in (
+                ("a visible change gets hidden words", LIST, hidden),
+                ("a hidden change gets check steps", saved, ("Open the page", "A green light")),
+                ("check steps start with the hidden words", saved, (steps, "A green light")),
+                ("saved steps start with the hidden words", saved.replace(hidden[0], steps, 1), hidden)):
             _ = self.listing.write_text(text)
             fields = {"production": "top", "list": str(self.listing), "row": "C76", "change": "Edited",
                       "check": check, "see": see}

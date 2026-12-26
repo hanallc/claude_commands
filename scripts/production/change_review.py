@@ -5309,8 +5309,9 @@ def _edits_text_only(cells: Mapping[str, str], item: Visible | KeepRowText) -> b
 
     if record_entry(cells.get(CHECK, ""), hidden=False):
         return True
+    hidden = Visible("", delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE).how()
     return isinstance(item, Visible) and all(
-        _plain(check).startswith(delivery_store.HIDDEN_CHECK) for check in (cells.get(CHECK, ""), item.how()))
+        check.removesuffix(".") == hidden for check in (_plain(cells.get(CHECK, "")), item.how()))
 
 
 def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -> RowWrite[str]:
