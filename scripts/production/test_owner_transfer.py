@@ -548,7 +548,7 @@ class OwnerTransferTests(unittest.TestCase):
 
     def transfer_sources(self, phase: Keep | None = None) -> None:
         plan = self.plans / "mail.md"
-        _ = plan.write_text("# Mail\n\n### Phase 1 — Send mail  · status: todo\n**Goal:** Send a message.\n")
+        _ = plan.write_text("# Mail\n\n## Phase 1 — Send mail  · status: todo\n**Goal:** Send a message.\n")
         additions = self.plans / "notes.md"
         _ = additions.write_text("- Save a copy\n")
         _ = self.queue.write_text('["Check delivery"]\n')
@@ -698,7 +698,8 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         _ = self.review(marks={"Repeat delivery": AddOnKeep(same_as=queue_key),
                                "Repeat phase": AddOnKeep(same_as="L1")})
         with (self.plans / "mail.md").open("a") as stream:
-            _ = stream.write("\n### Phase 2 — Archive\n**Goal:** Store the receipt.\n")
+            _ = stream.write("\n## Phase 2 — Archive\n**Goal:** Store the receipt.\n\n"
+                             + "### Item format\nInclude the date.\n\n```\n### Example\n```\n")
         report = self.move()
         self.end("release")
         rows = {row.entry.words: row for row in report.entries}
@@ -707,6 +708,8 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
             self.assertEqual([self.item(number).title for number in document.numbers], ["Send mail", "Archive"])
         with self.subTest(source="plan"):
             self.assertIn("Store the receipt.", document.lines[-1].body)
+            self.assertIn("#### Item format\nInclude the date.", document.lines[-1].body)
+            self.assertIn("```\n### Example\n```", document.lines[-1].body)
         with self.subTest(source="move report"):
             text = owner_transfer.report_path(self.unit.id).read_text()
             section = text.partition("## Phases with no status")[2].split("## ")[0]

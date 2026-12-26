@@ -131,14 +131,21 @@ def _title(words: str) -> str:
 
 
 def _phase_body(section: str) -> str:
-    body = section.partition("\n")[2]
+    heading, _, body = section.partition("\n")
     fields = re.compile(r"(?im)^[ \t]*(?:[-*] +)?\*\*(?:Status|Depends on|Owner|After):\*\*.*(?:\n|$)")
+
+    def prose(text: str) -> str:
+        text = fields.sub("", text)
+        if heading.startswith(("## ", "##\t")):
+            text = re.sub(r"(?m)^ {0,3}#{1,5}(?=[ \t]|$)", r"\g<0>#", text)
+        return text
+
     parts: list[str] = []
     start = 0
     for fence in plan_history.MARKDOWN_FENCE_PATTERN.finditer(body):
-        parts.extend((fields.sub("", body[start:fence.start()]), fence.group()))
+        parts.extend((prose(body[start:fence.start()]), fence.group()))
         start = fence.end()
-    return "".join((*parts, fields.sub("", body[start:]))).strip()
+    return "".join((*parts, prose(body[start:]))).strip()
 
 
 def _goal(body: str) -> str:
