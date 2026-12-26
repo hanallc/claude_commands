@@ -3,16 +3,18 @@ import multiprocessing
 import os
 import unittest
 from concurrent.futures import ProcessPoolExecutor
+from datetime import UTC
 from multiprocessing.synchronize import Barrier
 from typing import override
 from unittest.mock import patch
 
+from scripts.list_stop import admission
 from scripts.production import list_records as records
-from scripts.production import list_settings, record_store, test_the_list, the_list
+from scripts.production import list_settings, plan_approval, record_store, test_the_list, the_list, work_read
 from scripts.production.list_design import MockupChoice
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_the_list import MORTY, START
-from scripts.review_links import new_item_dialog
+from scripts.review_links import change_page, list_question_delivery, new_item_dialog
 
 KEEPER = MORTY.id
 
@@ -145,6 +147,10 @@ class DesignTests(unittest.TestCase):
             page = records.PageRequest("queue", "add-to-queue", "Add to queue")
             return the_list.queue_item(*keys, top=False, source=records.PAGE_SOURCE, page=page)
 
+        def tell(request: str) -> records.PageFeedback:
+            return the_list.save_feedback(*keys, records.PageFeedback(
+                request, "Change the color.", action="tell", origin=records.PageNoticeOrigin.STUDIO))
+
         for name, initial, event, expected in (
             ("skip", needed, skip, skipped),
             ("restore", skipped, restore, needed),
@@ -156,6 +162,7 @@ class DesignTests(unittest.TestCase):
             ("restart", started, restart, again),
             ("old result", again, lambda: the_list.finish_design(*keys, "first"), again),
             ("result", again, lambda: the_list.finish_design(*keys, "second"), ready),
+            ("tell on Bug", ready, lambda: tell("bug"), ready),
             ("approve", ready, lambda: picture("approve", True), ready),
             ("feedback", ready, lambda: picture("feedback", False), needed),
             ("take again", needed, take, started),
@@ -190,6 +197,97 @@ class DesignTests(unittest.TestCase):
                 if name == "start":
                     self.assertEqual(saved.state, records.ItemState.WORKING)
                     self.assertEqual(saved.marks, {records.ItemMark.NEW_ANSWER})
+
+        keys = KEEPER, self.add(records.ItemType.PLAN).id
+
+        def ask() -> None:
+            status = change_page.DeliveryStatus(self.fixture.root / "reviews")
+            question = records.PageRequest("ask", "question", "Which color?")
+            _ = list_question_delivery.ask_question(*keys, question, status)
+
+        def notice(feedback: records.PageFeedback) -> None:
+            _ = the_list.save_feedback(*keys, feedback)
+
+        start = records.PageFeedback("start", "Start work.", action="action-words", origin=records.PageNoticeOrigin.STUDIO)
+        for name, initial, event, expected in (
+            ("tell when needed", needed, lambda: tell("needed"), needed),
+            ("skip Plan", needed, skip, skipped),
+            ("tell when skipped", skipped, lambda: tell("skipped"), skipped),
+            ("restore Plan", skipped, restore, needed),
+            ("take Plan", needed, take, started),
+            ("finish Plan", started, lambda: the_list.finish_design(*keys, "first"), ready),
+            ("ask question", ready, ask, ready),
+            ("start notice", ready, lambda: notice(start), ready),
+            ("picture", ready, lambda: notice(records.PageFeedback("pic", "Picture added.", action="action-words")), ready),
+            ("park", ready, lambda: notice(records.PageFeedback("park", "Park the item.", action="park")), ready),
+            ("remove", ready, lambda: notice(records.PageFeedback("remove", "Remove it.", action="remove")), ready),
+            ("move", ready, lambda: notice(records.PageFeedback("move", "Item moved.", action="moved-form")), ready),
+            ("tell on Plan", ready, lambda: tell("plan"), needed),
+            ("take after tell", needed, take, started),
+            ("repeat after take", started, lambda: tell("plan"), started),
+            ("tell when started", started, lambda: tell("started"), started),
+            ("finish again", started, lambda: the_list.finish_design(*keys, "first"), ready),
+            ("repeat after finish", ready, lambda: tell("plan"), ready),
+            ("start Plan", ready, lambda: the_list.start_item(*keys, {}, source=records.PAGE_SOURCE), ready),
+            ("tell when working", ready, lambda: tell("working"), ready),
+        ):
+            with self.subTest(event=name):
+                before = records.load(*keys)
+                self.assertEqual(before.design, initial)
+                _ = event()
+                saved = records.load(*keys)
+                self.assertEqual(saved.design, expected)
+                self.assertEqual([entry.what for entry in saved.log[len(before.log):]
+                                  if isinstance(entry.what, records.FieldChange) and "design" in entry.what.fields],
+                                 [] if initial == expected else [records.FieldChange("Updated", {"design": expected})])
+
+    def ready_plan(self) -> records.ListItem:
+        return the_list.add(KEEPER, "Improve the page", owner=RUNNER.id, source="nate",
+                            changes={"item_type": records.ItemType.PLAN}, has_plan_document=True)
+
+    def test_plan_comment_unread(self) -> None:
+        for needs_me in (False, True):
+            with self.subTest(needs_me=needs_me):
+                keys = KEEPER, self.ready_plan().id
+                changes: the_list.ItemChanges = {"latest_status": "The draft is ready."}
+                fields: records.LogFields = {"design": records.DesignNeeded()}
+                if needs_me:
+                    changes.update(marks=frozenset({records.ItemMark.NEEDS_ME}), needs_me_sentence="Check the color.")
+                    fields.update(marks=frozenset(), needs_me_sentence="")
+                before = the_list.update(*keys, changes, source=RUNNER.name)
+                unread = tuple(records.unread_changes(before))
+                self.assertTrue(unread)
+                feedback = records.PageFeedback("comment", "Change the color.", origin=records.PageNoticeOrigin.STUDIO)
+                sent = the_list.save_feedback(*keys, feedback)
+                saved = records.load(*keys)
+                self.assertEqual(tuple(records.unread_changes(saved)), unread)
+                self.assertEqual(the_list.unread_update(saved), the_list.unread_update(before))
+                self.assertEqual([entry.what for entry in saved.log[len(before.log):]],
+                                 [records.FieldChange("Updated", fields), sent])
+
+    def test_approved_plan_design(self) -> None:
+        plan = self.ready_plan()
+        member = self.add()
+        _ = the_list.start_item(KEEPER, member.id, {}, source=records.PAGE_SOURCE)
+        text = f"### Item {member.number} — {member.title}\n**Owner:** {RUNNER.name}\n**After:** none\n"
+        admission.prepare()
+        with admission.operation():
+            result = plan_approval.approve(KEEPER, plan.id, text, "Work on now", "a" * 32)
+        self.assertTrue(result.approved)
+
+        def row() -> work_read.WorkRow[records.ListItem]:
+            items = (records.load(KEEPER, plan.id), records.load(KEEPER, member.id))
+            rows = work_read.work_read(RUNNER.id, items, order=(), now=START, zone=UTC)
+            return next(entry for entry in rows if entry.item.id == plan.id)
+
+        before = row()
+        self.assertEqual((before.item.state, before.state, before.item.design),
+                         (records.ItemState.NEW, records.ItemState.WORKING, records.DesignReady()))
+        _ = the_list.save_feedback(KEEPER, plan.id, records.PageFeedback("comment", "Change the color."))
+        after = row()
+        self.assertEqual((after.item.design, after.action), (before.item.design, before.action))
+        _ = the_list.save_image_answer(KEEPER, plan.id, "picture", "Change it.", image_id="abcdef123456", approved=False)
+        self.assertEqual(row().item.design, before.item.design)
 
     def test_refusals(self) -> None:
         keys = KEEPER, self.add().id

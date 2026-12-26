@@ -3,10 +3,10 @@ from dataclasses import replace
 from datetime import datetime
 from enum import StrEnum
 
-from scripts.production import list_settings, list_workflows
+from scripts.production import list_settings, list_workflows, plan_state
 from scripts.production.list_records import (
     Design, DesignNeeded, DesignReady, DesignSkipped, DesignStarted, ItemMark, ItemState,
-    ItemType, ListError, ListItem, NoDesign, validate_one_line,
+    ItemType, ListError, ListItem, NoDesign, item_type, validate_one_line,
 )
 
 WAIT_MARKS = frozenset({ItemMark.NEEDS_ME, ItemMark.WAITING_ON_QUESTION, ItemMark.BLOCKED, ItemMark.PAUSED})
@@ -79,9 +79,11 @@ def choose_mockup(item: ListItem, choice: MockupChoice) -> ListItem:
 
 
 def ask_again(item: ListItem) -> ListItem:
-    if item.state is ItemState.NEW and isinstance(item.design, DesignReady):
-        return replace(item, design=DesignNeeded())
-    return item
+    if item.state is not ItemState.NEW or not isinstance(item.design, DesignReady):
+        return item
+    if item_type(item) is ItemType.PLAN and plan_state.approved(item):
+        return item
+    return replace(item, design=DesignNeeded())
 
 
 def owner_changed(item: ListItem) -> ListItem:

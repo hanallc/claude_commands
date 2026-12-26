@@ -45,7 +45,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.removal_bwrap_test_support import (
     HOLD, LINUX_CHECKOUT, ProvedRule, RemovalSandbox, approval_fault_line, inventory, proved_build_output, set_removal_mode,
 )
-from scripts.lint import base_sweep, picture_sweep, session_sweep, sweep, tmp_sweep
+from scripts.lint import aws_package_sweep, base_sweep, picture_sweep, session_sweep, sweep, tmp_sweep
 from scripts.message import session_send
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -1410,6 +1410,7 @@ class FinishedFolderTests(unittest.TestCase):
                     (verify, berth, unfit), (short, berth, reached), (main, berth, unfit),
                     (verify, finished_output.FINISHED_REASON, unfit), (verify, sweep.IDLE_REASON, unfit),
                     (verify, target_leftovers.Kind.OLD_UNIT.value, unfit),
+                    (short, aws_package_sweep.REASON, removal_guard.Kept("only the full AWS package sweep can remove this folder")),
                     (short, base_sweep.REASON, removal_guard.Kept("only the full base sweep can remove this folder")),
                     (short, picture_sweep.REASON, removal_guard.Kept("only the full picture sweep can remove this folder")),
                     (short, finished_output.FINISHED_REASON, reached), (main, sweep.IDLE_REASON, reached)):
@@ -1417,7 +1418,7 @@ class FinishedFolderTests(unittest.TestCase):
                     row = removal_guard.ListedEntry(removal_guard.Tool.BUILD, path, path, 0,
                                                     removal_guard.UnknownMaker.NO_EVIDENCE, reason, "", 0)
                     self.assertEqual(sweep.remove_listed_output(row, guard), expected)
-                    if reason in (picture_sweep.REASON, base_sweep.REASON):
+                    if reason in (picture_sweep.REASON, base_sweep.REASON, aws_package_sweep.REASON):
                         with mock.patch.object(sys, "platform", "darwin"):
                             self.assertEqual(sweep.remove_listed_output(row, guard), expected)
 
