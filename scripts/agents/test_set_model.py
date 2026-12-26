@@ -985,6 +985,26 @@ unit.director=flex
             self.assertTrue(preview["eligible"], preview)
             check.assert_called_once_with("claude", "claude9")
 
+    def test_refused_account_preview_names_the_recorded_account_of_a_stopped_member(self) -> None:
+        home = staff.SessionHome(self.root / ".codex2")
+        row = replace(self.member("i1716-fixture-stopped-worker"), kind="test_worker", home=home,
+                      role=staff.KnownWorkerRole("impl"))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2", test=role_map.TestAccounts(codex="codex2"))
+        launch = ("codex", {"CODEX_HOME": str(self.root / ".codex")}, list[str]())
+
+        def label(path: Path) -> str:
+            return "codex2" if path == home.path else "~/.codex"
+
+        scope, target = moves.ProfileMoveScope("workers", row.id), moves.ProfileMoveTarget(account="codex1")
+        with (staff.supplied_snapshot(staff.StaffSnapshot((row,))),
+              patch.object(set_model, "_observe", return_value={row.id: set_model.SessionResult(set_model.SessionState.ABSENT)}),
+              patch.object(restart, "session_launch", return_value=launch),
+              patch.object(accounts, "codex_home_label", side_effect=label),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes)):
+            preview = set_model.preview_move(scope, target, "fixture-stopped-worker")
+        self.assertIn("the codex test account is codex2", preview["reason"])
+        self.assertEqual(preview.get("actual_account"), "codex2")
+
     def test_combined_preview_keeps_the_saved_catalog_and_private_git_state(self) -> None:
         members = self.profile_members()
         remote_repo = self.root / "remote.git"

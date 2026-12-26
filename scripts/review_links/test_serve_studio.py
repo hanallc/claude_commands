@@ -1298,6 +1298,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertIs(admission, serve.ReviewSaveAdmission.ACCEPTED)
             self.assertEqual(attempts.start_save(attempt), key)
 
+    def test_started_save_with_an_absent_hold_does_not_submit_again(self) -> None:
+        attempts = self.server.review_attempts
+        key, attempt = send_hold.new_hold_id(), uuid4().hex
+        attempts.link_direct(attempt, key, first=False)
+        self.assertEqual(attempts.start_save(attempt), key)
+        submit = Mock()
+        self.assertEqual(attempts.hold(attempt, key, submit),
+                         {"hold": key, "seconds": 0})
+        submit.assert_not_called()
+
     def test_direct_save_sends_one_reply_when_the_handler_then_fails(self) -> None:
         keeper = self.configure_list_keeper()
         self.server.verified_tailscale_address = self.server.bound_address
@@ -2951,9 +2961,127 @@ return [new URL(location.href).searchParams.get('page'),
             finally:
                 connection.close()
 
-    def test_live_startup_worker_prepares_questions_before_it_builds_the_snapshot(self) -> None:
-        case = self.review_fixture()
+    @contextmanager
+    def held_first_review(self, case: ReviewPageFixture) -> Generator[threading.Event]:
+        started, release = threading.Event(), threading.Event()
+
+        class HeldReview(review_page.ReviewSnapshotCache):
+            @override
+            def _build_from_stores(self) -> review_page.ReviewSnapshot:
+                started.set()
+                if not release.wait(TEST_HANG_GUARD_SECS):
+                    raise AssertionError("The test did not release the first build.")
+                return super()._build_from_stores()
+
+        cache = HeldReview(case.root, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        with patch.object(self.server, "review_cache", cache):
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                yield release
+            finally:
+                release.set()
+
+    def test_pasted_cards_keep_the_moved_question_report_reason_and_change_revision(self) -> None:
+        case = self.review_fixture(changes=1)
         key = case.question()
+        record = update_registration.read_question_record(case.question_path(key))
+        record = replace(record, item={**record.item, "review_id": "Q1"})
+        update_registration.write_question_record(record)
+        members = staff.snapshot()
+        answer_sources.file_saved_question(record, members, required=True)
+        keeper = staff.list_keeper_id()
+        question, = the_list.records(keeper)
+        destination = list_destination.ListDestination(keeper, question.number)
+        moved = answer_sources.moved_question(record, question, destination, members, was_open=True)
+        the_list.save_moved_history(keeper, question.id, moved)
+        list_settings.write_routes(list_records.folder(keeper), {
+            list_settings.Family.QUESTIONS: list_settings.Route.MOVED,
+            list_settings.Family.INVESTIGATIONS: list_settings.Route.MOVED})
+        report = case.investigation(False)
+        report_key = review_items.investigation_record_key(report)
+        _ = list_question_delivery.ask_work(keeper, report.id, report_key, case.fixture.unit.id, "Which test?", case.status)
+        copy = review_page.list_review_copy_at(report_key, list_records.item_store(keeper).path(report.id))
+        change = "page-owner/C1"
+        linked = the_list.add(keeper, "Check the change", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        change_review.save_item_link(case.fixture.review_list, "C1", linked.id, case.fixture.production)
+        _ = the_list.link(keeper, linked.id, (change,), source="nate")
+        review_later.save(change, datetime.now(timezone.utc) + timedelta(days=1))
+        paths = [list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": name, **fields}) for name, fields in (
+            (key, {"list-item": f"{keeper}/{question.id}"}),
+            (report_key, {"list-item": f"{keeper}/{report.id}"}),
+            (report_key, {"list-copy": copy}),
+            (change, {"list-item": f"{keeper}/{linked.id}"}))]
+        with self.held_first_review(case) as release:
+            early = [self.request(path) for path in paths]
+            release.set()
+            snapshot = self.server.review_cache.get()
+            self.assertIs(snapshot.records[key].state, review_items.ReviewState.OPEN)
+            self.assertEqual(snapshot.records[report_key].waiting_why, "Which test?")
+            for path, response in zip(paths, early, strict=True):
+                with self.subTest(path=path):
+                    self.assertEqual(response.status, 200)
+                    self.assertNotIn(review_page.CARD_ERROR, response.body)
+                    self.assertEqual(response.body, self.request(path).body)
+
+    def test_uncertain_card_links_use_the_first_publication(self) -> None:
+        case = self.review_fixture()
+        keeper = case.prepare_list_handoff()
+        item, = the_list.records(keeper)
+        old = f"investigation/{case.fixture.unit.id}/L{item.number + 1}"
+        _ = the_list.link(keeper, item.id, (old,), source="test")
+        report = studio_page.PAGE_PATH + "?" + urlencode({"report": old})
+        key = case.question()
+        source = case.question_path(key)
+        archive = source.parent / "archive" / source.name
+        archive.parent.mkdir(exist_ok=True)
+        _ = archive.write_text(re.sub(r"(?m)^registration: .*$", "registration: {bad", source.read_text()))
+        damaged = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
+        valid = case.question("Which folder?")
+        broken = list_records.folder(staff.StaffId("unavailable"))
+        broken.parent.mkdir(exist_ok=True)
+        broken.symlink_to(broken.parent / "absent", target_is_directory=True)
+        pasted = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": valid, "list-item": "unavailable/L1"})
+        with self.held_first_review(case) as release:
+            for path in (pasted, damaged):
+                with self.subTest(path=path):
+                    response = self.request(path)
+                    self.assertEqual((response.status, json.loads(response.body)), (503, {"code": "starting"}))
+            broken.unlink()
+            waiting = threading.Event()
+            retained = self.server.review_cache.retained
+
+            def observed_read() -> review_page.ReviewSnapshot:
+                waiting.set()
+                return retained()
+
+            with (patch.object(self.server.review_cache, "retained", side_effect=observed_read),
+                  ThreadPoolExecutor() as requests):
+                pending = requests.submit(self.request, report, headers={"Sec-Fetch-Dest": "iframe"})
+                try:
+                    self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                    self.assertFalse(pending.done())
+                finally:
+                    release.set()
+                redirect = pending.result()
+            self.assertEqual((redirect.status, redirect.headers.get("location")),
+                             (303, studio_page.PAGE_PATH + page_frame.list_item_fragment(keeper, item.number)))
+            reply = self.request(damaged)
+            self.assertEqual(reply.status, 200)
+            self.assertIn(b"Which layout should the page use?", reply.body)
+            self.assertNotIn(review_page.CARD_ERROR, reply.body)
+
+    def test_live_startup_worker_prepares_questions_before_it_builds_the_snapshot(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = case.prepare_list_handoff()
+        target, = list_records.scan_list_records()
+        _ = the_list.add_tag(keeper, target.item.id, list_records.Tag("layout"), source="test")
+        key = case.fixture.file_user_question(question=f"Compare List {target.item.number} with #layout.")
+        native = case.legacy_investigation()
+        report_key = review_items.investigation_record_key(native)
+        question, = review_items.records_by_key(case.root, key, staff.snapshot())
+        shown = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": question.id, "item-kind": "id"})
+        early: dict[str, bytes] = {}
         started = threading.Event()
         release = threading.Event()
         prepare = review_page.prepare_review_questions
@@ -2980,15 +3108,47 @@ return [new URL(location.href).searchParams.get('page'),
                 card = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
                 attachment = review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "000000000001"})
                 report = studio_page.PAGE_PATH + "?" + urlencode({"report": key})
-                for path in (attachment, report + "&view=linked-card", card):
+                change = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": "page-owner/C1"})
+                investigation_page = studio_page.PAGE_PATH + "?" + urlencode({"report": report_key})
+                for path in (card, change, report + "&view=linked-card", investigation_page,
+                             investigation_page + "&view=linked-card"):
+                    response = self.request(path)
+                    self.assertEqual(response.status, 200, (path, response.body[-500:]))
+                    self.assertNotIn(review_page.CARD_ERROR, response.body)
+                    early[path] = response.body
+                self.assertIn(f">{target.item.number}</a>".encode(), early[card])
+                self.assertIn(b">#layout</a>", early[card])
+                missing = card + "&" + urlencode({"list-item": f"{keeper}/{target.item.id}"})
+                self.assertEqual(self.request(missing).status, 404)
+                for path in (attachment, shown):
                     response = self.request(path)
                     self.assertEqual((response.status, json.loads(response.body)), (503, {"code": "starting"}))
                 for query in ("index=1", "version=1", urlencode({"body": key}), urlencode({"filed": key})):
                     result = self.request(review_page.PAGE_PATH + "?" + query)
                     self.assertEqual((result.status, json.loads(result.body)), (503, {"code": "starting"}))
+                waiting = threading.Event()
+                retained = server.review_cache.retained
+
+                def observed_read() -> review_page.ReviewSnapshot:
+                    waiting.set()
+                    return retained()
+
+                with (patch.object(server.review_cache, "retained", side_effect=observed_read),
+                      ThreadPoolExecutor() as requests):
+                    pending = requests.submit(self.request, shown, headers={"Sec-Fetch-Dest": "iframe"})
+                    try:
+                        self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                        self.assertFalse(pending.done())
+                    finally:
+                        release.set()
+                    self.assertEqual(pending.result().body, early[card])
             finally:
                 release.set()
             server.review_cache.synchronize()
+            # Only the response header can gain a snapshot version. The card bytes stay the same.
+            for path, body in early.items():
+                with self.subTest(path=path):
+                    self.assertEqual(self.request(path).body, body)
             reply = self.request(review_page.PAGE_PATH + '?index=1')
         self.assertEqual(reply.status, 200)
         rows = test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))
@@ -4436,6 +4596,123 @@ return [new URL(location.href).searchParams.get('page'),
             self.assertEqual(attempts.outcome(attempt, self.server.delivery_status), serve.ReviewSaveAttemptState.MISSING)
         missing = {path(attempt) for attempt in ended[1:]}
         sweep(stays - {path(active)} | missing)
+
+    def interrupt_review_hold(self, form: str, path: str = review_page.PAGE_PATH) -> dict[str, str]:
+        hold, attempt = send_hold.new_hold_id(), uuid4().hex
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: attempt,
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        with self.list_stop():
+            status, _, reply = self.held_http("POST", path, form.encode(), headers=headers)
+            self.assertEqual((status, reply.get("hold")), (202, hold))
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        self.assertEqual(self.server.review_attempts.start_save(attempt), hold)
+        return headers
+
+    def restart_with_damaged_hold(self, hold: str) -> serve.StudioSendHolds:
+        folder = self.server.store_folder / send_hold.HOLD_FOLDER
+        _ = (folder / f"{hold}.json").write_text("{")
+        attempts = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+        restarted = serve.StudioSendHolds(folder, send_hold.replay_to("127.0.0.1", self.port), attempts=attempts)
+        self.addCleanup(restarted.stop_if_idle)
+        _ = self.enterContext(patch.object(self.server, "review_attempts", attempts))
+        _ = self.enterContext(patch.object(self.server, "send_holds", restarted))
+        restarted.recover()
+        return restarted
+
+    def test_damaged_hold_without_a_form_digest_stays_pending(self) -> None:
+        self.check_damaged_list_mark_read(legacy=True)
+
+    def test_damaged_list_mark_read_waits_for_the_original_words(self) -> None:
+        self.check_damaged_list_mark_read(other_words="Keep the title.")
+
+    def test_damaged_hold_recovers_list_mark_read_after_restart(self) -> None:
+        self.check_damaged_list_mark_read()
+
+    def check_damaged_list_mark_read(self, *, other_words: str = "", legacy: bool = False) -> None:
+        keeper, _, item, _, _ = self.go_fixture()
+        self.answer_list_question(keeper, item.id, "The menu is ready.")
+        signed = list_page.signed_tag_request(self.root, keeper.id, item.id)
+        form = urlencode({"keeper": keeper.id, "id": item.id, "action": "read", "words": "", "until": "", **signed})
+        headers = self.interrupt_review_hold(form, studio_page.PAGE_PATH)
+        saved = the_list.mark_read(keeper.id, item.id, source=list_records.PAGE_SOURCE,
+                                   page_request=list_records.PageRequest(signed["request"], "read", ""))
+        hold = headers[send_hold.REQUEST_HEADER]
+        receipt = self.server.review_attempts.folder / hold[:2] / f"{hold}.json"
+        if legacy:
+            fields = cast(dict[str, object], json.loads(receipt.read_bytes()))
+            _ = fields.pop("digest")
+            _ = receipt.write_text(json.dumps(fields))
+        restarted = self.restart_with_damaged_hold(hold)
+        with patch.object(restarted, "hold", wraps=restarted.hold) as submit:
+            if legacy or other_words:
+                before = receipt.read_bytes()
+                repeated = form.replace("words=", urlencode({"words": other_words}))
+                self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, repeated.encode(), headers=headers),
+                                 (202, "held", {"hold": hold, "seconds": 0}))
+                self.assertEqual(receipt.read_bytes(), before)
+                self.assertEqual(list_records.load(keeper.id, item.id), saved)
+                submit.assert_not_called()
+                if legacy:
+                    return
+            self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, form.encode(), headers=headers),
+                             (200, "", {"outcome": "saved", "words_saved": True, "hold": hold}))
+            submit.assert_not_called()
+        attempt = headers[review_page.SAVE_ATTEMPT_HEADER]
+        self.assertEqual(self.server.review_attempts.outcome(attempt, self.server.delivery_status),
+                         serve.SavedReviewAttempt(True, hold))
+        self.assertEqual(list_records.load(keeper.id, item.id), saved)
+
+    def test_damaged_mark_read_keeps_draft_words_and_allows_the_next_press(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        key = case.change_with_unread_answer()
+        words = "read"
+        snapshot, _ = cache.publish_record(cache.get(), key)
+        form = case.card_body(snapshot, key, "read", words)
+        headers = self.interrupt_review_hold(form)
+        hold = headers[send_hold.REQUEST_HEADER]
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = self.enterContext(patch.object(self.server, "review_cache", cache))
+        _ = cache.publish_record(cache.get(), key)
+        _ = cache.save(form, case.status, request=headers[review_page.SAVE_ATTEMPT_HEADER])
+        item = cache.get().records[key]
+        self.assertFalse(item.unread_answer)
+        self.assertNotIn(words, [event.words for event in item.log])
+        restarted = self.restart_with_damaged_hold(hold)
+        with (patch.object(restarted, "hold", wraps=restarted.hold) as submit,
+              patch.object(cache, "save", wraps=cache.save) as save,
+              patch.object(change_page, "send_to_staff") as send):
+            self.assertEqual(self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers),
+                             (202, "held", {"hold": hold, "seconds": 0}))
+            submit.assert_not_called()
+            save.assert_not_called()
+            send.assert_not_called()
+        self.assertEqual(cache.get().records[key], item)
+        later = send_hold.new_hold_id()
+        headers.update({send_hold.REQUEST_HEADER: later, review_page.SAVE_ATTEMPT_HEADER: uuid4().hex})
+        form = case.card_body(cache.get(), key, "works")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            status, _, reply = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
+            self.assertEqual((status, reply.get("hold")), (202, later))
+            self.assertTrue(restarted.send_now(later))
+            self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{later}")[0], 200)
+
+    def test_damaged_hold_proof_read_error_preserves_the_receipt(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), "page-owner/C1", "works", "Keep these words.")
+        headers = self.interrupt_review_hold(form)
+        hold = headers[send_hold.REQUEST_HEADER]
+        restarted = self.restart_with_damaged_hold(hold)
+        receipt = self.server.review_attempts.folder / hold[:2] / f"{hold}.json"
+        before = receipt.read_bytes()
+        with (patch.object(unapplied_saves, "find", side_effect=OSError("Cannot read the receipt.")) as read,
+              patch.object(restarted, "hold", wraps=restarted.hold) as submit):
+            self.assertEqual(self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers),
+                             (202, "held", {"hold": hold, "seconds": 0}))
+            read.assert_called_once()
+            submit.assert_not_called()
+        self.assertEqual(receipt.read_bytes(), before)
 
     def test_lost_review_mark_read_reply_confirms_the_action_without_the_words(self) -> None:
         _, case, cache = self.review_save_fault_fixture()

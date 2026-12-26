@@ -10,7 +10,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -3033,6 +3033,7 @@ def linked_numbers(item: list_records.ListItem) -> tuple[int, ...]:
 # Keep the indexes from the latest published page. Each request adds its own holds and layout.
 _published_links: dict[Path, tuple[the_list.ListLinkVersion, the_list.ListProjectionLinks]] = {}
 _link_lock = threading.Lock()
+_folder_loads: defaultdict[Path, threading.Lock] = defaultdict(threading.Lock)
 
 
 @dataclass(frozen=True)
@@ -3136,15 +3137,23 @@ class ListLinks:
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
         """Read the links and reference fields for a single item."""
         folder = list_records.list_folder_identity(keeper)
-        with _link_lock:
-            saved = _published_links.get(folder)
-        if saved is not None and saved[0] == the_list.list_link_version(folder):
-            index = saved[1]
-        else:
-            index, version = the_list.folder_projection_links(keeper)
-            if version is not None:
-                with _link_lock:
-                    _published_links[folder] = version, index
+
+        def published() -> the_list.ListProjectionLinks | None:
+            with _link_lock:
+                saved = _published_links.get(folder)
+            return saved[1] if saved is not None and saved[0] == the_list.list_link_version(folder) else None
+
+        index = published()
+        if index is None:
+            with _link_lock:
+                load = _folder_loads[folder]
+            with load:
+                index = published()
+                if index is None:
+                    index, version = the_list.folder_projection_links(keeper)
+                    if version is not None:
+                        with _link_lock:
+                            _published_links[folder] = version, index
 
         @cache
         def read(number: int) -> list_records.ListItem | list_records.ListSummary | None:
@@ -10173,20 +10182,20 @@ function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
   // An item with no composer shows the text at its status line.
   const status=!forms.length && actionNoticeStatus(item);
   if(status) showSavedAnswer(status,full,line=>status.before(line));
+  if(item===tableView.openItem) tableView.showHiddenActionResults();
  }
 }
-/** Say above the rows why a press is not saved, while its item is not open. */
+/** Give the reason and the full message for the line above the rows. */
 function* unsavedReasons(){
- for(const [key,{hiddenMessage}] of tagErrors) if(hiddenMessage) yield {key,message:hiddenMessage};
+ const notice=(key,reason,text=reason)=>({key,reason,hiddenMessage:'Item '+key.split('/L').at(-1)+': '+text});
+ for(const [key,{message,hiddenMessage}] of tagErrors) if(hiddenMessage) yield {key,reason:message,hiddenMessage};
  for(const key of waitingRows.unsavedItems()){
   const press=waitingRows.unsaved(key);
-  if(!press.ids.every(id=>stops.showsPress?.(id)))
-   yield {key,message:'Item '+key.split('/L').at(-1)+': '+savedAnswerText(press)};
+  if(!press.ids.every(id=>stops.showsPress?.(id))) yield notice(key,savedAnswerText(press));
  }
- for(const [key,draft] of drafts) if(draft.error)
-  yield {key,message:'Item '+key.split('/L').at(-1)+': '+draft.error};
+ for(const [key,draft] of drafts) if(draft.error) yield notice(key,draft.error);
  for(const edits of [failedTitles,failedDescriptions]) for(const [key,edit] of edits)
-  yield {key,message:'Item '+key.split('/L').at(-1)+': '+edit.message+' You wrote: “'+edit.draft+'”'};
+  yield notice(key,edit.message,edit.message+' You wrote: “'+edit.draft+'”');
 }
 
 // Each pending row has a position in the sorted table and the same filter data as its rendered row.
@@ -12104,7 +12113,10 @@ async function loadStudioQuestion(item,card,view){
   markSavedAnswers([item]);
   if(card.hasAttribute('data-focus-pending')) focusQuestionAnswer(card);
  }catch(error){
-  if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
+  if(current()){
+   showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
+   if(view===tableView) tableView.showHiddenActionResults();
+  }
  }finally{
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
@@ -12329,7 +12341,10 @@ async function loadListDetail(item,view){
   if(!current()) return;
   loading.className='record-row-status';
   showActionFailure(loading,error.message);
-  if(view===tableView) view.itemError(error.message);
+  if(view===tableView){
+   view.itemError(error.message);
+   tableView.showHiddenActionResults();
+  }
  }
 }
 // installListDetail starts the read of the current detail.
@@ -13419,14 +13434,16 @@ function bindFeedbackForm(form,view=tableView){
    const split=signed.showAskName && askReceiver && askReceiver!==name;
    const wordsLabel=canReject && !bugVerdicts ? 'Your words about this repair' :
     split ? 'Your words' : 'Your words for '+name+' about this item';
-   tell.textContent=retry?.tellLabel ?? signed.tellLabel;
+   const tellLabel=retry?.tellLabel ?? signed.tellLabel;
+   if(tell.textContent!==tellLabel) tell.textContent=tellLabel;
    tell.dataset.sendReceiver=name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
    tell.disabled=Boolean(form.dataset.sending) || !wordsToSend().trim();
    if(ask){
-    if(ask.hasAttribute('data-followup')) ask.textContent=split ? 'Ask a follow-up '+askReceiver : 'Ask a follow-up';
-    else ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
+    const askLabel=ask.hasAttribute('data-followup') ? (split ? 'Ask a follow-up '+askReceiver : 'Ask a follow-up') :
+     (split ? 'Ask '+askReceiver : 'Ask question');
+    if(ask.textContent!==askLabel) ask.textContent=askLabel;
     if(askReceiver==null) ask.removeAttribute('data-send-receiver');
     else ask.dataset.sendReceiver=askReceiver;
     updateSendLabel(ask);
@@ -14245,7 +14262,7 @@ function bindFeedbackForm(form,view=tableView){
       view.applyAction();
       // The open item shows the reason in its note.
       const label='Item '+item.dataset.number;
-      const notice={kind:'success',message:'',hiddenMessage:result.reason ? label+': '+result.reason : undefined};
+      const notice={kind:'success',message:'',reason:result.reason,hiddenMessage:result.reason ? label+': '+result.reason : undefined};
       view.showActionResult(item,submission,label,notice);
       if(listed) tableView.showActionResult(listed,undefined,label,notice);
      });

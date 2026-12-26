@@ -79,6 +79,28 @@ def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "o
 
 
 class FirstStepTests(unittest.TestCase):
+    def test_gate_placement_explains_a_final_refusal(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            for reason, cause in (
+                    ("repo", "the target does not support this repository"),
+                    ("off", "the target is off"),
+                    ("repo; off; repo", "the target does not support this repository and the target is off"),
+                    ("linux_only", "this step runs only on Linux"),
+                    ("command", "the target does not support this command"),
+                    ("no_tests", "no test matched on the target"),
+                    ("local_flag", "the command requires a local run")):
+                refusal = wire.DispatchStatus(placement.UnknownAssignment("gate", ""), placement.ClosedAssignment(reason),
+                    placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))
+                with (self.subTest(reason), forbid_admission_calls(),
+                      mock.patch.object(queue_place, "wait_for_placement", return_value=refusal),
+                      self.assertRaises(first_step.FirstStepRefused) as caught,
+                      first_step.admitted_run(GATE_COMMAND, source, targets=gate_names(("natedev",)))):
+                    self.fail("The queue refused the gate")
+                self.assertEqual(str(caught.exception),
+                    f"The queue cannot place the gate because {cause}. "
+                    + "Check the command and target settings before you retry the gate.")
+
     def test_disabled_scaler_still_prepares_before_placement(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, 'claude_commands')

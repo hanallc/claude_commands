@@ -9577,7 +9577,21 @@ def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_record
         except (OSError, ListError):
             return f"item {number}"
 
-    done = ", ".join(before_text(number) for number in sorted(link.number for link in links))
+    kept = {link.number for link in item.blocked_by}
+    done: list[str] = []
+    removed: list[str] = []
+    for number in sorted(link.number for link in links):
+        if _done_before(keeper, number):
+            done.append(before_text(number))
+        elif number not in kept:
+            removed.append(before_text(number))
+    sentences: list[str] = []
+    if done:
+        sentences.append(f"The items before it are done: {', '.join(done)}.")
+    if len(removed) == 1:
+        sentences.append(f"The link to {removed[0]} was removed.")
+    elif removed:
+        sentences.append(f"The links to {', '.join(removed)} were removed.")
     run = follow_scheduled(item)
     when = ("The item is Working now." if run is None
             else f"The item starts at {shown_time(run.start, labeled=True)}.")
@@ -9585,8 +9599,7 @@ def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_record
         when = "The item is Queued."
         if isinstance(item.not_before, datetime) and item.not_before > now():
             when += f" It can start at {shown_time(item.not_before, labeled=True)}."
-    return (f"Item {item.number} can start: {item.title}\n"
-            + f"The items before it are done: {done}. {when}")
+    return f"Item {item.number} can start: {item.title}\n" + " ".join([*sentences, when])
 
 
 class AssignmentDelivery(Enum):
@@ -15258,16 +15271,18 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         producer = staff.snapshot().by_id(item.producer)
         producer_name = producer.name if producer is not None else item.producer
         changes: ItemChanges = {}
-        # A Delivered report waits for Works or Not fixed, so a picture answer keeps it as it is.
+        # A Delivered report waits for Works or Not fixed.
         awaits_check = item.state is ItemState.DELIVERED and isinstance(list_records.ask_report(item), ListReport)
-        if not awaits_check:
-            changes["next_step"] = f"{producer_name}: {_IMAGE_ANSWER_NEXT_STEP}{image_id}"
         keeps_delivery = item.state is ItemState.DELIVERED and (approved or awaits_check)
         if item.state is ItemState.DELIVERED and not keeps_delivery:
             changes["state"] = ItemState.WORKING
             if (eta := working_eta(item.eta)) != item.eta:
                 changes["eta"] = eta
-        _require_question_move(item, QuestionMove.OTHER, changes.get("state", item.state))
+        state = changes.get("state", item.state)
+        # The producer has no work to do if the item stays Delivered or Closed.
+        if state not in (ItemState.DELIVERED, ItemState.CLOSED):
+            changes["next_step"] = f"{producer_name}: {_IMAGE_ANSWER_NEXT_STEP}{image_id}"
+        _require_question_move(item, QuestionMove.OTHER, state)
         picture = re.compile(r"(?<![a-z0-9])" + re.escape(image_id) + r"(?![a-z0-9])", re.IGNORECASE)
         closed_go = GoClosedInTab(moment) if approved else GoClosedNo(moment)
         asks = tuple(replace(ask, status=closed_go if isinstance(ask.details, GoRequestDetails) else AskGiven(moment, key))

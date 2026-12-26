@@ -1484,6 +1484,19 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(cleared.log[-1].what, list_records.FieldChange("Updated", {
             "related_to": (), "blocked_by": (), "marks": list_records.NO_ITEM_MARKS, "start_delay_hours": 0}))
 
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for links, done_words in (
+                (one.blocked_by, ""),
+                (both.blocked_by, f"The items before it are done: item {done.number} (Done item). ")):
+            with self.subTest(links=links):
+                queued = self.add("Check the labels", changes={
+                    "item_type": ItemType.BUG, "state": ItemState.QUEUED, "blocked_by": links})
+                self.notices.clear()
+                _ = unlink(queued.id)
+                self.assertEqual(self.notices, [(RUNNER.id, f"Item {queued.number} can start: Check the labels\n"
+                                 + done_words + f"The link to item {open_item.number} (Open item) was removed. "
+                                 + "The item is Queued.")])
+
     def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
         def after(*numbers: int) -> the_list.ItemChanges:
             return {"blocked_by": tuple(list_records.ItemDependency(number, list_records.AFTER_CONDITION) for number in numbers)}
@@ -2058,25 +2071,32 @@ class TheListTests(unittest.TestCase):
 
     def test_image_answer_keeps_the_eta_in_each_state(self) -> None:
         image = "000000000001"
-        for state, marks in ((list_records.ItemState.WORKING, frozenset({list_records.ItemMark.NEEDS_ME})),
-                             (list_records.ItemState.DELIVERED, list_records.NO_ITEM_MARKS),
-                             (list_records.ItemState.WORKING, list_records.NO_ITEM_MARKS)):
+        answer_step = f"bob: act on nate's answer to picture {image}"
+        for state, marks in ((ItemState.WORKING, frozenset({list_records.ItemMark.NEEDS_ME})),
+                             (ItemState.CLOSED, list_records.NO_ITEM_MARKS),
+                             (ItemState.DELIVERED, list_records.NO_ITEM_MARKS),
+                             (ItemState.WORKING, list_records.NO_ITEM_MARKS)):
             for approved in (True, False):
                 with self.subTest(state=state, marks=marks, approved=approved):
-                    eta = (list_records.EtaStatus.DELIVERED if state is list_records.ItemState.DELIVERED
+                    eta = (list_records.EtaStatus.DELIVERED if state is ItemState.DELIVERED
                            else START + timedelta(days=1) if marks else list_records.EtaStatus.NO_ETA_YET)
-                    item = self.add(changes={"state": state, "marks": marks, "eta": eta})
+                    initial = ItemState.WORKING if state is ItemState.CLOSED else state
+                    item = self.add(changes={"state": initial, "marks": marks, "eta": eta,
+                                             "producer": BOB.id, "next_step": "Check the results."})
+                    if state is ItemState.CLOSED:
+                        item = the_list.close(MORTY.id, item.id, "Finished", source="nate")
                     words = f"Image {image}: " + ("Approved." if approved else "Feedback.")
                     _ = the_list.save_image_answer(MORTY.id, item.id, "review:state", words,
                                                    image_id=image, approved=approved)
                     saved = list_records.load(MORTY.id, item.id)
-                    keeps_delivery = state is list_records.ItemState.DELIVERED and approved
-                    self.assertEqual((saved.state, saved.marks),
-                                     (state if keeps_delivery else list_records.ItemState.WORKING, set()))
-                    expected = (list_records.EtaStatus.NO_ETA_YET
-                                if state is list_records.ItemState.DELIVERED and not approved else item.eta)
+                    reopens = state is ItemState.DELIVERED and not approved
+                    expected_state = ItemState.WORKING if reopens else state
+                    self.assertEqual((saved.state, saved.marks), (expected_state, set()))
+                    expected = list_records.EtaStatus.NO_ETA_YET if reopens else item.eta
                     self.assertEqual(saved.eta, expected)
                     self.assertEqual(saved.log[-1].what, words)
+                    expected_step = answer_step if expected_state is ItemState.WORKING else item.next_step
+                    self.assertEqual(saved.next_step, expected_step)
 
         store = record_store.NumberedRecords(MORTY.id, "list", "L", "List item", list_records.ListError)
         for old in list_records.LegacyEtaWord:
