@@ -94,7 +94,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_studio_builds_only_for_changes_to_the_inputs_it_uses(self) -> None:
         case = self.review_fixture()
         keeper, identity, key, _, _ = case.linked_question_copies()
-        linked = case.fixture.file_user_question("Check the link", question=f"Should we change {identity}?")
+        linked = case.fixture.file_user_question("Check the link", question=f"Should we change item {identity[1:]}?")
         answer_sources.file_saved_question(update_registration.read_question_record(case.question_path(linked)),
                                            staff.snapshot())
         unrelated = case.question("Unlinked question")
