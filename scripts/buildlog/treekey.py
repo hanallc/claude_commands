@@ -38,9 +38,6 @@ from pathlib import Path
 import subprocess
 import time
 
-GIT_TIMEOUT_S = 10
-
-
 # A partial clone fetches no missing object, so it runs no fetch program of the checkout config.
 NO_FETCH_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1"}
 
@@ -62,15 +59,15 @@ def git(directory: str, *args: str, environment: Mapping[str, str] | None = None
     )
 
 
-def no_program_environment(directory: str, environment: Mapping[str, str]) -> dict[str, str] | None:
-    """The environment that turns off the fsmonitor and each filter driver of the config, or None.
+def no_program_environment(directory: str, environment: Mapping[str, str]) -> dict[str, str] | KeyUnread:
+    """The environment that turns off the fsmonitor and each filter driver of the config, or the reason for failure.
 
     GIT_CONFIG_COUNT has the scope of -c, so it wins over every config file of the checkout.
     """
-    drivers = finish([git(directory, "config", "--null", "--name-only", "--get-regexp",
-                          r"^filter\..+\.(clean|process)$", environment=environment)], missing_ok=True)
-    if drivers is None:
-        return None
+    drivers = finish_or_reason([git(directory, "config", "--null", "--name-only", "--get-regexp",
+                                    r"^filter\..+\.(clean|process)$", environment=environment)], missing_ok=True)
+    if isinstance(drivers, KeyUnread):
+        return drivers
     settings = [("core.fsmonitor", "false")]
     for driver in sorted({name.rpartition(b".")[0] for name in drivers[0].split(b"\0") if name}):
         name = os.fsdecode(driver)
@@ -82,8 +79,8 @@ def no_program_environment(directory: str, environment: Mapping[str, str]) -> di
     return result
 
 
-def no_program_git_environment(directory: str) -> dict[str, str] | None:
-    """The environment of a git call that runs no program that the checkout names, or None when git fails."""
+def no_program_git_environment(directory: str) -> dict[str, str] | KeyUnread:
+    """The environment of a git call that runs no program that the checkout names, or the reason for failure."""
     return no_program_environment(directory, {**os.environ, **NO_FETCH_ENVIRONMENT})
 
 
@@ -107,21 +104,25 @@ def git_command(process: subprocess.Popen[bytes]) -> str:
 def finish_or_reason(processes: list[subprocess.Popen[bytes]], *, missing_ok: bool = False,
                      stdin_bytes: bytes = b"") -> list[bytes] | KeyUnread:
     """Each process's stdout, or the reason why one failed or the shared deadline passed."""
-    deadline = time.monotonic() + GIT_TIMEOUT_S
+    from scripts.lib import conf, waits
+
     outputs: list[bytes] = []
-    running = processes[0] if processes else None
     try:
+        limit = waits.read(waits.WaitSize.STANDARD)
+        deadline = time.monotonic() + limit.seconds
         for process in processes:
-            running = process
-            stdout, stderr = process.communicate(stdin_bytes or None, timeout=max(0.0, deadline - time.monotonic()))
+            try:
+                remaining = max(0.0, deadline - time.monotonic())
+                stdout, stderr = process.communicate(stdin_bytes or None, timeout=remaining)
+            except subprocess.TimeoutExpired:
+                return KeyUnread(limit.limit_message(git_command(process)))
             if process.returncode not in ((0, 1) if missing_ok else (0,)):
                 message = os.fsdecode(stderr).strip().splitlines()
                 return KeyUnread(f"{git_command(process)} exited {process.returncode}"
                                  + (f": {message[0]}" if message else ""))
             outputs.append(stdout)
-    except subprocess.TimeoutExpired:
-        command = git_command(running) if running is not None else "git"
-        return KeyUnread(f"{command} did not end in {GIT_TIMEOUT_S} s")
+    except (OSError, OverflowError, conf.Unusable) as error:
+        return KeyUnread(str(error))
     finally:
         for process in processes:
             if process.poll() is None:
@@ -138,7 +139,7 @@ def ignored_paths(directory: str, paths: Sequence[str]) -> set[str] | None:
     checkout names."""
     try:
         environment = no_program_git_environment(directory)
-        if environment is None:
+        if isinstance(environment, KeyUnread):
             return None
         process = git(directory, "check-ignore", "--stdin", "-z", environment=environment, stdin=subprocess.PIPE)
     except OSError:
@@ -174,8 +175,8 @@ def read_tree_key(directory: str, *, checkout_programs: bool = True) -> str | Ke
     try:
         if not checkout_programs:
             environment = no_program_git_environment(directory)
-            if environment is None:
-                return KeyUnread("git config cannot be read")
+            if isinstance(environment, KeyUnread):
+                return environment
             submodules = ["--ignore-submodules=dirty"]
         processes = [
             git(directory, "rev-parse", "--show-toplevel", "HEAD^{tree}", environment=environment),
@@ -222,16 +223,18 @@ def read_source_key(source: Path) -> str | KeyUnread:
 
 def worktree(directory: str) -> str | None:
     """The top folder of the worktree holding directory, as the build log's worktree column names it."""
+    from scripts.lib import conf, waits
+
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", directory, "rev-parse", "--show-toplevel"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=GIT_TIMEOUT_S,
+            timeout=waits.read(waits.WaitSize.STANDARD).seconds,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, OverflowError, subprocess.SubprocessError, conf.Unusable):
         return None
     top = result.stdout.strip()
     return top if result.returncode == 0 and top else None
