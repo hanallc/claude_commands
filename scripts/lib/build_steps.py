@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from types import MappingProxyType
@@ -170,13 +170,16 @@ def command_script(argv: Sequence[str]) -> str:
     program = parse_command_program(argv, keep_path=True)
     return program[0] if not isinstance(program, OtherCommand) and script_file(program[0]) else ""
 
-def _option(arguments: Sequence[str], name: str) -> str:
+def _option_values(arguments: Sequence[str], name: str) -> Iterator[str]:
     for index, argument in enumerate(arguments):
         if argument == name and index + 1 < len(arguments):
-            return arguments[index + 1]
-        if argument.startswith(name + "="):
-            return argument.split("=", 1)[1]
-    return ""
+            yield arguments[index + 1]
+        elif argument.startswith(name + "="):
+            yield argument.split("=", 1)[1]
+
+
+def _option(arguments: Sequence[str], name: str) -> str:
+    return next(_option_values(arguments, name), "")
 
 
 def _count(arguments: Sequence[str], name: str) -> int:
@@ -315,6 +318,12 @@ def live_process_arguments(process: Path, start_time: str) -> list[str] | Comman
     return CommandUnreadable("the process lifetime ended")
 
 
+def _gate_command(argv: Sequence[str]) -> Sequence[str]:
+    copied = copies_run_command(argv)
+    supervisor = fast_track_gate_command(argv) if isinstance(copied, OtherCommand) else copied
+    return supervisor.arguments if not isinstance(supervisor, OtherCommand) else argv
+
+
 def gate_job_from_process(step: str, process: Path, *, start_time: str = "",
                           include_landing: bool = False) -> StepJob | OtherCommand | CommandUnreadable:
     """Read the gate job from the gate process or its supervisor."""
@@ -326,9 +335,7 @@ def gate_job_from_process(step: str, process: Path, *, start_time: str = "",
         return CommandUnreadable(str(error))
     if isinstance(argv, CommandUnreadable):
         return argv
-    copied = copies_run_command(argv)
-    supervisor = fast_track_gate_command(argv) if isinstance(copied, OtherCommand) else copied
-    command = supervisor.arguments if not isinstance(supervisor, OtherCommand) else argv
+    command = _gate_command(argv)
     if command_program(command) not in GATE_SCRIPTS:
         return OTHER_COMMAND
     return process_command_job(command, process, start_time=start_time) if include_landing else command_job(command)
@@ -367,6 +374,18 @@ def _test_job(arguments: Sequence[str], *, affected: bool) -> StepJob:
     if modules:
         return StepJob("test-modules", modules=modules)
     return StepJob("test-affected" if affected and "--full" not in arguments else "test-all")
+
+
+def gate_trace_arguments(job: StepJob, argv: Sequence[str]) -> tuple[str, ...]:
+    """Group module traces by selection. Use the recorded count if the command lacks names."""
+    if job.step != "test-modules":
+        return ()
+    program = parse_command_program(_gate_command(argv))
+    if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
+        names = tuple(sorted(_option_values(program[1], "--module")))
+        if names and len(names) == job.modules:
+            return names
+    return (f"--module-count={job.modules}",)
 
 
 def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:

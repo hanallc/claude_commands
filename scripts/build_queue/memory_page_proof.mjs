@@ -4892,7 +4892,9 @@ try {
         const chart = JSON.parse(await readFile(join(folder, programMemoryPath), 'utf8'));
         const withoutTests = {...chart, test_reserve:null, live:{...chart.live, test:null},
           past:{...chart.past, test:null, hana_crate_bands:[], hana_compile_ms:0}};
-        const chartCases = {'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
+        const modules = {...withoutTests, part_name:'Test'};
+        const chartCases = {modules, 'no-reserve':{...modules, compile_reserve:null},
+          'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
           'two-crate-parts':{...chart, past:{...chart.past, hana_crate_bands:[[1000,4000],[8000,12000]], hana_compile_ms:7000}}};
         for (const [name, value] of Object.entries(chartCases)) chartFiles.set(`/program_memory/${name}.json`, JSON.stringify(value));
         const chartPaths = [...Object.keys(chartCases), 'missing'].map(name => `program_memory/${name}.json`).concat(programMemoryPath);
@@ -4914,6 +4916,23 @@ try {
             const missing = path.includes('missing');
             assert.deepEqual([before.empty, before.words, after.empty], [true, '', missing], `${width} px, ${path}: ` + JSON.stringify({before, after, read}));
             if (missing) assert.equal(after.words, 'Chart not available.');
+            if (path === 'program_memory/modules.json' || path === 'program_memory/no-reserve.json') {
+              const tip = await evaluate(`(() => {
+                const card = document.querySelector('#tip');
+                const labels = selector => [...card.querySelectorAll(selector)].map(node => node.textContent);
+                return {parts:labels('.program-phase-name'), columns:labels('.program-phase-values th[scope="col"]'),
+                  label:card.querySelector('.program-phase svg').getAttribute('aria-label'),
+                  words:card.innerText, lines:card.querySelectorAll('polyline.program-reserve').length};
+              })()`);
+              assert.deepEqual([tip.parts, tip.columns, tip.label], [['Test'], ['Test'], 'Test memory by elapsed time'], path);
+              if (path === 'program_memory/no-reserve.json') {
+                assert.doesNotMatch(tip.words, /Reserved/);
+                assert.equal(tip.lines, 0);
+              } else {
+                assert.match(tip.words, /Reserved/);
+                assert.equal(tip.lines, 1);
+              }
+            }
             assert.deepEqual([after.box, after.svg], [before.box, before.svg],
               `The tooltip must keep its size and place when the chart arrives (${width} px, ${path}).`);
           }
