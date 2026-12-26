@@ -3092,6 +3092,8 @@ border-radius:5px;box-shadow:0 3px 12px var(--edge)}
 .role-profile-table thead th:nth-child(4){width:11.5%}
 .role-profile-table tbody :is(th,td){border:0}
 .role-profile-table tbody tr+tr{border-top:1px solid var(--line)}
+.role-profile-table tbody :is(th,td){vertical-align:baseline}
+.role-profile-table tbody tr:has(.move-failed)>*{padding-block:4px}
 .role-profile-table :is(th,td):nth-child(3){padding-right:20px}
 .role-profile-table td:last-child{padding-right:0;white-space:nowrap}
 .role-profile-table [data-profile-member] th{padding-left:32px}

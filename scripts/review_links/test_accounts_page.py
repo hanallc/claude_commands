@@ -7967,6 +7967,18 @@ window.fetch=async(path,options)=>{
   check(memberMark()?.textContent==='Not moved: The account is full.' && memberMark().title==='The account is full.' &&
    sameColor(memberMark(),'error') && getComputedStyle(memberMark()).fontWeight===weight,
    'A failed session row has the error color and the same weight.');
+  const cells=[...memberMark().closest('tr').cells];
+  const move=cells.pop().querySelector('button');
+  const baselines=[...cells,move].map(node=>{
+   // An empty inline block sits on the first text baseline.
+   const marker=document.createElement('span');
+   marker.style.display='inline-block';node.prepend(marker);
+   const y=marker.getBoundingClientRect().bottom;
+   marker.remove();return y;
+  });
+  check(Math.max(...baselines)-Math.min(...baselines)<=1,'Each cell starts on the Move button text baseline.');
+  const normal=document.querySelector('[data-profile-member=producer-2]');
+  check(Math.abs(normal.getBoundingClientRect().height-26.7)<=1,'A normal row keeps its height.');
   const longReason='The path /'+'fixture'.repeat(40)+' is not available. '.repeat(8);
   runs=[{...openMove,state:'failed',reason:longReason}];
   await refreshMoves();
