@@ -583,7 +583,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
    if(hold && !hasUndoHere(older)){
     let release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
-    // The server cannot read its file of this save. The complete save replaces the file and runs before the newer save.
+    // The save already runs or ended, or its file is damaged. The server repeats no save that it knows, and the complete save replaces a damaged file.
     if(release.status===409) release=await post();
     if(release.status>=500) return {accepted:false,fault:faultOf(release)};
    }

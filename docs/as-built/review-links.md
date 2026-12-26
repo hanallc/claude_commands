@@ -6487,9 +6487,11 @@ A **Top** press while the form sends another save is not in the group. Tags, lin
 A newer save looks for older saves of its group that have no final reply.
 These can be saves of another tab, saves of the page before a reload, or failed saves of the same window.
 Before the newer save leaves, the outbox sends each older save that has no hold.
-For an older save that has a hold, the outbox posts only `/send-hold/<id>/send`.
+For an older save that has a hold, the outbox first posts `/send-hold/<id>/send`.
 This post ends the Undo time of the older save. A later press on that Undo shows `Too late to undo.` and the save text.
-If the server answers this post with 409, it cannot read the hold file of the older save. The outbox then sends the complete older save, which replaces the file and runs before the newer save.
+A 409 answer means that the server has no Undo time to end: the older save already runs or ended, or its hold file is damaged. The outbox then sends the complete older save.
+The server repeats no save that it knows. In place of a damaged file, it writes the complete save and applies it before the newer save.
+This repair does not reach a damaged file on the Mac after a restart of the Mac server. natedev then answers the post, and the newer save can apply first.
 A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
