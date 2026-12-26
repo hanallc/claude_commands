@@ -16079,6 +16079,7 @@ function finishDialogCard(card){
   reviewClose.disabled=false;
   listOverlay.hidden=false;
   markSavedAnswers([previous.card.item]);
+  drawItemDraft(previous.card.item);
   listOverlay.scrollTop=previous.scroll;
   placeListNotices();
   return;
@@ -16120,6 +16121,7 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
  listOverlay.hidden=false;
  listOverlay.replaceChildren(...nodes);
  markSavedAnswers([card.item]);
+ drawItemDraft(card.item);
  listOverlay.scrollTop=scrollTop;
  reviewTitle.textContent=title;
  reviewClose.disabled=false;

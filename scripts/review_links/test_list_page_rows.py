@@ -1341,7 +1341,7 @@ const savedStudioTop=""", 1)
         self.add_after(target, 3)
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         markup = markup.replace("function giveBackWords(entry,message){",
-            "Object.assign(window,{giveBackWords,clearSavedWords});\nfunction giveBackWords(entry,message){", 1)
+            "Object.assign(window,{giveBackWords,clearSavedWords,offerReturnedReview});\nfunction giveBackWords(entry,message){", 1)
         self.browser_action_sequence(r"""
  const overlay=document.querySelector('[data-list-linked-overlay]');
  const close=()=>document.querySelector('[data-list-review-dialog] [data-close]').click();
@@ -1364,6 +1364,19 @@ const savedStudioTop=""", 1)
  clearSavedWords(key,{data:new URLSearchParams({words})});
  close();
  check(card()===covered && !copy(covered),'The restored window has no copy after delivery.');
+ giveBackWords([key,{words},'words'],'Tell failed again.');
+ open(covered,3);
+ // Supply the Review card that Undo returns while item 3 covers the editor.
+ const review={kind:'review',frame:document.createElement('iframe'),title:'Review',returnFocus:{key}};
+ document.querySelector('[data-list-review-dialog]').append(review.frame);
+ offerReturnedReview(review);
+ review.offer.querySelector('button').click();
+ clearSavedWords(key,{data:new URLSearchParams({words})});
+ check(overlay.hidden && copy(covered)?.value===words,'The two cards cover the copy during delivery.');
+ close();
+ check(!overlay.hidden && card()?.dataset.number==='3','Closing the Review restores item 3.');
+ close();
+ check(card()===covered && !copy(covered),'Closing both cards removes the delivered words from item 2.');
  close();
  giveBackWords([key,{words},'words'],'Another Tell failed.');
  form.elements.words.value='What was the result?';
