@@ -23,6 +23,7 @@ from scripts.notify import review
 from scripts.production import investigation, list_exchange, list_settings, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.review_links import change_page, new_item_dialog, reply_tokens, review_page, test_review_page
+from scripts.review_links.old_reply_test_support import write_old_proof
 
 LIST_KEEPER = staff.StaffRow(staff.StaffId("fdab6975-69b4-44ec-b688-22f66d92aa67"), "producer",
                            "fixture-list-keeper", staff.StaffRoot(),
@@ -46,7 +47,6 @@ class InvestigationTests(unittest.TestCase):
         _ = (configuration / "producer_map.conf").write_text("")
         _ = write_config_fixture(configuration / "notify.conf")
         _ = write_config_fixture(configuration / "user_zone.conf")
-        _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(patch.object(review, "reviewer_environment", side_effect=OSError("Fixture reviewer.")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "STAFF_FILE": str(staff_file), "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
@@ -403,21 +403,20 @@ class InvestigationTests(unittest.TestCase):
         finally:
             case.doCleanups()
 
-    def test_answering_a_sent_investigation_uses_the_private_hash(self) -> None:
+    def test_an_answer_to_an_old_wait_keeps_its_code_out_of_the_note(self) -> None:
         kind = new_item_dialog.SubmissionKind.INVESTIGATION
         request = f"r1-{'0' * 32}-{kind}-{OWNER.id}"
-        proof = reply_tokens.mint()
-        token = reply_tokens.derive(proof)
-        details = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
-                                                   reply_proof=proof)
+        token = reply_tokens.RawReplyToken("r" + "b" * 42)
+        proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(token))
+        details = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), ())
         report = investigation.write_record(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.", submission=details)
+        write_old_proof(details.proof_identity(report.id), proof)
+        waiting = investigation.load(OWNER.id, report.id).submission
+        assert isinstance(waiting, new_item_dialog.ReviewSubmission)
+        self.assertEqual(waiting.reply_proof, proof)
         path = investigation.folder(OWNER.id) / f"{report.id}.md"
         key = new_item_dialog.submission_key(kind, OWNER.id, report.id, request)
-        note = path.read_text(encoding="utf-8")
-        self.assertFalse(token in note)
-        self.assertFalse("reply_token_nonce" in note)
-        reply_tokens.path().unlink()
         answer = "The first check failed."
 
         def read_draft(*_args: object, **_kwargs: object) -> review.QuestionAccepted:
@@ -428,9 +427,13 @@ class InvestigationTests(unittest.TestCase):
 
         with patch.object(review, "review_question", side_effect=read_draft) as reader:
             self.assertTrue(investigation.answer_submission(path, new_item_dialog.read_submission_key(key),
-                                                            answer, token, owner=OWNER.id))
+                                                            answer, OWNER.id, owner=OWNER.id))
         reader.assert_called_once()
-        self.assertFalse(reply_tokens.path().exists())
+        self.assertEqual(investigation.load(OWNER.id, report.id).answer, answer)
+        note = path.read_text(encoding="utf-8")
+        self.assertFalse(token in note)
+        self.assertFalse(proof.sha256 in note)
+        self.assertFalse("reply_token" in note)
 
     def test_all_owners_number_records_under_one_lock(self) -> None:
         def file_one(number: int) -> str:
