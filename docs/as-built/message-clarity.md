@@ -161,13 +161,20 @@ A hand-over does not remove the marker of a message group. A send to a member th
 
 For each `PENDING` result, the reader for failed messages gets one copy of the message with the words "Delivery remains unconfirmed. Do not resend the message."
 A repeat of the key gives no second copy to the reader.
-These sends have no copy in the outbox: a send of the program `agents lifecycle` with `--once-per-key`, an announcement, the prompt of an account move, and a send that is not counted (`--no-accounting`). They return the result of `cargo-courier`, and the key is free after `REFUSED` or `FAILED`.
+These sends have no copy in the outbox: a send of the program `agents lifecycle` with `--once-per-key`, the prompt of an account move, and a send that is not counted (`--no-accounting`). They return the result of `cargo-courier`, and the key is free after `REFUSED` or `FAILED`.
 A send to a test role with `--delivery-id` and without `--once-per-key` also has no copy in the outbox, and the reader gets no copy for `PENDING`. Its caller gets the result.
 
 After the result line, `send.py` prints `SEND_HANDOFF`, `SEND_ID`, `SEND_STATE` and `SEND_ACTION` when `cargo-courier` gives them.
 For a test role with `--delivery-id`, a `PENDING` result says `delivery '<id>' is uncertain`.
 
-These sends are refused, because `cargo-courier` cannot keep their rules: an announcement of the user and a pause message.
+An announcement of the user and the pause notice of `agents pause` go to `cargo-courier` as urgent mail, so a pause or a batch does not hold them. They also have `--human`, so the repeat rule does not refuse them.
+
+- If `cargo-courier` refuses or fails an announcement, the outbox keeps it. The report of the announcement lists the session as not reached, and the text arrives later.
+- If `cargo-courier` refuses or fails a pause notice, the outbox does not keep it, because a late notice could stop a member after its pause. The reader for failed messages gets it.
+- `agents pause` prints one line with the result for each pause notice without a proof of arrival, also when `cargo-courier` saved it.
+- If `cargo-courier` saves a pause notice and delivers it after the resume, the member can stop at its prompt. A new message starts it again.
+
+A resume message with a key is refused, because `cargo-courier` cannot keep its rules. `agents resume` sends a transferred member the text as urgent mail without a key.
 A program can start `cargo-courier send` without `send.py`, when `session_send.send_argv` selects it. The outbox then has no copy, and the program must use the exit code.
 
 #### Words of the user from a page

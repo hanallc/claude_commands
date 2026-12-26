@@ -18,7 +18,7 @@ from scripts.accounts import moves
 from scripts.agents import stop_resume
 from scripts.lib import process_start
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import courier_send, mailbox_guard, send, send_result
+from scripts.message import courier_send, mailbox_guard, review_hold, send, send_result
 from scripts.message.courier_result_test_support import (
     CONFIRMED, FAILED, HELD, ID, RESULT_TABLE, SAVED, SUBMITTED, UNCERTAIN, CourierResult,
 )
@@ -413,6 +413,37 @@ class CourierSendTests(CourierSendFixture):
                 self.assertEqual(([result.outcome for result in results], [call.body for call in self.calls()]),
                                  (["kept", "skipped"], [text]), results)
                 _ = send.reopen(KEY)
+
+    def test_an_announcement_and_a_pause_notice_go_as_urgent_mail(self) -> None:
+        reader = self.add_reader()
+        _ = self.pause_recipient()
+        self.set_mailbox()
+        notice = ("--from", "shutdown", "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE)
+        for flags, body, saved in ((("--announcement",), BODY, [BODY]), (notice, review_hold.PAUSE_NOTICE, [])):
+            for answer, outcome in ((CONFIRMED, "sent"), (SAVED, "kept"), (REFUSED, "kept"), (FAILED, "kept"), (UNCERTAIN, "pending")):
+                with self.subTest(body=body, answer=answer.text):
+                    self.answer(answer)
+                    result = self.send_report(*flags)
+                    self.assertEqual(result.outcome, outcome, result.detail)
+                    call, = self.calls()
+                    self.assertEqual((call.arguments[-2:], call.body), (["--urgent", "--human"], body))
+                    not_delivered = answer in (REFUSED, FAILED)
+                    waiting, copies = self.take(send.outbox_identity(MEMBER)), self.take(reader)
+                    self.assertEqual([entry["text"] for entry in waiting], saved if not_delivered else [])
+                    # A pause notice that did not go out must not arrive after the pause.
+                    self.assertEqual([copy["text"].endswith(body) for copy in copies],
+                                     [True] if answer is UNCERTAIN or not_delivered and not saved else [])
+        self.assertEqual((self.relayed, self.queued(MEMBER)), ([], []))
+
+    def test_a_resume_message_with_a_key_is_refused(self) -> None:
+        row = self.pause_recipient()
+        self.set_mailbox()
+        assert isinstance(row.paused, staff.Paused)
+        key = row.paused.resume_key(row.id)
+        result = self.send_report("--from", "shutdown", "--summary", "agents lifecycle", "--key", key, "--once-per-key",
+                                  "--text", review_hold.PAUSE_CONTINUATION)
+        self.assertEqual((result.outcome, self.calls()), ("refused", []), result.detail)
+        self.assertIn("cannot keep the rules of a resume message with a key", result.detail)
 
     def test_a_passed_deadline_is_not_an_absent_program(self) -> None:
         self.session("recipient", "Recipient")
