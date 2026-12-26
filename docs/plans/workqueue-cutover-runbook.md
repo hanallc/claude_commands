@@ -64,7 +64,7 @@ R1 is the commit of main at the start of this row.
 8. Use a unit worktree whose HEAD is R1, and use its path as `W`.
    The `list_copy.py` commands stop with exit 1 in `~/.claude`. They run only from a worktree.
 9. Use your run folder as `RUN`.
-10. Keep the report folder outside the List stores. The `mktemp` command creates it there.
+10. Keep the report folder outside the List stores. The `mktemp` command creates it in your run folder.
 
 Set the values. Stop if the two commits are different:
 
@@ -76,7 +76,7 @@ APPROVED_TIME_WORK='2026-12-25T19:52:13+07:00'
 APPROVED_TIME_FLOW='2026-12-25T20:36:41+07:00'
 RUN='<path of your run folder>'
 git -C "$W" rev-parse HEAD
-REPORT=$(mktemp -d "$HOME/list-cutover.XXXXXXXX")
+REPORT=$(mktemp -d "$RUN/list-cutover.XXXXXXXX")
 printf '%s\n' "$R1" "$REPORT"
 cd "$W"
 ```
@@ -95,10 +95,9 @@ Rules for the five runs, in this row and in row 1B:
    Start it again when rule 3 permits it. Before a second start of a part, move its old report folder away, as in step 3.
 5. Look for a waiting notice two times for each part: directly before its start and about 3 minutes after it.
 
-Set the two values of this row:
+Set the report folder of this row:
 
 ```sh
-STAGE=1A
 OUT="$REPORT/validation"
 ```
 
@@ -127,17 +126,25 @@ Step 2. Start the part:
 
 ```sh
 # Director, check this command on today's main before the stop.
-mkdir -p "$RUN/tmp/$STAGE/$PART"
-scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --parent "$RUN/tmp/$STAGE/$PART" --report "$OUT/$PART" --part "$PART"
+scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --report "$OUT/$PART" --part "$PART"
 ```
 
 Step 3. About 3 minutes after the start, look in the copy of the part. A notice can come between the first look and the copy:
 
 ```sh
-scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$RUN/tmp/$STAGE/$PART"
+# Give the run ID that step 2 printed.
+RUN_ID=
+COPIES=$(jq -r 'select(.temp_root) | "\(.temp_root)/\(.temp_name)/tmp"' "$RUN/detached_runs/$RUN_ID.json")
+echo "copies: $COPIES"
+```
+
+If the line shows no folder, the part ended. Its copy is removed, so this step cannot check it: go to step 4.
+
+```sh
+scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$COPIES"
 echo "$PART notices rc=$?"
-grep -H . "$RUN/tmp/$STAGE/$PART"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
-for F in "$RUN/tmp/$STAGE/$PART"/list-copy-*; do
+grep -H . "$COPIES"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
+for F in "$COPIES"/list-copy-*; do
   echo "$PART $(date -Iseconds -d "$(stat -c %w "$F")")"
 done
 ```
@@ -297,10 +304,9 @@ git rev-parse HEAD
 printf '%s\n' "$R"
 ```
 
-Stop if the three commits are not the same. Set the two values of this row:
+Stop if the three commits are not the same. Set the report folder of this row:
 
 ```sh
-STAGE=1B
 OUT="$REPORT/validation-R"
 ```
 
@@ -656,12 +662,11 @@ Repair later faults on the new model.
 
 ## 9. Show the changes that nate can check now
 
-Do this after row 8 is complete. nate can see four changes of the Plan and of the step only after the cutover.
+Do this after row 8 is complete. nate can see the changes of the Plan and of the step only after the cutover. He gets two changes to check.
 Run each command alone. Stop on an error.
 
 First give the old row C4993 the words and the image of its change. It now says that nate has nothing to check.
-Do this before `live`. `live` counts C4993 as one of the four changes, also after a withdrawal.
-Do not withdraw C4993: then nate would get three changes, not four.
+Do this before `live`. Do not withdraw C4993: `live` adds no new row for it, so nate would get one change, not two.
 
 ```sh
 scripts/lib/py scripts/production/change_review.py edit --production workqueue --row linus/C4993 --change "The List shows the current step of an item in work" --check "On natedev, open the console List page and look at an item with the Working pill" --see "The step shows beside the pill" --image 9de971d2ed7e
@@ -674,17 +679,18 @@ On a sealed copy on Dec 25, the two files were equal (sha256 160a809845bb…). T
 sha256sum ~/.local/share/review-links/images/9de971d2ed7e/after.png ~/.local/share/review-links/change-images/<printed ID>/image.png
 ```
 
-Then add the other three changes:
+Then add the other change. The commit is a merge into linus, so the command names linus:
 
 ```sh
-scripts/lib/py scripts/production/change_review.py live --merged 9ab86b80bc --step cutover --repo ~/.claude --production workqueue > "$REPORT/live.txt"
+scripts/lib/py scripts/production/change_review.py live --merged 9ab86b80bc --step cutover --repo ~/.claude --production linus > "$REPORT/live.txt"
 echo "live rc=$?"
 cat "$REPORT/live.txt"
 ```
 
-Expect `rc=0` and three lines. The first cell of each line is the key of the change.
+Expect `rc=0`, one table line and two lines `covered: image a252a32dd861 approved 2026-12-23`. The first cell of the table line is the key of the change.
+The covered lines are the two other changes of the Plan. nate approved their picture on Dec 23. Do not add them by hand.
 With no line, read the error text: `live` also exits 0 when `git fetch` fails. Then run it again.
-With another number of lines, send the output to dopey before the next command.
+With another output, send the output to dopey before the next command.
 
 Find the line “A Plan row says why an item did not start” and copy its key as `ROW`. Read the change:
 

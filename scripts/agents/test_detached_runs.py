@@ -40,7 +40,7 @@ from unittest.mock import ANY, MagicMock, call, patch
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.lib.signal_test_support import install_signal_pid_guard
-from scripts.agents import detached_run_process, detached_run_record, detached_runs, worker_lifecycle
+from scripts.agents import detached_results, detached_run_process, detached_run_record, detached_runs, worker_lifecycle
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents.detached_wait_test_support import finish, run_and_finish
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
@@ -58,6 +58,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.herdr import herdr, pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
+from scripts.list_copy import list_copy_test_support
 from scripts.message import review_hold, send, send_later
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
@@ -3305,6 +3306,35 @@ elif sys.argv[1] == 'over':
             self.assertFalse(folder.parent.exists())
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
 
+    def killed_list_copy(self) -> list[str]:
+        store = self.root / "store"
+        store.mkdir()
+        (store / "note").touch()
+        return list_copy_test_support.command(store, self.root / "bases", list_copy_test_support.KILLED)
+
+    def test_the_end_step_removes_the_list_copy_of_a_run_that_the_memory_limit_killed(self) -> None:
+        path = self.record(self.killed_list_copy())
+        record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 128 + signal.SIGKILL)
+        copy = Path(Path(record["log"]).read_text().strip())
+        self.assertEqual(copy.parent, self.temp_folder(path))
+        self.assertFalse(copy.exists())
+
+    def test_the_recovery_removes_the_list_copy_of_a_run_that_a_machine_restart_ended(self) -> None:
+        path = self.record(["fixture"])
+        path.with_suffix(detached_runs.COMMAND_ACTIVE_SUFFIX).touch()
+        folder = self.reserve_temp(path)
+        # A restart ends the run and its waiter. No end step runs, and the copy stays.
+        killed = subprocess.run(self.killed_list_copy(), env={**os.environ, "TMPDIR": str(folder)},
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+        copy = Path(killed.stdout.strip())
+        self.assertEqual(copy.parent, folder)
+        self.assertTrue(copy.is_dir())
+        self.update_record(path, pid=DEAD_PID, command_group=DEAD_PID)
+        detached_runs.recover_lost_runs(self.session)
+        self.assertFalse(copy.exists())
+
     def test_private_temp_prune_refuses_a_replacement(self) -> None:
         path = self.finished_run("old", pid=DEAD_PID)
         folder = self.reserve_temp(path)
@@ -5119,7 +5149,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
             with (worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)),
                   patch.object(send, "send_worker_result", arrive),
-                  patch.object(detached_runs, "retry_pane_change", return_value=False)):
+                  patch.object(detached_results, "retry_pane_change", return_value=False)):
                 send.release_kept(row.id, retries, ready=True)
             clock.return_value = at + timedelta(seconds=65)
             send.release_kept(row.id, retries, ready=True)
@@ -5417,7 +5447,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertTrue(review_hold.kept_marker(row.id).is_file())
                 self.fixture.world.add(self.fixture.parent, "w1:p0")
             else:
-                with patch.object(detached_runs, "resume_result_worker", return_value="pane launch failed"):
+                with patch.object(detached_results, "resume_result_worker", return_value="pane launch failed"):
                     if case in ("refusal", "copy-limit"):
                         with patch.object(send, "_send", return_value=send.Result("retry", "director unavailable")):
                             _ = send.deliver_kept(row.id)
@@ -5545,12 +5575,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertFalse(send.active_kept(saved))
         moved = self.run_dir.rename(self.fixture.root / "moved-run")
         passed = worker_panes.worker_pass(row, moved)
-        ownership = detached_runs.result_pass_ownership
-        self.assertEqual(ownership(record, row, moved, passed), detached_runs.ResultPassOwnership.OTHER_PASS)
+        ownership = detached_results.result_pass_ownership
+        self.assertEqual(ownership(record, row, moved, passed), detached_results.ResultPassOwnership.OTHER_PASS)
         progress_history.link_dispatch_state(row.id, moved)
-        self.assertEqual(ownership(record, row, moved, passed), detached_runs.ResultPassOwnership.CURRENT)
+        self.assertEqual(ownership(record, row, moved, passed), detached_results.ResultPassOwnership.CURRENT)
         self.assertEqual(ownership(record, row, moved, dict(passed, instance_id="other")),
-                         detached_runs.ResultPassOwnership.OTHER_PASS)
+                         detached_results.ResultPassOwnership.OTHER_PASS)
         self.fixture.world.add(row, "w1:p1", family="codex")
         with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
             assert isinstance(hold, worker_panes.WorkerLockHold)
@@ -6340,7 +6370,7 @@ with (root / "release").open() as command:
                 progress_history.save_dispatch_delivery(self.run_dir, dispatch, following)
 
         check, transport, deliver = (
-            detached_runs.matching_finished_result, send._send, send.send_kept)  # pyright: ignore[reportPrivateUsage]
+            detached_results.matching_finished_result, send._send, send.send_kept)  # pyright: ignore[reportPrivateUsage]
 
         def checked(worker: staff.StaffRow, run: Path, passed: dict[str, object],
                     run_id: str) -> detached_run_record.RunRecord | None:
@@ -6358,7 +6388,7 @@ with (root / "release").open() as command:
             change_stage("save")
             return result
 
-        with (patch.object(detached_runs, "matching_finished_result", new=checked),
+        with (patch.object(detached_results, "matching_finished_result", new=checked),
               patch.object(send, "_send", new=sent), patch.object(send, "send_kept", new=saved)):
             self.assertEqual(finish(path, 0), 0)
         self.assertEqual(steps, ["check", "send", "save"])

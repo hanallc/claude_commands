@@ -48,13 +48,14 @@ from scripts.agents import remote
 from scripts.build_queue import kill_action, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
+from scripts.review_links.old_reply_test_support import put_old_proof_in_note
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.start_order import StartOrder
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_browser, for_you, for_you_page, go_ledger, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_fault, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -148,7 +149,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))))
         with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}):
             saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
-            _ = self.put_legacy_reply_proof_in_note(saved)
+            _ = put_old_proof_in_note(saved)
             before = saved.path.read_bytes()
             _ = self.mac_server(self.root)
             self.assertTrue(saved.path.read_bytes() == before)
@@ -399,8 +400,41 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     clear.assert_called_once_with(card)
                     self.assertEqual(json.loads(path.read_bytes())["state"], "released")
 
+    def test_mac_names_a_press_that_natedev_applied_before_its_result(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        held = (202, [("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        for applied, lost in ((False, False), (True, False), (False, True)):
+            with self.subTest(applied=applied, lost=lost):
+                fields = {"pending": True} | ({"save_applied": True} if applied else {})
+                pending = (202, [("X-Send-Hold", "pending")], json.dumps(fields).encode())
+                holds = mac.send_holds
+                # A press waits for an older press on the same card, so each case has its own card.
+                key = holds.hold(for_you_page.CLEAR_PATH, {}, f"card={applied}-{lost}".encode(), 60)["hold"]
+                timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+                kept, starts = threading.Event(), iter((True,))
+
+                def start_once(identity: str, _seconds: float) -> None:
+                    if next(starts, False):
+                        timer(identity, 0)
+                    else:
+                        kept.set()
+
+                # send_now starts the first send. The timer starts one retry with the same result.
+                replies = [held, serve.AnswerLost() if lost else pending] * 2
+                with (patch.object(mac.forward, "send", side_effect=replies),
+                      redirect_stderr(StringIO()) as errors,
+                      patch.object(holds, "_start_timer", side_effect=start_once)):
+                    self.assertTrue(holds.send_now(key))
+                    self.assertTrue(kept.wait(TEST_HANG_GUARD_SECS))
+                self.assertIs(holds.save_applied(key), applied)
+                self.assertIs(holds.fault(key), save_fault.SaveFault.NO_ANSWER if lost else None, errors.getvalue())
+
     def test_mac_stored_press_that_natedev_saved_is_no_refusal(self) -> None:
-        """natedev has the words after a 503 and after a result that another page read. The Mac refuses neither."""
+        """The Mac does not refuse a press after a 503, or after a result that another page read.
+
+        Only the facts of that result prove the save.
+        """
         mac = self.mac_server(self.root.parent / "mac")
         assert mac.forward is not None
         json_type = ("Content-Type", "application/json")
@@ -408,6 +442,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         done = (200, [json_type], b'{"state":"done"}')
         held = (202, [json_type, ("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
         confirmed = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")], b'{"hold_state":"confirmed"}')
+        proved = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")],
+                  b'{"hold_state":"confirmed","reply":{"state":"done"}}')
         holds = mac.send_holds
         folder = mac.root / send_hold.HOLD_FOLDER
         timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
@@ -415,14 +451,16 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         def start_now(identity: str, _seconds: float) -> None:
             timer(identity, 0)
 
-        for name, replies, methods in (("delivery waits", [waits, done], ["POST", "POST"]),
-                                       ("result read", [held, confirmed], ["POST", "GET"])):
+        for name, replies, methods, result in (
+                ("delivery waits", [waits, done], ["POST", "POST"], {"state": "done"}),
+                ("result read", [held, confirmed], ["POST", "GET"], {"hold_state": "confirmed"}),
+                ("proved result read", [held, proved], ["POST", "GET"], {"state": "done"})):
             with self.subTest(name=name):
                 key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
                 with (patch.object(mac.forward, "send", side_effect=replies) as send, redirect_stderr(StringIO()) as errors,
                       patch.object(holds, "_start_timer", side_effect=start_now)):
                     self.assertTrue(holds.send_now(key))
-                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (200, result))
                 self.assertEqual([call.args[0] for call in send.call_args_list], methods)
                 for call in send.call_args_list:
                     if call.args[0] == "POST":
@@ -541,6 +579,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
         self.assertEqual([(kept["state"], kept.get("approval_since"), kept.get("approval_alert"), kept.get("approval_route"))
                           for kept in sent], [("applying", 5.0, "sent", route)] * 2)
+
+    def test_mac_undo_after_natedev_saved_a_press_says_already_sent_when_the_result_write_fails(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        holds = mac.send_holds
+        timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+        write = atomic_file.write_text_atomic
+
+        def start_late(identity: str, _seconds: float) -> None:
+            # The retry must not write the result before the Undo.
+            timer(identity, 60)
+
+        def refuse_result(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if cast(dict[str, object], json.loads(text))["state"] == "released":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            write(path, text, new_file_mode=new_file_mode)
+
+        reply = (200, [("Content-Type", "application/json")], b"{}")
+        with (patch.object(mac.forward, "send", return_value=reply) as send, redirect_stderr(StringIO()),
+              patch.object(holds, "_start_timer", side_effect=start_late),
+              patch.object(send_hold, "write_text_atomic", refuse_result)):
+            unsent = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=unsent", 60)["hold"]
+            self.assertIs(holds.undo(unsent), send_hold.UndoResult.UNDONE)
+            send.assert_not_called()
+            key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+            self.assertTrue(holds.send_now(key))
+            self.assertIsInstance(holds.result(key, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+            self.assertIs(holds.undo(key), send_hold.UndoResult.ALREADY_SENT)
+            send.assert_called_once()
 
     def test_mac_starts_no_index_repair_and_no_answer_recovery(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
@@ -709,8 +776,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual((send.call_count, receive.call_count), (2, 2))
         send.reset_mock()
         connect = Mock(side_effect=ConnectionRefusedError("No connection"))
-        with patch("http.client.HTTPConnection", return_value=Mock(connect=connect, endheaders=send)):
+        with (patch("http.client.HTTPConnection", return_value=Mock(connect=connect, endheaders=send)),
+              patch.object(serve.ReviewLinksHandler, "json_response", autospec=True,
+                           side_effect=serve.ReviewLinksHandler.json_response) as reply):
             status, _, fields = self.held_http("POST", new_item_dialog.NEW_ITEM_PATH, b'{"words":"Keep me"}')
+        # The page names the cause of a failed save from this reply.
+        self.assertEqual(cast(Mapping[str, object], reply.call_args.kwargs).get("fault"), save_fault.SaveFault.NO_ANSWER)
         self.assertEqual((status, fields["error"]), (503, "The Mac cannot connect to natedev. Nothing was sent. "
                                                           + "Your words stay on this page."))
         send.assert_not_called()
@@ -1632,9 +1703,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         fields = {"action": "preview", "request_id": "fixture-move",
                   "scope": {"profile_key": "reviewer.i1716-fixture"}, "target": {"remove_override": True}}
-        for error in (HerdrFailure("The fixture pane failed."), RuntimeError("The fixture process failed.")):
+        for error, short in ((HerdrFailure("The fixture pane failed."), "The fixture pane failed."),
+                             (RuntimeError("the fixture process failed"), "The fixture process failed.")):
             with self.subTest(error=error), patch.object(console, "accounts_move", side_effect=error):
-                self.assertEqual(self.accounts_move_post(fields), (503, {"state": "unknown", "reason": str(error)}))
+                self.assertEqual(self.accounts_move_post(fields),
+                                 (503, {"state": "unknown", "reason": str(error), "short_reason": short}))
 
     def test_accounts_http_serves_another_page_during_a_family_switch(self) -> None:
         from scripts.accounts import accounts, role_map
@@ -1681,10 +1754,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 status, pending = run.reply.result(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
             # The browser repeats a press that lost its reply. The server does the move one time.
-            self.assertEqual(self.accounts_move_start(submission, press=press), (200, {**moving, "state": "ended"}))
+            waiting = {**moving, "state": "pending", "reason": "The fixture destination has not started."}
+            self.assertEqual(self.accounts_move_start(submission, press=press), (200, waiting))
             self.assertEqual(switches, 1)
-            self.assertEqual(self.accounts_move_data(self.port)["moves"], [
-                {**moving, "state": "ended"}])
+            self.assertEqual(self.accounts_move_data(self.port)["moves"], [waiting])
 
     def test_accounts_move_reports_a_fault_and_no_refusal(self) -> None:
         from scripts.herdr.herdr_types import HerdrFailure
@@ -1728,8 +1801,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 # A live member of the role comes, changes and goes. The failure stays.
                 live = {**row, "id": "live-1", "live": True}
                 for others in ([], [live], [{**live, "account": "claude3"}], []):
-                    self.assertEqual(runs.current([entry], [row, *others], []), [entry])
-                self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], []), [])
+                    self.assertEqual(runs.current([entry], [row, *others], [], []), [entry])
+                self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], [], []), [])
                 self.assertNotIn(scope, [entry["scope"] for entry in runs.entries()])
         roles: list[dict[str, object]] = [{"role": "unit", "group": "units", "profile": "claude:opus:high", "live": True}]
         for scope, group in (({"role": "unit"}, "units"), ({"role": "worker"}, "workers")):
@@ -1740,10 +1813,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 _ = runs.start(scope, {"account": "claude2"}, "installed" + group, lambda: refused, run_now)
                 [entry] = [entry for entry in runs.entries() if entry["request_id"] == "installed" + group]
                 for other in (named, {**named, "account": "claude3"}):
-                    self.assertEqual(runs.current([entry], [inherits, other], roles), [entry])
-                self.assertEqual(runs.current([entry], [{**inherits, "account": "claude2"}, named], roles), [])
+                    self.assertEqual(runs.current([entry], [inherits, other], roles, []), [entry])
+                self.assertEqual(runs.current([entry], [{**inherits, "account": "claude2"}, named], roles, []), [])
 
-    def test_a_role_move_shows_the_sessions_that_it_waits_for(self) -> None:
+    def test_a_pending_move_shows_its_reason_until_it_ends(self) -> None:
         runs = profile_move_runs.ProfileMoveRuns()
 
         def run_now(name: str, work: Callable[[], None]) -> bool:
@@ -1757,15 +1830,100 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         row: dict[str, object] = {"id": "live-1", "role": "producer", "group": "producers", "live": True,
                                   "profile": "claude:opus:high", "account": "claude1", "override": False}
         roles: list[dict[str, object]] = [{"role": "producer", "group": "producers", "live": True}]
-        for scope, state, reason in (({"role": "producer"}, "pending", "morty: The resume waits."),
-                                     ({"member": "live-1"}, "ended", "")):
-            with self.subTest(scope=scope):
-                _ = runs.start(scope, {"account": "claude2"}, json.dumps(scope), lambda: waits, run_now)
-                [entry] = [entry for entry in runs.entries() if entry["scope"] == scope]
-                self.assertEqual((entry["state"], entry["reason"]), (state, reason))
-                self.assertEqual(runs.current([entry], [row], roles), [entry])
-        [entry] = [entry for entry in runs.entries() if entry["scope"] == {"role": "producer"}]
-        self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], roles), [])
+        moved = {**row, "account": "claude2"}
+        waits_alone = profile_move_runs.MoveReply(200, {"state": "pending", "members": [
+            {"name": "morty", "operation_id": "two", "state": "pending", "reason": "The resume waits."}]})
+        role, member = {"role": "producer"}, {"group": "producers", "member": "live-1"}
+        for scope, reply, reason in ((role, waits, "morty: The resume waits."), (member, waits_alone, "The resume waits.")):
+            _ = runs.start(scope, {"account": "claude2"}, json.dumps(scope), partial(profile_move_runs.MoveReply, *reply), run_now)
+            [entry] = [entry for entry in runs.entries() if entry["scope"] == scope]
+            self.assertEqual((entry["state"], entry["reason"]), ("pending", reason))
+        of_role, of_member = runs.entries()
+        self.assertEqual(runs.current([of_role], [row], roles, []), [of_role])
+        self.assertEqual(runs.current([of_role], [moved], roles, []), [])
+        # The session has its new account before the move has a result, so only the receipt can end the move.
+        receipt: dict[str, object] = {"member_id": "live-1", "request_id": of_member["request_id"], "state": "pending",
+                                      "desired_account": "claude2"}
+        later: dict[str, object] = {"member_id": "live-1", "request_id": "later"}
+        other: dict[str, object] = {"member_id": "live-2", "request_id": "other", "state": "proved"}
+        for current in (row, moved):
+            self.assertEqual(runs.current([of_member], [current], roles, [receipt, other]), [of_member])
+        # A different move leaves no receipt. The row shows its value.
+        for different in ({**row, "account": "claude3"}, {**moved, "profile": "claude:sonnet:high"}):
+            with self.subTest(different=different):
+                self.assertEqual(runs.current([of_member], [different], roles, [receipt]), [])
+        # A retry has the same request ID. It starts from the values that the row has now.
+        waits_again = profile_move_runs.MoveReply(200, {"state": "pending", "members": [
+            {"name": "morty", "operation_id": "two", "state": "pending", "reason": "The pane is busy."}]})
+        _ = runs.start(member, {"account": "claude2"}, str(of_member["request_id"]), lambda: waits_again, run_now)
+        [again] = [entry for entry in runs.entries() if entry["scope"] == member]
+        self.assertEqual((again["request_id"], again["reason"]), (of_member["request_id"], "The pane is busy."))
+        for current in ({**row, "account": "claude3"}, moved):
+            self.assertEqual(runs.current([again], [current], roles, [receipt]), [again])
+        # The row of a move has the profile of the target. A removal gives the row the role default.
+        for name, target in (("alias", {"account": "claude2", "profile": "claude:sonnet:high"}),
+                             ("removal", {"remove_override": True})):
+            with self.subTest(target=name):
+                _ = runs.start(member, target, name, partial(profile_move_runs.MoveReply, *waits_alone), run_now)
+                [entry] = [entry for entry in runs.entries() if entry["request_id"] == name]
+                own = {**receipt, "request_id": name}
+                for current in (row, {**moved, "profile": "claude:sonnet:high"}):
+                    self.assertEqual(runs.current([entry], [current], roles, [own]), [entry])
+                self.assertEqual(runs.current([entry], [{**row, "account": "claude3"}], roles, [own]), [])
+        for receipts in ([{**receipt, "state": "proved"}], [{**receipt, "state": "saved"}], [{**receipt, "state": "failed"}],
+                         [receipt, {**later, "state": "proved"}], [receipt, {**later, "state": "pending"}], []):
+            with self.subTest(receipts=receipts):
+                self.assertEqual(runs.current([of_member], [moved], roles, receipts), [])
+
+    def test_a_row_shows_a_short_reason_and_keeps_the_full_reason(self) -> None:
+        from scripts.accounts import accounts
+
+        session = str(uuid4())
+        command = f"agents move {session} claude2 --request-id {uuid4()}"
+        waits = moves.MoveWaitingForRow(session, "another operation holds this row (pid 4711: agents move)", command)
+        full, short = accounts.move_result_line(waits), "Another operation uses this session now."
+        self.assertIn(session, full)
+        self.assertTrue(full.endswith(f"Run again: {command}"), full)
+        profile = moves.PreviewProfile(family="claude", model="opus", effort="high")
+        member = moves.ProfileMemberResult(member="morty", owner="live-1", account="claude2", actual_profile=profile,
+                                           profile=profile, eligible=True, reason=full, short_reason=short, revision="one",
+                                           operation_id="two", status="pending")
+        report = cast(moves.ModelPreview, cast(object, {
+            "preview_id": "preview", "source": "fixture", "revision": "one", "request_id": "request", "reason": full,
+            "status": "pending", "operation_id": "two"}))
+        long = f"The pane {'/a/long/path/of/a/fixture ' * 8}did not start."
+        cases: tuple[tuple[str, list[moves.ProfileMemberResult], str, str | None], ...] = (
+                ("one", [member], full, short),
+                ("role", [member, {**member, "member": "bob", "owner": "live-2"}], f"morty: {full}; bob: {full}", "2 sessions wait."),
+                ("periods", [{**member, "reason": "One waits."}, {**member, "member": "bob", "reason": "Two waits."}],
+                 "morty: One waits; bob: Two waits", "2 sessions wait."),
+                ("one of two", [{**member, "status": "scheduled", "reason": ""}, {**member, "member": "bob"}],
+                 f"bob: {full}", "bob: Another operation uses this session now."),
+                ("no short text", [{**member, "reason": long, "short_reason": ""}], long, None),
+                ("older reply", [{**member, "reason": "session has several live processes", "short_reason": ""}],
+                 "session has several live processes", "Session has several live processes."),
+                ("name first", [{**member, "reason": "codex1 has no room", "short_reason": ""}],
+                 "codex1 has no room", "codex1 has no room."))
+        for case, items, reason, shown in cases:
+            with self.subTest(case=case):
+                payload = console.accounts_move_reply({**report, "members": items}, admitted=True)
+                run = profile_move_runs.MoveRun({"member": "live-1"}, {"account": "claude2"}, "request")
+                run.reply.set_result(profile_move_runs.MoveReply(200, payload))
+                entry = run.entry()
+                self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")), ("pending", reason, shown))
+        failed: list[moves.ProfileMemberResult] = [
+            {**member, "status": "rolled back", "reason": "The start failed."},
+            {**member, "member": "bob", "status": "rolled back", "reason": "The stop failed."}]
+        run = profile_move_runs.MoveRun({"role": "producer"}, {"account": "claude2"}, "failed")
+        run.reply.set_result(profile_move_runs.MoveReply(200, console.accounts_move_reply({**report, "members": failed}, admitted=True)))
+        entry = run.entry()
+        self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")),
+                         ("failed", "morty: The start failed; bob: The stop failed", "2 sessions."))
+        run = profile_move_runs.MoveRun({"role": "producer"}, {"account": "claude2"}, "refused")
+        run.reply.set_result(profile_move_runs.MoveReply(409, {"state": "refused", "reason": "the preview changed"}))
+        entry = run.entry()
+        self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")),
+                         ("failed", "the preview changed", "The preview changed."))
 
     def test_an_account_move_of_a_role_requires_the_configured_pilot_registry(self) -> None:
         from scripts.accounts import accounts
@@ -2441,6 +2599,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertEqual(restored["proof"], proof)
                     else:
                         self.assertNotIn("proof", restored)
+                    if expected == "pending":
+                        self.assertEqual(restored["reason"], "The page cannot confirm the selected model and account.")
                     if expected == "failed":
                         self.assertIn("The fixture restart failed.", str(restored["reason"]))
 

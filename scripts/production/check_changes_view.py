@@ -85,7 +85,7 @@ class Shown(NamedTuple):
 class Unshown(NamedTuple):
     """The facts of a withdrawn change, which has no row."""
     title: str
-    filed: datetime
+    filed: review_items.ReviewDate
     log: tuple[review_events.ReviewLog, ...]
     cells: dict[str, str]
 
@@ -158,7 +158,7 @@ def shown(body: str, change: review_items.ReviewItem, card: str, new_answer: str
     cells = table_row(change)
     return Shown("change-closed" in body, change.title, new_answer in body, cells.get("Verdict", ""),
                  cells.get("How to check", ""), cells.get("Image", ""), plain(main[1]) if main else "", plain(text[1]) if text else "", tuple(pressed),
-                 tuple(active), review_page.linked_change_state(change).name, change.times.filed.isoformat(),
+                 tuple(active), review_page.linked_change_state(change).name, change.times.filed.isoformat() if isinstance(change.times.filed, datetime) else '',
                  tuple(f"{event.time.isoformat()} {event.who} {event.words}" for event in change.log), plain(notice),
                  tuple(event.words for event in change.log if event.words.casefold().startswith("feedback:")),
                  full_text(body), card)
@@ -303,7 +303,7 @@ def compare(old: View, new: View, moved_on: date) -> list[Difference]:
         if before is None and after is not None:
             label = f"shown now, not before: {look(after)} | {group}"
             if change not in old_verdicts:
-                if touched := datetime.fromisoformat(after.filed).astimezone(user_zone()).date() >= moved_on:
+                if touched := after.filed != "" and datetime.fromisoformat(after.filed).astimezone(user_zone()).date() >= moved_on:
                     filed_later.setdefault(name, set()).add(change)
                 else:
                     label = f"filed before the move, not in the old view: {look(after)} | {group}"
@@ -339,7 +339,8 @@ def compare(old: View, new: View, moved_on: date) -> list[Difference]:
             changed[change] = f"withdrawn | different: {', '.join(different)}", f"{before} -> {after}"
     for name, change in sorted(new.withdrawn):
         label, detail = changed.get(change, (WITHDRAWN, ""))
-        if change not in old_verdicts and new.unshown[change].filed.astimezone(user_zone()).date() < moved_on:
+        if change not in old_verdicts and not (isinstance(filed := new.unshown[change].filed, datetime)
+                                               and filed.astimezone(user_zone()).date() >= moved_on):
             label = "filed before the move, not in the old view: withdrawn"
         add(name, change, label, detail, after_move=change in changed and name in new.touched)
     for change in sorted(changed.keys() - {key for _, key in new.withdrawn}):

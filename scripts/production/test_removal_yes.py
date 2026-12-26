@@ -21,7 +21,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import finished_output, prompt_ledger, removal_approval, removal_guard, target_leftovers, transcripts
+from scripts.lib import conf, finished_output, prompt_ledger, removal_approval, removal_guard, target_leftovers, transcripts
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 from scripts.lib.removal_approval import ApprovalPlace, RemovalKind
 from scripts.lib.removal_bwrap_test_support import PRODUCER, SHOWRUNNER, UNIT, ProducerTab, staff_text
@@ -702,6 +702,32 @@ class NoticeTests(YesCase):
 
     def test_a_broken_yes_gives_one_notice_for_each_new_fault(self) -> None:
         self.assertEqual(self.report(), ([], ""))
+        settings = conf.read("lint")
+        self.assertFalse(hasattr(sweep, "removal_yes"), "the sweep loads the evidence module at its start")
+        with (mock.patch.dict(os.environ, {"LINT_SWEEP_STATE_DIR": str(self.home / "sweep")}),
+              mock.patch.object(sweep, "build_hold_stops_sweep", return_value=False),
+              mock.patch.object(sweep, "assess_unused_folders", return_value=0)):
+            # Start without the evidence module that this test imports.
+            production = sys.modules["scripts.production"]
+            with mock.patch.dict(sys.modules), mock.patch.object(production, "removal_yes", removal_yes):
+                del sys.modules[removal_yes.__name__]
+                delattr(production, "removal_yes")
+                self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=settings), 0)
+                self.assertNotIn(removal_yes.__name__, sys.modules)
+
+            told = removal_approval.told_path(BUILD)
+            told.parent.mkdir(parents=True, exist_ok=True)
+            _ = told.write_text("old fault")
+            self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=settings), 0)
+            self.assertEqual(list(told.parent.glob("*.told")), [])
+
+            # A folder that cannot be read needs the report, so the fault shows.
+            with mock.patch.object(removal_approval, "YES_DIRECTORY", told.relative_to(self.home) / "under-a-file"):
+                self.assertFalse(removal_approval.needs_yes_report())
+                _ = told.write_text("a file in place of the folder")
+                self.assertTrue(removal_approval.needs_yes_report())
+            told.unlink()
+
         tab = self.tab()
         _ = tab.show(shown(BUILD).mark)
         _ = tab.typed("yes")
@@ -821,7 +847,8 @@ class CommandTests(YesCase):
         self.assertEqual((self.fault(BUILD), self.fault(RemovalKind.OLD_UNIT)), ("", ""))
 
     def test_a_yes_starts_idle_worktree_output_and_cargo_berth_output(self) -> None:
-        for kind in (RemovalKind.IDLE_WORKTREE_OUTPUT, RemovalKind.CARGO_BERTH_OUTPUT, RemovalKind.UNUSED_PICTURE):
+        for kind in (RemovalKind.IDLE_WORKTREE_OUTPUT, RemovalKind.CARGO_BERTH_OUTPUT,
+                     RemovalKind.UNUSED_PICTURE, RemovalKind.LEFT_LIST_BASE, RemovalKind.AWS_TEST_PACKAGE):
             with self.subTest(kind=kind):
                 reasons = sorted(sweep.proof_rules()[kind].reasons)
                 listing = self.publish("3a", *reasons)

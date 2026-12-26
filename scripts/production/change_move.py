@@ -308,7 +308,8 @@ def _direct_replies(events: tuple[review_events.ReviewLog, ...], prompts: dict[i
     for index, identity in prompts.items():
         if not identity.startswith("log:") or identity in pairs:
             continue
-        end = next((later for later in range(index + 1, len(events)) if events[later].who == "nate"), len(events))
+        end = next((later for later in range(index + 1, len(events))
+                    if events[later].who == "nate" or events[later].recorded_for_nate()), len(events))
         replies = [later for later in range(index + 1, end) if review_events.is_staff_reply(events[later])]
         if len(replies) != 1 or replies[0] in used:
             continue

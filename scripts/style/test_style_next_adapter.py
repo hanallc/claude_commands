@@ -9,12 +9,13 @@ import os
 import runpy
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Iterable
-from contextlib import closing, redirect_stdout
+from collections.abc import Callable, Generator, Iterable
+from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -22,11 +23,11 @@ from unittest import mock
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue
-from scripts.production import record_store, session_staff, staff
+from scripts.production import proposal_issue, record_store, session_staff, staff
 from scripts.style import _rule_request, rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
-from scripts.style.live_proposals import ProposalFiles
+from scripts.style.live_proposals import ProposalFiles, supplied
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
 from scripts.style.style_reader_test_support import fixed_reader
@@ -347,7 +348,7 @@ class EffectTests(LedgerTestCase):
         with self.assertRaisesRegex(style_ledger.LedgerError, "unknown effect 'later'"):
             style_next_adapter.apply_effect(context, {"kind": "later"})
 
-    def test_refreshes_share_writer_inputs_until_the_folder_or_effect_changes(self) -> None:
+    def test_refreshes_after_the_lock_share_writer_inputs_until_the_folder_changes(self) -> None:
         ledger = self.ledger()
         context = style_next_adapter.EffectContext(ledger, self.repo)
         first = self.root / "first"
@@ -364,10 +365,11 @@ class EffectTests(LedgerTestCase):
                    {"kind": "wait_for_sync", "unit": ticket_owner_id("names")}, refresh(second, "d")]
         with (mock.patch.object(style_proposals, "decision_writer", wraps=style_proposals.decision_writer) as writer,
               mock.patch.object(style_proposals.DecisionWriter, "refresh", autospec=True) as write,
-              ledger.selection_write()):
+              style_next_adapter.effects_write(context)):
             style_next_adapter.apply_effects(context, effects)
+            write.assert_not_called()
         self.assertEqual([cast(tuple[style_ledger.Ledger, Path, str], call.args)[1] for call in writer.call_args_list],
-                         [first, second, second])
+                         [first, second])
         calls = [cast(tuple[style_proposals.DecisionWriter, Issue], call.args) for call in write.call_args_list]
         self.assertEqual([(item.parent, issue.path.stem) for item, issue in calls], [(name, name) for name in "abcd"])
 
@@ -824,6 +826,164 @@ class InstalledBinaryTests(StylePlanFixture):
             ledger.ticket_drop(ticket)
             self.assertIsInstance(ledger.finding_anchor(finding), style_ledger.FindingAnchor)
             return finding.finding_id
+
+    def test_mac_follow_reads_before_the_selection_write(self) -> None:
+        rule = self.rule("read")
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        for index, claimed in enumerate((True, False)):
+            path = self.sources[index]
+            self.write(path, "pub fn old() {}\n")
+            self.commit_to_every_checkout()
+            issue = self.approved_decision(rule, (), "rename", name=f"rename-{index}")
+            identity = self.tracked_finding(rule, path, "rename", "old", "fresh")
+            with self.ledger() as ledger:
+                ledger.file_held(identity, issue)
+                finding, = ledger.named_held((identity,))
+                anchor = ledger.finding_anchor(finding)
+                assert isinstance(anchor, style_ledger.FindingAnchor)
+            self.write(path, "pub fn fresh() {}\n")
+            self.commit_to_every_checkout()
+            approved = proposal_issue.read_proposal(issue)
+            proposals = {str(issue): supplied(approved)}
+            _ = issue.write_text(without_approval(issue.read_text()))
+            effect: dict[str, object] = {"kind": "follow_declarations", "tip": self.tip, "finding_ids": [identity]}
+            if claimed:
+                old = {"keyword": "fn", "name": "old", "owner": {"kind": "module_item"}}
+                effect["outcomes"] = [{
+                    "finding_id": identity, "anchor": {"status": "anchored", "commit": anchor.commit,
+                                                        "path": anchor.path, "line": anchor.line},
+                    "approvals": [{"path": str(issue), "answer": "approved"}],
+                    "declaration": {"status": "declaration_renamed", "declaration": old,
+                                    "renamed": {**old, "name": "fresh"}, "path": path, "line": 1},
+                }]
+            reply: dict[str, object] = {"status": "no_work", "effects": [effect], "decisions_read": []}
+            with self.ledger() as ledger:
+                refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                              self.plan.read_text(), frozenset(), 1)
+                observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, row.branch)
+
+                def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                    with closing(sqlite3.connect(ledger.database, timeout=0)) as other:
+                        _ = other.execute("BEGIN IMMEDIATE")
+                    key = staff.owner_path(issue)
+                    answer = ({key: supplied(approved)} if arguments[0] == "all" else
+                              {key: approved.fields} if key in arguments else {})
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+                publish = style_plan._publish_rust_reply  # pyright: ignore[reportPrivateUsage]
+                with (mock.patch.object(staff, "is_owner", return_value=False),
+                      mock.patch.object(staff, "authority_snapshot", return_value=record),
+                      mock.patch.object(staff, "owner_read", new=natedev)):
+                    context = style_next_adapter.EffectContext(ledger, row.worktree)
+                    with self.assertRaisesRegex(StaleSelection, "no proposal answer"), ledger.selection_write():
+                        style_next_adapter.apply_effects(context, [effect])
+                    self.assertEqual(publish(refill, reply, observed, proposals), style_plan.WaitingForSync(0))
+                built, = ledger.named_held((identity,))
+                self.assertEqual(built.state, style_ledger.Built(issue))
+
+    def test_no_question_goes_to_natedev_while_the_mac_holds_the_lock(self) -> None:
+        """A second writer gets the ledger lock while close, start, refresh and renumber wait for natedev."""
+        rule = self.rule("read")
+        self.sync()
+        issue = self.approved_decision(rule, (), "rename")
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        proposals = {str(issue): supplied(proposal_issue.read_proposal(issue))}
+        effects: tuple[tuple[dict[str, object], str], ...] = (
+            ({"kind": "close", "issue": str(issue), "reason": "resolved"}, "close"),
+            ({"kind": "start", "issue": str(issue)}, "start"),
+            ({"kind": "refresh", "issue": str(issue), "parent": "names"}, "refresh"),
+            ({"kind": "renumber"}, "renumber"),
+        )
+        for effect, question in effects:
+            with self.subTest(effect=question), self.ledger() as ledger:
+                refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                              self.plan.read_text(), frozenset(), 1)
+                observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, row.branch)
+                reply: dict[str, object] = {"status": "no_work", "effects": [effect], "decisions_read": []}
+                questions: list[str] = []
+
+                def ask(name: str) -> None:
+                    with closing(sqlite3.connect(ledger.database, timeout=0)) as second_writer:
+                        _ = second_writer.execute("BEGIN IMMEDIATE")
+                    questions.append(name)
+
+                def command(name: str, *_arguments: str) -> None:
+                    ask(name)
+
+                def refresh(_writer: style_proposals.DecisionWriter, _issue: Issue) -> None:
+                    ask("refresh")
+
+                def staff_record() -> staff.StaffSnapshot:
+                    ask("staff")
+                    return record
+
+                def proposal_answer(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                    ask("proposals")
+                    key = staff.owner_path(issue)
+                    current = proposal_issue.read_proposal(issue)
+                    answer = {key: supplied(current)} if arguments[0] == "all" else {key: current.fields}
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+                publish = style_plan._publish_rust_reply  # pyright: ignore[reportPrivateUsage]
+                with (mock.patch.object(staff, "is_owner", return_value=False),
+                      mock.patch.object(staff, "authority_snapshot", new=staff_record),
+                      mock.patch.object(staff, "owner_read", new=proposal_answer),
+                      mock.patch.object(style_proposals, "proposal_command", new=command),
+                      mock.patch.object(style_proposals.DecisionWriter, "refresh", new=refresh),
+                      mock.patch.object(style_proposals, "renumber", new=lambda: ask("renumber"))):
+                    _ = publish(refill, reply, observed, proposals)
+                self.assertIn(question, questions)
+
+    def test_no_list_change_follows_a_failed_commit(self) -> None:
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        effects = [{"kind": "wait_for_sync", "unit": ticket_owner_id("names")}, {"kind": "renumber"}]
+
+        @contextmanager
+        def failed_commit() -> Generator[None]:
+            yield
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with (mock.patch.object(style_proposals, "renumber") as renumber,
+              mock.patch.object(ledger, "selection_write", new=failed_commit),
+              self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"),
+              style_next_adapter.effects_write(context)):
+            style_next_adapter.apply_effects(context, effects)
+        renumber.assert_not_called()
+
+    def test_no_list_change_follows_a_rollback_during_the_effects(self) -> None:
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+
+        def interrupted(_unit: str) -> None:
+            # After an interrupt or a full disk, SQLite ends the full transaction.
+            ledger._connection.rollback()  # pyright: ignore[reportPrivateUsage]
+            raise sqlite3.OperationalError("interrupted")
+
+        with (mock.patch.object(style_proposals, "renumber") as renumber,
+              mock.patch.object(ledger, "wait_for_sync", new=interrupted),
+              self.assertRaises(sqlite3.OperationalError),
+              style_next_adapter.effects_write(context)):
+            style_next_adapter.apply_effects(context, [
+                {"kind": "renumber"}, {"kind": "wait_for_sync", "unit": ticket_owner_id("names")}])
+        renumber.assert_not_called()
+
+    def test_a_decision_with_a_finding_filed_after_the_lock_stays_open(self) -> None:
+        rule = self.rule("read")
+        self.proposals_field(self.root)
+        self.sync()
+        issue = self.held_proposal(rule, self.sources[0])
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with (mock.patch.object(style_proposals, "proposal_command") as command,
+              style_next_adapter.effects_write(context)):
+            style_next_adapter.apply_effects(context, [{"kind": "close", "issue": str(issue), "reason": "resolved"}])
+        command.assert_not_called()
+        self.assertEqual(context.kept_open, {issue})
 
     def test_a_finding_filed_during_selection_gains_approval(self) -> None:
         rule = self.rule("read")
@@ -1315,7 +1475,7 @@ class InstalledBinaryTests(StylePlanFixture):
         changed, = committed.named_held([finding.finding_id])
         self.assertIsInstance(changed.state, style_ledger.Waived)
         self.assertNotEqual(committed.selection_revision(), revision.value)
-        self.assertFalse(pending.exists())
+        self.assertEqual(pending.read_text(), self.tip + "\n")
 
     def test_selected_phase_keeps_the_unclassified_count(self) -> None:
         _ = self.rule("legacy", "")

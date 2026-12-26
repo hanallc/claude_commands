@@ -73,6 +73,10 @@ COUNTED_FOLD_STYLE = '''
 .list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 '''
 
+# The save line of a closed text box stands between the box and its buttons, in the style of the help line of a box.
+ANSWER_HELP_STYLE = '.answer-help{margin:4px 0 8px;font-size:14px;opacity:.8}'
+SAVE_WAIT = '<p class="answer-help" role="status" data-save-wait hidden></p>'
+
 COUNTED_FOLD_SCRIPT = r'''function createCountedFolds(keyFor) {
  const openFolds = new Set();
  function show(button, open) {
@@ -111,6 +115,11 @@ def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> 
     if only_item:
         fields["key"] = key
     return "#" + urlencode(fields)
+
+
+def list_tag_fragment(tag: str) -> str:
+    """List 2517: show the List filtered for this tag."""
+    return "#" + urlencode({"tag": json.dumps([tag])})
 
 
 _snapshot_sequence = count(1)
@@ -2072,14 +2081,15 @@ function createSendUndoStack(host){
 return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoStack(document);
 })();'''
 
-UNREADABLE_SAVE = "The server response is unreadable."
-UNCONFIRMED_SAVE = "The server did not confirm the save."
+UNREADABLE_SAVE = save_outbox.UNREADABLE_SAVE
+UNCONFIRMED_SAVE = save_outbox.UNCONFIRMED_SAVE
 
 # A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.
 SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.
 function followSentWords(sent,settle){
  for(const entry of [...sent]) void (async()=>{
-  const response=await saveOutbox.resumeHold(entry[1].requestId);
+  const id=entry[1].requestId,receive=saveOutbox.readHere(id,window);
+  const response=receive(await saveOutbox.resumeHold(id));
   const result=await response.json().catch(()=>null);
   const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state==='UNDONE';
   const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
@@ -2319,7 +2329,7 @@ function includesTypedWords(body,control){
  return [...boxes].some(box=>box.value.trim() && submitted.getAll(box.name).includes(box.value));
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,group,keepRefusal,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,group,keepRefusal,onStored,closedStatus,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -2338,6 +2348,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const pressed=control?.closest('button');
  const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
   undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
+ // The List registers its reader here. Other pages can request recovery for their own actions.
+ keepRefusal ??= Boolean(heldFetch.itemPress?.({path,body})?.item);
  const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
   requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal,hasWords ?? includesTypedWords(init.body,control),group);
  const closing=new AbortController();
@@ -2374,15 +2386,19 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
   return undo===true;
  }
  try{
+  // Without a browser copy, the box stays closed until the final reply. Its status element says why.
+  if(closedStatus && !entry.stored){closedStatus.textContent=heldFetch.closedText;closedStatus.hidden=false;}
   onStored?.(entry.stored);
   // A keepalive request must continue after the page closes.
   const ends=[!keepalive && closing.signal,init.signal].filter(Boolean);
   const signal=ends.length ? AbortSignal.any(ends) : undefined;
+  const receive=entry.keepRefusal ? saveOutbox.readHere(entry.id,window) : null;
   const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
    if(!await onPending(await pending.json())) return false;
    if(typeof undo==='function') await undo(pending,true);
    return true;
   }),window);
+  receive?.(response);
   if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
   if(allowUndo) undoSeconds=heldSeconds;
   if(typeof undo==='function') await undo(response);
@@ -2390,16 +2406,20 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
   return response;
  }finally{
   removeEventListener('pagehide',stop);
+  if(closedStatus?.textContent===heldFetch.closedText){closedStatus.textContent='';closedStatus.hidden=true;}
   if(joinHold) request.closeToast?.();
   request.finish();
  }
 }
 heldFetch.setting=(url,init)=>heldFetch(url,{holdRequestId:newHoldId(),...init,allowUndo:false,releaseOnPageHide:false});
 heldFetch.newId=newHoldId;
+heldFetch.closedText='Sending your words. Keep this page open.';
 heldFetch.showReceipt=showImmediateReceipt;
 heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
+ const receive=saveOutbox.readHere(id,window);
  const response=await saveOutbox.resumeHold(id,requestTimeoutSeconds,
   onPending && (async pending=>onPending(await pending.json())));
+ receive(response);
  if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
  return response;
 };

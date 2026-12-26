@@ -95,9 +95,9 @@ from scripts.lib.agent_program import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
+from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, production_doc, staff, list_records
 from scripts.lib import (
-    agent_program, background_read, code_version, conf, journal_files, process_start, showrunner_state, waits,
+    agent_program, background_read, build_folders, code_version, conf, journal_files, process_start, showrunner_state, waits,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.free_memory import release_free_memory
@@ -117,7 +117,7 @@ if TYPE_CHECKING:
 # These function-level imports also belong to the fixed source list.
 FUNCTION_IMPORT_MODULES = (
     "scripts.buildlog.record", "scripts.buildlog.holds", "scripts.build_targets.target_config",
-    "scripts.production.production_doc", "scripts.build_hold.override_guard",
+    "scripts.build_hold.override_guard",
     "scripts.production.change_routing",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
@@ -373,7 +373,8 @@ def page_document(interval_seconds: float) -> str:
             .replace("__SCHEDULED_RUN_LOG_PATH__", json.dumps(scheduled_runs.LOG_PATH))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
-    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
+    # The Kill dialog reads the outcome of its sent words after a reload.
+    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}{page_frame.SENT_WORDS_SCRIPT}</script>'
     return page.replace('</head>', staff_names.script({}) + held_send + page_frame.STUDIO_CARD_HOST + '</head>', 1)
 
 
@@ -1879,8 +1880,8 @@ class MergeGroupRound(TypedDict):
     result: Literal["passed", "failed", "no verdict"]
 
 
-# The land line serves only this repository (nate via the producer, Dec 12, List 2696: the hover names it).
-MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
+# The hover names the repository of each merge group (List 2696).
+UNKNOWN_MERGE_REPOSITORY = "an unknown repository"
 
 
 class MergeTest(TypedDict):
@@ -2131,7 +2132,7 @@ def _merge_group_part(group: merge_group_record.GroupRecord, tested: int) -> Lit
 
 
 def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, list_records.ScannedListRow], *,
-                      waiting: bool) -> MergeGroup:
+                      waiting: bool, repository: str = UNKNOWN_MERGE_REPOSITORY) -> MergeGroup:
     """Show the current subset and the outcome of each member."""
     counts = group.counts
     active = set(group.active)
@@ -2156,7 +2157,7 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
     rounds, tests = _merge_tests(group, members, waiting=waiting)
     since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
     return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
-            "units": len({member.row.unit for member in group.members}), "repository": MERGE_LINE_REPOSITORY, "now": "",
+            "units": len({member.row.unit for member in group.members}), "repository": repository, "now": "",
             "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
             "waiting": waiting, "part": _merge_group_part(group, len(active)),
@@ -2182,11 +2183,31 @@ type _ArchiveVersion = tuple[int, int, int]
 
 
 class MergeArchive:
-    """Track archive changes between Builds refreshes."""
+    """Keep merge history and repository names between Builds refreshes."""
 
     def __init__(self) -> None:
         self._versions: dict[str, _ArchiveVersion] | None = None
         self._outcomes: dict[str, _MergeOutcomes] = {}
+        self._repositories: dict[staff.LiveDoc | staff.WrappedDoc, str] = {}
+
+    def repository_label(self, production: str, members: staff.StaffSnapshot) -> str:
+        """A production name can move to another document. Cache successful reads by document."""
+        try:
+            owner = staff.showrunner_owner(production, members)
+            doc = owner.doc
+            if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)):
+                return UNKNOWN_MERGE_REPOSITORY
+            if doc in self._repositories:
+                if doc.path.is_file() and os.access(doc.path, os.R_OK):
+                    return self._repositories[doc]
+                return UNKNOWN_MERGE_REPOSITORY
+            checkout = production_doc.read_production(owner).checkout
+            word = build_folders.repo_word(checkout)
+        except (production_doc.Refusal, OSError, ValueError):
+            return UNKNOWN_MERGE_REPOSITORY
+        label = "the tools in ~/.claude" if word == build_folders.TOOLS_REPOSITORY else word
+        self._repositories[doc] = label
+        return label
 
     def refresh(self) -> tuple[set[str], dict[str, _MergeOutcomes]]:
         folder = land_runs.state_dir() / "groups" / "done"
@@ -2674,7 +2695,11 @@ def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[
     visible = {key: group for key, group in groups.items()
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
-    views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
+    repositories = {name: merge_archive.repository_label(name, members.members)
+                    for name in {group.pinned.production for group in visible.values()}}
+    views = {key: _merge_group_view(group, linked_items, waiting=key not in running,
+                                    repository=repositories[group.pinned.production])
+             for key, group in visible.items()}
     urgents: dict[str, str] = {}
     for key, group in visible.items():
         if key in claimed - running:

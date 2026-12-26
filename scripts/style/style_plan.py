@@ -3285,21 +3285,22 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
 def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation,
                         proposals: LiveProposals, *, repeated_refusal: str | None = None) -> NextPhase:
     ledger, row = refill.ledger, refill.row
-    context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
     phase_files: dict[Path, bytes] = {}
     digests = (style_next_adapter.DecisionDigests(ledger.database)
                if isinstance(observed.ledger_revision, style_next_adapter.PresentLedgerRevision) else None)
     # This List scan is slow, so do it before the write lock.
     current_proposals = live_proposals()
-    with ledger.selection_write():
+    effects = style_next_adapter.reply_list(reply, "effects")
+    # Get fresh approvals last. No question goes to natedev under the lock.
+    context = style_next_adapter.EffectContext(ledger, row.worktree, style_next_adapter.selection_proposals(ledger, effects))
+    with style_next_adapter.effects_write(context):
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
         if reported is None:
             raise style_next_adapter.StaleSelection("stale selection: cargo style next omitted its decision reads")
         reads: list[style_next_adapter.DecisionInput] = []
         unit = str(row.staff_id)
-        effects = style_next_adapter.reply_list(reply, "effects")
         status = reply.get("status")
         changes = style_reader.json_object(reply.get("changed", {})).get("status")
         # At capacity, Rust can resume the first assigned ticket before it reads decisions.
@@ -3313,7 +3314,6 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             or (bool(assigned) and len(assigned) >= refill.limit and assigned[0] == reply.get("ticket")
                 and all(effect["kind"] in ("clear_sync_wait", "write_pending_sync", "delete_pending_sync") for effect in effects))
         )
-        # The Mac asks natedev only before the write lock.
         moved = proposal_issue.moved() if staff.is_owner() else current_proposals is not ProposalFiles.LIVE
         if (proposals is ProposalFiles.LIVE) is moved:
             raise style_next_adapter.StaleSelection("stale selection: the live place of the proposals changed")
@@ -3338,9 +3338,11 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         if repeated_refusal is not None:
             return WaitingForSync(0, f"cargo style selected the same refused work again ({repeated_refusal})")
         style_next_adapter.apply_effects(context, effects)
-        for note in style_next_adapter.reply_list(reply, "notes"):
-            print(_note_line(note))
         outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
+    for note in style_next_adapter.reply_list(reply, "notes"):
+        if note["kind"] == "decision_close" and Path(style_reader.json_text(note["issue"])).expanduser() in context.kept_open:
+            continue
+        print(_note_line(note))
     for path, content in phase_files.items():
         atomic_write(path, content)
     if digests is not None:
@@ -3715,10 +3717,12 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                        "rules": {key: item.family for key, item in definitions.items()},
                        "approved": [str(key) for key, approved in decisions.items() if approved],
                        "selected": {str(issue.path): issue.value("style_rule") for issue in selected}}, ledger))
-    pending = tuple(findings[identity] for identity, _, _ in requested)
-    reading = (ledger.declaration_reading((finding.finding_id for finding in pending),
-                                          style_proposals.approval_check(style_proposals.filed_decisions(pending)))
-               if pending else style_ledger.DeclarationReading(tip, ()))
+    ids = tuple(identity for identity, _, _ in requested)
+    if ids:
+        approved = style_proposals.approval_check(lambda: style_proposals.follow_decisions(ledger, ids))
+        reading = ledger.declaration_reading(ids, approved)
+    else:
+        reading = style_ledger.DeclarationReading(tip, ())
     outcomes = {outcome.finding.finding_id: outcome for outcome in reading.outcomes}
     skipped: set[Path] = set()
     proposals = ProposalReader(style_proposals.filed_decisions(

@@ -21,7 +21,7 @@ from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import change_review, item_changes, list_records, list_settings, new_records
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_routing, delivery_state, investigation, list_exchange, new_item_answer, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
     AnswerRead as AnswerRead, Direction as Direction, ExchangeAnswer as ExchangeAnswer, Nate as Nate,
     QuestionWithoutAnswer as QuestionWithoutAnswer, RecordedAnswerer as RecordedAnswerer, Source as Source,
@@ -397,13 +397,21 @@ class AcceptedExchanges:
         return iter(self.exchanges)
 
 
+@dataclass(frozen=True)
+class RoutedReport:
+    """A Bug or a Proposal of nate. Its first answer is an exchange, as for an Investigation (List 6378)."""
+
+    words: str
+    sent: datetime
+
+
 @final
 class ExchangeVerifier:
     """Decide whether one request owns one reply and all evidence agrees."""
 
     def __init__(self, source: review_items.ReviewItem | update_registration.QuestionRecord,
                  zone: ZoneInfo, members: staff.StaffSnapshot,
-                 history: tuple[list_exchange.FiledExchange, ...] = ()) -> None:
+                 history: tuple[list_exchange.FiledExchange, ...] = (), routed: RoutedReport | None = None) -> None:
         if isinstance(source, review_items.ReviewItem) and isinstance(
                 source.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
             source = source.source.record
@@ -423,6 +431,7 @@ class ExchangeVerifier:
                            and (not self.report.belongs_on_list or (
                                self.report.id.startswith("I") and self.report.purpose is investigation.InvestigationPurpose.INVESTIGATE
                                and list_settings.is_moved(list_settings.Family.INVESTIGATIONS))))
+        self.routed = None if self.legacy_bug else routed or self._filed_report()
         native_pairs = source.item.get("followups", []) if native else []
         self.prompts = _question_prompts(log)
         self.windows = _reply_windows(log, self.prompts)
@@ -464,6 +473,14 @@ class ExchangeVerifier:
                 self.saved_slots[saved.exchange_id.removeprefix("question:")].add(saved.exchange_id)
         self.slot = self._change_slot(source if native else source.source)
 
+    def _filed_report(self) -> RoutedReport | None:
+        """Read a Bug or a Proposal from its filed first answer."""
+        saved = self.filed.get("initial")
+        if (saved is None or not isinstance(self.source, review_items.ReviewItem) or not _first_answer_needs_route(self.source)
+                or not isinstance(saved.asked_at, datetime) or not the_list.on_report_route(saved.asked_at)):
+            return None
+        return RoutedReport(saved.question, saved.asked_at)
+
     def _native_time(self, stamp: str | datetime, identity: str, *, answer: bool = False) -> datetime:
         """Use a confirmed receipt for a legacy time with the same saved clock time."""
         parsed = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
@@ -479,15 +496,20 @@ class ExchangeVerifier:
         reference = author.name if isinstance(author, RecordedAnswerer) else author
         return _answerer(reference, self.members)
 
-    def _source_author(self, identity: str) -> staff.StaffId | _AnswererEvidence:
-        if self.report is not None:
-            return self.report.owner
+    def _source_author(self, identity: str, position: int) -> staff.StaffId | _AnswererEvidence:
+        if (report := self.report) is not None:
+            sent = isinstance(report.submission, new_item_dialog.ReviewSubmission)
+            return self._sent_author(report.owner, position) if sent else report.owner
         if isinstance(record := self.source, update_registration.QuestionRecord):
             if "review_submission" in record.item:
-                return record.owner
+                return self._sent_author(record.owner, position)
             if identity == "legacy-followup":
                 return record.asker
         return _AnswererEvidence.RESOLVED_STAFF
+
+    def _sent_author(self, owner: staff.StaffId, position: int) -> staff.StaffId | _AnswererEvidence:
+        """Each agent on the route can answer a New item, so the log names the real answerer."""
+        return owner if self.log[position].who == owner else _AnswererEvidence.RESOLVED_STAFF
 
     def _available(self, reply: VerifiedReply) -> bool:
         position, identity = reply.position, reply.identity
@@ -590,7 +612,7 @@ class ExchangeVerifier:
         binding = gathered.binding
         if not self._tags_agree(request, position, tag) or not self._reply_agrees(position, evidence):
             return UnverifiedReply.CONFLICT
-        owner = self._source_author(identity)
+        owner = self._source_author(identity, position)
         if not self._author_agrees(position, owner):
             return UnverifiedReply.CONFLICT
         start, event = request.start, self.log[position]
@@ -799,17 +821,21 @@ class ExchangeVerifier:
 
     def _initial_report_evidence(self, candidate: InitialReportReply) -> RequestReplyEvidence | UnverifiedReply:
         record = self.report
-        if record is None:
+        if self.routed is not None:
+            question = self.routed.words
+        elif record is not None:
+            question = record.question
+        else:
             return UnverifiedReply.MISSING
         position = candidate.position
         event = self.log[position]
-        if record.answer and event.words[8:] != record.answer and not self._later_report_answer_is_claimed():
+        if record is not None and record.answer and event.words[8:] != record.answer and not self._later_report_answer_is_claimed():
             return UnverifiedReply.CONFLICT
         saved = self.filed.get("initial")
         binding = ExchangeBinding(QuestionRecord("initial"), _reply_origin(position, event))
         evidence = ReplyEvidence()
         if saved is not None:
-            if (saved.question != record.question or not isinstance(saved.answer, ExchangeAnswer)
+            if (saved.question != question or not isinstance(saved.answer, ExchangeAnswer)
                     or not self._author_agrees(position, saved.answerer)):
                 return UnverifiedReply.CONFLICT
             if isinstance(saved.binding, ExchangeBinding):
@@ -818,7 +844,7 @@ class ExchangeVerifier:
             else:
                 evidence = ReplyEvidence(saved.answer.text, saved.answer.time, saved.answerer)
         proof = ReplyProof.SAVED if isinstance(evidence.origin, (TaggedReply, LoggedReply)) else ReplyProof.INTERVAL
-        request = RequestInterval(record.question, _SyntheticRequest.INITIAL)
+        request = RequestInterval(question, _SyntheticRequest.INITIAL)
         return RequestReplyEvidence("initial", request, binding, evidence, proof, initial=True)
 
     def _later_report_answer_is_claimed(self) -> bool:
@@ -1118,14 +1144,20 @@ class ExchangeVerifier:
 
         initial = None
         suspect = saved_initial.answer if saved_initial is not None and isinstance(saved_initial.answer, ExchangeAnswer) else None
-        if record is not None and (legacy_bug or (record.kind is investigation.InvestigationKind.INVESTIGATION
+        report = self.routed
+        if report is None and record is not None and (legacy_bug or (
+                record.kind is investigation.InvestigationKind.INVESTIGATION
                 and record.purpose in (investigation.InvestigationPurpose.INVESTIGATE,
                                        investigation.InvestigationPurpose.LIST_INVESTIGATION))):
-            prompt = _Prompt(QuestionRecord("initial"), "initial", record.question, item.times.filed)
+            filed = item.times.filed
+            assert isinstance(filed, datetime), "An Investigation always has its filed date."
+            report = RoutedReport(record.question, filed)
+        if report is not None:
+            prompt = _Prompt(QuestionRecord("initial"), "initial", report.words, report.sent)
             match = self._select(InitialReportReply(position) for position in self.answers if position < self.boundary)
             if isinstance(match, VerifiedReply):
                 initial = from_event(prompt, match)
-            if (initial is None and not legacy_bug and not self.answers and self.boundary == len(log)
+            if (initial is None and record is not None and not legacy_bug and not self.answers and self.boundary == len(log)
                     and record.answer and record.answered):
                 time = review_items.moment(record.answered, zone)
                 binding = self._verify_native_initial(record, time, saved_initial)
@@ -1173,8 +1205,11 @@ class ExchangeVerifier:
         if slot.tag not in bound_slots:
             item = self.source
             assert isinstance(item, review_items.ReviewItem)
-            prompt = _slot_prompt(slot, self.prompts, item.times.filed)
-            if self.saved_slots.get(slot.tag, set()) - {prompt.identity}:
+            filed = item.times.filed
+            identity = "question:" + slot.tag
+            origin, asked = _slot_question(slot, identity, self.prompts,
+                                           filed if isinstance(filed, datetime) else TimeNotRecorded.ABSENT)
+            if self.saved_slots.get(slot.tag, set()) - {identity}:
                 return
             reply = self._select(CurrentSlotReply(position) for position in self.tagged_replies.get(slot.tag, ()))
             if isinstance(reply, VerifiedReply):
@@ -1182,11 +1217,11 @@ class ExchangeVerifier:
                 event = self.log[position]
                 binding, time, author, text = reply.binding, event.time, self.authors[position], event.words[8:]
             else:
-                binding = ExchangeBinding(prompt.origin, ReplyWithoutEvent.SLOT)
+                binding = ExchangeBinding(origin, ReplyWithoutEvent.SLOT)
                 time, author, text = slot.time, slot.author, slot.answer
             answer = ExchangeAnswer(text, time, _read_state(time, read_times, acknowledged=acknowledged))
-            accepted[prompt.identity] = Exchange(Source.SCOPED_REPLY, key, prompt.identity, Direction.ANSWER_TO_NATE,
-                                                 slot.text, prompt.time, Nate.USER, author, answer, links, binding=binding)
+            accepted[identity] = Exchange(Source.SCOPED_REPLY, key, identity, Direction.ANSWER_TO_NATE,
+                                          slot.text, asked, Nate.USER, author, answer, links, binding=binding)
         for exchange in accepted.values():
             binding, answer = exchange.binding, exchange.answer
             if (isinstance(binding, ExchangeBinding) and binding.slot_id == slot.tag
@@ -1390,12 +1425,13 @@ class ExchangeVerifier:
         return frozenset(positions), filed_slot_id
 
 
-def _slot_prompt(slot: AnsweredQuestionSlot, prompts: dict[int, _Prompt], filed: datetime) -> _Prompt:
-    identity = "question:" + slot.tag
+def _slot_question(slot: AnsweredQuestionSlot, identity: str, prompts: dict[int, _Prompt],
+                   filed: datetime | TimeNotRecorded) -> tuple[QuestionOrigin, datetime | TimeNotRecorded]:
+    """The origin and the time of the slot question. The filed date is the time if no event asks it."""
     tagged = [prompt for prompt in prompts.values() if prompt.identity == identity]
     if len(tagged) == 1 and _same_prompt(tagged[0].text, slot.text):
-        return tagged[0]
-    return _Prompt(QuestionSlot(slot.tag), identity, slot.text, filed)
+        return tagged[0].origin, tagged[0].time
+    return QuestionSlot(slot.tag), filed
 
 
 def _saved_scoped_exchange(saved: list_exchange.FiledExchange, links: tuple[ListLink, ...],
@@ -1516,7 +1552,46 @@ def _review_item_exchanges(item: review_items.ReviewItem, links: ReviewListLinks
     if (isinstance(source, review_items.InvestigationSource)
             and isinstance(destination := source.record.list_destination, list_destination.ListDestination)):
         destinations = the_list.unique_destinations((destination, *destinations))
-    return ExchangeVerifier(item, zone, members, history).resolve(key, destinations, unresolved)
+    return ExchangeVerifier(item, zone, members, history, _routed_report(item, links)).resolve(key, destinations, unresolved)
+
+
+def _first_answer_needs_route(item: review_items.ReviewItem) -> bool:
+    """Tell if nate can have sent this Bug or Proposal. An Investigation always has an exchange for its first answer."""
+    source = item.source
+    return (isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission)
+            and (isinstance(source, review_items.ProposalSource) or isinstance(source, review_items.InvestigationSource)
+                 and source.record.kind is investigation.InvestigationKind.BUG))
+
+
+def _agent_sent(item: review_items.ReviewItem) -> bool:
+    """Tell if an agent filed this report with its own words."""
+    origin = review_items.submission_origin(item)
+    if not isinstance(origin, new_item_dialog.ReviewSubmission):
+        return False
+    filing = new_item_dialog.command_filing(origin.notice)
+    return isinstance(filing, new_item_dialog.CommandFiling) and filing.words is new_item_dialog.FilingWords.FILER
+
+
+def _routed_report(item: review_items.ReviewItem, links: ReviewListLinks) -> RoutedReport | None:
+    """Find a Bug or a Proposal of nate through its List item. The start time of the route is in the_list.
+
+    The record of the report names its sender. An agent can link the report to an older item, or to an item of an agent.
+    """
+    if not _first_answer_needs_route(item) or _agent_sent(item):
+        return None
+    source = item.source
+    for row in links.current.get(item.key, ()):
+        for report in list_records.item_reports(row.item):
+            if report.evidence_key != item.key:
+                continue
+            if isinstance(source, review_items.InvestigationSource):
+                words, filed, day = source.record.question, source.record.filed, ""
+            else:
+                assert isinstance(source, review_items.ProposalSource)
+                words, filed, day = report.words, "", source.record.value("date_created")
+            if (sent := the_list.routed_report_time(row.item, report, filed, day)) is not None:
+                return RoutedReport(words, sent)
+    return None
 
 
 def _native_question_exchanges(record: update_registration.QuestionRecord, key: str, links: ReviewListLinks,
@@ -2031,6 +2106,7 @@ class _LiveFiling(StrEnum):
     BEST_EFFORT = "report filing errors after a source write"
     REQUIRED = "require a Studio item"
     EXISTING = "require the update when a Studio item exists"
+    SAVED_ANSWER = "raise filing errors after an answer when the source has a Studio item"
 
 
 def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, *,
@@ -2049,14 +2125,16 @@ def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, 
         raise list_records.ListError("The refusal question has no Studio item.")
     for plan in plans:
         key = plan.exchanges[0].source_key
+        # An answer with no List item has no mark. The List can have no producer then, so a repeat cannot help.
+        must_file = bool(plan.destinations) if filing is _LiveFiling.SAVED_ANSWER else filing is not _LiveFiling.BEST_EFFORT
         try:
             result = file_source(plan, members, reload)
-        except (OSError, ValueError) as error:
-            if filing is not _LiveFiling.BEST_EFFORT:
+        except the_list.RECORD_FAULTS as error:
+            if must_file:
                 raise
             print(f"List exchange {key}: {error}", file=sys.stderr)
         else:
-            if isinstance(result, NoExchangeFiling) and filing is not _LiveFiling.BEST_EFFORT:
+            if isinstance(result, NoExchangeFiling) and must_file:
                 raise list_records.ListError(str(result))
             if result is NoExchangeFiling.UNRESOLVED_QUESTION:
                 print(f"List exchange {key}: {result}", file=sys.stderr)
@@ -2577,10 +2655,11 @@ def moved_question(record: update_registration.QuestionRecord, item: list_record
 
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                       words: str, question_id: str, prompt: str, allow_import: bool = True,
-                      allow_create: bool = True) -> bool | None:
-    """Accept a reply after its original command verifies the source and target."""
+                      allow_create: bool = True, answerer: staff.StaffId | None = None) -> bool | None:
+    """Accept a reply after its original command verifies the source and target. The owner answers by default."""
+    answerer = answerer or record.owner
     if update_registration.list_question_path(record.path):
-        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt, question_id)
+        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt, question_id, answerer)
     # List 2973 phase 5 removes the old command lookup.
     create = allow_create and allow_import and "review_submission" not in record.item and bool(record.item.get("review_id"))
     source = conversation_source(record, members, create=create, allow_import=allow_import)
@@ -2589,7 +2668,7 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     request = f"source-reply/{question_id}"
     prior = next((message for message in source.conversation.messages if message.request == request), None)
     if prior is not None:
-        if prior.words != words or prior.sender != record.owner:
+        if prior.words != words or prior.sender != answerer:
             raise list_records.ListError("This question already has a different reply.")
         return False
     conversation = source.conversation
@@ -2607,18 +2686,21 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     if len(exact or candidates) != 1:
         return None
     target, = exact or candidates
-    saved = the_list.save_message(source.destination.keeper, f"L{source.destination.number}", sender=record.owner,
+    saved = the_list.save_message(source.destination.keeper, f"L{source.destination.number}", sender=answerer,
                                   action=list_exchange.ConversationAction.REPLY, words=words,
                                   reply_to=target.id, request=request, source=source.exchanges)
     return None if saved is None else not saved.repeated
 
 
 def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: staff.StaffSnapshot) -> None:
-    with review_items.after_store_write(scoped.item_id):
+    """Put a saved answer on the List. A fault tells the agent to run its command again, so nate gets the mark."""
+    try:
         with review_submissions.scoped_submission(scoped, members=members) as current:
             saved = current.saved()
         if saved.path.parent.name != "unallocated-list":
-            file_saved_review(review_items.submission_item(saved, members), members)
+            file_saved_review(review_items.submission_item(saved, members), members, filing=_LiveFiling.SAVED_ANSWER)
+    except Exception as error:
+        raise new_item_answer.AnswerNotOnList(str(error)) from error
 
 
 def _confirm_list_submission_question(destination: list_destination.ListDestination,
@@ -2706,11 +2788,11 @@ def file_saved_investigation(record: investigation.Investigation) -> None:
 
 
 def file_saved_review(item: review_items.ReviewItem, members: staff.StaffSnapshot,
-                      root: Path | None = None) -> None:
+                      root: Path | None = None, *, filing: _LiveFiling = _LiveFiling.BEST_EFFORT) -> None:
     zone = user_zone()
     _file_live(partial(_reload_review, root or change_routing.review_root(), item, members, zone,
                        filing=the_list.QuestionFiling.LIVE),
-               members, _review_source_key(item))
+               members, _review_source_key(item), filing=filing)
 
 
 def file_saved_list(keeper: staff.StaffId, item: list_records.ListItem) -> None:
@@ -2728,7 +2810,7 @@ def _change_handoff(item: list_records.ListItem, key: str, source: review_items.
     """A publication alone does not transfer a fault or validation."""
     cells = item_changes.cells(item, key)
     if not cells:
-        return False
+        return the_list.has_report(item, list_records.ReportKind.VALIDATION, key)
     validation = source.slots.validation
     if not isinstance(validation, delivery_state.NoDelivery):
         details = cast(new_records.ChangeDetails, item.record_details[key])

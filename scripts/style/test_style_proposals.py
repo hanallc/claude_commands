@@ -7,8 +7,9 @@ from scripts.production import list_records, list_settings, style_units
 from scripts.agents import remote
 
 from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.lib.git_test_support import make_fixture_repository, pack_fixture_repository
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
-from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
+from scripts.style.ledger_test_support import merged_not_built, remove_ledger_guards, ticket_owner_id
 
 import errno
 import io
@@ -548,15 +549,11 @@ class StyleProposalsTests(unittest.TestCase):
         super().setUpClass()
         _ = cls.enterClassContext(disk_syncs_skipped())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
-        cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
         # Match setUp's isolated Git configuration while building the class template.
         with mock.patch.dict(os.environ, {"HOME": str(cls.template_repo.parent)}):
-            _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
-            _ = fixture.git("config", "user.name", "Proposal tests")
-            _ = fixture.git("config", "user.email", "proposals@example.invalid")
-            _ = fixture.git("config", "core.fsync", "none")
+            make_fixture_repository(cls.template_repo, "Proposal tests", "proposals@example.invalid")
             fixture.write("Cargo.toml", '[workspace]\nmembers = ["alpha", "beta"]\n')
             for crate in ("alpha", "beta"):
                 fixture.write(f"{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')
@@ -609,8 +606,6 @@ class StyleProposalsTests(unittest.TestCase):
         self.use_fixture()
         _ = shutil.copytree(self.template_repo, self.repo, symlinks=True)
         self.catalog.mkdir(parents=True)
-        # The staff fixture writes its private document to Git's exclude list.
-        (self.repo / ".git/info").mkdir(exist_ok=True)
         _ = self.enterContext(style_staff_fixture(self.root, self.repo))
         _ = self.template.write_text(TEMPLATE)
         _ = self.git("branch", "style/main")
@@ -633,8 +628,7 @@ class StyleProposalsTests(unittest.TestCase):
             _ = self.git_at(root, "update-ref", "refs/remotes/origin/main", self.git_at(root, "rev-parse", "HEAD"))
             # All refs are local; no test contacts the fake origin.
             _ = self.git_at(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
-            # Pack the seed objects once to reduce the number of files in each copy.
-            _ = self.git_at(root, "repack", "-adq")
+            pack_fixture_repository(root)
         for name in ("parent", "sample-style"):
             owner = fixture_member("showrunner", name=name)
             if name == "sample-style":
@@ -890,6 +884,11 @@ cat "$ANSWER"
         asked: list[str] = []
 
         def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            with closing(sqlite3.connect(ledger.database, timeout=0)) as other:
+                try:
+                    _ = other.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as error:
+                    self.fail(f"proposal request blocked a second writer: {error}")
             asked.append(arguments[0])
             use_moved_route(keeper)
             try:
@@ -909,7 +908,16 @@ cat "$ANSWER"
             list_settings.write_routes(list_records.folder(keeper), source)
             key = style_proposals.DecisionKey(finding.rule, "alpha", finding.rule_blob)
             absent = path.with_name("absent.md")
+            ledger.file_held(self.hold(ledger, line=2).finding_id, absent)
             with mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev):
+                decisions: dict[Path, style_units.DecisionFamily | style_units.DecisionFileMissing] = {}
+                _ = style_units.read_snapshot(ledger.database, datetime.now(), path.parent, decisions)
+                self.assertEqual(asked, ["records"])
+                family = decisions[path]
+                assert isinstance(family, style_units.DecisionFamily)
+                self.assertTrue(family.approved)
+                self.assertIsInstance(decisions[absent], style_units.DecisionFileMissing)
+                asked.clear()
                 self.assertEqual(live_proposals.read_proposal(path).value("status"), "open")
                 reader = live_proposals.ProposalReader((path, item, absent))
                 self.assertEqual([reader.exists(issue) for issue in (path, item, absent)], [True, True, False])
@@ -924,7 +932,7 @@ cat "$ANSWER"
                 self.assertEqual(found[key], path)
                 self.assertIsInstance(found[missing], proposal_issue.DecisionNotFiled)
                 self.assertEqual(asked, ["records"] * 2 + ["store", "find"])
-                approved = style_proposals.approval_check((path, absent))
+                approved = style_proposals.approval_check(lambda: (path, absent))
                 self.assertEqual([approved(path), approved(absent), approved(path)], [True, False, True])
                 self.assertEqual(asked, ["records"] * 2 + ["store", "find", "records"])
                 self.assertFalse(live_proposals.ProposalReader(()).exists(path))
@@ -1603,7 +1611,9 @@ cat "$ANSWER"
             ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "alpha", [finding.path], [self.rename],
                               proposal=str(old), finding_ids=(finding.finding_id,))
             with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                put_back = remove_ledger_guards(connection, "guard_ticket_decision")
                 _ = connection.execute("UPDATE tickets SET finding_ids='[]'")
+                put_back()
                 _ = connection.execute("UPDATE held_findings SET build_ticket=''")
             before = old.read_bytes()
             self.assertEqual(self.migration_lines(ledger, dry_run=False),
@@ -3183,7 +3193,7 @@ cat "$ANSWER"
                 with (mock.patch.object(style_proposals, "datetime", mock.Mock(now=mock.Mock(return_value=now))),
                       mock.patch.object(style_proposals, "proposal_store_issues",
                                         wraps=proposal_issue.proposal_store_issues) as headers,
-                      ledger.selection_write()):
+                      style_next_adapter.effects_write(context)):
                     style_next_adapter.apply_effects(context, effects)
                 self.assertEqual(headers.call_count, 1)
             finally:
@@ -4455,12 +4465,13 @@ cat "$ANSWER"
             history_changed = False
 
             def follow_with_history_change(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
-                                           reading: style_ledger.DeclarationReading | None = None) -> style_ledger.DeclarationReading:
+                                           reading: style_ledger.DeclarationReading,
+                                           validate: Callable[[style_ledger.DeclarationReading], None]) -> style_ledger.DeclarationReading:
                 nonlocal history_changed
                 with closing(sqlite3.connect(ledger.database)) as writer, writer:
                     _ = writer.execute("UPDATE tickets SET updated_at='concurrent update' WHERE id=?", (moved.ticket,))
                 history_changed = True
-                return follow(ids, at, approved, reading=reading)
+                return follow(ids, at, approved, reading=reading, validate=validate)
 
             with mock.patch.object(ledger, "follow_declarations", side_effect=follow_with_history_change):
                 _ = self.file(ledger)
@@ -4489,7 +4500,7 @@ cat "$ANSWER"
             with mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=outcome_after_yield):
                 _ = follow((yielded.finding_id, filed.finding_id), self.tip, lambda _: False)
             self.assertEqual(after_yield, [self.written(ledger)])
-            self.assertNotIn(yielded.finding_id, {finding.finding_id for finding in after_yield[0][0]})
+            self.assertIn(yielded, after_yield[0][0])
 
             # A finding that the follow must move goes away before the write lock. The read under the lock refuses.
             _ = self.commit_tip(ledger, {destination: None, source: PARENT})
@@ -4499,7 +4510,9 @@ cat "$ANSWER"
                 outcome = outcome_of(finding, *args)
                 self.assertIsInstance(outcome, style_ledger.DeclarationMoved)
                 with closing(sqlite3.connect(ledger.database)) as writer, writer:
+                    put_back = remove_ledger_guards(writer, "guard_finding_delete")
                     _ = writer.execute("DELETE FROM held_findings WHERE finding_id=?", (finding.finding_id,))
+                    put_back()
                 return outcome
 
             with (mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=outcome_after_delete),
@@ -4616,6 +4629,141 @@ cat "$ANSWER"
             self.assertEqual(self.follow(), (
                 0, f"follow {finding.finding_id} {self.rename} {path}:4 -> {destination}:3: fn check\n"
                 + "totals: follow 1, built 0, withdraw 0, left 0, kept 0, close 0\n"))
+
+    def follow_after_a_built_trait_rename(self, *, built_in_request: bool) -> None:
+        with self.ledger() as ledger:
+            path = "alpha/src/a.rs"
+            source = ("pub trait Trait {\n    fn old(&self);\n}\n"
+                      "pub struct Type;\nimpl Trait for Type {\n    fn old(&self) { 7 }\n}\n")
+            _ = self.commit_tip(ledger, {path: source, "alpha/src/b.rs": PARENT})
+            built, = self.judge(ledger, ((path, 2, "fn old(&self);"),), before="Trait::old", after="Trait::new")
+            issue, = self.file(ledger)
+            unanswered = proposal_issue.read_proposal(issue).fields
+            self.approve(issue)
+            finding, = self.judge(ledger, ((path, 6, "7"),), kind="restructure")
+            earlier = self.hold(ledger, before="Other", after="Earlier")
+            ledger.file_held(earlier.finding_id, self.proposals / "earlier.md")
+
+            def mark_built(identity: str) -> None:
+                with closing(sqlite3.connect(ledger.database, timeout=0)) as connection, connection:
+                    _ = connection.execute("UPDATE held_findings SET state='built' WHERE finding_id=?", (identity,))
+
+            mark_built(earlier.finding_id)
+            moved, = self.judge(ledger, (("alpha/src/b.rs", 2, "old: u32,"),))
+            tip = self.commit_tip(ledger, {path: source.replace("fn old", "fn new"),
+                                           "alpha/src/b.rs": None, "alpha/src/c.rs": PARENT})
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            approved = proposal_issue.read_proposal(issue)
+            key = staff.owner_path(issue)
+            answer_fields = approved.fields
+
+            def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                nonlocal answer_fields
+                if arguments[0] == "all":
+                    answer = {key: live_proposals.supplied(approved)}
+                elif key in arguments:
+                    answer = {key: answer_fields}
+                    if built_in_request:
+                        # Another writer approves and builds the rename after natedev read the old answer.
+                        answer_fields = approved.fields
+                        mark_built(built.finding_id)
+                else:
+                    # Another writer builds the trait rename after the Mac selects its first paths.
+                    mark_built(built.finding_id)
+                    answer = {}
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+            read = ledger.declaration_reading
+
+            def build_after_read(ids: Iterable[str], check: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
+                nonlocal answer_fields
+                plan = read(ids, check)
+                _ = ledger.follow_declarations((moved.finding_id,), tip, lambda _: False)
+                answer_fields = approved.fields
+                mark_built(built.finding_id)
+                return plan
+
+            with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "owner_read", new=natedev)):
+                preview = style_proposals.run_follow(writer, (finding,), dry_run=True)
+                self.assertIsInstance(preview.reading.outcomes[0], style_ledger.DeclarationMoved)
+                # Repeat the race during the write. This time the Mac already has an unanswered decision.
+                with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                    _ = connection.execute("UPDATE held_findings SET state='filed' WHERE finding_id=?", (built.finding_id,))
+                answer_fields = unanswered
+                with mock.patch.object(ledger, "declaration_reading", new=read if built_in_request else build_after_read):
+                    _ = style_proposals.run_follow(writer, style_proposals.unfiled_and_filed(ledger), dry_run=False)
+            row, = ledger.named_held((finding.finding_id,))
+            self.assertEqual((row.state, row.follow), (style_ledger.Unfiled(), style_ledger.FollowedDeclaration(path, 6, tip)))
+
+    def test_mac_follows_an_unfiled_method_after_a_built_trait_rename(self) -> None:
+        self.follow_after_a_built_trait_rename(built_in_request=False)
+
+    def test_mac_follows_an_unfiled_method_after_a_trait_rename_built_during_the_request(self) -> None:
+        self.follow_after_a_built_trait_rename(built_in_request=True)
+
+    def test_mac_moves_no_finding_whose_trait_rename_loses_its_approval_after_the_plan(self) -> None:
+        with self.ledger() as ledger:
+            path = "alpha/src/a.rs"
+            source = ("pub trait Trait {\n    fn old(&self);\n}\n"
+                      "pub struct Type;\nimpl Trait for Type {\n    fn old(&self) { 7 }\n}\n")
+            _ = self.commit_tip(ledger, {path: source})
+            built, = self.judge(ledger, ((path, 2, "fn old(&self);"),), before="Trait::old", after="Trait::new")
+            issue, = self.file(ledger)
+            unanswered = proposal_issue.read_proposal(issue).fields
+            self.approve(issue)
+            approved = proposal_issue.read_proposal(issue)
+            answer = approved.fields
+            finding, = self.judge(ledger, ((path, 6, "7"),), kind="restructure")
+            with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                _ = connection.execute("UPDATE held_findings SET state='built' WHERE finding_id=?", (built.finding_id,))
+            _ = self.commit_tip(ledger, {path: source.replace("fn old", "fn new")})
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            follow = ledger.follow_declarations
+            plans: list[style_ledger.DeclarationReading] = []
+
+            def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                record = live_proposals.supplied(approved) if arguments[0] == "all" else answer
+                return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): record}), "")
+
+            def follow_after_the_approval_ends(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                                               reading: style_ledger.DeclarationReading,
+                                               validate: Callable[[style_ledger.DeclarationReading], None]) -> style_ledger.DeclarationReading:
+                nonlocal answer
+                answer = unanswered
+                plans.append(reading)
+                return follow(ids, at, approved, reading=reading, validate=validate)
+
+            with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "owner_read", new=natedev),
+                  mock.patch.object(ledger, "follow_declarations", new=follow_after_the_approval_ends)):
+                _ = style_proposals.run_follow(writer, (finding,), dry_run=False)
+            self.assertIsInstance(plans[0].outcomes[0], style_ledger.DeclarationMoved)
+            self.assertNotIsInstance(ledger.named_held((finding.finding_id,))[0].follow, style_ledger.FollowedDeclaration)
+
+    def test_follow_refuses_a_decision_that_another_writer_adds_after_the_plan(self) -> None:
+        with self.ledger() as ledger:
+            _ = self.hold(ledger)
+            issue, = self.file(ledger)
+            _ = issue.write_text(issue.read_text().replace("Parent: parent\n", ""))
+            path = "alpha/src/a.rs"
+            _ = self.commit_tip(ledger, {path: PARENT})
+            finding, = self.judge(ledger, ((path, 2, "old: u32,"),))
+            _ = self.commit_tip(ledger, {path: None, "alpha/src/b.rs": PARENT})
+            read = ledger.declaration_reading
+            filed: list[style_ledger.HeldFinding] = []
+
+            def file_after_read(ids: Iterable[str], check: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
+                plan = read(ids, check)
+                ledger.file_held(finding.finding_id, issue)
+                filed.extend(ledger.named_held((finding.finding_id,)))
+                return plan
+
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            with mock.patch.object(ledger, "declaration_reading", new=file_after_read), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "the decision of a followed finding changed.*rerun"):
+                    _ = style_proposals.run_follow(writer, (finding,), dry_run=False)
+            self.assertEqual(ledger.named_held((finding.finding_id,)), tuple(filed))
 
     def test_a_built_trait_member_site_without_qualified_tokens_follows_from_its_header(self) -> None:
         with self.ledger() as ledger:
@@ -4846,6 +4994,42 @@ cat "$ANSWER"
             self.assertEqual(self.follow()[1].splitlines()[-1], "totals: follow 0, built 1, withdraw 0, left 0, kept 0, close 0")
             self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Built(issue))
             self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
+
+    def test_follow_on_the_mac_builds_no_rename_whose_approval_ends_after_its_plan(self) -> None:
+        with self.ledger() as ledger:
+            _, issue = self.renamed_parent(ledger)
+            unanswered = proposal_issue.read_proposal(issue).fields
+            self.approve(issue)
+            approved = proposal_issue.read_proposal(issue)
+            answer = approved.fields
+            _ = self.commit_tip(ledger, {"alpha/src/a.rs": PARENT.replace("Parent", "Renamed")})
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            follow = ledger.follow_declarations
+            asked: list[str] = []
+
+            def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                asked.append(arguments[0])
+                # Another writer can take the ledger lock while the Mac waits for natedev.
+                with closing(sqlite3.connect(ledger.database, timeout=0)) as other:
+                    _ = other.execute("BEGIN IMMEDIATE")
+                record = live_proposals.supplied(approved) if arguments[0] == "all" else answer
+                return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): record}), "")
+
+            def follow_after_the_approval_ends(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                                               reading: style_ledger.DeclarationReading,
+                                               validate: Callable[[style_ledger.DeclarationReading], None]) -> style_ledger.DeclarationReading:
+                nonlocal answer
+                answer = unanswered
+                return follow(ids, at, approved, reading=reading, validate=validate)
+
+            with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "owner_read", new=natedev),
+                  mock.patch.object(ledger, "follow_declarations", side_effect=follow_after_the_approval_ends) as writes):
+                _ = style_proposals.run_follow(writer, style_proposals.unfiled_and_filed(ledger), dry_run=False)
+            writes.assert_called_once()
+            self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+            # The retry asks for fresh approvals. The withdrawal plan reads all proposals.
+            self.assertEqual(asked, ["records", "records", "records", "all"])
 
     def test_follow_refuses_and_builds_nothing_when_a_sync_renames_the_item_after_its_reading(self) -> None:
         with self.ledger() as ledger:

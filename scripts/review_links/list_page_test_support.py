@@ -44,8 +44,9 @@ from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
-from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold, waiting_presses
+from scripts.review_links import review_actions, review_items, review_page, review_submissions, save_fault, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.statusline import rebuild_row
@@ -808,14 +809,15 @@ class ListPageFixture(unittest.TestCase):
             @override
             def json_response(self, status: int, fields: Mapping[str, object], *,
                               hold: send_hold.HoldHeader | None = None,
-                              hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
+                              hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None,
+                              fault: save_fault.SaveFault | None = None) -> None:
                 if self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and "id" in fields:
                     saved.append((status, fields))
                 if lose_reply and self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and len(lost) < 2:
                     lost.append(status)
                     self.close_connection = True
                     return
-                super().json_response(status, fields, hold=hold, hold_outcome=hold_outcome)
+                super().json_response(status, fields, hold=hold, hold_outcome=hold_outcome, fault=fault)
 
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "key-state"),
                                      "REBUILD_NEEDS_DIR": str(self.root / "rebuild-needs")}),
@@ -1179,7 +1181,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             "SAVED_STATE", json.dumps(result).replace("</", "<\\/")).replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")))
 
     def check_stale_clear_form(self, case: Literal["saved", "saved-failure", "stale", "reassign", "empty", "failure",
-                                                 "retained", "lost-reply", "lost-twice"]) -> None:
+                                                 "retained", "lost-reply", "lost-twice", "unproved"]) -> None:
         item = self.add("Clear this priority", number=264)
         root = self.root / "reviews"
         named = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
@@ -1216,6 +1218,8 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
    posts.push(new URLSearchParams(options.body));
    if(lost && (posts.length===1 || testCase==='lost-twice'))
     return Promise.resolve(saveResultMissing());
+   if(testCase==='unproved')
+    return Promise.resolve(Response.json({hold_state:'confirmed'},{headers:{'X-Send-Hold-Outcome':'confirmed'}}));
    if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
    return Promise.resolve(saved ? Response.json({state:'saved',...SAVED_STATE}) :
     Response.json({reason:'The top priority changed.'},{status:400}));
@@ -1573,7 +1577,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                     f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
                     'Which layout should I use?', new_item_dialog.NoEvidence()))
             with patch.object(answer_sources, 'file_saved_submission'):
-                self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+                self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.owner))
             item = self.add("Check the linked Response")
             key = review_items.submission_review_key(sent)
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -1974,7 +1978,7 @@ window.fixtureRefreshList=async()=>{
                              row: str, words: str) -> None:
         request = status.slots(page, row).question
         assert isinstance(request, change_page.OpenQuestion)
-        self.assertTrue(change_page.answer_item('sdlc/' + row, words, request.question_id, status))
+        self.assertTrue(answer_as_owner('sdlc/' + row, words, request.question_id, status))
 
     def save_linked_change_request(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
                                    row: str, outcome: Literal['question', 'validate'], words: str) -> None:
@@ -3373,7 +3377,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   finishPost=result=>{
    const status=result.status ?? (result.reason ? 400 : 200);
    if(status<500 && status!==202) replies++;
-   resolve(Response.json({unread:'true',...result},{status}));
+   resolve(Response.json({unread:'true',...result},{status,headers:result.headers}));
   };
  });
 });

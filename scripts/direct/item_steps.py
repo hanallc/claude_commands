@@ -1,6 +1,7 @@
 """Record the step that a unit tool starts on a Working item."""
 from __future__ import annotations
 
+import secrets
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -12,8 +13,9 @@ from typing import Protocol, cast
 from scripts.direct import phase_paths, recorder_state, work_record
 from scripts.lib import build_steps
 from scripts.list_stop import admission
-from scripts.production import list_records, list_settings, staff
+from scripts.production import list_records, list_settings, staff, step_events
 from scripts.production.list_records import WorkStep
+from scripts.production.list_workflows import Workflow, workflow
 
 
 def _item(run: Path, phase: dict[str, object]) -> str:
@@ -49,6 +51,70 @@ def _write(identity: str, step: WorkStep, event_id: str, started: datetime, tool
         return False
 
 
+def design(identity: str, image_id: str, owner: str) -> None:
+    _ = _write(identity, WorkStep.DESIGN, f"images:{image_id}", datetime.now(UTC), "images", owner)
+
+
+def reporting(identity: str) -> None:
+    try:
+        session = staff.caller_identity()
+        if not session:
+            return
+        caller = staff.by_current_session(session)
+        if caller is not None:
+            _ = _write(identity, WorkStep.REPORTING, f"review_link:{secrets.token_hex(16)}",
+                       datetime.now(UTC), "review_link", caller.id)
+    except staff.StaffAbsent:
+        return
+    except Exception as error:
+        print(f"review_link: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
+def _follows(item: list_records.ListItem | list_records.ListSummary, target: Workflow) -> bool:
+    kind = list_records.item_type(item)
+    return isinstance(kind, list_records.ItemType) and workflow(kind) is target
+
+
+def _report_item(keeper: staff.StaffId, worker: str, requested: str) -> str:
+    from scripts.production import owner_work
+
+    studies = [row.item.id for row in owner_work.read(staff.StaffId(worker), keeper=keeper)
+               if row.state is list_records.ItemState.WORKING and _follows(row.item, Workflow.STUDY)]
+    if requested in studies:
+        return requested
+    if requested or len(studies) > 1:
+        print(f"review_link: Use --list-item with one of your Working studies: {', '.join(studies) or 'none'}.", file=sys.stderr)
+        return ""
+    return studies[0] if studies else ""
+
+
+def _publication(keeper: staff.StaffId, identity: str, step: WorkStep, event_id: str,
+                 started: str, tool: str, worker: str) -> None:
+    from scripts.production import the_list
+
+    store = list_records.item_store(keeper)
+    with store.locked():
+        if list_settings.read_model(store.folder()) is list_settings.Model.OLD:
+            return
+        if step is WorkStep.REPORTING and tool == "review_link":
+            identity = _report_item(keeper, worker, identity)
+            if not identity:
+                return
+        item = list_records.load(keeper, identity)
+        if item.state is not list_records.ItemState.WORKING or list_records.is_question_type(item):
+            return
+        current = list_records.shown_step(item)
+        if step is WorkStep.DESIGN:
+            if current is not WorkStep.WRITING or not _follows(item, Workflow.CODE):
+                return
+        elif current is WorkStep.REPORTING or not _follows(item, Workflow.STUDY):
+            return
+        event = list_records.StepStarted(event_id, item.working_count, tool, worker, step, datetime.fromisoformat(started))
+        changed = step_events.record(item, event, source=tool, moment=the_list.now())
+        if changed is not item:
+            the_list.save_item(store, changed)
+
+
 def main(argv: list[str]) -> int:
     """Save one step on natedev. The Mac sends the same arguments."""
     identity, step, event_id, started, tool, worker = argv
@@ -60,6 +126,9 @@ def main(argv: list[str]) -> int:
             if access is admission.Admission.STOPPED:
                 print(f"{tool}: {identity}: the List is stopped.", file=sys.stderr)
                 return 1
+            if step in (WorkStep.DESIGN.value, WorkStep.REPORTING.value):
+                _publication(keeper, identity, WorkStep(step), event_id, started, tool, worker)
+                return 0
             item = list_records.load(keeper, identity)
             if item.state is list_records.ItemState.WORKING:
                 event = list_records.StepStarted(event_id, item.working_count, tool, worker, WorkStep(step),

@@ -92,7 +92,8 @@ If the registry is unreadable, the hook omits the line.
 
 ## Self-edit watch
 
-The watch works only in Claude sessions because Codex homes lack the hook and installation requires Nate's approval.
+The watch has a hook for Claude sessions and a hook for Codex sessions.
+`codex_hooks.py check` shows if a Codex home has the hook and trusts it.
 The watch counts code edits by unit directors and showrunners.
 The watch skips plans, as-built docs, memory files, and files in pending fast-track records.
 The watch saves edit times, the clock start, and message status in `$XDG_STATE_HOME/holds-watch/<session>.json`.

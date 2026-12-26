@@ -4,6 +4,7 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 import time
@@ -45,6 +46,7 @@ class ConsoleDownTests(ReviewLinksServerFixture):
         self.health: list[float] = []
         self.first_read = threading.Event()
         self.first_answer = threading.Event()
+        self.first_answer_broken = False
         self.release = threading.Event()
         self.release.set()
 
@@ -94,6 +96,12 @@ console_down.ask_minutes=15
                 self.end_headers()
                 _ = self.wfile.write(body)
 
+            def reply_broken(self) -> None:
+                self.send_response(503)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                _ = self.wfile.write(b'{')
+
             def do_GET(self) -> None:
                 if self.path.startswith("/console/?"):
                     self.reply(shell, mime="text/html")
@@ -119,10 +127,7 @@ document.querySelector('button').onclick=async()=>{
                     case.health.append(time.monotonic())
                     mode = case.responses.pop(0) if case.responses else ""
                     if mode == "broken":
-                        self.send_response(503)
-                        self.send_header("Content-Length", "100")
-                        self.end_headers()
-                        _ = self.wfile.write(b'{')
+                        self.reply_broken()
                         return
                     if mode == "old":
                         self.reply(b'{}', 404)
@@ -133,6 +138,9 @@ document.querySelector('button').onclick=async()=>{
                     if not case.first_read.is_set() and not case.release.is_set():
                         case.first_read.set()
                         _ = case.first_answer.wait(50)
+                        if case.first_answer_broken:
+                            self.reply_broken()
+                            return
                     else:
                         _ = case.release.wait(50)
                     if case.disk_down:
@@ -212,17 +220,100 @@ inspect();
 """.replace("CONDITION", condition), "args": []})
         self.assertTrue(cast(dict[str, object], result)["value"], condition)
 
+    def set_network(self, online: bool) -> None:
+        """Set the network state that the browser reports. The loopback server stays in reach."""
+        _ = self.browser.script("""
+const script=document.createElement('script');
+script.textContent=`Object.defineProperty(navigator,'onLine',{configurable:true,value:${arguments[0]}});
+dispatchEvent(new Event('${arguments[0] ? 'online' : 'offline'}'));`;
+document.body.append(script);
+""", [online])
+
+    def shown_lines(self) -> list[str]:
+        text = str(self.browser.script("return document.querySelector('dialog[open]').innerText;", []))
+        return [line.strip() for line in re.sub(r"\d\d:\d\d \+07", "TIME", text).splitlines() if line.strip()]
+
+    def label_width(self) -> object:
+        return self.browser.script("""
+return getComputedStyle(document.querySelector('#console-down dl>div')).gridTemplateColumns.split(' ')[0];
+""", [])
+
+    def shown_times(self) -> object:
+        return self.browser.script("""
+return ['#down-since-time','#down-ask-time'].map(id=>document.querySelector(id).textContent);
+""", [])
+
+    def add_hour(self) -> None:
+        """Move the clock of the page, because the view shows only hours and minutes."""
+        _ = self.browser.script("""
+const script=document.createElement('script');
+script.textContent='{const now=Date.now;Date.now=()=>now.call(Date)+3600000;}';
+document.body.append(script);
+""", [])
+
+    def test_view_follows_the_cause(self) -> None:
+        no_network = ["The Studio", "This device cannot reach the console since TIME", "This device has no network.",
+                      "This page opens again by itself when this device reaches the console."]
+        ask = "Ask in the builds tab in Herdr. That tab works without the console."
+        no_answer = [*no_network[:2], no_network[3], "Repair", "If the console is down, builds gets an alert and repairs it.",
+                     "Still no answer at TIME", ask]
+        console_down = ["The Studio", "The console is down since TIME",
+                        "You do not need to do anything. This page opens again by itself.",
+                        "Repair", "builds gets an alert at once and repairs it.", "Still down at TIME", ask]
+        port = self.probe.server_port
+        handler = cast(type[BaseHTTPRequestHandler], self.probe.RequestHandlerClass)
+        self.set_network(True)
+        self.stop_server()
+        self.start_read()
+        self.until("dialog.open")
+        self.assertEqual(self.shown_lines(), no_answer)
+        self.assertEqual(self.label_width(), "240px")
+        unreached = self.shown_times()
+        self.add_hour()
+        self.set_network(False)
+        self.assertEqual(self.shown_lines(), no_network)
+        self.assertEqual(self.shown_times(), unreached)
+        self.assertEqual(self.browser.script("return getComputedStyle(document.querySelector('#console-down dl')).display;", []),
+                         "none")
+        # The answer proves the cause, also when the browser reports no network.
+        self.disk_down = True
+        self.start_server(port, handler)
+        self.until("dialog.dataset.cause==='console_down'")
+        self.assertEqual(self.shown_lines(), console_down)
+        self.assertEqual(self.label_width(), "221px")
+        # The first proof that the console is down starts a new time. An earlier failed save does not change it.
+        down = self.shown_times()
+        self.assertNotEqual(down, unreached)
+        self.start_read_after_failure()
+        self.assertEqual(self.shown_times(), down)
+        self.add_hour()
+        self.stop_server()
+        self.until("dialog.dataset.cause==='no_network'")
+        self.assertEqual(self.shown_lines(), no_network)
+        unreached = self.shown_times()
+        self.assertNotEqual(unreached, down)
+        self.add_hour()
+        self.set_network(True)
+        self.assertEqual(self.shown_lines(), no_answer)
+        self.assertEqual(self.shown_times(), unreached)
+        self.disk_down = False
+        self.start_server(port, handler)
+        self.until("!dialog.open")
+
     def test_stopped_server_and_return(self) -> None:
         port = self.probe.server_port
+        self.set_network(False)
         self.stop_server()
         self.press()
         self.until("dialog?.open")
         text = str(self.browser.script("return document.querySelector('dialog[open]').innerText;", []))
         self.assertIn("The Studio", text)
-        self.assertRegex(text, r"The console is down since \d\d:\d\d \+07")
+        self.assertRegex(text, r"This device cannot reach the console since \d\d:\d\d \+07")
+        self.assertIn("This device has no network.", text)
         self.assertIn("Go on “Show the disk page and its new alert”, with your words, at ", text)
         self.assertIn("This browser keeps it and sends it when the console is back.", text)
-        self.assertIn("Ask in the builds tab in Herdr.", text)
+        self.assertNotIn("Repair", text)
+        self.assertNotIn("Ask in the builds tab in Herdr.", text)
         self.start_server(port, cast(type[BaseHTTPRequestHandler], self.probe.RequestHandlerClass))
         self.until("!dialog.open && frame.contentDocument.body.dataset.saved==='yes'")
         self.assertEqual(self.posts, [b"words=Include+the+free+space."])
@@ -285,7 +376,7 @@ body.append(script);
         self.start_read_after_failure()
         self.until("dialog.open")
         self.assertFalse(self.browser.script("""
-return document.querySelector('#down-since span').textContent===document.body.dataset.expected+' +07';
+return document.querySelector('#down-since-time').textContent===document.body.dataset.expected+' +07';
 """, []))
         self.responses = ["old"]
         self.until("!dialog.open")
@@ -328,7 +419,7 @@ localStorage.setItem('console-save:applied',JSON.stringify({id:'applied',stored:
 const dialog=document.querySelector('#console-down');
 const expected=document.body.dataset.expected;
 for(const key of ['Escape','Space']) dialog.dispatchEvent(new KeyboardEvent('keydown',{key,code:key,bubbles:true}));
-return [dialog.querySelector('h2').textContent,dialog.querySelector('h3 span').textContent===expected+' +07'];
+return [dialog.querySelector('h2').textContent,dialog.querySelector('#down-since-time').textContent===expected+' +07'];
 """, []), ["The Studio", True])
         for body, label in (("answer=Blue&words=", "Blue"), ("words=picture-id", "Delete picture")):
             _ = self.browser.script("""
@@ -389,12 +480,25 @@ doc.body.append(script);
         self.release.clear()
         self.start_read_after_failure()
         self.assertTrue(self.first_read.wait(3))
+        self.responses = ["refused"] * 200
         self.until("dialog.open")
         self.assertGreaterEqual(len(self.health), 3)
         self.assertGreaterEqual(time.monotonic()-self.health[1], 2.95)
+        self.until("dialog.dataset.cause==='console_down'")
+        # The silent read fails after a newer read got console_down. It must not change the cause.
+        _ = self.browser.script("""
+const body=document.body, dialog=document.querySelector('#console-down');
+new MutationObserver(()=>{if(dialog.dataset.cause!=='console_down') body.dataset.changed=dialog.dataset.cause;}).observe(
+ dialog,{attributes:true,attributeFilter:['data-cause']});
+setTimeout(()=>body.dataset.checked='yes',550);
+""", [])
+        self.first_answer_broken = True
         self.first_answer.set()
-        self.until("!dialog.open")
+        self.until("document.body.dataset.checked==='yes'")
+        self.assertIsNone(self.browser.script("return document.body.dataset.changed;", []))
+        self.responses = []
         self.release.set()
+        self.until("!dialog.open")
         self.until("performance.getEntriesByName(location.origin+'/console/health').length>=3")
 
     def test_silent_server_and_late_answer(self) -> None:

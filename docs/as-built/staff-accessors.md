@@ -116,7 +116,7 @@ Review retries if neither recipient can receive the alert.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
-| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available or give no answer (`the_list.question_route`). The holder also gets a notice when stall watch cannot refuse the permission prompt of another producer. An alert about a change whose producer has no current session also goes to the holder (`change_routing.StaffRouting.unrouted`). Only a producer can hold it. |
+| `missing-agent-questions` | A question, a Bug, an Investigation or a Proposal that nate sent from New item goes to the holder when its agent and that agent's producer are not available or give no answer (`the_list.question_route`). The holder also gets a notice when stall watch cannot refuse the permission prompt of another producer. An alert about a change whose producer has no current session also goes to the holder (`change_routing.StaffRouting.unrouted`). Only a producer can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
@@ -392,7 +392,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join; lead_identity gives the session of the caller |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
 | `scripts/agents/delivery_check.py` | read | snapshot, duty_holder, require_delivery_holder, duty_move_command, authority_snapshot, record_path and the delivery duties; `herdr.read_conversation` proves the live process, and `courier_index.find_courier` gives the path of the program that proves the listener. |
-| `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
+| `scripts/agents/detached_results.py` | read | StaffRow and StaffId identify the worker for a finished result and its pass. |
+| `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, runtime_id, session_started_at, WorkerName |
 | `scripts/agents/models_conf_publish_test_support.py` | none | The registry fixture makes no staff calls. |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
 | `scripts/agents/staff_folders.py` | read | Reads published folders from the local replica for discovery. Requires a complete authority snapshot before removal. |
@@ -510,6 +511,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/session_folder.py` | read | local_snapshot, by_current_session, by_id, StaffRow and StaffSnapshot (types), ReportsTo; member_of names the folder of a staff session |
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
+| `scripts/lint/astra_sweep.py` | read | StaffSnapshot, StaffRow; keeps the Astra reviews that a staff row names |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
 | `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree and the session folder of each staff row must stay |
 | `scripts/lint/picture_sweep.py` | read | StaffRefused and StaffNotFound; a failed staff read during the search for picture names keeps the remaining pictures |
@@ -653,6 +655,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
 | `scripts/production/repair_list_requesters.py` | read | `snapshot` maps each producer name to its staff ID; `caller_identity` and `by_current_session` verify the caller (List 3016). |
+| `scripts/production/repair_move_history.py` | read | `caller_identity` and `by_current_session` verify that the caller is the List producer (List 6608). |
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name, StaffRow, StaffSnapshot, LiveDoc, PresentWorktree. Retirement checks authority_snapshot, StaffCompleteness, by_id, all_rows, ProducerClone, WrappedDoc and RemovedWorktree before it removes test documents. require_list_producer_id blocks rename and retirement when page.list.owner names no producer row. add-producer checks the name and the free row before the first start. list_keeper_id names the List producer for the notice. |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
@@ -702,7 +705,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
 | `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |
 | `scripts/review_links/change_browser.py` | read | QuestionStaff.read resolves question answer recipients; the shared routing record supplies question owners |
-| `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
+| `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; authority_snapshot finds an answering session that the Mac copy does not have; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
 | `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
 | `scripts/review_links/console_watch.py` | read | `duty_alert.configured` finds the holder of the duty in `console_down.alert_recipient` when alert 81 goes out |
 | `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |
@@ -725,6 +728,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/picture_saves.py` | read | `snapshot` finds the item of a Review reply that gets a picture. `StaffId` names the recipient of a picture or of the alert for a missing picture. |
 | `scripts/review_links/receipt_alert.py` | read | `delivery_recorded` checks each receipt. `snapshot`, `by_id` and `active` identify the producer or the duty holder for an alert. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
+| `scripts/review_links/change_answer_test_support.py` | read | `snapshot` and `by_id` find the session of the agent that answers. StaffId (type) names it. |
 | `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
 | `scripts/review_links/review_save_bug.py` | read | `duty_alert.recipient` routes alert 79. `staff.snapshot` supplies the recipient name at send time. |

@@ -2833,6 +2833,121 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertEqual(len(fixture.world.launches), 1)
         self.assertEqual(len([command for command in fixture.world.commands if command[:2] == ("agent", "prompt")]), 1)
 
+    def test_a_page_save_of_an_idle_worker_takes_no_claim_at_the_authority(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker(live=False)
+        fixture.dispatch(worker, status="completed")
+        _ = fixture.world.locations.pop("w1:p1")
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture selection.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        authority_store = moves.store_file()
+        serve = self.use_pane_peer(fixture)
+
+        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+            del record_timeout
+            self.assertNotEqual(arguments[:1], ("member-move-claim",))
+            return serve(arguments)
+
+        def save(operation: str) -> accounts.SessionMoveOutcome:
+            return pane_moves.move_worker(worker, staff.local_snapshot(), "claude2", "account move by hand", fixture.run_dir,
+                                          operation=operation, idle_account=accounts.IdleWorkerAccount.SAVE)
+
+        def assert_saved() -> None:
+            self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                             note_file.NumberedAccountLabel("claude", 2))
+            self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            self.assertEqual((fixture.world.launches, fixture.world.requests), ([], []))
+            fixture.stop.assert_not_called()
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send)):
+            self.assertEqual(save("a" * 32), accounts.SessionIdlePaneClosed(worker.id))
+            assert_saved()
+            with patch.object(moves, "store_file", return_value=authority_store):
+                remaining = moves.read_member_move_claims(worker.id).admitted
+            self.assertIs(remaining, moves.NoAdmittedMemberMove.NONE)
+            self.assertEqual(save("b" * 32), accounts.SessionIdlePaneClosed(worker.id))
+            assert_saved()
+            _ = staff.set_hold(worker.id, staff.Paused("now", "user", "Fixture pause."))
+            self.assertIsInstance(save("c" * 32), stop_results.WorkerKeptStopped)
+            assert_saved()
+            self.assertIsInstance(save("d" * 32), stop_results.WorkerKeptStopped)
+            assert_saved()
+        with patch.object(moves, "store_file", return_value=authority_store):
+            self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+
+    def test_a_page_save_to_the_account_of_an_idle_pane_writes_the_pin_and_closes_the_pane(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker(live=False)
+        fixture.dispatch(worker, status="completed")
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture selection.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude2", test_member=False))
+        record = staff.StaffSnapshot((fixture.owner, worker))
+        outcome = pane_moves.move_worker(worker, record, "claude1", "account move by hand", fixture.run_dir,
+                                         operation="a" * 32, idle_account=accounts.IdleWorkerAccount.SAVE)
+        self.assertEqual(outcome, accounts.SessionIdlePaneClosed(worker.id))
+        self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                         note_file.NumberedAccountLabel("claude", 1))
+        self.assertEqual(fixture.world.closed, [("w1:p1", "terminal-w1:p1")])
+        self.assertEqual((fixture.world.launches, fixture.world.requests), ([], []))
+        fixture.stop.assert_not_called()
+
+    def test_an_idle_worker_keeps_its_pane_when_the_save_selects_the_running_account(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        for case in ("page", "hand", "paused", "exited", "leave", "group", "claim", "superseded"):
+            with self.subTest(case=case), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                worker = fixture.worker()
+                fixture.dispatch(worker, status="completed")
+                if case == "paused":
+                    worker = staff.set_hold(worker.id, staff.Paused("now", "user", "Fixture pause."))
+                if case == "exited":
+                    worker = staff.set_hold(worker.id, staff.Exited("now", "user", "Fixture exit."))
+                role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture selection.",
+                                                             datetime.now(timezone.utc).isoformat()))
+                self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude2", test_member=False))
+                revision = moves.member_move_revision("showrunners", member=worker.id, test_member=False)
+                if case == "claim":
+                    prior = moves.MemberMoveRequest("b" * 32, revision, "claude1")
+                    _ = moves.queue_member_move(worker.id, prior)
+                    self.assertIsInstance(moves.admit_member_move(worker.id, prior, revision), moves.MemberMoveClaim)
+                if case == "superseded":
+                    _ = scope.enter_context(patch.object(moves, "pin_member", return_value=False))
+                record = staff.StaffSnapshot((fixture.owner, worker))
+                action = accounts.IdleWorkerAccount.LEAVE if case == "leave" else accounts.IdleWorkerAccount.SAVE
+                intent = moves.ExplicitMoveTarget.GROUP_ACCOUNT if case == "group" else moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
+                preview = pane_moves.preview_worker(worker, record, "claude1", "account move by hand", fixture.run_dir,
+                                                    idle_account=action)
+                assert isinstance(preview, stop_results.ClaudeUp), preview
+                self.assertIs(preview.start_state, stop_results.ClaudeStartState.ALREADY_RUNNING)
+                self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                                 note_file.NumberedAccountLabel("claude", 2))
+                _ = scope.enter_context(patch.object(pane_moves, "_admit_worker_move", side_effect=AssertionError))
+                for _attempt in range(2):
+                    outcome = pane_moves.move_worker(worker, record, "claude1", "account move by hand", fixture.run_dir,
+                                                     operation="" if case == "hand" else "a" * 32,
+                                                     idle_account=action, intent=intent)
+                    if case == "superseded":
+                        self.assertEqual(outcome, accounts.SessionMoveRefused(worker.id, moves.MoveSuperseded(worker.id).reason))
+                    else:
+                        assert isinstance(outcome, stop_results.ClaudeUp), outcome
+                        self.assertIs(outcome.start_state, stop_results.ClaudeStartState.ALREADY_RUNNING)
+                        self.assertEqual(outcome, stop_results.ClaudeUp(worker.id, "w1:p1", "claude1"))
+                    expected = 2 if case in ("leave", "group", "superseded") else 1
+                    self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                                     note_file.NumberedAccountLabel("claude", expected))
+                    self.assertEqual(moves.member_move_revision("showrunners", member=worker.id, test_member=False), revision)
+                    self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+                    self.assertEqual((fixture.world.closed, fixture.world.launches, fixture.world.requests), ([], [], []))
+                    self.assertFalse(any(command[:2] == ("agent", "prompt") for command in fixture.world.commands))
+                    fixture.stop.assert_not_called()
+
     def exercise_worker_restart(self, fixture: PaneWorkerMoveTests, module: ModuleType, boundary: str) -> None:
         set_test_account("claude2")
         worker = fixture.worker(f"i1716-gomez-4-ordinary-{boundary}")
@@ -3205,6 +3320,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
             refused = submit()
             self.assertEqual(refused.report.get("status"), "pending")
+            self.assertEqual([item.get("short_reason") for item in refused.report.get("members", [])], ["Fixture stop refused."])
             publish.assert_not_called()
             self.assertEqual(registry.read_bytes(), before)
 
@@ -3230,6 +3346,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         from scripts.herdr.test_worker_panes import PaneWorld
+        from scripts.lib.test_models_registry import claude_catalog_environment
 
         for condition in ("lost-progress", "wrong-account", "idle", "live"):
             with self.subTest(condition=condition), ExitStack() as stack:
@@ -3237,6 +3354,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 world = cast(object, fixture.world)
                 assert isinstance(world, PaneWorld)
                 _ = stack.enter_context(world.process_starts())
+                catalog = claude_catalog_environment(fixture.account_home("claude2"), {"opus": "claude-opus-4-8"})
+                _ = cast(object, stack.enter_context(patch.dict(os.environ, {"PATH": catalog["PATH"]})))
                 self.exercise_profile_account_move(fixture, condition)
 
     def exercise_profile_account_move(self, fixture: PaneWorkerMoveTests, condition: str) -> None:

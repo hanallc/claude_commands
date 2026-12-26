@@ -891,8 +891,16 @@ def ignored_files_check(path: Path, *, generated: tuple[str, ...] = ()) -> Kept 
 def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
     """Keep a checkout with uncommitted changes and list them on one line."""
     options = ("--untracked-files=all",) if all_untracked else ()
-    dirty = git(path, "status", "--porcelain", *options).stdout
-    return Kept(path, "dirty worktree: " + " ".join(dirty.splitlines())) if dirty else Clean()
+    dirty = git(path, "--no-optional-locks", "status", "--porcelain", *options).stdout
+    if dirty:
+        return Kept(path, "dirty worktree: " + " ".join(dirty.splitlines()))
+    files = git(path, "ls-files", "-v", "-z").stdout
+    registration = os.open(git_files.at(path).git_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        reason = checkout_safety.hidden_work_reason(os.fsencode(files), registration)
+    finally:
+        os.close(registration)
+    return Kept(path, "dirty worktree: " + reason) if reason else Clean()
 
 
 def origin_cleanup_tip(repo: Path, branch: str | land_main.RemoteDefaultBranch) -> land_main.AdvertisedBranchTip:
@@ -3635,7 +3643,7 @@ class ShowrunnerAlreadyPlaced(Enum):
 def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNames], mains: tuple[Path, ...],
                      snapshot: staff.StaffSnapshot, machine: str
                      ) -> tuple[MigrationShortNames, dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]]:
-    from scripts.production import production_doc, session_staff, staff
+    from scripts.production import development_roles, production_doc, session_staff, staff
 
     machines = conf.read_or_repository("machines")
     aliases = machines.words("aliases")
@@ -3649,7 +3657,7 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
     by_path = {tree.path: tree for tree in trees}
     showrunners: dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout] = {}
     for row in snapshot.rows:
-        if row.kind != "showrunner":
+        if development_roles.base_kind(row.kind) != "showrunner":
             continue
         production_words.add(row.name)
         if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):

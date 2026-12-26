@@ -110,7 +110,8 @@ class PlanDetail:
     rows: Mapping[int, the_list.ListProjection]
     press: plan_press.Press
     view: PlanView
-    members: tuple[the_list.ListProjection, ...]
+    ordered_titles: Mapping[int, str]
+    document: plan_sequence.SequencedPlan | plan_document.NoDocument
 
 
 class NoPanel(Enum):
@@ -122,26 +123,39 @@ def load(keeper: staff.StaffId, item: ListItem, model: list_settings.Model) -> P
         return NoPanel.ABSENT
     scan = the_list.list_folder_projections(keeper)
     rows = scan.rows
-    members = tuple(sorted((row for row in rows if row.summary.part_of == item.number), key=lambda row: row.number))
+    members = [row for row in rows if row.summary.part_of == item.number]
     count = plan_state.counted(item, (row.summary for row in members))
-    return PlanDetail({row.number: row for row in rows}, plan_press.read(keeper, item.id),
-                      PlanView(count, plan_state.approved(item), ()), members)
+    press = plan_press.read(keeper, item.id)
+    titles = {row.number: row.summary.title for row in members}
+    if isinstance(press, plan_press.CompletePress):
+        titles.update((line.number, line.title) for line in press.lines)
+    document = _read_document(item)
+    numbers = document.numbers if isinstance(document, plan_sequence.SequencedPlan) else ()
+    ordered = {number: titles[number] for number in numbers if number in titles}
+    ordered.update((number, titles[number]) for number in sorted(titles.keys() - ordered.keys()))
+    return PlanDetail({row.number: row for row in rows}, press,
+                      PlanView(count, plan_state.approved(item), ()), ordered, document)
 
 
-def _revision(keeper: staff.StaffId, item: ListItem) -> str:
+def _read_document(item: ListItem) -> plan_sequence.SequencedPlan | plan_document.NoDocument:
     path = plan_document.document(item)
     if not isinstance(path, Path):
-        return ""
+        return path
     try:
-        text = path.read_bytes().decode("utf-8")
+        return plan_sequence.read(path.read_bytes().decode("utf-8"))
     except (OSError, UnicodeError):
+        return plan_document.NoDocument.ABSENT
+
+
+def _revision(keeper: staff.StaffId, item: ListItem, document: plan_sequence.SequencedPlan | plan_document.NoDocument) -> str:
+    if isinstance(document, plan_document.NoDocument):
         return ""
-    revision = plan_sequence.read(text).revision
+    revision = document.revision
     if not plan_document.awaits_press(item, revision):
         return ""
     saved = plan_press.approved_text(keeper, revision)
     if not saved.exists():
-        atomic_file.write_text_atomic(saved, text)
+        atomic_file.write_text_atomic(saved, document.text)
     return revision
 
 
@@ -151,8 +165,9 @@ def running(press: plan_press.Press, definition: workflow.Definition) -> str:
     return ""
 
 
-def buttons(keeper: staff.StaffId, item: ListItem, definition: workflow.Definition, press: plan_press.Press) -> str:
-    revision = press.revision if isinstance(press, plan_press.OpenPress) else _revision(keeper, item)
+def buttons(keeper: staff.StaffId, item: ListItem, definition: workflow.Definition, detail: PlanDetail) -> str:
+    press = detail.press
+    revision = press.revision if isinstance(press, plan_press.OpenPress) else _revision(keeper, item, detail.document)
     if not revision:
         return ""
     disabled = "disabled " if isinstance(press, plan_press.OpenPress) else ""
@@ -170,16 +185,14 @@ def cells(item: ListSummary, badge: str, href: str) -> str:
 def box(detail: PlanDetail, render_cells: Callable[[the_list.ListProjection], str],
         definition: workflow.Definition, local_time: Callable[[datetime], str]) -> str:
     press = detail.press
-    titles = {row.number: row.summary.title for row in detail.members}
     column = ""
     rows: list[str] = []
     if isinstance(press, plan_press.CompletePress):
-        titles.update((line.number, line.title) for line in press.lines)
         label = heading(press.button, definition, local_time(press.completed_at))
         column = f"<th>{html.escape(label)}</th>"
-    for number in sorted(titles):
+    for number, title in detail.ordered_titles.items():
         row = detail.rows.get(number)
-        content = render_cells(row) if row else f"<td>{html.escape(titles[number])}</td><td></td>"
+        content = render_cells(row) if row else f"<td>{html.escape(title)}</td><td></td>"
         if isinstance(press, plan_press.CompletePress):
             content += f"<td>{html.escape(press.texts.get(number, ''))}</td>"
         rows.append(f'<tr data-plan-number="{number}">{content}</tr>')

@@ -432,7 +432,7 @@ done_when_length: "0"
         reviews, = list_page.linked_review_rows(self.fixture.root, staff.snapshot(), {change.key: change},
                                                  (saved,), defer_missing=True)
         for markup in (list_page.linked_validation_result(saved, reviews[change.key]),
-                       list_page.review_links(saved, reviews, START)):
+                       list_page.review_links(saved, reviews, START, list_page.AnswerLinks(KEEPER, list_page.ListLinks.empty(KEEPER), 0))):
             self.assertIn("The page closed.", markup)
             self.assertNotIn("Old result.", markup)
 

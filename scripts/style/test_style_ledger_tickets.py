@@ -27,7 +27,7 @@ import sys
 import time
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
-from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from dataclasses import replace
 from typing import cast, final, override
@@ -41,13 +41,14 @@ from scripts.style import style_plan
 from scripts.style import mechanical_classes
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.style import coverage_report
-from scripts.style import style_proposals, style_next_adapter
+from scripts.style import live_proposals, style_proposals, style_next_adapter
 from scripts.style import unit_files
-from scripts.production import staff
+from scripts.production import proposal_issue, staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 
-from scripts.style.ledger_test_support import (remove_finding_anchor_schema, remove_generation_schema, LedgerTestCase, LedgerStatus, style_unit_id)
+from scripts.style.ledger_test_support import (LAST_DECISION_REFUSAL, LEDGER_GUARDS, remove_finding_anchor_schema, remove_generation_schema,
+                                               remove_ledger_guards, LedgerTestCase, LedgerStatus, style_unit_id)
 
 
 def _tags(node: ast.expr) -> set[str]:
@@ -2506,7 +2507,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.fold_test_files(), ())
             backup = copy.database.with_name(copy.database.stem + ".before-unfold-test-files.sqlite")
             with closing(sqlite3.connect(copy.database)) as db:
-                _ = db.execute("CREATE TRIGGER undo_withdrawal AFTER INSERT ON fold_withdrawals BEGIN "
+                _ = db.execute("CREATE TRIGGER undo_withdrawal AFTER UPDATE OF state ON held_findings WHEN NEW.state='withdrawn' BEGIN "
                                + "UPDATE held_findings SET state='unfiled' WHERE finding_id=NEW.finding_id; END")
                 before = self.ledger_contents(copy)
                 with self.assertRaises(style_ledger.LedgerError) as failure:
@@ -4649,7 +4650,13 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
 
         def release_in_reverse_order(copy: style_ledger.Ledger) -> object:
             block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
-            released = observed.bulk_release(copy, "2", dict.fromkeys(sorted(ids, reverse=True), block))
+            before = self.ledger_contents(copy)
+            with self.assertRaisesRegex(style_ledger.LedgerError, LAST_DECISION_REFUSAL):
+                _ = observed.bulk_release(copy, "2", dict.fromkeys(ids, block))
+            self.assertEqual(self.ledger_contents(copy), before)
+            *released_ids, kept = sorted(ids, reverse=True)
+            released = observed.bulk_release(copy, "2", dict.fromkeys(released_ids, block))
+            self.assertEqual(copy.ticket_get("2")["finding_ids"], [kept])
             return released
 
         def retry(copy: style_ledger.Ledger) -> object:
@@ -4663,7 +4670,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                                     proves=("widen",))
         self.check_recorded_tickets(ledger, ("widen", "refuse", "refuse"), exercise,
                                     proves=("widen", "refuse"))
-        self.check_recorded_tickets(ledger, ("refuse",), release_in_reverse_order,
+        self.check_recorded_tickets(ledger, ("refuse", "refuse"), release_in_reverse_order,
                                     proves=("refuse",))
 
     def test_peer_migration_preserves_old_rows_and_accepts_multiple_peers(self) -> None:
@@ -4970,6 +4977,46 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             self.assertEqual(connection.execute("SELECT id,unit FROM tickets").fetchall(), [("14", str(first.id))])
         self.assertEqual(staff.snapshot().rows, before.rows)
 
+    def test_the_migration_on_the_mac_refuses_an_owner_name_that_moved_to_a_different_unit(self) -> None:
+        first, second = self.fixed_style_units()[:2]
+        ledger = self.ledger()
+        ledger.ticket_add("14", str(first.id), "read", "names", "crates/alpha", list(self.sources[:2]), [self.rule("read")])
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE tickets SET unit=?", (first.name,))
+        before = staff.snapshot()
+        names = {first.id: "renamed", second.id: first.name}
+        after = replace(before, rows=tuple(replace(row, name=names.get(row.id, row.name)) for row in before.rows))
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", side_effect=[before, after]),
+              self.assertRaises(style_ledger.LedgerError)):
+            _ = ledger.migrate_staff_ids()
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(connection.execute("SELECT unit FROM tickets").fetchall(), [(first.name,)])
+
+    def test_a_worker_without_a_parent_does_not_stop_an_empty_migration_on_the_mac(self) -> None:
+        parent = self.fixed_style_units()[0]
+        worker = fixture_member("worker", name="orphan", parent=parent.id)
+        record = staff.snapshot()
+        rows = tuple(row for row in record.rows if row.id != parent.id)
+        self.assertIn(worker.id, {row.id for row in rows})
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(remote, "other_machine", return_value="natedev"),
+              mock.patch.object(staff, "authority_snapshot", return_value=replace(record, rows=rows))):
+            self.assertEqual(self.ledger().migrate_staff_ids(), ())
+
+    def test_an_unreadable_staff_record_stops_no_command_that_does_not_use_it(self) -> None:
+        _ = self.yield_proposal((self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"))
+        ledger = self.ledger()
+        self.assertTrue(ledger.ticket_yield("7001", self.sources[2]))
+        configuration = self.root / "config/style_ledger.conf"
+        _ = write_config_fixture(configuration, "# whole: 1..\nwrite.lock_attempts=1\n")
+        with (mock.patch.dict(os.environ, config_environment(configuration.parent)),
+              mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("the staff record is not JSON"))):
+            self.assertEqual(ledger.ticket_yield("7001", self.sources[2]), ())
+            with self.assertRaisesRegex(staff.StaffUnreadable, "not JSON"):
+                _ = ledger.staff_resolver()
+
     def test_bulk_tickets_share_the_showrunner_without_unit_predecessors(self) -> None:
         ledger, rule, first = self.site_fixture()
         holder = ledger.bulk_holder()
@@ -5026,6 +5073,123 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                           [findings[0].rule], proposal=str(issue), proposals=decisions, finding_ids=ids)
         ledger.ticket_assign("2", "main")
         return ledger, issue, ids
+
+    def test_no_question_goes_to_natedev_while_a_ledger_command_holds_the_lock(self) -> None:
+        """A second writer gets the ledger lock while each ledger command on the Mac waits for natedev."""
+        # The commands on the Mac send their ticket counts to the List on natedev.
+        _ = self.enterContext(mock.patch.object(staff, "record_command"))
+        seed, issue, ids = self.refusal_ticket()
+        record = staff.snapshot()
+        proposal = proposal_issue.read_proposal(issue)
+        extra = "crates/alpha/src/extra.rs"
+        questions: list[str] = []
+        busy = False
+
+        def ask(name: str) -> None:
+            questions.append(name)
+            with closing(sqlite3.connect(seed.database, timeout=0)) as second_writer, second_writer:
+                _ = second_writer.execute("BEGIN IMMEDIATE")
+                if busy:
+                    # Each write of another session makes the command start again. Its last attempt holds the lock.
+                    _ = second_writer.execute("UPDATE ledger_revision SET revision=revision+1")
+
+        def staff_record() -> staff.StaffSnapshot:
+            ask("staff")
+            return record
+
+        def proposal_answer(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            ask("proposals")
+            answer = proposal.fields if arguments[0] == "records" else live_proposals.supplied(proposal)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+
+        def widen(ledger: style_ledger.Ledger) -> object:
+            def allowed() -> frozenset[str]:
+                origin = ledger.ticket_origin("2")
+                assert isinstance(origin, style_ledger.ApprovedProposal)
+                return style_plan.approved_ticket(ledger, "2", origin).allowed
+
+            return ledger.ticket_widen("2", (extra,), "the move needs a new file", "showrunner", allowed)
+
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        rule, = {finding.rule for finding in seed.named_held(ids)}
+        definitions[rule] = replace(definitions[rule], blob="f" * 40)
+        cases: tuple[tuple[str, bool, Callable[[style_ledger.Ledger], object]], ...] = (
+            ("resume check", False, lambda ledger: ledger.check_ticket_pipeline("2")),
+            ("ticket base", False, lambda ledger: ledger.ticket_base("2")),
+            ("finding need", False, lambda ledger: ledger.finding_need(ids[0], self.sources[2])),
+            ("ticket widen", False, widen),
+            ("ticket refuse", False, lambda ledger: ledger.ticket_refuse("2", ids[:1], "Nate", "blocked")),
+            ("ticket refuse, last attempt", True, lambda ledger: ledger.ticket_refuse("2", ids[1:2], "Nate", "blocked")),
+            ("ticket drop", False, lambda ledger: ledger.ticket_drop("2")),
+            ("withdraw superseded", False, lambda ledger: ledger.withdraw_superseded(definitions)),
+        )
+        for name, changes, command in cases:
+            with self.subTest(command=name), closing(style_ledger.open_ledger(self.repo)) as ledger:
+                questions.clear()
+                busy = changes
+                with (mock.patch.object(staff, "is_owner", return_value=False),
+                      mock.patch.object(staff, "authority_snapshot", new=staff_record),
+                      mock.patch.object(staff, "owner_read", new=proposal_answer)):
+                    _ = command(ledger)
+                self.assertTrue(questions)
+
+        def last_attempt[T](attempt: Callable[[], T], last: Callable[[], AbstractContextManager[None]] = nullcontext) -> T:
+            with last():
+                return attempt()
+
+        # The attempts before the last one can end before they read the staff record.
+        seed.ticket_add("3", ticket_owner_id("names"), "read", "names", "crates/beta", list(self.sources[2:]), [rule])
+        questions.clear()
+        busy = False
+        with (closing(style_ledger.open_ledger(self.repo)) as ledger,
+              mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", new=staff_record),
+              mock.patch.object(staff, "owner_read", new=proposal_answer),
+              mock.patch.object(style_ledger, "retry_on_change", new=last_attempt)):
+            ledger.ticket_assign("3", "main")
+        self.assertIn("staff", questions)
+
+    def test_a_refusal_on_the_mac_succeeds_with_one_permitted_attempt(self) -> None:
+        ledger, issue, ids = self.refusal_ticket()
+        proposal = proposal_issue.read_proposal(issue)
+        record = staff.snapshot()
+        configuration = self.root / "config/style_ledger.conf"
+        _ = write_config_fixture(configuration, "# whole: 1..\nwrite.lock_attempts=1\n")
+
+        def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            answer = proposal.fields if arguments[0] == "records" else live_proposals.supplied(proposal)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+
+        with (mock.patch.dict(os.environ, config_environment(configuration.parent)),
+              mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev),
+              mock.patch.object(staff, "authority_snapshot", return_value=record)):
+            refused = ledger.ticket_refuse("2", ids[:1], "Nate", "blocked")
+        self.assertEqual([row.finding_id for row in refused], list(ids[:1]))
+
+    def test_the_last_refuse_attempt_on_the_mac_keeps_the_answer_that_stopped_the_attempt_before(self) -> None:
+        ledger, issue, ids = self.refusal_ticket()
+        proposal = proposal_issue.read_proposal(issue)
+        changed = {**proposal.fields, "style_rule": ["global:rust/other.md"]}
+        record = staff.snapshot()
+        records = 0
+
+        def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            nonlocal records
+            answer: object = live_proposals.supplied(proposal)
+            if arguments[0] == "records":
+                records += 1
+                answer = proposal.fields if records == 1 else changed
+                if records == 1:
+                    with closing(sqlite3.connect(ledger.database, timeout=0)) as other, other:
+                        _ = other.execute("UPDATE ledger_revision SET revision=revision+1")
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+
+        with (mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev),
+              mock.patch.object(staff, "authority_snapshot", return_value=record),
+              self.assertRaisesRegex(style_ledger.LedgerError, "the decision changed before release")):
+            _ = ledger.ticket_refuse("2", ids[:1], "Nate", "blocked")
+        self.assertEqual(records, 2)
+        self.assertEqual(ledger.bulk_refusals("2"), ())
 
     def test_ticket_refuse_keeps_other_findings_and_the_approved_gate_in_both_active_states(self) -> None:
         ledger, issue, ids = self.refusal_ticket()
@@ -5255,7 +5419,9 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             connection.backup(pristine)
             for sql, parameters, reason in faults:
                 with self.subTest(fault=sql):
+                    put_back = remove_ledger_guards(connection, "guard_ticket_decision", "guard_finding_delete")
                     _ = connection.execute(sql, parameters)
+                    put_back()
                     connection.commit()
                     before = self.ledger_contents(ledger)
                     result = self.cli("ticket", "restore-checkpoint", "--id", "1", success=False)
@@ -5328,6 +5494,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         ledger.ticket_add("31001", ticket_owner_id("legacy"), "proposal", "names", "crates/alpha", [finding.path], [rule],
                           proposal=str(issue), finding_ids=(finding.finding_id,))
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = remove_ledger_guards(connection, *LEDGER_GUARDS)
             _ = connection.execute("DROP TABLE ticket_proposals")
             remove_finding_anchor_schema(connection)
             _ = connection.execute("UPDATE schema_version SET version=30")
@@ -7100,14 +7267,14 @@ exec "{git}" "$@"
         _ = self.cli("ticket", "checkpoint", "--id", "1001", "--commit", "HEAD")
         self.assertEqual(self.ledger().ticket_open(ticket_owner_id("read"))[0]["state"], "checkpointed")
 
-    def test_yield_removes_only_its_own_verdicts_and_unfiled_findings_on_that_file(self) -> None:
+    def test_yield_removes_only_its_own_verdicts_and_keeps_every_finding_on_that_file(self) -> None:
         rule = self.rule("read")
         self.set_tip(self.initial_tip)
         self.add_ticket("1001", [rule])
         self.add_ticket("5001", [rule], unit="other")
         _ = self.cli("ticket", "assign", "--id", "1001", "--branch", "main")
         self.record(rule, self.sources[0], self.initial_tip, "waived", ticket="5001")
-        removed = self.hold_finding(rule, 1, ticket="1001")
+        unfiled = self.hold_finding(rule, 1, ticket="1001")
         self.record(rule, self.sources[0], self.initial_tip, "held", ticket="1001")
         self.record(rule, self.sources[1], self.initial_tip, ticket="1001")
         filed = self.hold_finding(rule, 2, ticket="1001")
@@ -7119,6 +7286,7 @@ exec "{git}" "$@"
         ledger.waive_held(waived, style_ledger.WaiveByPerson("nate"))
         untouched = ledger.hold(rule, self.sources[1], 5, "other file", "rename", "old", "new",
                                 self.blob(rule), "1001")
+        before = self.held_rows(ledger.database)
 
         _ = self.cli("ticket", "yield", "--id", "1001", "--path", self.sources[0])
 
@@ -7128,12 +7296,46 @@ exec "{git}" "$@"
             ).fetchall())
         self.assertEqual(judgments, [("1001", self.sources[1], "clean"), ("5001", self.sources[0], "waived")])
         findings = {finding.finding_id: finding for finding in ledger.held_findings(style_ledger.AllHeldFindings())}
-        self.assertNotIn(removed, findings)
-        self.assertEqual(set(findings), {filed, waived, other, untouched.finding_id})
+        self.assertEqual(self.held_rows(ledger.database), before)
+        self.assertEqual(set(findings), {unfiled, filed, waived, other, untouched.finding_id})
+        self.assertIsInstance(findings[unfiled].state, style_ledger.Unfiled)
         self.assertEqual(findings[filed].state, style_ledger.Filed(proposal))
         self.assertIsInstance(findings[waived].state, style_ledger.Waived)
         self.assertIsInstance(findings[other].state, style_ledger.Unfiled)
         self.assertIsInstance(findings[untouched.finding_id].state, style_ledger.Unfiled)
+
+    def test_yield_opens_each_finding_that_only_its_own_verdict_on_that_file_withdrew(self) -> None:
+        rule = self.rule("read")
+        self.set_tip(self.initial_tip)
+        self.add_ticket("1001", [rule])
+        self.add_ticket("5001", [rule], unit="other")
+        _ = self.cli("ticket", "assign", "--id", "1001", "--branch", "main")
+        unfiled, filed, gone, elsewhere = (self.hold_finding(rule, line, ticket="5001") for line in range(1, 5))
+        ledger = self.ledger()
+        proposal = self.root / "issues/filed.md"
+        ledger.file_held(filed, proposal)
+        self.record(rule, self.sources[0], self.initial_tip, ticket="1001")
+        self.record(rule, self.sources[1], self.initial_tip, ticket="1001")
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            for identity, path, gone_at in ((unfiled, self.sources[0], ""), (filed, self.sources[0], ""),
+                                            (gone, self.sources[0], self.initial_tip), (elsewhere, self.sources[1], "")):
+                _ = connection.execute(
+                    "UPDATE held_findings SET state='withdrawn',declaration_gone_at=?,"
+                    + "withdrawn_by=(SELECT id FROM judgments WHERE ticket='1001' AND path=?) WHERE finding_id=?",
+                    (gone_at, path, identity))
+        untouched, = ledger.named_held((elsewhere,))
+        self.assertIsInstance(untouched.state, style_ledger.Withdrawn)
+
+        _ = self.cli("ticket", "yield", "--id", "1001", "--path", self.sources[0])
+
+        findings = {finding.finding_id: finding for finding in ledger.held_findings(style_ledger.AllHeldFindings())}
+        self.assertEqual(findings[unfiled].state, style_ledger.Unfiled())
+        self.assertEqual(findings[filed].state, style_ledger.Filed(proposal))
+        self.assertEqual(findings[gone].state, style_ledger.Withdrawn(
+            style_ledger.NoDecision(), style_ledger.DeclarationGone(self.initial_tip)))
+        self.assertEqual(findings[elsewhere], untouched)
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(connection.execute("SELECT path FROM judgments").fetchall(), [(self.sources[1],)])
 
     def test_yield_refuses_nonassigned_and_nonfile_tickets_and_outside_paths(self) -> None:
         rule = self.rule("read")
@@ -8507,6 +8709,7 @@ exec "{git}" "$@"
         database = self.ledger().database
         with closing(sqlite3.connect(database)) as connection:
             _ = connection.execute("BEGIN")  # Without a transaction, each statement below waits for the disk.
+            _ = remove_ledger_guards(connection, *LEDGER_GUARDS)
             _ = connection.execute("DROP TABLE IF EXISTS sync_waits")
             _ = connection.execute("DROP TABLE IF EXISTS ticket_yields")
             _ = connection.execute("DROP TABLE IF EXISTS ticket_widened_paths")

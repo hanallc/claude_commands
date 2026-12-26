@@ -15,7 +15,7 @@ from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, list_settings, staff, the_list
-from scripts.review_links import change_page, send_hold, serve
+from scripts.review_links import change_page, save_log, send_hold, serve
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 
@@ -88,7 +88,7 @@ class SaveOrderTests(ListPageFixture):
             def fail(self, action: str) -> bool:
                 """Lose each save of the outage, or each older save of the first tab until the newer save arrives."""
                 if fault == "damaged" and action == first:
-                    # The real server reads this file and refuses the save.
+                    # The real server cannot read this file or the save log. It refuses the save.
                     folder = cast(serve.ReviewLinksServer, self.server).root / send_hold.HOLD_FOLDER
                     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
                     _ = (folder / f"{self.headers[send_hold.REQUEST_HEADER]}.json").write_text('{"state": "pending"}')
@@ -211,8 +211,11 @@ class SaveOrderTests(ListPageFixture):
             if fault == "damaged":
                 # Each failed event starts the outage check of the page.
                 self.assertEqual(self.studio_evaluate(f"failed.filter(action=>action==='{second}').length"), 3)
-                self.assertEqual(self.studio_evaluate(
-                    "fetch('/send-hold/'+saveOutbox.waiting()[0].id+'/send',{method:'POST'}).then(reply=>reply.status)"), 503)
+                # The early release keeps the damaged file and says that it sent nothing.
+                self.assertEqual(self.studio_evaluate("""(()=>{
+ const {id}=saveOutbox.waiting()[0];
+ return fetch('/send-hold/'+id+'/send',{method:'POST',headers:{'HEADER':id}}).then(reply=>reply.status);
+})()""".replace("HEADER", send_hold.REQUEST_HEADER)), 409)
                 return list(dict.fromkeys(received)), list_records.load(MORTY.id, item.id)
             _ = browser.command("Page.bringToFront", {}, first_session)
             with patch.object(browser, "session", first_session):
@@ -391,10 +394,105 @@ class SaveOrderTests(ListPageFixture):
         self.assertEqual(producer.top_item.number, newer.number)
 
     def test_damaged_save_does_not_block_a_newer_save(self) -> None:
-        received, item = self.save_twice("park", "work-on-now", "damaged", undo=1)
+        # The server refuses a press over a damaged file only while it cannot read the save log.
+        with patch.object(save_log, "last_records", side_effect=PermissionError("The log is closed.")):
+            received, item = self.save_twice("park", "work-on-now", "damaged", undo=1)
         self.assertEqual(received, ["park", "work-on-now", "send"])
         self.assertIs(item.state, list_records.ItemState.WORKING)
         self.assertIs(item.parked_until, list_records.NoTimestamp.UNSET)
+
+    def test_a_save_over_a_damaged_file_runs_when_the_log_is_readable(self) -> None:
+        item = self.add_item()
+        self.configure(0)
+        damaged = threading.Event()
+
+        @final
+        class Handler(serve.ReviewLinksHandler):
+            @override
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if parse_qs(body.decode()).get("action") == ["park"] and not damaged.is_set():
+                    # The file of this press is damaged before the server reads it.
+                    folder = cast(serve.ReviewLinksServer, self.server).root / send_hold.HOLD_FOLDER
+                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    _ = (folder / f"{self.headers[send_hold.REQUEST_HEADER]}.json").write_text('{"state": "pending"}')
+                    damaged.set()
+                connection, self.rfile = self.rfile, io.BytesIO(body)
+                try:
+                    super().do_POST()
+                finally:
+                    self.rfile = connection
+
+        with patch.object(serve, "ReviewLinksHandler", Handler), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.press("park")
+            self.assertTrue(damaged.wait(TEST_HANG_GUARD_SECS))
+            self.wait_for("!document.sendActive() && !saveOutbox.waiting().length")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIsNot(saved.parked_until, list_records.NoTimestamp.UNSET)
+        self.assertEqual(len([event for event in saved.log
+                              if isinstance(event.what, list_records.PageParkingChange)]), 1)
+
+    def test_newer_save_sends_an_older_save_with_a_damaged_file_first(self) -> None:
+        """The server has the older press, but it cannot read its file. The first tab then loads again after the newer press."""
+        item = self.add_item()
+        self.configure(0)
+        _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=60), source="nate")
+        held, parked = threading.Event(), threading.Event()
+
+        @final
+        class Handler(serve.ReviewLinksHandler):
+            @override
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                action = parse_qs(body.decode()).get("action", [""])[0]
+                if action == "unpark" and not held.is_set():
+                    # The server stored the press and started again. The file was damaged before the start.
+                    folder = cast(serve.ReviewLinksServer, self.server).root / send_hold.HOLD_FOLDER
+                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    hold = self.headers[send_hold.REQUEST_HEADER]
+                    _ = (folder / f"{hold}.json").write_text('{"state": "pending"}')
+                    self.json_response(202, {"hold": hold, "seconds": 60}, hold=send_hold.HoldHeader.HELD)
+                    held.set()
+                    return
+                connection, self.rfile = self.rfile, io.BytesIO(body)
+                try:
+                    super().do_POST()
+                finally:
+                    self.rfile = connection
+                if action == "park":
+                    parked.set()
+
+            @override
+            def do_GET(self) -> None:
+                if self.path.startswith(send_hold.HOLD_PATH + "/"):
+                    # The newer press leaves before a tab knows that the server lost the older press.
+                    _ = parked.wait(TEST_HANG_GUARD_SECS)
+                super().do_GET()
+
+        with patch.object(serve, "ReviewLinksHandler", Handler), self.studio_review_server() as origin:
+            browser, first_session = self.chrome(), self.chrome().session
+            self.open_studio_review_fixture(origin, "#show=all")
+            browser.open_fixture_tab()
+            self.open_studio_review_fixture(origin, "#show=all")
+            _ = browser.command("Page.bringToFront", {}, first_session)
+            with patch.object(browser, "session", first_session):
+                self.press("unpark")
+                self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            self.wait_for("saveOutbox.waiting()[0]?.hold")
+            _ = browser.command("Page.bringToFront", {}, browser.session)
+            self.press("park")
+            self.assertTrue(parked.wait(TEST_HANG_GUARD_SECS))
+            self.wait_for("saveOutbox.waiting().length<2")
+            _ = browser.command("Page.bringToFront", {}, first_session)
+            with patch.object(browser, "session", first_session):
+                self.reload_studio()
+            self.wait_for("!saveOutbox.waiting().length")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIsNot(saved.parked_until, list_records.NoTimestamp.UNSET)
+        self.assertEqual([type(event.what) for event in saved.log
+                          if isinstance(event.what, (list_records.Unparked, list_records.PageParkingChange))],
+                         [list_records.Unparked, list_records.PageParkingChange])
 
     def check_undo_of_the_same_tab(self, first_answer: Literal["at once", "slow", "503"]) -> None:
         item = self.add_item()

@@ -25,7 +25,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import proposal_issue, proposals_folder, record_store, refused_actions, staff, the_list
 from scripts.message import send
 from scripts.notify import push_reference, question_pushes, silence
-from scripts.review_links import answer_sources, change_browser, for_you, for_you_page, new_item_dialog, reply_proofs, reply_tokens
+from scripts.review_links import answer_sources, change_browser, for_you, for_you_page, new_item_dialog, reply_proofs
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.cli_fixture import invoke_cli
@@ -49,7 +49,6 @@ class RegistrationTests(RegistrationFixture):
         self.env["CONF_DIR"] = str(config)
         self.env["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
         self.env["XDG_STATE_HOME"] = str(self.root / "key-state")
-        _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(config), "REVIEW_LINKS_ROOT": self.env["REVIEW_LINKS_ROOT"],
             "XDG_STATE_HOME": self.env["XDG_STATE_HOME"]})))
@@ -191,11 +190,9 @@ class RegistrationTests(RegistrationFixture):
             with self.subTest(route=route), mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel:
                 title = "Choose the layout " + route
                 if route == "accepted reply":
-                    token = reply_tokens.RawReplyToken("r" + "b" * 42)
                     request = f"r1-{'b' * 32}-question-{self.owner_id}"
                     details = new_item_dialog.ReviewSubmission(
-                        request, "a" * 64, new_item_dialog.NoEvidence(), (),
-                        reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
+                        request, "a" * 64, new_item_dialog.NoEvidence(), ())
                     parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
                     record = registration.ask(scope, title, parts, "", registration.Ranking(), identities=identities,
                         outgoing=registration.QuestionFromReview(title, "The owner answers.", details, lambda _id, _path: None))
@@ -281,14 +278,11 @@ class RegistrationTests(RegistrationFixture):
     def test_f079_new_question_keeps_the_answer_at_a_late_collision(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
-        token = reply_tokens.RawReplyToken("r" + "b" * 42)
-        proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(token))
 
         def file(title: str, before_write: Callable[[str, Path], None]) -> registration.QuestionRecord:
             nonce = hashlib.sha256(title.encode()).hexdigest()[:32]
             request = f"r1-{nonce}-question-{self.owner_id}"
-            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), (),
-                                                       reply_proof=proof)
+            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), ())
             parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
             return registration.ask(
                 scope, title, parts, "", registration.Ranking(), identities=identities,
@@ -311,12 +305,10 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(saved.path, collision.with_stem(collision.stem + "-2"))
         self.assertEqual(saved.item.get("review_id"), "Q2")
         note = saved.path.read_text(encoding="utf-8")
-        self.assertFalse(token in note)
-        self.assertFalse(proof.sha256 in note)
         self.assertFalse(any(field in note for field in reply_proofs.SUBMISSION_FIELDS))
         details = new_item_dialog.read_submission(saved.item.get("review_submission"))
         identity = reply_proofs.SubmissionIdentity("Q2", details.request_id)
-        self.assertTrue(reply_proofs.read(identity).reply == proof)
+        self.assertFalse(reply_proofs.path_for(identity).exists())
 
     @legacy_question_store()
     def test_f072_question_numbering_scans_the_former_folder(self) -> None:

@@ -7,7 +7,7 @@ that quota window expires; unknown or expired usage is YAML null. Never infer
 UTC so a saved reading is distinguishable from live usage. No credentials are
 saved. Other frontmatter and note bodies are preserved. The script sends the notes to quota_alert.py.
 Use `refresh` after the user reports a usage reset.
-`usage-only` saves the GitHub unlock state one time each day. The Mac job calls it.
+`usage-only` saves the GitHub unlock state when it is due. The installed Mac job calls it.
 `blocked` records a launch that Codex refused for quota: it reads the notes
 as the timer left them and hands them to quota_alert.blocked().
 """
@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
@@ -339,7 +339,8 @@ def apply(
 def update(*, include_warnings: bool = True) -> list[str]:
     from scripts.accounts import accounts
 
-    messages = _publish_github_unlock(github_unlock.publish)
+    failure = github_unlock.publish_report(github_unlock.publish)
+    messages = [failure] if failure else []
     workers_home = resolve_workers_home()
     messages.extend(update_alert_pass(accounts.claude_account_selection(), workers_home,
                                      include_warnings=include_warnings).messages)
@@ -381,16 +382,6 @@ def refresh_usage(selection: ClaudeAccountsInUse, homes: list[Path],
     if unavailable:
         messages.append(f"usage refresh: {unavailable} account(s) have login credentials unavailable in this session")
     return RefreshedUsage(reports, observed_at, tuple(messages))
-
-
-def _publish_github_unlock(publish: Callable[[], github_unlock.PublishResult | github_unlock.PeerReadFailed]) -> list[str]:
-    try:
-        result = publish()
-    except (OSError, ValueError):
-        return ["GitHub unlock: could not publish status"]
-    if isinstance(result, github_unlock.PeerReadFailed):
-        return [f"GitHub unlock: could not read status from {result.machine}"]
-    return []
 
 
 def timer_usage_signature(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome,
@@ -605,9 +596,10 @@ class RefusalCommandLine(argparse.Namespace):
 
 
 def usage_only() -> None:
-    """Save the GitHub unlock state one time each day. The Mac job calls this command."""
-    for line in _publish_github_unlock(github_unlock.publish_when_due):
-        print(line)
+    """Save the GitHub unlock state when it is due. The installed Mac job calls this command."""
+    failure = github_unlock.publish_report(github_unlock.publish_when_due)
+    if failure:
+        print(failure)
 
 
 def renew_logins() -> None:

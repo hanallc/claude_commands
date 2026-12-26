@@ -10,13 +10,13 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
-from functools import cache
+from dataclasses import dataclass, field, replace
+from functools import partial
 from itertools import groupby
-from typing import Literal, cast
+from typing import Literal, cast, override
 from pathlib import Path
 
 from scripts.lib import berth_board
@@ -367,12 +367,44 @@ def reply_list(reply: Mapping[str, object], key: str) -> Sequence[dict[str, obje
     return [json_object(item) for item in json_list(reply.get(key, []))]
 
 
+class SelectionProposals(ProposalReader):
+    """Keep a missing proposal distinct from a path that the Mac did not request."""
+
+    def __init__(self, issues: tuple[Path, ...] = ()) -> None:
+        self._requested: frozenset[str] = frozenset(map(staff.owner_path, issues))
+        super().__init__(issues)
+
+    @override
+    def exists(self, path: Path) -> bool:
+        if not staff.is_owner() and staff.owner_path(path) not in self._requested:
+            raise StaleSelection(f"stale selection: no proposal answer for {path}")
+        return super().exists(path)
+
+    @property
+    def approved(self) -> Callable[[Path], bool]:
+        if staff.is_owner():
+            return style_proposals.approved_decision
+        return partial(style_proposals.is_approved, proposals=self)
+
+
+def selection_proposals(ledger: style_ledger.Ledger, effects: Sequence[Mapping[str, object]]) -> SelectionProposals:
+    if staff.is_owner():
+        return SelectionProposals()
+    ids = {identity for effect in effects if effect["kind"] == "follow_declarations"
+           for identity in _texts(effect["finding_ids"])}
+    return SelectionProposals(tuple(style_proposals.follow_decisions(ledger, tuple(ids))))
+
+
 @dataclass(frozen=True)
 class EffectContext:
     """What the effects write to besides the ledger."""
 
     ledger: style_ledger.Ledger
     worktree: Path
+    proposals: SelectionProposals = field(default_factory=SelectionProposals)
+    list_effects: list[Mapping[str, object]] = field(default_factory=list)
+    # A decision that effects_write left open, because a finding came to it after the lock.
+    kept_open: set[Path] = field(default_factory=set)
 
 
 def _texts(value: object) -> tuple[str, ...]:
@@ -435,7 +467,7 @@ def reply_declaration(value: object) -> declarations.Declaration:
 
 
 def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str, ...], tip: str,
-                              claims: Sequence[Mapping[str, object]]) -> None:
+                              claims: Sequence[Mapping[str, object]], proposals: SelectionProposals) -> None:
     if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
             or len(set(identities)) != len(identities)):
         raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
@@ -446,7 +478,7 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
     if not mutations:
         return
 
-    def require_refreshable(issue: Path, proposals: ProposalReader) -> None:
+    def require_refreshable(issue: Path) -> None:
         if style_proposals.open_decision(issue, proposals):
             try:
                 style_proposals.require_refreshable(proposals.read(issue))
@@ -459,32 +491,32 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
                    if isinstance(anchor := ledger.finding_anchor(outcome.finding), style_ledger.FindingAnchor)}
         checked = _selection_check("proof", tip, tuple(mutations.values()), encode_proof(reading), anchors)
         issues = tuple(Path(json_text(path)) for path in json_list(checked["issues"]))
-        proposals = ProposalReader(issues)
         for issue in issues:
-            require_refreshable(issue, proposals)
+            require_refreshable(issue)
 
-    approved = (style_proposals.approved_decision if staff.is_owner() else
-                style_proposals.approval_check(style_proposals.filed_decisions(ledger.named_held(mutations))))
-    _ = ledger.follow_declarations(mutations, tip, approved, validate=validate)
+    _ = ledger.follow_declarations(mutations, tip, proposals.approved, validate=validate)
 
 
-def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, object]) -> None:
+def _follow_declarations(context: EffectContext, effect: Mapping[str, object]) -> None:
+    ledger, proposals = context.ledger, context.proposals
     identities = _texts(effect["finding_ids"])
     tip = json_text(effect["tip"])
     if "outcomes" in effect:
-        _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"))
+        _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"), proposals)
         return
     if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     findings = {finding.finding_id: finding for finding in ledger.named_held(identities)}
     filed = tuple(style_proposals.filed_decisions(findings.values()))
-    folder = filed[0].parent if filed else None
-    if folder is not None:
-        writer = style_proposals.decision_writer(ledger, folder, "")
+    if filed:
         with redirect_stdout(io.StringIO()):
-            plan = style_proposals.run_follow(writer, (findings[identity] for identity in identities), dry_run=True)
-        identities = tuple(outcome.finding.finding_id for outcome in plan.reading.outcomes)
-    reading = ledger.follow_declarations(identities, tip, style_proposals.approval_check(filed))
+            if staff.is_owner():
+                writer = style_proposals.decision_writer(ledger, filed[0].parent, "")
+                plan = style_proposals.run_follow(writer, (findings[key] for key in identities), dry_run=True)
+                identities = tuple(outcome.finding.finding_id for outcome in plan.reading.outcomes)
+            else:
+                identities = style_proposals.selection_follow_ids(ledger, identities, proposals.approved, proposals)
+    reading = ledger.follow_declarations(identities, tip, proposals.approved)
     followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
     if reading.tip != tip or followed != identities:
         raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
@@ -498,22 +530,69 @@ def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[st
         writer.refresh(read_proposal(issue))
 
 
+# These effects write the List or its order. On the Mac they can wait for natedev.
+_LIST_EFFECTS = frozenset(("close", "refresh", "start", "renumber"))
+
+
 def _refresh_folder(effect: Mapping[str, object]) -> Path | Literal["other_effect"]:
     return Path(json_text(effect["issue"])).parent if effect["kind"] == "refresh" else "other_effect"
 
 
 def _refresh_group(context: EffectContext, folder: Path, effects: Iterator[Mapping[str, object]]) -> None:
-    @cache
-    def writer() -> style_proposals.DecisionWriter:
-        return style_proposals.decision_writer(context.ledger, folder, "")
-
+    writer = style_proposals.decision_writer(context.ledger, folder, "")
     for effect in effects:
-        with context.ledger.selection_effect():
-            _refresh_decision(replace(writer(), parent=json_text(effect["parent"])), effect)
+        _refresh_decision(replace(writer, parent=json_text(effect["parent"])), effect)
+
+
+def _apply_list_effects(context: EffectContext) -> None:
+    # Use fresh writer inputs after a different effect or a change of proposal folder.
+    for folder, group in groupby(context.list_effects, _refresh_folder):
+        if isinstance(folder, Path):
+            _refresh_group(context, folder, group)
+            continue
+        for effect in group:
+            match effect["kind"]:
+                case "close":
+                    issue = Path(json_text(effect["issue"])).expanduser()
+                    # Another command can file a finding to the decision after the lock ends.
+                    if style_proposals.left_to_build(style_proposals.issue_findings(context.ledger, issue)):
+                        context.kept_open.add(issue)
+                        continue
+                    style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
+                case "start":
+                    issue = Path(json_text(effect["issue"])).expanduser()
+                    style_proposals.proposal_command("start", str(issue))
+                case _:
+                    style_proposals.renumber()
+
+
+@contextmanager
+def effects_write(context: EffectContext) -> Generator[None]:
+    """Hold the ledger lock for the ledger effects. Then write the List effects that apply_effects kept.
+
+    The List effects can wait for natedev, so they run without the lock. They run also when a later ledger effect
+    fails, because the ledger keeps the effects before it. A failed commit or a rollback keeps nothing, so no List
+    effect runs.
+    The staff record comes from before the lock.
+    """
+    failure: BaseException | None = None
+    try:
+        with staff.supplied_snapshot(context.ledger.staff_resolver().record), context.ledger.selection_write():
+            try:
+                yield
+            except BaseException as error:
+                if context.ledger.keeps_writes():
+                    failure = error
+                raise
+    except BaseException as error:
+        if error is failure:
+            _apply_list_effects(context)
+        raise
+    _apply_list_effects(context)
 
 
 def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
-    """Apply one effect. The Rust extension writes the ledger. The adapter handles external operations."""
+    """Apply one ledger effect. The Rust extension writes the ledger. The adapter writes the pending sync."""
     ledger = context.ledger
     pending = style_ledger.publication_path(context.worktree, "pending-sync")
     match json_text(effect["kind"]):
@@ -541,39 +620,26 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
         case "delete_pending_sync":
             pending.unlink(missing_ok=True)
         case "follow_declarations":
-            _follow_declarations(ledger, effect)
+            _follow_declarations(context, effect)
         case "waive":
             _ = ledger.decline_findings(_texts(effect["finding_ids"]), json_text(effect["reason"]),
                                         style_ledger.WaiveByLedger())
-        case "close":
-            issue = Path(json_text(effect["issue"])).expanduser()
-            style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
-        case "refresh":
-            issue = Path(json_text(effect["issue"]))
-            writer = style_proposals.decision_writer(ledger, issue.parent, json_text(effect["parent"]))
-            _refresh_decision(writer, effect)
-        case "start":
-            issue = Path(json_text(effect["issue"])).expanduser()
-            style_proposals.proposal_command("start", str(issue))
-        case "renumber":
-            style_proposals.renumber()
         case kind:
             raise style_ledger.LedgerError(f"cargo style next replied with an unknown effect {kind!r}")
 
 
 def apply_effects(context: EffectContext, effects: Sequence[Mapping[str, object]]) -> None:
-    # Use fresh writer inputs after a different effect or a change of proposal folder.
-    for folder, group in groupby(effects, _refresh_folder):
-        if isinstance(folder, Path):
-            _refresh_group(context, folder, group)
-        else:
-            for effect in group:
-                refusal = None
-                with context.ledger.selection_effect():
-                    try:
-                        apply_effect(context, effect)
-                    except RefillNeedsReselection as error:
-                        refusal = error
-                # Release the savepoint before asking for another selection. Keep the ticket drop.
-                if refusal is not None:
-                    raise refusal
+    """Apply the ledger effects in order. Keep each List effect for the end of effects_write."""
+    for effect in effects:
+        if effect["kind"] in _LIST_EFFECTS:
+            context.list_effects.append(effect)
+            continue
+        refusal = None
+        with context.ledger.selection_effect():
+            try:
+                apply_effect(context, effect)
+            except RefillNeedsReselection as error:
+                refusal = error
+        # Release the savepoint before asking for another selection. Keep the ticket drop.
+        if refusal is not None:
+            raise refusal

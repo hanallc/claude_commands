@@ -43,6 +43,8 @@ INITIAL_UID_MAP = ["0", "0", "4294967295"]
 
 class SweepCause(StrEnum):
     UNUSED_PICTURE = "unused change picture"
+    LEFT_LIST_BASE = "Old base folder of a List copy"
+    AWS_TEST_PACKAGE = "unused AWS test package"
 
 
 class RemovalKind(Enum):
@@ -55,10 +57,13 @@ class RemovalKind(Enum):
     IDLE_COPY = "idle-copy"
     SESSION = "session"
     UNUSED_PICTURE = "unused-picture"
+    LEFT_LIST_BASE = "left-list-base"
+    AWS_TEST_PACKAGE = "aws-test-package"
     OLD_UNIT = "old-unit"
     MAC = "mac"
     OUTSIDE = "outside"
     RETIRED_UNIT_RUN = "retired-unit-run"
+    ASTRA_REVIEW = "astra-review"
     ENDED_WORK_FOLDER = "ended-work-folder"
     SCRATCH = "scratch"
     DATACLASS_CODE = "dataclass-code"
@@ -83,10 +88,13 @@ KIND_WORDS = {
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",
     RemovalKind.UNUSED_PICTURE: "unused pictures of changes",
+    RemovalKind.LEFT_LIST_BASE: "old base folders of List copies",
+    RemovalKind.AWS_TEST_PACKAGE: "AWS test packages that no test run used for 2 days",
     RemovalKind.OLD_UNIT: "old build parts",
     RemovalKind.MAC: "the Mac",
     RemovalKind.OUTSIDE: "folders outside the model",
     RemovalKind.RETIRED_UNIT_RUN: "retired unit runs",
+    RemovalKind.ASTRA_REVIEW: "folders of old Astra reviews",
     RemovalKind.ENDED_WORK_FOLDER: "folders of ended work",
     RemovalKind.SCRATCH: "scratch folders of ended sessions",
     RemovalKind.DATACLASS_CODE: "expired dataclass code cache files",
@@ -140,6 +148,26 @@ def list_mark(kind: RemovalKind, digest: str) -> str:
 
 def yes_path(kind: RemovalKind) -> Path:
     return Path.home() / YES_DIRECTORY / f"{kind.value}.json"
+
+
+def told_path(kind: RemovalKind) -> Path:
+    return yes_path(kind).with_suffix(".told")
+
+
+def _absent(path: Path) -> bool:
+    """Whether the path is absent. A path that cannot be read is not absent, so the report names the fault."""
+    try:
+        _ = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def needs_yes_report() -> bool:
+    """Check for yes records and notices that can remain after removal of a record."""
+    return any(not _absent(yes_path(kind)) or not _absent(told_path(kind)) for kind in RemovalKind)
 
 
 def stop_path(kind: RemovalKind) -> Path:

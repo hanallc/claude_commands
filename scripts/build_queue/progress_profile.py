@@ -578,6 +578,7 @@ class CaptureReader:
     track_trace: bool = False
     retained: RetainedTraceLog | NoTraceCapture = field(default_factory=NoTraceCapture)
     scope_started_at: float | None = None
+    resuming: bool = False
 
     def bind_trace_log(self, path: Path) -> None:
         """Keep the log open and record where phase evidence starts."""
@@ -591,9 +592,10 @@ class CaptureReader:
         identity = (stat.st_dev, stat.st_ino)
         cursor = self.cursors.get(path)
         if cursor is None or cursor.identity != identity or stat.st_size < max(cursor.offset, cursor.phase_offset):
-            skip_phase_prefix = (cursor is None and self.scope_started_at is not None
-                                 and not written_since(stat, self.scope_started_at))
-            cursor = CaptureCursor(identity, parser=CounterParser(
+            skip_phase_prefix = self.resuming or (cursor is None and self.scope_started_at is not None
+                                                    and not written_since(stat, self.scope_started_at))
+            offset = max(0, stat.st_size - _LOG_CHUNK_BYTES) if self.resuming else 0
+            cursor = CaptureCursor(identity, offset=offset, parser=CounterParser(
                 trace_frames=TraceFrames() if self.track_trace else TraceFramesNotTracked()),
                 phase_offset=stat.st_size if skip_phase_prefix else 0)
             self.cursors[path] = cursor
