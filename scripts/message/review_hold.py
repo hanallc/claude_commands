@@ -1286,16 +1286,31 @@ def kept_once(key: str) -> bool:
     return False
 
 
+_allow_new_state_roots = True
+
+
+@contextmanager
+def without_new_state_roots() -> Generator[None]:
+    """Prevent all threads in a release process from restoring a removed state root."""
+    global _allow_new_state_roots
+    previous = _allow_new_state_roots
+    _allow_new_state_roots = False
+    try:
+        yield
+    finally:
+        _allow_new_state_roots = previous
+
+
 def state_roots() -> set[Path]:
     return {message_state_directory().parent, _review_root().parent}
 
 
 def _make_state_folder(root: Path, folder: Path, *, mode: int = 0o700) -> None:
-    """Create missing children without restoring a removed state root."""
+    """Create state roots on first use. Release processes can create only their children."""
     try:
-        folder.mkdir(mode=mode, exist_ok=True)
+        folder.mkdir(mode=mode, parents=_allow_new_state_roots, exist_ok=True)
     except FileNotFoundError:
-        if root not in folder.parent.parents:
+        if _allow_new_state_roots or root not in folder.parent.parents:
             raise
         _make_state_folder(root, folder.parent, mode=0o777)
         folder.mkdir(mode=mode, exist_ok=True)

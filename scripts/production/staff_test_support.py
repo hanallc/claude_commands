@@ -1330,10 +1330,6 @@ def guard_message_paths(root: Path) -> Generator[None]:
             failures.append(f"{detail}Unsafe message write {path} outside {private}, caller {caller.filename}:{caller.lineno}")
             raise AssertionError(failures[-1])
 
-    for state_root in review_hold.state_roots():
-        if state_root.resolve().is_relative_to(private):
-            state_root.mkdir(parents=True, exist_ok=True)
-
     def inbox() -> Path:
         check(review_hold.message_state_directory() / "releases")
         directory = _release_inbox()
