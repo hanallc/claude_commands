@@ -386,7 +386,8 @@ The timer keeps the delay after HTTP 429 and protects reads in progress.
 The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
 For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.
 Claude moves use the weekly quota for all models or Fable, as the entry specifies.
-Workers moves use the mapped Codex account's weekly quota in both directions.
+The timer uses the named Claude account for workers when the route is active and the first default profile uses Claude.
+Otherwise, it checks the selected Codex account.
 An unknown source or reading, an unreadable queue, or a due reset requires a live read.
 The timer also reads live usage after a login or selection change, on explicit refresh, or when the cache is missing, damaged or expired.
 
@@ -886,7 +887,7 @@ The choice replaces the group's first entry or adds one.
 For a new entry, the dialog reads `move.next_percent` from `config/accounts.conf`.
 The default is 0%, with no hold.
 Selected Codex workers show their first target, or `auto` when no entry exists.
-Codex workers have no button; edit their moves from the command line.
+Use the arrow button on the selected workers row to edit the move.
 Other lines show a gray minus icon.
 Selected lines show `unavailable` when the next moves cannot be read.
 
@@ -984,7 +985,7 @@ Each member uses the shared stop and resume path, with one result line.
 
 Workers entries target `codexN`, `claudeN`, or bare `claude`, without `hold_minutes`.
 A numbered Claude target sets the account for new registry workers on both machines.
-The role map keeps the target until the next operator move.
+The role map keeps the target until another move changes it.
 The Mac uses its last saved map when natedev is offline.
 A launch reports an error when no usable map exists.
 Bare `claude` keeps the caller or showrunners account.
@@ -997,11 +998,13 @@ A move from Claude can return to the selected Codex account. The swap checks its
 A failure before the selection changes keeps the entry queued.
 A Claude pane move failure after selection records the failure and lets later entries run.
 The watcher tells showrunners once when the failure reason changes.
-Automatic moves record cause `auto` and reason `auto: <id>` in the group history and the moves log.
+Automatic queue moves for units, showrunners and producers record cause `auto` and reason `auto: <id>`.
+A Claude worker refusal move records cause `refusal` and initiator `automatic`.
 Each session attempt has its own `move_id`, with a request and one confirmed or failed outcome.
 The request uses the session process account as its source.
 Saved launch settings cannot replace the requested destination account.
 The notes timer delegates moves to a detached batch before it stops any session.
+The quota pass itself moves the Claude workers and waits for the result.
 Each session moves at once, even if it owns a live build step, a queued run, or a verify call.
 A typed `copies.py run` or `verify.sh` call of a staff session is detached, so it keeps running and keeps its queue place (List 1079).
 The resumed session must do its other interrupted work again.
@@ -1010,11 +1013,27 @@ A failed resume uses the existing move failure report to tell the showrunners.
 Blocked notices use the current queue head and target at delivery.
 Each notice addresses a session once, even when its name and ID both select it.
 A blocked or unfinished group move also sends one urgent message, alert 82, to the `move-faults` duty holder. The phone gets no alert.
-A queued move that waits for its trigger sends alert 82 too, if it cannot run and its account becomes low.
+For units, showrunners and producers, a queued move that waits for its trigger sends alert 82 too, if it cannot run and its account becomes low.
 Alert 82 goes out once for each queued entry while its cause stays the same. If the cause changes and comes back after `move.alert_repeat_minutes`, alert 82 goes out again.
 It names the sessions only if the pass has read them.
 
-A queued workers move to Claude needs a known source weekly reset. The selected family stays Claude until the next operator move. Status detail shows the move with cause `by hand`. While any workers entry is queued, default, provider-refusal and credits-off moves wait. With no workers entry, weekly zero first moves workers to included Codex usage when it is available. With credits on and no included room, workers stay and spend their paid credits. With credits off, or after a refusal, workers use the Codex account with room whose weekly reset is soonest. When no Codex account has room, no-worker mode goes on: the Codex workers stop, no worker starts, and each director does the work itself.
+The named Claude account determines the workers entry when the first default worker profile uses Claude and the account selection remains active.
+Otherwise, the selected Codex account determines the entry.
+Only a Codex trigger requires a known future weekly reset for a move to Claude.
+After a queued move to Claude, the default stays Claude until the next operator move.
+Status detail shows the queued move to Claude with cause `by hand`.
+
+If no entry uses the named Claude account as its trigger, a refusal on that account can move all Claude workers.
+The watcher selects the Claude account with room and the earliest weekly reset.
+It keeps the default profiles and any entry with a Codex trigger.
+If no account has room, the duty holder receives alert 82 once per cause.
+
+A workers entry delays automatic Codex moves for quota, provider refusals and credits.
+Without an entry, the workers first move to included Codex usage at weekly zero when available.
+With credits on and no included room, the workers stay and spend their paid credits.
+With credits off or after a Codex refusal, the workers use the Codex account with room and the earliest weekly reset.
+If no Codex account has room, no-worker mode stops Codex workers and prevents new workers from starting.
+Each director does the work itself.
 
 If the journal append fails, the pass saves the move result for retry. A refused workers swap saves its failure before attempting the journal append; pending rows must reach the journal before replay checks can consume entries.
 
@@ -1047,11 +1066,28 @@ Historical jobs remain keyed by session id in `~/.local/state/accounts/unit_watc
 
 Watcher inventories read live sessions and `staff.json` membership. They neither collect nor read a desktop snapshot. Maintenance now runs through the separate agent-notes job; a `--dry-run` still writes nothing.
 
-The agent-notes job’s refusal part checks local top-level sessions' last transcript entries for provider quota refusals. A refused Claude session can move its group only when that group has no next entry; otherwise its head controls the account move. Owners outside either group move alone through the same stop-and-resume path, in their own local herdr tabs.
+The refusal watch checks the latest local transcripts of top-level sessions and Claude workers.
+The first queue entry controls moves for units, showrunners and producers.
+Without an entry, a refusal can move the group.
+An ungrouped session moves alone in its local Herdr tab.
+
+On natedev, the watch can request a move for all Claude workers on their named account.
+A queue entry with a Claude trigger controls that move.
+An entry with a Codex trigger stays in the queue.
+The watch saves the request for the next quota pass, which runs every 120 seconds.
+The pass discards the request if the workers use another account, except after an interrupted move to the selected account.
+If a move fails or misses a worker, the duty holder receives alert 82.
 
 The board and group moves share one staff member list. Each live member uses its process account. Timer registrations do not decide membership. Absent registration targets are checked separately.
 
-A known 5-hour reset in less than 20 minutes waits once per session and reset. With a queued Claude group head, any known refusal reset waits and continues on the current account when it ends; an unknown reset waits for the head, and queued workers retain their brief reset wait. Without a pending next entry, other refusals move; no room sends one account notice until a usage reading changes. No room for a group also sends alert 82 once for each account, refused window and group selection; a changed use number sends no second one. When a refusal requires a move, the watcher uses the same immediate stop-and-resume path as a manual move.
+The watcher waits once per session and reset when a five-hour reset is less than 20 minutes away.
+The worker group waits until the continuation succeeds.
+For units, showrunners and producers with a queued entry, the watcher waits for any known refusal reset.
+After the reset, it continues the session on its current account.
+With an unknown reset, the group waits for the entry.
+Without an entry, the watcher moves the group through the same stop and resume procedure as a manual move.
+If no account has room, these groups receive one notice until a reading changes.
+The duty holder also receives alert 82 once per account, refused window and group selection.
 
 `scripts/accounts/refusal_watch.py --dry-run` reports decisions without changing anything. For a live proof, `--assume-refused '<session id or name>' weekly|five-hour [--reset-in <minutes>]` holds a refusal in memory for that owner and runs once. The proof changes neither the account refusal nor other sessions’ picks. The optional reset affects its wait decision, not stored account usage. Add `--proof-group <probe id>…` to move exactly those probes together, without touching real groups. The stop-and-resume API returns the resumed account and pane, or one failure reason.
 

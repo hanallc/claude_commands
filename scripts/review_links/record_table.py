@@ -1015,13 +1015,6 @@ function savedItemError(request){
  savedDisplayFailed=true;
  drawDetailStatus();
 }
-function showDraftCopy(words,editable){
- if(!words || editable || viewDetail.querySelector('[data-review-draft]')) return;
- const label=document.createElement('label'),field=document.createElement('textarea');
- label.textContent='Your unsaved words';
- field.value=words;field.readOnly=true;field.dataset.reviewDraft='';
- label.append(field);viewDetail.append(label);
-}
 function returnItemDetail(){
  if(!openItem) return;
  options.rememberItem?.(openItem);
@@ -1850,7 +1843,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);
