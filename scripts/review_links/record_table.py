@@ -1373,10 +1373,10 @@ function showHiddenActionResults(items){
   messages.add(latestActionFailure.message);
  showActionFailure(status,[...messages].join(' '));
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string, action?:string, onSaved?:()=>void}} result */
+function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey,action,onSaved}){
  const key=item.dataset.key;
- actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage});
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage,action,onSaved});
  if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
  const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
@@ -1594,9 +1594,10 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
- if(!options.mount) showHiddenActionResults(items);
  restoreLog();
  options.applied?.(selection,active,{rows,matches,count,textSelection});
+ // The Needs me cards now know which presses they show.
+ if(!options.mount) showHiddenActionResults(items);
  const reset=options.emptyFilters && noResults ? resetSelection(active.now) : null;
  const canResetToResults=reset!==null && rows.some(item=>matches(item,reset));
  const filteredEmpty=options.emptyFilters && updateEmptyResult(table,{
@@ -1839,7 +1840,11 @@ function bind(){
   // A click in a field of the row, such as the tag field, edits; it does not toggle the row.
   if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
-  if(expanded) openCard(key);else closeCard(key,{write:false});
+  if(expanded) openCard(key);
+  else{
+   options.userClosed?.(item);
+   closeCard(key,{write:false});
+  }
   apply(true,{animate:true});
  });
 }
@@ -1882,7 +1887,16 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   else showHiddenActionResults();
   return submission;
  },
- showActionResult,
+ showActionResult,showHiddenActionResults,
+ clearSavedPressNotice(key,action){
+  const notice=actionNotices.get(key);
+  if(!notice || notice.action!==action) return;
+  notice.onSaved?.();
+  actionNotices.delete(key);
+  const status=actionNoticeStatus(mounted.get(key) ?? (openItem?.dataset.key===key ? openItem : null));
+  if(status?.textContent===notice.message) showActionFailure(status);
+  showHiddenActionResults();
+ },
  actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
  /** End the reason of an item or a question if "ends" accepts it. A different reason stays. */
  clearActionNotice(item,questionKey,ends){

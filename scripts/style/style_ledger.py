@@ -56,7 +56,7 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
 from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
-from scripts.style.live_proposals import ProposalFiles, ProposalReader, named_proposals
+from scripts.style.live_proposals import ProposalFiles, ProposalReader, SavedApprovals, named_proposals
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, BindingRename, FileRename, Folder,
@@ -5365,6 +5365,13 @@ class Ledger:
         selected = cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-proposal", str(proposal)))
         return tuple(self._held_from(row) for row in selected)
 
+    def built_rename_decisions(self) -> tuple[Path, ...]:
+        """A built rename or type change can prove the new name of another finding's declaration."""
+        rows = cast(list[tuple[str]], self._connection.execute(
+            "SELECT DISTINCT proposal FROM held_findings WHERE state='built' AND kind IN ('rename','type')"
+        ).fetchall())
+        return tuple(Path(path) for path, in rows)
+
     def proposal_paths(self) -> tuple[Path, ...]:
         """Every issue that holds a finding, in any state."""
         return tuple(Path(path) for path in cast(list[str], _decision(self._ticket_writer, "finding-paths")))
@@ -6154,6 +6161,19 @@ class Ledger:
                 self._reader_missing_blobs.clear()
                 self._named_files.clear()
 
+    def _retry_follow[T](self, attempt: Callable[[], T], approved: Callable[[Path], bool]) -> T:
+        """Ask for fresh approvals before each retry outside a transaction."""
+        first = True
+
+        def check() -> T:
+            nonlocal first
+            if not first and isinstance(approved, SavedApprovals) and not self._connection.in_transaction:
+                approved.ask_again()
+            first = False
+            return attempt()
+
+        return retry_on_change(check)
+
     def declaration_reading(self, finding_ids: Iterable[str], approved: Callable[[Path], bool]) -> DeclarationReading:
         """What follow_declarations writes for the findings at the synced tip; it writes nothing.
 
@@ -6161,7 +6181,7 @@ class Ledger:
         """
         ids = tuple(finding_ids)
         if self._ticket_snapshot_available():
-            return retry_on_change(lambda: self._proposal_declarations(ids, self.synced_commit(), approved))
+            return self._retry_follow(lambda: self._proposal_declarations(ids, self.synced_commit(), approved), approved)
         with self.on_demand_tip_facts():
             return self._declaration_reading(ids, self._synced_tip(), approved)
 
@@ -6206,7 +6226,7 @@ class Ledger:
                                                 recheck=recheck, follow=follow,
                                                 scope="batch" if changes is not None else "rows",
                                                 changed=ChangedBeforeLock)
-        except (ChangedBeforeLock, CheckCouldNotRun):
+        except LedgerError:
             raise
         except style_reader.ReaderError as error:
             raise CheckCouldNotRun(f"cannot read cargo style finding declaration proofs: {error}") from error
@@ -6252,11 +6272,14 @@ class Ledger:
 
         at is the synced tip of the caller's reading; when the synced tip is no longer at, the step refuses. A filed
         finding whose item is gone from its file stays filed. approved tells whether the user approved the decision
-        at a path, and it is read again under the write lock. The plan comes before the write lock; if a row it read
+        at a path, and it is called again under the write lock. The plan comes before the write lock; if a row it read
         changes before the lock, the step starts again. A git failure stops before any write.
 
+        Before this step takes the write lock to build a rename or withdraw a finding, the Mac asks natedev again.
+        If selection holds the lock, the Mac uses the answers it got just before selection took the lock.
+
         Reuse reading for the first attempt. Under the lock, read only the findings this step writes.
-        validate checks the plan against a selection reply before each write attempt.
+        validate checks each plan before the lock and checks the changes again under the lock.
         """
         ids = tuple(finding_ids)
         writer = self._ticket_writer
@@ -6299,6 +6322,9 @@ class Ledger:
             renamed = tuple(plan.outcomes[number(index)].finding for index in json_list(changes["renamed"]))
             if not changed:
                 return plan
+            if (isinstance(approved, SavedApprovals) and not self._connection.in_transaction
+                    and any(isinstance(item, (DeclarationRenamed, DeclarationRemoved)) for item in changed)):
+                approved.ask_again()
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
@@ -6331,7 +6357,7 @@ class Ledger:
             return plan
 
         with self.on_demand_tip_facts():
-            return retry_on_change(attempt)
+            return self._retry_follow(attempt, approved)
 
     def _rust_marks(self, writer: style_reader.TicketWriter, operation: str, inputs: dict[str, object]) -> dict[str, object]:
         """Read and apply the marks under one write lock."""

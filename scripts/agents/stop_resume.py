@@ -1686,6 +1686,7 @@ def release_source(row: StaffRow, backend: ClaudeBackend | CodexBackend | Backen
 @dataclass(frozen=True)
 class ProfileSwitchPending:
     reason: str
+    short_reason: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -1812,6 +1813,18 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest, *, failur
     return f"{is_open}. To finish it, run `agents {shlex.join(command)}`.{could_not_finish}"
 
 
+class OpenMoveRefused(ValueError):
+    """An open move of the member refuses a different move."""
+
+    def __init__(self, row: StaffRow, request: moves.MemberMoveRequest) -> None:
+        super().__init__(open_move_refusal(row, request))
+        self.short_reason: str = f"An earlier move to {request.account} is not complete."
+
+
+def _pending_after_error(error: Exception) -> ProfileSwitchPending:
+    return ProfileSwitchPending(str(error), error.short_reason if isinstance(error, OpenMoveRefused) else "")
+
+
 def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:
     """Admit a switch or recover its existing claim."""
     claims = moves.read_member_move_claims(row.id)
@@ -1819,7 +1832,7 @@ def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> mo
         if claims.admitted.request == request:
             moves.renew_profile_move_claim(row.id, claims.admitted)
             return claims.admitted
-        raise ValueError(open_move_refusal(row, claims.admitted.request))
+        raise OpenMoveRefused(row, claims.admitted.request)
     _ = moves.queue_member_move(row.id, request)
     claim = moves.admit_member_move(row.id, request, request.revision)
     if isinstance(claim, moves.NoAdmittedMemberMove):
@@ -1866,7 +1879,7 @@ def _with_task_lock[**P, R](function: Callable[Concatenate[StaffRow, P], R]
 
         with worker_switch.task_lock(row) as lock:
             if isinstance(lock, worker_panes.Kept):
-                return ProfileSwitchPending(f"{row.name}: {lock.blocker}")
+                return ProfileSwitchPending(f"{row.name}: {lock.blocker}", lock.blocker)
             return function(row, *args, **kwargs)
     return locked
 
@@ -2010,7 +2023,8 @@ def _keep_source_queue(journal: ProfileSwitchJournal) -> ProfileSwitchJournal | 
     except (OSError, ValueError, staff.StaffRefused) as error:
         messages = ", ".join(entry.message_id for entry in entries)
         return ProfileSwitchPending(f"{source.name}: the session runs, but the unread messages {messages} of "
-                                    + f"{source.current_session} are not saved: {error}")
+                                    + f"{source.current_session} are not saved: {error}",
+                                    "The session runs, but its unread messages are not saved.")
     return replace(journal, queued=())
 
 
@@ -2139,7 +2153,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                                           restore_profile, retain_claim=retain_claim))
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure,
             worker_admission.AdmissionRefused, subprocess.SubprocessError) as error:
-        return ProfileSwitchPending(str(error))
+        return _pending_after_error(error)
 
 
 def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herdr, path: Path,
@@ -2348,7 +2362,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                                    retain_claim=retain_claim)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure,
             worker_admission.AdmissionRefused, subprocess.SubprocessError) as error:
-        return ProfileSwitchPending(str(error))
+        return _pending_after_error(error)
 
 
 def _account_label(family: staff.NativeFamily, home: Path) -> str:
@@ -2533,7 +2547,7 @@ def _return_to_source(row: StaffRow, record: StaffSnapshot, original: models_reg
                                        _bind_unsaved_destination(journal, failed_family), claim, restore_profile,
                                        retain_claim=False)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-        return ProfileSwitchPending(str(error))
+        return _pending_after_error(error)
 
 
 class StopWithoutIdleCheck(Enum):

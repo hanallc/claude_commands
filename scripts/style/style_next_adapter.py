@@ -10,13 +10,13 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
-from functools import cache
+from dataclasses import dataclass, field, replace
+from functools import cache, partial
 from itertools import groupby
-from typing import Literal, cast
+from typing import Literal, cast, override
 from pathlib import Path
 
 from scripts.lib import berth_board
@@ -367,12 +367,41 @@ def reply_list(reply: Mapping[str, object], key: str) -> Sequence[dict[str, obje
     return [json_object(item) for item in json_list(reply.get(key, []))]
 
 
+class SelectionProposals(ProposalReader):
+    """Keep a missing proposal distinct from a path that the Mac did not request."""
+
+    def __init__(self, issues: tuple[Path, ...] = ()) -> None:
+        self._requested: frozenset[str] = frozenset(map(staff.owner_path, issues))
+        super().__init__(issues)
+
+    @override
+    def exists(self, path: Path) -> bool:
+        if not staff.is_owner() and staff.owner_path(path) not in self._requested:
+            raise StaleSelection(f"stale selection: no proposal answer for {path}")
+        return super().exists(path)
+
+    @property
+    def approved(self) -> Callable[[Path], bool]:
+        if staff.is_owner():
+            return style_proposals.approved_decision
+        return partial(style_proposals.is_approved, proposals=self)
+
+
+def selection_proposals(ledger: style_ledger.Ledger, effects: Sequence[Mapping[str, object]]) -> SelectionProposals:
+    if staff.is_owner():
+        return SelectionProposals()
+    ids = {identity for effect in effects if effect["kind"] == "follow_declarations"
+           for identity in _texts(effect["finding_ids"])}
+    return SelectionProposals(tuple(style_proposals.follow_decisions(ledger, tuple(ids))))
+
+
 @dataclass(frozen=True)
 class EffectContext:
     """What the effects write to besides the ledger."""
 
     ledger: style_ledger.Ledger
     worktree: Path
+    proposals: SelectionProposals = field(default_factory=SelectionProposals)
 
 
 def _texts(value: object) -> tuple[str, ...]:
@@ -435,7 +464,7 @@ def reply_declaration(value: object) -> declarations.Declaration:
 
 
 def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str, ...], tip: str,
-                              claims: Sequence[Mapping[str, object]]) -> None:
+                              claims: Sequence[Mapping[str, object]], proposals: SelectionProposals) -> None:
     if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
             or len(set(identities)) != len(identities)):
         raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
@@ -446,7 +475,7 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
     if not mutations:
         return
 
-    def require_refreshable(issue: Path, proposals: ProposalReader) -> None:
+    def require_refreshable(issue: Path) -> None:
         if style_proposals.open_decision(issue, proposals):
             try:
                 style_proposals.require_refreshable(proposals.read(issue))
@@ -459,32 +488,32 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
                    if isinstance(anchor := ledger.finding_anchor(outcome.finding), style_ledger.FindingAnchor)}
         checked = _selection_check("proof", tip, tuple(mutations.values()), encode_proof(reading), anchors)
         issues = tuple(Path(json_text(path)) for path in json_list(checked["issues"]))
-        proposals = ProposalReader(issues)
         for issue in issues:
-            require_refreshable(issue, proposals)
+            require_refreshable(issue)
 
-    approved = (style_proposals.approved_decision if staff.is_owner() else
-                style_proposals.approval_check(style_proposals.filed_decisions(ledger.named_held(mutations))))
-    _ = ledger.follow_declarations(mutations, tip, approved, validate=validate)
+    _ = ledger.follow_declarations(mutations, tip, proposals.approved, validate=validate)
 
 
-def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, object]) -> None:
+def _follow_declarations(context: EffectContext, effect: Mapping[str, object]) -> None:
+    ledger, proposals = context.ledger, context.proposals
     identities = _texts(effect["finding_ids"])
     tip = json_text(effect["tip"])
     if "outcomes" in effect:
-        _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"))
+        _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"), proposals)
         return
     if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     findings = {finding.finding_id: finding for finding in ledger.named_held(identities)}
     filed = tuple(style_proposals.filed_decisions(findings.values()))
-    folder = filed[0].parent if filed else None
-    if folder is not None:
-        writer = style_proposals.decision_writer(ledger, folder, "")
+    if filed:
         with redirect_stdout(io.StringIO()):
-            plan = style_proposals.run_follow(writer, (findings[identity] for identity in identities), dry_run=True)
-        identities = tuple(outcome.finding.finding_id for outcome in plan.reading.outcomes)
-    reading = ledger.follow_declarations(identities, tip, style_proposals.approval_check(filed))
+            if staff.is_owner():
+                writer = style_proposals.decision_writer(ledger, filed[0].parent, "")
+                plan = style_proposals.run_follow(writer, (findings[key] for key in identities), dry_run=True)
+                identities = tuple(outcome.finding.finding_id for outcome in plan.reading.outcomes)
+            else:
+                identities = style_proposals.selection_follow_ids(ledger, identities, proposals.approved, proposals)
+    reading = ledger.follow_declarations(identities, tip, proposals.approved)
     followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
     if reading.tip != tip or followed != identities:
         raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
@@ -541,7 +570,7 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
         case "delete_pending_sync":
             pending.unlink(missing_ok=True)
         case "follow_declarations":
-            _follow_declarations(ledger, effect)
+            _follow_declarations(context, effect)
         case "waive":
             _ = ledger.decline_findings(_texts(effect["finding_ids"]), json_text(effect["reason"]),
                                         style_ledger.WaiveByLedger())

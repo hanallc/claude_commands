@@ -5,20 +5,24 @@ import html
 import json
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 from urllib.parse import parse_qs
 
+from scripts.for_you.action import REVIEW_PATH
 from scripts.review_links import for_you_page, go_ledger, new_item_dialog, save_fault, unapplied_saves
 
 HEADER = "X-Waiting-Presses"
 
 # These List actions answer the item. An other action answers no request.
 ITEM_ANSWERS = frozenset(("tell", "works", "not works", "remove"))
-# The page brings its item back when the save of one of these List actions fails.
-ITEM_PRESSES = ITEM_ANSWERS | {"answer-question", "question", "read", "park", "schedule", "unpark", "unschedule",
-                               "start-now"}
-# These presses give no answer, so their text names an action.
-ACTIONS = frozenset(("read", "remove", "park", "schedule", "unpark", "unschedule", "start-now"))
+# These List presses give an answer. The text of each other press names an action.
+ANSWERS = (ITEM_ANSWERS - {"remove"}) | {"answer-question", "question"}
+# These List actions send words of nate. The field `words` of a different action holds a value of the page.
+WITH_WORDS = ANSWERS | {"remove", "read", "park", "schedule", "unpark", "unschedule", "unpause", "start-now", "top"}
+# These List actions send the text before the edit and the new text.
+EDITS = frozenset(("edit-title", "edit-description"))
+# The page sends this List action without a press.
+PAGE_ACTIONS = frozenset(("read-shown",))
 
 
 class ActiveBodies(Protocol):
@@ -31,6 +35,7 @@ class WaitingPress:
     item: str
     answer: str
     action: str
+    kind: Literal["answer", "action"] = "answer"
 
 
 def _press(path: str, body: bytes) -> WaitingPress | None:
@@ -49,6 +54,8 @@ def _press(path: str, body: bytes) -> WaitingPress | None:
             return None
         item = f"{fields['keeper'][0]}/{fields['id'][0]}"
         answer = fields["question_id"][0] if action == "answer-question" else ""
+        if action not in ANSWERS:
+            return WaitingPress(item, answer, unapplied_saves.button_name(path, fields), "action")
     return WaitingPress(item, answer, unapplied_saves.button_name(path, fields))
 
 
@@ -97,38 +104,63 @@ STYLE = """
 def script(list_paths: Iterable[str]) -> str:
     """Join the presses that the server holds with the presses that this browser holds."""
     paths = {"go": (go_ledger.GO_PATH, go_ledger.GO_NO_PATH), "card": new_item_dialog.STUDIO_CARD_PATH,
-             "clear": for_you_page.CLEAR_PATH, "list": sorted(list_paths), "itemAnswers": sorted(ITEM_ANSWERS),
-             "itemPresses": sorted(ITEM_PRESSES), "actions": sorted(ACTIONS)}
+             "review": REVIEW_PATH, "clear": for_you_page.CLEAR_PATH, "list": sorted(list_paths), "itemAnswers": sorted(ITEM_ANSWERS),
+             "answers": sorted(ANSWERS), "withWords": sorted(WITH_WORDS), "edits": sorted(EDITS),
+             "pageActions": sorted(PAGE_ACTIONS)}
     return "const waitingPressPaths=" + json.dumps(paths) + ";\n" + save_fault.SCRIPT + _SCRIPT
 
 
 _SCRIPT = r'''
 /**
- * Read one stored save as a press. The server reads the item and the answer in the same way.
+ * Read one stored save as a press. This is the one place that knows each press on an item.
+ * The server reads the item and the answer in the same way.
  * `waits` is true for a press that the server also lists. The composer shows the words of its own presses.
  * `message` is true for a Tell and an Ask. `kind` names what the text says about a press without words.
  */
 function waitingPress(entry){
- if(!entry.path || typeof entry.body!=='string') return null;
+ if(typeof entry?.path!=='string' || typeof entry.body!=='string' || !URL.canParse(entry.path,location.origin)) return null;
  const path=new URL(entry.path,location.origin).pathname,fields=new URLSearchParams(entry.body);
- const press={id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),answer:'',action:entry.button,
+ const keeper=fields.get('keeper'),id=fields.get('id');
+ const item=keeper?.trim() && id?.trim() ? keeper+'/'+id : '';
+ const press={id:entry.id,item,answer:'',action:entry.button,
   words:fields.get('words') || fields.get('schedule_words') || '',kind:'answer',stored:entry.stored,waits:true,composer:false,message:false,failed:false};
  if(waitingPressPaths.go.includes(path)){
-  if(fields.has('delivery-mode')) return null;
-  return {...press,answer:fields.get('ask'),composer:true};
+  if(!item) return null;
+  const mode=fields.get('delivery-mode');
+  if(mode===null) return {...press,answer:fields.get('ask'),composer:true};
+  // This body sends the words of an earlier answer again, or it reads their state only.
+  return mode==='status' ? null : {...press,words:mode==='retry' ? '' : press.words,kind:'action',waits:false};
  }
- if(path===waitingPressPaths.card){
-  const outcome=fields.get('outcome');
-  if(!['answer','question','later'].includes(outcome)) return null;
-  return {...press,item:fields.get('studio_item') || fields.get('list_item') || '',answer:fields.get('row'),
-   words:fields.get('feedback') ?? '',waits:outcome==='answer',message:outcome==='question'};
+ if(path===waitingPressPaths.card || path===waitingPressPaths.review){
+  const target=fields.get('studio_item') || fields.get('list_item');
+  if(!target || !/^[^/]+\/L[1-9][0-9]*$/.test(target)) return null;
+  const outcome=fields.get('outcome'),onQuestion=['answer','question','later'].includes(outcome);
+  // A press on a linked change has no box for its text, so the composer shows its words.
+  return {...press,item:target,answer:onQuestion ? fields.get('row') : '',
+   words:entry.hasWords===false ? '' : fields.get('feedback') ?? '',kind:onQuestion ? 'answer' : 'action',composer:!onQuestion,
+   waits:outcome==='answer',message:outcome==='question'};
  }
  // A row of the section at the top can have no item, so its own ID names it.
- if(path===waitingPressPaths.clear) return {...press,item:'',answer:fields.get('card'),kind:'action',waits:false};
+ if(path===waitingPressPaths.clear){
+  const target=entry.itemKey;
+  if(target && typeof target!=='string') return null;
+  return {...press,item:target || '',answer:fields.get('card'),kind:'action',waits:false};
+ }
  const action=fields.get('action');
- if(!waitingPressPaths.list.includes(path) || !waitingPressPaths.itemPresses.includes(action)) return null;
+ if(!item || !waitingPressPaths.list.includes(path) || !action || waitingPressPaths.pageActions.includes(action)) return null;
  const answer=['answer-question','question'].includes(action) && fields.get('question_id') || '';
- return {...press,answer,kind:waitingPressPaths.actions.includes(action) ? 'action' : 'answer',composer:!answer,message:action==='tell' || action==='question',
+ // Undo sends the previous title. It has no editor draft.
+ const edits=waitingPressPaths.edits.includes(action) && !(action==='edit-title' && entry.hasWords===false);
+ let words=waitingPressPaths.withWords.includes(action) ? press.words : '';
+ if(edits){
+  let pair;
+  try{pair=JSON.parse(press.words);}catch{return null;}
+  if(!Array.isArray(pair) || pair.length!==2 || !pair.every(text=>typeof text==='string')) return null;
+  words=pair[1];
+ }
+ return {...press,answer,words,edits,tag:action==='add-tag' ? press.words : '',
+  kind:waitingPressPaths.answers.includes(action) ? 'answer' : 'action',composer:!answer && !edits && action!=='add-tag',
+  message:action==='tell' || action==='question',
   waits:action==='answer-question' || waitingPressPaths.itemAnswers.includes(action),
   // The button that sends this press again.
   value:{schedule:'park',unschedule:'unpark'}[action] ?? action};
@@ -157,7 +189,6 @@ function createWaitingPresses({resolve,changed}){
   for(const [key,entry] of entries){
    if(!saves.has(key)){
     const press=waitingPress(entry);
-    if(press?.words.trim()) press.kind='words';
     if(press) press.own=window.saveOutbox.active.has(key) && entry.pressedAt>=performance.timeOrigin;
     saves.set(key,{press});
     if(press?.waits && !press.own) other=true;
@@ -218,7 +249,8 @@ function createWaitingPresses({resolve,changed}){
    if(!failed.length) return;
    const composed=failed.filter(({composer})=>composer);
    return {ids:failed.map(({id})=>id),actions:new Set(composed.filter(({message})=>!message).map(({value})=>value)),
-    words:composed.map(({words})=>words).filter(Boolean).join('\n\n'),kind:['words','answer','action'].find(kind=>failed.some(press=>press.kind===kind)),
+    words:composed.map(({words})=>words).filter(Boolean).join('\n\n'),
+    kind:failed.some(press=>press.words.trim()) ? 'words' : failed.some(press=>press.kind==='answer') ? 'answer' : 'action',
     unsavedReason:failed[0].unsavedReason,fault:failed[0].fault,stored:failed.every(({stored})=>stored)};
   },
   unsavedItems:()=>new Set(presses.filter(press=>press.failed && press.item).map(press=>resolve(press.item))),
@@ -241,12 +273,12 @@ function nameSavedAsk(box,saved){
  const [from,to]=saved ? ['Needs your ','Your '] : ['Your ','Needs your '];
  if(title.textContent.startsWith(from)) title.textContent=to+title.textContent.slice(from.length);
 }
-function savedAnswerText({action,kind,unsavedReason,fault,stored}){
- if(!unsavedReason) return 'You pressed '+action+'. Your answer is saved and waits. You do not need to do anything.';
+function savedAnswerText({action,kind,unsavedReason,fault,stored,words}){
+ if(!unsavedReason) return 'You pressed '+action+'. Your '+(kind==='action' ? 'action' : 'answer')+' is saved and waits. You do not need to do anything.';
  // The save of a press with the reason 'not_confirmed' did not fail. It is on its way.
  // The outbox of an older page gives no cause.
- const cause=unsavedReason==='not_confirmed' ? undefined : fault ?? (unsavedReason==='no_answer' ? 'no_answer' : 'other');
- return notSavedText(kind,cause,stored);
+ const cause=unsavedReason==='not_confirmed' ? undefined : fault ?? unsavedReason;
+ return notSavedText(words?.trim() ? 'words' : kind,cause,stored);
 }
 /** Show in one box that its answer waits, or that the server has not saved it. */
 function showSavedAnswer(box,press,put=line=>box.append(line)){

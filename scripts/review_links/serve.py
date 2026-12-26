@@ -122,13 +122,18 @@ def _scheduled_accounts_profile_preview(request: console.AccountsMoveRequest) ->
     return report
 
 
+def _accounts_failure(state: Literal["refused", "unknown"], reason: str) -> dict[str, object]:
+    """Give the full reason, and the text of the row for it."""
+    return {"state": state, "reason": reason, "short_reason": accounts.move_reason_sentence(reason)}
+
+
 def _accounts_error_reply(request: console.AccountsMoveRequest, error: Exception) -> profile_move_runs.MoveReply:
     reason = str(error) or "The Accounts move failed."
     print(f"review-links accounts POST: {reason}", file=sys.stderr)
     if not isinstance(error, (ValueError, staff.StaffRefused)):
-        return profile_move_runs.MoveReply(503, {"state": "unknown", "reason": reason})
+        return profile_move_runs.MoveReply(503, _accounts_failure("unknown", reason))
     status = 409 if isinstance(request, console.AccountsMoveSubmission) else 400
-    return profile_move_runs.MoveReply(status, {"state": "refused", "reason": reason})
+    return profile_move_runs.MoveReply(status, _accounts_failure("refused", reason))
 
 
 def _accounts_move_error(request: console.AccountsMoveSubmission, error: Exception) -> profile_move_runs.MoveReply:
@@ -2465,7 +2470,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return True
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             reason = f"The Mac cannot connect to {staff.OWNER_MACHINE}. Nothing was sent. Your words stay on this page."
-            self.json_response(503, {"reason": reason, "error": reason})
+            self.json_response(503, {"reason": reason, "error": reason}, fault=save_fault.SaveFault.NO_ANSWER)
             return True
         # A held answer has the time to the end of Undo, and not the setting.
         if post and status == 200 and (route.path == settings_page.PAGE_PATH or hold and route.path.endswith("/undo")):
@@ -6303,7 +6308,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.staff_read_scope():
                 payload = console.accounts_move_data()
                 payload["moves"] = server.profile_moves.current(
-                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]))
+                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]),
+                    cast(list[dict[str, object]], payload["receipts"]))
                 registry = models_registry.registry_path()
                 try:
                     host = next_moves.profile_registry_host()
@@ -6364,10 +6370,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 request = console.accounts_move_request(fields)
         except (ValueError, RecursionError) as error:
-            self.accounts_post_failure(400, str(error), {"state": "refused", "reason": str(error)})
+            self.accounts_post_failure(400, str(error), _accounts_failure("refused", str(error)))
             return
         except OSError as error:
-            self.accounts_post_failure(503, str(error), {"state": "unknown", "reason": str(error)})
+            self.accounts_post_failure(503, str(error), _accounts_failure("unknown", str(error)))
             return
 
         server = cast(ReviewLinksServer, self.server)
@@ -8452,7 +8458,7 @@ class MacSendHolds(StudioSendHolds):
             try:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
             except OSError as error:
-                return self._keep(hold_id, f"The press file cannot be written: {error}.")
+                return self._keep(hold_id, f"The press file cannot be written: {error}.", save_fault.of(error))
         headers = [*saved["headers"].items(), (send_hold.REQUEST_HEADER, hold_id)]
         form = base64.b64decode(saved["body"])
         if route.path in LIST_ACTION_PATHS:
@@ -8465,17 +8471,21 @@ class MacSendHolds(StudioSendHolds):
                 # natedev has the press now. The hold that it names has the result.
                 held = str(cast(dict[str, object], json.loads(result.body)).get("hold", hold_id))
                 result, hold, _ = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
+                if hold and cast(dict[str, object], json.loads(result.body)).get("save_applied") is True:
+                    with self._lock:
+                        self._applied.add(hold_id)
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.")
+            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.", save_fault.SaveFault.NO_ANSWER)
         if hold or result.needs_retry():
-            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.")
+            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.",
+                              send_hold.HoldState.PENDING if hold else result.fault)
         self._reported.discard(hold_id)
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
                   + "The Mac kept its words.", file=sys.stderr)
-        # The picture receipt reads the ID that natedev uses.
+        # The picture receipt reads the ID that natedev uses. Keep the state "applying": Undo must not succeed now.
         with self._turn(hold_id), self._lock:
-            self._active[hold_id] = {**saved, "request_id": held or hold_id}
+            self._active[hold_id] = {**self._active[hold_id], "request_id": held or hold_id}
         self._record_replay(hold_id, result)
         return True
 
@@ -8511,13 +8521,13 @@ class MacSendHolds(StudioSendHolds):
             atomic_file.sync_folder(self._refusals.parent)
             atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
 
-    def _keep(self, hold_id: str, reason: str) -> bool:
+    def _keep(self, hold_id: str, reason: str,
+              fault: save_fault.SaveFault | Literal[send_hold.HoldState.PENDING]) -> bool:
         """Send the press again after the usual interval. Report its first failure only."""
         if hold_id not in self._reported:
             self._reported.add(hold_id)
             print(f"review-links: The Mac kept a stored press. {reason}", file=sys.stderr)
-        with self._lock:
-            self._retrying.add(hold_id)
+        self._retry_later(hold_id, None if fault is send_hold.HoldState.PENDING else fault)
         return False
 
 

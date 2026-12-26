@@ -149,8 +149,9 @@ if records == "order":
                                 selection=build_copies.ExactCopyRequest(7)) as copy:
         # A folder with this name makes the removal look for Git borrowers of the copy.
         (copy.path / "objects").mkdir()
-        used = copy.path / build_folders.COPY_USE_STAMP
-    os.utime(used, (old, old))
+        used = (copy.path / build_folders.COPY_USE_STAMP, copy.path / "target")
+    for path in used:
+        os.utime(path, (old, old))
 holders = []
 for script, path in ((lock, holds / "live.lock"), (hold, root / "busy/clone"),
                      (lock, root / "building/clone/target/debug/.cargo-lock")):

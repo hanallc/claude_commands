@@ -157,7 +157,13 @@ One proof takes at most `git_timeout_seconds` in `copies.conf`. It does not read
 It reads no `.gitattributes` file and no file of the checkout, so each checkout of the repository gives the same answer. A missing object gives no proof.
 The proof runs only for a tip outside main. The sweep uses it for its list and for each check before the removal, and such a worktree has its own removal kind `finished-worktree-equal`. `finish` without `--discard` uses it for each branch tip.
 If HEAD is on main and another tip has only equal changes, the sweep keeps the worktree. `worktrees.py finish` by hand can end it.
-`end_landed`, unit retirement, numbered copies and `make_worktree.sh` do not use it.
+For worktrees, `end_landed`, unit retirement and `make_worktree.sh` do not use this proof.
+
+For numbered copies, the sweep and hand removal use this proof for each unshared HEAD reflog commit and its ancestors.
+Hand removal also checks the unshared ancestors of a HEAD outside `origin/main`.
+The check skips commits that the owner names or that a proof for a descendant covers.
+Equal changes never permit the sweep to remove an idle copy with HEAD outside `origin/main`.
+For hand removal, the owner must still name that HEAD.
 
 ### Settings template copy
 
@@ -184,9 +190,9 @@ It refuses other paths without a record.
 | 0 | The command finished the worktree or removed only the requested output. | None. |
 | 1 | The command stopped for the printed reason. | Fix the cause, then run finish again. |
 | 3 | A pushed branch is not on main. | The line names the holder of the `kept-branches` staff duty. Send the line to that holder through the showrunner. With no holder, the line says so and gives the `agents duty move` command. |
-| 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
+| 4 | The checkout has uncommitted work or ignored files that only it holds. Exit 4 also covers `assume-unchanged`, `skip-worktree` and saved work that a stopped merge or rebase can hold. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
 
-`worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
+`worktrees.py finish --discard <path>` drops the work. It skips the checks for uncommitted work, hidden work and branch changes outside main.
 Before it removes anything, it saves the local tip and the origin tip as [Saved commits](#saved-commits) describes. If a tip is not saved, the command stops and removes nothing.
 Before it deletes a branch, it writes one line to `discarded.log` in the worktrees state folder: the time, the branch, the local commit and the origin commit.
 It prints the hidden ref and the restore command of each saved tip.
@@ -284,7 +290,7 @@ The row's verdict or withdraw calls `remove_named(<team>, "try-C<n>")`.
 An empty Producer cell names the list's showrunner. Only a filled cell reads staff, through `change_routing.producer_row`.
 It finds the try folder through the worktree records on the local machine and sends it to the same review helper.
 A try folder on another machine stays, and its team removes it there.
-It keeps a checkout with uncommitted changes or with commits that are on no remote.
+It keeps a checkout with uncommitted changes, work that Git status can hide or commits that are on no remote.
 For a kept checkout it returns one line with the path, the reason and the `worktrees.py remove` command.
 For an error it returns `<path> not removed: <first line of the error>`.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.

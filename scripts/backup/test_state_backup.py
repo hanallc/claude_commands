@@ -1136,7 +1136,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                                   progress_history.UncertainDispatch)
             self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
 
-            context = target / f"{reviewer.id}.catch-up.md"
+            context = target / f"{key.completion_id}.catch-up.md"
             verified_context = context.read_bytes()
             _ = context.write_bytes(b"changed catch-up artifact")
             switch = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
@@ -1474,6 +1474,57 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         restored = pass_record.pass_slots(pass_record.read_state(run))["review"]
         for field in ("worker_id", "instance_id", "status", "phase", "prompt_file", "prompt_digest"):
             self.assertEqual(restored[field], passed[field], field)
+
+    def test_a_second_task_of_a_worker_gets_its_own_catch_up_file_at_the_second_switch(self) -> None:
+        self.use_private_recovery_config()
+        _ = shutil.copyfile(ROOT / "config/catch_up.conf", self.root / "config/catch_up.conf")
+        self.env["USER_ZONE"] = "UTC"
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3h")
+        run = self.root / "two-task-run"
+        unit = replace(unit, run=staff.OpenRun(run))
+        _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        first = str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", first, first)
+        self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        task = json.dumps(pass_record.pass_slots(pass_record.read_state(run))["review"])
+        transcript = self.root / "worker-transcript.jsonl"
+        contexts: list[Path] = []
+        families: tuple[staff.NativeFamily, ...] = ("codex", "claude")
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(catch_up, "find_transcript", return_value=transcript)):
+            for family, instance in zip(families, (first, str(uuid4())), strict=True):
+                state = pass_record.read_state(run, resolve_staff=False)
+                state["pass"] = {"review": cast(object, json.loads(task.replace(first, instance)))}
+                pass_record.write_state(run, state)
+                _ = transcript.write_text(json.dumps({"type": "user", "message": {"content": f"context of {instance}"}}) + "\n",
+                                          encoding="utf-8")
+                operation, destination, home = str(uuid4()), staff.StaffId(str(uuid4())), self.root / f".{family}1"
+                proof = staff.NativeOwnerStart(family, "natedev", datetime.now(UTC))
+                worker = staff.authority_snapshot().by_id(reviewer.id)
+                assert worker is not None
+                self.stop_switch_fixture(operation, proof.started_at, (worker,))
+                state_backup_peer.export_for_switch(operation=operation, members=(reviewer.id,))
+                path = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, destination)
+                with patch.object(state_backup_peer, "_foreground_account", return_value=str(home)):
+                    state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                         native_start=proof.encode(), account_home=home)
+                owner = staff.resolve_owner(staff.authority_snapshot(), reviewer.id)
+                assert isinstance(owner, staff.StaffOwner), owner
+                self.assertEqual(owner.native_session, destination)
+                restored = pass_record.pass_slots(pass_record.read_state(run, resolve_staff=False))["review"]
+                recovery = pass_record.object_dict(restored.get("assignment_recovery")) or {}
+                context = Path(pass_record.string(recovery.get("catch_up_file")))
+                self.assertIn(f"Read the catch-up context in {json.dumps(str(context))}.",
+                              pass_record.dispatch_delivery(restored).line)
+                self.assertIn(f"context of {instance}", context.read_text(encoding="utf-8"))
+                contexts.append(context)
+                claim = moves.read_member_move_claims(reviewer.id).admitted
+                assert isinstance(claim, moves.MemberMoveClaim)
+                journal = stop_resume.ProfileSwitchJournal.read(path, owner.row)
+                replace(journal, step=stop_resume.ProfileSwitchStep.WORK_CONFIRMED).save(path)
+                self.assertTrue(moves.finish_member_move(reviewer.id, claim))
+        self.assertIn(f"context of {first}", contexts[0].read_text(encoding="utf-8"))
+        self.assertNotEqual(*contexts)
 
     def test_switch_export_requires_a_claim_for_its_operation(self) -> None:
         self.use_private_recovery_config()
@@ -2271,7 +2322,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             assert isinstance(captured, progress_history.SavedAssignment), captured
             self.assertEqual(captured.catch_up, recorded_context)
             self.assertEqual(captured.artifacts[recorded_context].content, context)
-            self.assertFalse((target / f"{reviewer.id}.catch-up.md").exists())
+            self.assertFalse((target / f"{key.completion_id}.catch-up.md").exists())
             self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), unit.id), staff.OwnerFenced)
             replace(journal, step=stop_resume.ProfileSwitchStep.WORK_CONFIRMED).save(switch / moves.native_row_key(reviewer.id))
             claim = moves.read_member_move_claims(reviewer.id).admitted

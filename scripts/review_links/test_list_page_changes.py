@@ -454,6 +454,31 @@ class ListPageTests(ListPageFixture):
                          "<section><h3>Validation result</h3><p>not works: Filters reset.</p></section>")
         self.assertEqual(page.review_list.read_bytes(), original)
 
+        key = "sdlc/C1"
+        change_move.save(MORTY.id, item.id, history, NOW)
+        holder = list_records.load(MORTY.id, item.id)
+        store = list_records.item_store(MORTY.id)
+        the_list.save_item(store, replace(holder, state=list_records.ItemState.CLOSED, closed=NOW,
+                                          closed_by="nate", closing_words="Done."))
+        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+        assert isinstance(change.source, review_items.ChangeSource)
+        assigned = change_page.AssignedReviewPage(page.review_list, page.production, ("C1",), page.token,
+                                                   change.source.assignment.owner)
+        body = urlencode({"row": "C1", "token": page.token, "outcome": "validate", "feedback": "Check the window."})
+        with change_page.file_change_actions(review_actions.file_change_work):
+            delivery = change_page.submit(assigned, body, status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        status.record(delivery)
+        request, = the_list.records(MORTY.id)
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    the_list.save_item(store, replace(request, state=list_records.ItemState.CLOSED, closed=NOW,
+                                                      closed_by="nate", closing_words="Checked."))
+                current = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+                card_item, = answer_sources.apply_review_handoffs([current], user_zone(), members=members)
+                self.assertEqual(card_item.moved_report, list_destination.ListDestination(MORTY.id, request.number))
+
     def test_moved_reports_from_one_request_link_to_their_own_items(self) -> None:
         first, page, _ = self.linked_change_records()
         second = self.add("Keep the color", list_records.ItemState.DELIVERED, owner=OTHER.id)
@@ -1228,7 +1253,7 @@ class ListPageTests(ListPageFixture):
             log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
             # The page has no plain review link to the change.
             self.assertEqual(after.count('sdlc/C2'), log.count('sdlc/C2'))
-            self.assertIn('sdlc/C2', log)
+            self.assertIn('Linked: 5 changes', log)
             self.assertIn(change_review.WITHDRAWAL_PREFIX + reason, html.unescape(log))
             self.assertEqual(dict(saved.log[-1].extra_keys).get('change'), 'sdlc/C2')
 
@@ -5751,14 +5776,15 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(list_page.review_links(question, {}, NOW, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)),
                          "<div data-list-review-links></div>")
         log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
-        self.assertNotIn("Linked reviews", log)
+        self.assertNotIn("Linked", log)
         self.assertNotIn("morty/Q748", log)
         links = [html.escape(list_page.item_link(MORTY.id, number), quote=True) for number in (916, 750)]
         self.assertIn("Related to</dt><dd>" + ", ".join(
             f'<a data-list-linked-card aria-haspopup="dialog" href="{href}">#{number}</a>'
             for href, number in zip(links, (916, 750), strict=True)) + "</dd>", log)
         ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
-        self.assertIn("Linked reviews: question/morty/Q748", ordinary)
+        self.assertIn("Linked: a question", ordinary)
+        self.assertNotIn("morty/Q748", ordinary)
         self.assertEqual(list_page.linked_review_keys(saved), ("question/morty/Q748",))
 
     def test_question_item_log_shows_no_field_that_repeats_the_question(self) -> None:
@@ -5816,8 +5842,10 @@ class ListPageTests(ListPageFixture):
         self.assertIn("Recorded &lt;old words&gt;", log)
         self.assertIn("Unparked because a linked change is ready.", log)
         self.assertIn("ETA</dt><dd>16:00 EST</dd>", log)
-        self.assertIn("Linked reviews: review&lt;key&gt;", log)
-        self.assertIn("Unlinked reviews: review&lt;key&gt;", log)
+        self.assertIn("Linked: an old item", log)
+        self.assertIn("Unlinked: an old item", log)
+        self.assertNotIn("review&lt;key&gt;", log)
+        self.assertNotIn("review<key>", log)
         self.assertIn("Reopened <small>", log)
         self.assertIn("Removed the migration copy of checkins.json from Evidence", log)
 
