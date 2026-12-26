@@ -72,6 +72,46 @@ class HeldCellCorrectionTests(LedgerTestCase):
         _ = ledger.ticket_base(ticket)
         return ticket
 
+    def test_correction_opens_and_names_the_finding_that_the_clean_judgment_withdrew(self) -> None:
+        rule, path, database = self.correction_fixture(hold=False)
+        with self.ledger() as ledger:
+            finding = ledger.hold(rule, path, 1, "pub fn value() -> u32 { 1 }", "restructure", "before", "after",
+                                  self.blob(rule), "outside")
+            with closing(sqlite3.connect(database)) as db, db:
+                _ = db.execute("UPDATE held_findings SET state='withdrawn',withdrawn_by=(SELECT max(id) FROM judgments "
+                               + "WHERE verdict='clean') WHERE finding_id=?", (finding.finding_id,))
+            self.assertIsInstance(ledger.named_held((finding.finding_id,))[0].state, style_ledger.Withdrawn)
+            preview = ledger.correct_clean_to_held(self.ticket, rule, path, mode=style_ledger.HeldCellCorrectionMode.PREVIEW)
+            corrected = ledger.correct_clean_to_held(self.ticket, rule, path)
+            self.assertEqual((preview.finding_ids, corrected.finding_ids), ((finding.finding_id,), (finding.finding_id,)))
+            self.assertEqual(ledger.named_held((finding.finding_id,))[0].state, style_ledger.Unfiled())
+
+    def test_correction_opens_the_finding_that_an_earlier_clean_judgment_of_the_ticket_withdrew(self) -> None:
+        rule, path, database = self.correction_fixture(hold=False, merge=False)
+        with self.ledger() as ledger:
+            ledger.record(rule, path, self.initial_tip, self.blob(rule), "clean", ticket=self.ticket, worker="second judge")
+            ledger.ticket_checkpoint(self.ticket, self.initial_tip)
+            _ = ledger.ticket_merge(self.ticket)
+            finding = ledger.hold(rule, path, 1, "pub fn value() -> u32 { 1 }", "restructure", "before", "after",
+                                  self.blob(rule), "outside")
+            with closing(sqlite3.connect(database)) as db, db:
+                rows = cast(list[tuple[int, str]], db.execute("SELECT id,verdict FROM judgments WHERE ticket=? AND rule=? "
+                            + "AND path=? ORDER BY recorded_at,id", (self.ticket, rule, path)).fetchall())
+                self.assertEqual([verdict for _, verdict in rows], ["clean", "clean"])
+                (earlier, _), (latest, _) = rows
+                _ = db.execute("UPDATE held_findings SET state='withdrawn',withdrawn_by=? WHERE finding_id=?",
+                               (earlier, finding.finding_id))
+            self.assertIsInstance(ledger.named_held((finding.finding_id,))[0].state, style_ledger.Withdrawn)
+            preview = ledger.correct_clean_to_held(self.ticket, rule, path, mode=style_ledger.HeldCellCorrectionMode.PREVIEW)
+            corrected = ledger.correct_clean_to_held(self.ticket, rule, path)
+            self.assertEqual((preview.judgment_id, corrected.judgment_id), (latest, latest))
+            self.assertEqual((preview.finding_ids, corrected.finding_ids), ((finding.finding_id,), (finding.finding_id,)))
+            self.assertEqual(ledger.named_held((finding.finding_id,))[0].state, style_ledger.Unfiled())
+            with closing(sqlite3.connect(database)) as db:
+                self.assertEqual(db.execute("SELECT id,verdict FROM judgments WHERE ticket=? AND rule=? AND path=? "
+                                 + "ORDER BY recorded_at,id", (self.ticket, rule, path)).fetchall(),
+                                 [(earlier, "clean"), (latest, "held")])
+
     def test_clean_refuses_unfiled_and_filed_rows_without_writing(self) -> None:
         rule = self.rule("open")
         with self.ledger() as ledger:
