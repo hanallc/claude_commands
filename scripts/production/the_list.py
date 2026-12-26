@@ -11323,7 +11323,7 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
                 request += "-former"
             page_change = source == PAGE_SOURCE
             author = "nate" if page_change else f"The {source.lower()}"
-            words = f"{author} changed {identity} to a {item_type.value}. You no longer own this item."
+            words = f"{author} changed List {identity[1:]} to a {item_type.value}. You no longer own this item."
             notice = PageFeedback(request, words, action="action-words", recipient=before.owner,
                                   origin=PageNoticeOrigin.STUDIO if page_change else PageNoticeOrigin.OWNER_MOVE,
                                   carries_action_words=page_change, form_words=words if page_change else "")

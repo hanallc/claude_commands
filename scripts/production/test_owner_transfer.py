@@ -344,7 +344,7 @@ class OwnerTransferTests(unittest.TestCase):
         moved = plan.log[len(project.log):]
         notice, = the_list.feedback_requests(plan).values()
         self.assertEqual(notice.recipient, self.parent.id)
-        self.assertEqual(notice.words, f"The owner move changed {plan.id} to a Plan. You no longer own this item.")
+        self.assertEqual(notice.words, f"The owner move changed List {plan.id[1:]} to a Plan. You no longer own this item.")
         self.assertFalse(any(list_records.is_page_source(change.source) or change.source.startswith("nate")
                              for change in moved))
         self.assertEqual([change.source for change in moved if change.what == notice], ["Owner move"])

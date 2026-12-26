@@ -915,7 +915,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         item = self.add("Plan the work", item_type=list_records.ItemType.ENHANCEMENT)
         plan = the_list.make_plan(MORTY.id, item.id, (), "owner-move-plan-624d3f7d", made_by=list_records.OWNER_MOVE_SOURCE)
-        words = f"The owner move changed {item.id} to a Plan. You no longer own this item."
+        words = f"The owner move changed List {item.id[1:]} to a Plan. You no longer own this item."
         names = staff_names.StaffNames(staff.StaffSnapshot((MORTY, replace(OWNER, name="workqueue"))))
         unread = the_list.unread_update(plan)
         self.assertIsInstance(unread, list_records.UnreadUpdate)
@@ -950,7 +950,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         item = self.add("Check the layout", item_type=list_records.ItemType.INVESTIGATION)
         fields = self.fields(item, "turn-into", target="Plan")
         delivery, _ = list_page.save_action(root, urlencode(fields))
-        words = f"nate changed {item.id} to a Plan. You no longer own this item."
+        words = f"nate changed List {item.id[1:]} to a Plan. You no longer own this item."
 
         def check(state: str) -> None:
             saved = list_records.load(MORTY.id, item.id)
