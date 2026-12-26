@@ -36,7 +36,7 @@ def sweep_settings() -> tuple[manifest.BaseSettings | manifest.PrivateStores, in
         if isinstance(settings, manifest.BaseSettings) and removal_guard.is_real_directory(settings.folder):
             return settings, conf.read("lint").whole("disk_cleanup.lock_wait_seconds")
     except (OSError, ValueError, RuntimeError) as error:
-        print(f"base sweep: {removal_guard.single_line(error)}")
+        print(f"base sweep: {removal_guard.single_line(error)}", file=sys.stderr)
     return manifest.PrivateStores.ALL, 0
 
 
