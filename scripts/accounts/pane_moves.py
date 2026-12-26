@@ -17,7 +17,7 @@ from scripts.herdr import herdr, herdr_types, worker_panes
 from scripts.direct import progress_history, recorder_state
 from scripts.lib import unit_runs
 from scripts.lib.resume_message import AccountMove, BusyPass, NO_ACCOUNT_MOVE, NO_OWN_PASS, resume_message
-from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
+from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt, without_paste_tag
 from scripts.message import session_records
 from scripts.production import development_roles, session_staff, staff, worker_admission
 from scripts.whoami import note_file
@@ -186,8 +186,10 @@ def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, pr
         for entry in worker_admission.transcript_entries(path, set()):
             if isinstance(entry, worker_admission.TornTranscriptRecord):
                 unreadable = True
-            elif entry.removeprefix("user:\n").strip() == prompt and entry.startswith("user:\n"):
-                return True
+            elif entry.startswith("user:\n"):
+                body = entry.removeprefix("user:\n").strip()
+                if body == prompt or (move.family == "claude" and without_paste_tag(body).strip() == prompt):
+                    return True
     if unreadable:
         raise ValueError("The continuation transcript has unreadable records.")
     return False

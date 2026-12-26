@@ -3087,6 +3087,42 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         self.assertEqual(journal, ["requested", "confirmed"])
         self.assertEqual(len(fixture.world.launches), 1)
 
+    def test_only_claude_accepts_a_paste_tag_around_a_submitted_continuation(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.production import worker_admission
+
+        cases: tuple[tuple[Literal["claude", "codex"], bool, int], ...] = (
+            ("claude", True, 1), ("codex", False, 1), ("codex", True, 2),
+        )
+        for family, tagged, sends in cases:
+            with self.subTest(family=family, tagged=tagged), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
+                target = f"{family}2"
+                set_test_account(target)
+                worker = fixture.worker("i1716-gomez-2-paste", family=family)
+                fixture.dispatch(worker)
+                with patch.object(moves, "mark_member_move_continued", side_effect=SystemExit), self.assertRaises(SystemExit):
+                    _ = fixture.move(target)
+                claim = moves.read_member_move_claims(worker.id).admitted
+                assert isinstance(claim, moves.MemberMoveClaim)
+                intent = claim.continuation
+                assert isinstance(intent, moves.WorkerContinuationIntent)
+                self.assertIs(intent.delivery, moves.ContinuationDelivery.SUBMITTED)
+                if family == "codex":
+                    transcript = worker_admission.codex_transcript_source(worker.current_session, fixture.root / f".{target}")
+                else:
+                    transcript = self.continuation_transcript(fixture, worker, target)
+                entry = f'<pasted_content id="1">\n{intent.prompt}\n</pasted_content>' if tagged else intent.prompt
+                self.save_continuation(transcript, target, entry)
+
+                with patch.object(moves, "finish_member_move", side_effect=SystemExit), self.assertRaises(SystemExit):
+                    _ = fixture.move(target)
+                prompts = [cmd[3] for cmd in fixture.world.commands if cmd[:2] == ("agent", "prompt")]
+                self.assertEqual(prompts, [intent.prompt] * sends)
+                confirmed = moves.read_member_move_claims(worker.id).admitted
+                assert isinstance(confirmed, moves.MemberMoveClaim)
+                self.assertEqual(confirmed.continuation, replace(intent, delivery=moves.ContinuationDelivery.CONFIRMED))
+
     def test_cli_and_accounts_keep_the_move_pending_until_continuation_is_proved(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 

@@ -1646,7 +1646,8 @@ Retry uses the saved destination and the current selection revision.
 It clears the saved request after the member resumes.
 A successful worker prompt confirms delivery at once.
 If the prompt returns an error, the claim stays at `SUBMITTED`.
-Retry checks the transcript before it sends that prompt again.
+Before it resends the prompt, the move removes spaces and empty lines from both ends of each user entry and checks for an exact match.
+For Claude only, the move also checks the text inside a paste tag that encloses the whole prompt.
 
 In `groups.json`, each live member has one entry under `member_pins`, by staff ID.
 Its `families` map holds a pin for each family.
