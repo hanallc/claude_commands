@@ -644,7 +644,11 @@ class ListPageTests(ListPageFixture):
   return listFetch(path,options);
  };
  const words=form.elements.words;
+ const labels=new MutationObserver(()=>{});
+ for(const button of form.querySelectorAll('[value=tell],[value=question]')) labels.observe(button,{childList:true});
  words.value='Use the wide layout.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!labels.takeRecords().length,'Typing must keep the button text in place.');
+ labels.disconnect();
  show('needs-me');
  form.requestSubmit(form.querySelector('[value="tell"]'));
  check(row.hidden && count()==='0','Tell leaves the list before the server holds it.');

@@ -12279,10 +12279,7 @@ async function replaceOldDetail(key,view,old){
    status.dataset.listLoading='';status.role='status';status.className='record-row-status';
    showActionFailure(status,error.message);
    recordDetails(item).replaceChildren(status);
-   if(view===tableView){
-    view.itemError(error.message);
-    tableView.showHiddenActionResults();
-   }
+   if(view===tableView) view.itemError(error.message);
   }
  }finally{if(oldDetailReads.get(old)===session) oldDetailReads.delete(old);}
 }
@@ -13317,14 +13314,16 @@ function bindFeedbackForm(form,view=tableView){
    const split=signed.showAskName && askReceiver && askReceiver!==name;
    const wordsLabel=canReject && !bugVerdicts ? 'Your words about this repair' :
     split ? 'Your words' : 'Your words for '+name+' about this item';
-   tell.textContent=retry?.tellLabel ?? signed.tellLabel;
+   const tellLabel=retry?.tellLabel ?? signed.tellLabel;
+   if(tell.textContent!==tellLabel) tell.textContent=tellLabel;
    tell.dataset.sendReceiver=name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
    tell.disabled=Boolean(form.dataset.sending) || !wordsToSend().trim();
    if(ask){
-    if(ask.hasAttribute('data-followup')) ask.textContent=split ? 'Ask a follow-up '+askReceiver : 'Ask a follow-up';
-    else ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
+    const askLabel=ask.hasAttribute('data-followup') ? (split ? 'Ask a follow-up '+askReceiver : 'Ask a follow-up') :
+     (split ? 'Ask '+askReceiver : 'Ask question');
+    if(ask.textContent!==askLabel) ask.textContent=askLabel;
     if(askReceiver==null) ask.removeAttribute('data-send-receiver');
     else ask.dataset.sendReceiver=askReceiver;
     updateSendLabel(ask);

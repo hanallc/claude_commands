@@ -1365,9 +1365,10 @@ function showHiddenActionResults(items){
   // Read the visible notices once per draw. The history can repeat an old reason.
   const visibleItem=rowMotion.get(openItem)?.copy ?? openItem;
   visibleLines??=[...visibleItem.querySelectorAll('[role=status],[role=alert],[data-closed-note],[data-waiting-note],.unapplied-save')]
-   .filter(line=>line.checkVisibility()).map(line=>normalize(line.innerText));
+   .filter(line=>line.checkVisibility()).map(line=>normalize(line.dataset.unappliedReason ?? line.innerText));
   const text=normalize(reason);
-  return visibleLines.some(line=>line.includes(text));
+  // A tag, action or Go notice can include a quote. Match the full notice or its reason before the quote.
+  return visibleLines.some(line=>line===text || line.split(' You wrote: “',1)[0].includes(text));
  }
  const messages=new Set();
  function addIfHidden({key,reason,hiddenMessage}){

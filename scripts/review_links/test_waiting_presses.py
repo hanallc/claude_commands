@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from scripts.production import list_records, list_settings, plan_document, staff, the_list
 from scripts.review_links import (
     change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, serve, studio_page,
-    waiting_presses,
+    unapplied_saves, waiting_presses,
 )
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture, complete_studio_detail
 from scripts.review_links.list_page_test_support import load_tests as load_tests
@@ -925,6 +925,9 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
         root = self.root / "reviews"
         page = self.root / "question.html"
         _ = page.write_bytes(self.render_card_fixture(root, include_counts=False))
+        fields: dict[str, list[str]] = {"keeper": [MORTY.id], "id": [item.id], "words": ["The message was Answer refused."]}
+        _ = unapplied_saves.keep(root, fields, "old", "Tell", "The item changed.", datetime.now(UTC))
+        note = unapplied_saves.note_html(MORTY.id, item.id)
         card = review_page.build_snapshot(root).body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
                                                      studio_item=f"{MORTY.id}/{item.id}")
         self.chrome().navigate(page.as_uri() + "#show=all")
@@ -948,6 +951,11 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
  const reason='Answer refused.',once=()=>document.body.innerText.split(reason).length===2;
  const above=document.querySelector('[data-hidden-action-status]');
  check(above.checkVisibility() && above.innerText.includes(reason) && once(),'Show the reason once while the question loads.');
+ detail.insertAdjacentHTML('beforeend',{json.dumps(note)});
+ await paint();
+ check(detail.querySelector('.unapplied-save')?.innerText.includes(reason),'Show the earlier words in the note.');
+ check(above.checkVisibility() && above.innerText.includes(reason),'Keep the refusal above the rows despite the quote.');
+ detail.querySelector('.unapplied-save').remove();
  const switchView={json.dumps(switch)};
  if(switchView) document.querySelector('[data-studio-view-button="org-chart"]').click();
  release.resolve(new Response({json.dumps(complete_studio_detail(card.decode()))}));
