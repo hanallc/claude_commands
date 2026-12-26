@@ -40,7 +40,7 @@ from scripts.list_copy.validation_result import (
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
-    list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list, the_list,
+    list_exchange, list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list, the_list,
 )
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import change_page, image_store, item_links, list_page, review_link, staff_names
@@ -804,13 +804,37 @@ class RunTests(unittest.TestCase):
                                                 "item_type": list_records.ItemType.BUG})
             one, two, three = ("L1 One — Late: no ETA", "L2 Two — Late: no ETA", "L3 Three — Late: no ETA")
             timer = "L4 Check the timer — Late: no ETA"
+            complete = list_records.folder(keeper) / ".late-working/complete"
+            complete.parent.mkdir(exist_ok=True)
+            list_settings.write_model(list_records.folder(keeper), list_settings.Model.OLD)
+            due = validation.START + timedelta(days=8)
+            _ = fixture.add("Clock", changes={"state": list_records.ItemState.WORKING, "producer": first, "eta": due,
+                                              "item_type": list_records.ItemType.BUG})
+            clock = "L5 Clock — Late: the ETA passed"
+            question = "L6 Question — Late: no ETA"
 
             def fire(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
                 day = at.date().isoformat()
-                for recipient, lines in ((role.row.id, (timer,)), (first, north), (second, south)):
+                for recipient, lines in ((role.row.id, () if case == "retry" else (timer,)), (first, north), (second, south)):
                     if lines:
                         words = f"Late Working items for {day} ({len(lines)})\n" + "\n".join(lines)
-                        add_outbox_line(root, ("--to", recipient, "--key", f"list-late:{day}:{recipient}"), "SENT", text=words)
+                        answer = "FAILED" if case in ("failed", "unfinished") and recipient == first else "SENT"
+                        add_outbox_line(root, ("--to", recipient, "--key", f"list-late:{day}:{recipient}"), answer, text=words)
+                if case not in ("failed", "unfinished"):
+                    _ = complete.write_text(day)
+                if case == "scan":
+                    item = fixture.add("Question", changes={"state": list_records.ItemState.WORKING, "producer": first,
+                                                            "item_type": list_records.ItemType.BUG})
+                    exchange = list_exchange.FiledExchange(
+                        list_exchange.Source.STAFF_QUESTION, f"question/{first}/Q1.md", "initial",
+                        list_exchange.Direction.QUESTION_TO_NATE, "Which page?", at, first, list_exchange.Nate.USER,
+                        list_exchange.QuestionWithoutAnswer.OPEN)
+                    store = list_records.item_store(keeper)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, item_type=list_records.NoItemType.ABSENT,
+                                                          native_question=list_records.NativeQuestionItem(
+                                                              list_records.QuestionItemKind.TO_NATE, exchange.source_key),
+                                                          filed_exchanges=(exchange,)))
                 return subprocess.CompletedProcess([str(program), *arguments], 0, stdout="ok", stderr="")
 
             cases = (("correct", (two, one), (three,), ""),
@@ -818,17 +842,25 @@ class RunTests(unittest.TestCase):
                      ("all real notices lost", (), (), "L3"),
                      ("one line lost", (one,), (three,), "L2"),
                      ("extra line", (one, two, two), (three,), "L2"),
-                     ("wrong reason", (one, two.replace("no ETA", "the ETA passed")), (three,), "L2"))
+                     ("wrong reason", (one, two.replace("no ETA", "the ETA passed")), (three,), "L2"),
+                     ("failed", (one, two), (), ""),
+                     ("retry", (one, two), (three,), ""),
+                     ("scan", (one, two, clock), (three,), ""),
+                     ("old model", (one, two, clock, question), (three,), ""),
+                     ("unfinished", (one, two, clock, question), (three,), "L2"))
             for day_offset, (case, north, south, problem) in enumerate(cases):
                 with self.subTest(case=case), patch.object(ScriptedRole, "tool", fire):
-                    at = validation.START + timedelta(days=day_offset)
-                    result = run.run(Operation("wake", (), Tool(KEEPER, ("fire-scheduled",))), at)
+                    at = validation.START + timedelta(days=6 if case == "retry" else day_offset)
+                    wake = run.run_last if case == "unfinished" else run.run
+                    with patch.object(the_list, "now", return_value=at + timedelta(seconds=2)):
+                        result = wake(Operation("wake", (), Tool(KEEPER, ("fire-scheduled",))), at)
                     if problem:
                         self.assertIn(problem, str(result.failures))
                         self.assertIn(second if problem == "L3" else first, str(result.failures))
                     else:
                         self.assertEqual(result.failures, ())
-                        self.assertIn("timer Check the timer", str(result.outbox))
+                        if case != "retry":
+                            self.assertIn("timer Check the timer", str(result.outbox))
                         self.assertIn("Copied L1 One", str(result.outbox))
 
     def test_a_waiting_notice_of_a_copied_item_is_not_in_the_first_operation(self) -> None:
@@ -872,7 +904,15 @@ class RunTests(unittest.TestCase):
                   patch.object(validation, "work_read", return_value={}),
                   patch.object(the_list, "_send_assignment_notice", send)):
                 if not lost:
-                    _ = add("Copied item")
+                    copied = add("Copied item")
+                    settle = staff.settle_priority_request
+
+                    def lost_reply(key: staff.PriorityRequestKey, command: staff.ApplyPriorityRequest) -> None:
+                        _ = settle(key, command)
+                        raise OSError("Lost priority reply")
+
+                    with patch.object(staff, "settle_priority_request", lost_reply), self.assertRaisesRegex(OSError, "Lost priority"):
+                        _ = the_list.save_priority_words(keeper, copied.id, "b" * 32, "Check the page.")
                 status = validation.main("revision", Part("notice", (), (operation,)), 1)
                 report = read_report(root / "work/report")
                 self.assertEqual(status, 0, report["failures"])
@@ -1390,7 +1430,9 @@ class RunTests(unittest.TestCase):
                     self.assertEqual(browser.connection.gettimeout(), 90)
                     pages.tab.enter_context(pages.page.tab(document.as_uri(), 1440))
 
-                    def read_page(_item: Item, name: str = name, browser: MarionetteFirefox = browser) -> str:
+                    def read_page(_item: Item, *, timed: bool = False, name: str = name,
+                                  browser: MarionetteFirefox = browser) -> str:
+                        del timed
                         if name == "operation limit":
                             with patch.object(browser, "read", side_effect=validation.OperationTimeout):
                                 return str(pages.page.script("return 'late';"))

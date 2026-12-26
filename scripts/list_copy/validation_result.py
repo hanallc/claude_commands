@@ -148,7 +148,7 @@ class Names:
             return self.items.get(int(match["number"]), match[0])
 
         # Plan results give the item number before its title.
-        text = re.sub(r"#(\d+)(?= Validate the )", lambda match: self.items.get(int(match[1]), match[0]), text)
+        text = re.sub(r"#(\d+)\b", lambda match: self.items.get(int(match[1]), match[0]), text)
         if key in _ITEM_FIELDS and text.isdecimal():
             return self.items.get(int(text), text)
         if key in _PLANNED and re.fullmatch(r"\d{4}-\d\d-\d\d", text):
@@ -246,7 +246,8 @@ class Names:
                 if label == "text" and key.startswith(".list-exchanges/") and key.endswith(".saved"):
                     child = "saved_exchange"
                 # An exception number identifies a run in the series.
-                if key == "exceptions" and label == "number":
+                # A question from the validation has a fixed request ID.
+                if (key, label) in (("exceptions", "number"), ("agent_questions", "request")):
                     result[label] = part
                 else:
                     result[self._text(str(label), "item")] = self._value(part, child)

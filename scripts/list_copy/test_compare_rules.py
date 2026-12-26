@@ -88,6 +88,7 @@ class CompareRulesTest(unittest.TestCase):
         self.assert_records(approved, words(NEW_PICTURE, NEW_PICTURE, OTHER_PICTURE), "3: records\n")
         self.assert_records(words(PICTURE, PICTURE, OTHER_PICTURE), words(NEW_PICTURE, NEW_PICTURE, NEW_PICTURE),
                             "3: records\n")
+        self.assert_records(approved, words(OTHER_PICTURE + "!", NEW_PICTURE, NEW_PICTURE), "1: records\n")
         self.assert_records(approved, words("missing", NEW_PICTURE, NEW_PICTURE), "1: records\n")
         self.assert_records(approved, words("<picture>", NEW_PICTURE, NEW_PICTURE), "1: records\n")
 
@@ -121,6 +122,14 @@ class CompareRulesTest(unittest.TestCase):
                 self.assert_records(approved, new, f"{wrong}: records\n" if wrong else "")
                 if not wrong:
                     self.assertEqual(approved, new)
+
+        def question(number: int, request: str) -> list[object]:
+            names = Names({number: "study"}, {}, datetime(2030, 1, 1, tzinfo=UTC))
+            names.operation("ask", names.start)
+            return [names.normalize({"agent_questions": json.dumps([{"number": number, "request": request}])}),
+                    names.normalize({"later": f"After #{number} Investigate the plans.study item"})]
+
+        self.assert_records(question(81, "run-study.ask"), question(62, "wrong-id"), "1: records\n")
 
     def test_unnamed_numbers_remain_differences_in_each_part(self) -> None:
         with tempfile.TemporaryDirectory() as name:

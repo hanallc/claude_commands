@@ -35,6 +35,7 @@ VERBS = {
 # The sentence for a value, and the sentence for no value.
 FLAGS = {
     "--state": ("Give {item} the state {value}.", ""),
+    "--description": ("Change the Description of {item}.", "Remove the Description of {item}."),
     "--title": ("Change the title of {item}.", ""),
     "--owner": ("Change the owner of {item}.", "Remove the owner of {item}."),
     "--clear-mark": ("Remove the mark {value} from {item}.", ""),
@@ -47,7 +48,7 @@ NO_VALUE = ("", "none", "Not recorded")
 BUTTONS = {
     "works": "Works", "not works": "Not fixed", "remove": "Close item", "read": "Mark read",
     "work-on-now": "Work on now", "add-to-queue": "Add to queue", "approve-plan": "{choice}",
-    "turn-into": "Turn into {choice}", "question": "Ask question back", "feedback": "Send Feedback",
+    "turn-into": "Turn into {choice}", "question": "Ask question back", "feedback": "Send Feedback", "tell": "Tell",
 }
 CHOICES = {
     ("choose-mockup", "first"): "Mockup first", ("choose-mockup", "none"): "No mockup",

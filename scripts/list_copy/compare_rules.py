@@ -143,18 +143,25 @@ class RunValues:
         old_matches, new_matches = list(_RUN_VALUE.finditer(approved)), list(_RUN_VALUE.finditer(new))
         if len(old_matches) != len(new_matches):
             return False
+        if not old_matches:
+            return approved == new
+        # Save the pairs only after the whole text agrees.
+        forward: dict[str, str] = {}
+        reverse: dict[str, str] = {}
         start = 0
         for old, other in zip(old_matches, new_matches):
             if old.span() != other.span() or approved[start:old.start()] != new[start:other.start()]:
                 return False
-            if old["question"] != other["question"] or not self._partners(old, other):
+            if old["question"] != other["question"] or old.lastgroup != other.lastgroup:
+                return False
+            kind = str(old.lastgroup)
+            left, right = old[kind], other[kind]
+            if (forward.setdefault(left, self._new_ids.get(left, right)) != right
+                    or reverse.setdefault(right, self._approved_ids.get(right, left)) != left):
                 return False
             start = old.end()
-        return approved[start:] == new[start:]
-
-    def _partners(self, approved: re.Match[str], new: re.Match[str]) -> bool:
-        if approved.lastgroup != new.lastgroup:
+        if approved[start:] != new[start:]:
             return False
-        kind = str(approved.lastgroup)
-        old, other = approved[kind], new[kind]
-        return self._new_ids.setdefault(old, other) == other and self._approved_ids.setdefault(other, old) == old
+        self._new_ids.update(forward)
+        self._approved_ids.update(reverse)
+        return True

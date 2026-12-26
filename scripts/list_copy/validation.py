@@ -993,7 +993,10 @@ class Validation:
         # The store and the outbox position that the last operation read.
         self.baseline: StoreSnapshot = StoreSnapshot(SEALED / "work/before", {})
         self.outbox_read: int = 0
-        self.late_days: set[str] = set()
+        self.late_day: str = ""
+        self.open_lines: set[tuple[str, str]] = set()
+        self.optional_lines: set[tuple[str, str]] = set()
+        self.accepted: set[str] = set()
 
     def placeholders(self, operation: Operation, at: datetime) -> Placeholders:
         return Placeholders(self.items, self.roles, at, f"run-{operation.name}", self.runs)
@@ -1219,42 +1222,63 @@ class Validation:
         for name, fields in without_projections(self.baseline.diff(now, self.names)).items():
             yield f"{when} this operation: {name} changed: {', '.join(fields)}."
 
-    def check_late_notices(self, lines: Sequence[OutboxLine], at: datetime, failures: list[str]) -> None:
-        """Check each copied item once per day. Mark only the lines that agree with the copy."""
-        notices = [(producer, line) for line in lines if (producer := late_recipient(line))]
-        if not notices:
-            return
+    def finish_late_day(self, failures: list[str]) -> None:
+        failures.extend(f"Missing late line for {producer}. {text}" for producer, text in sorted(self.open_lines))
+        self.open_lines.clear()
+
+    def check_late_notices(self, lines: Sequence[OutboxLine], at: datetime, before: StoreSnapshot, failures: list[str]) -> None:
+        """Keep the lines of each producer open across failed sends and short runs of the job."""
         zone = user_zone()
         day = at.astimezone(zone).date().isoformat()
-        missing: set[tuple[str, str]] = set()
-        if day not in self.late_days:
+        notices = [(producer, line) for line in lines if (producer := late_recipient(line))]
+        if day != self.late_day:
+            self.finish_late_day(failures)
+            if not notices:
+                return
+            self.late_day = day
+            self.accepted.clear()
+            self.optional_lines.clear()
             members = staff.local_snapshot()
+            end = the_list.now()
             for row in the_list.display_list_records(include_closed=False):
                 item = row.item
                 if item.number in self.names.items or members.by_id(item.producer) is None:
                     continue
-                if reason := the_list.late_reason(item, at, zone=zone):
-                    missing.add((item.producer, f"L{item.number} {item.title[:80]} — {reason}"))
-            self.late_days.add(day)
-        seen: set[str] = set()
+                # The workflow scan can add items after the job sends the notices.
+                if Path(row.keeper, "list", f"{item.id}.md") not in before.stamps:
+                    continue
+                model = list_settings.Model.OLD
+                if item.question_kind is list_records.QuestionItemKind.TO_NATE and not the_list.has_open_followup(item):
+                    model = list_settings.read_model(list_records.folder(row.keeper))
+                reason = the_list.late_reason(item, at, zone=zone, model=model)
+                target = self.open_lines if reason else self.optional_lines
+                if reason or (reason := the_list.late_reason(item, end, zone=zone, model=model)):
+                    target.add((item.producer, f"L{item.number} {item.title[:80]} — {reason}"))
         for producer, notice in notices:
             heading, *items = notice["text"].split("\n")
             arguments = notice["arguments"]
-            if (producer in seen or arguments[:2] != ["--to", producer] or f"list-late:{day}:{producer}" not in arguments
+            if (producer in self.accepted or arguments[:2] != ["--to", producer] or f"list-late:{day}:{producer}" not in arguments
                     or heading != f"Late Working items for {day} ({len(items)})" or not items):
                 failures.append(f"Wrong late notice for {producer} on {day}. {notice['text']}")
-            seen.add(producer)
+            matched: set[tuple[str, str]] = set()
             for index, text in enumerate(items):
                 number = re.match(r"L(\d+) ", text)
                 if number and int(number[1]) in self.names.items:
                     continue
-                if (producer, text) in missing:
-                    missing.remove((producer, text))
-                    items[index] = f"Copied {text}"
-                else:
+                pair = producer, text
+                if pair in matched or pair not in self.open_lines and pair not in self.optional_lines:
                     failures.append(f"Unexpected late line for {producer}. {text}")
+                else:
+                    matched.add(pair)
+                    items[index] = f"Copied {text}"
+            if not failed_send(notice):
+                self.accepted.add(producer)
+                self.open_lines.difference_update(matched)
             notice["text"] = "\n".join((heading, *items))
-        failures.extend(f"Missing late line for {producer}. {text}" for producer, text in sorted(missing))
+        if self.open_lines:
+            complete = list_records.folder(staff.list_keeper_id()) / ".late-working/complete"
+            if complete.is_file() and complete.read_text().strip() == day:
+                self.finish_late_day(failures)
 
     def late_sends(self, end: int, when: str) -> Generator[str]:
         """Name each message after the last operation. Leave out the fault messages of the copied List."""
@@ -1324,7 +1348,8 @@ class Validation:
                 self.outbox_read = end
                 if isinstance(action, FileQuestion):
                     self.reply_command = question_reply(lines)
-                self.check_late_notices(lines, at, failures)
+                if ready:
+                    self.check_late_notices(lines, at, before, failures)
                 sent = self.names.normalize(one_failure_each(lines) if isinstance(action, FailedSend) else lines)
         with collect("work", failures):
             work = self.names.normalize(work_read(self.items, self.roles, self.owners))
@@ -1356,6 +1381,7 @@ class Validation:
         if not self.baseline.root.exists():
             return result
         failures: list[str] = []
+        self.finish_late_day(failures)
         with collect("pages", failures):
             self.pages.finish()
         with collect("records", failures):
@@ -1390,6 +1416,13 @@ def settle_copied_notices() -> None:
 
     for row in the_list.display_list_records(include_closed=True):
         for notice in the_list.feedback_requests(row.item).values():
+            priority = notice.priority
+            if isinstance(priority, list_records.PriorityWordsRequest) and priority.save is list_records.PriorityWordsSave.PREPARED:
+                request = notice.request.removesuffix("-words")
+                recovered = the_list.recover_priority_words(row.keeper, row.item.id, request, wait=True)
+                if not isinstance(recovered, list_records.PageFeedback):
+                    continue
+                notice = recovered
             if list_page.feedback_waits(notice):
                 the_list.deliver_feedback(row.keeper, row.item.id, notice.request, sent,
                                           retry_words=notice.action_words_unconfirmed)

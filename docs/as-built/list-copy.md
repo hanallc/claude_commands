@@ -231,7 +231,10 @@ The output of `compare` has one line `<operation>: <part>` for each difference. 
 Only `scripts/list_copy/compare_rules.py` defines which differences the comparison accepts.
 The report uses test item names in plan results and found work answers.
 Each run checks the late notices against the copied List. It marks each matching line with `Copied`.
-A missing, wrong or extra line fails the operation.
+The check excludes items that the workflow scan adds after the notices.
+If an ETA passes during the operation, the notice can include or omit that item.
+A wrong or extra line fails the operation. A failed send leaves the lines open for another attempt.
+The run reports missing lines when the job completes the day, the day changes, or the part ends.
 
 The error stream reports each real producer who gets a late notice in only one report.
 The notes identify differences between the two copies. They do not change the exit code.
