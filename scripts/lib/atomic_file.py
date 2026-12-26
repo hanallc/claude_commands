@@ -86,9 +86,10 @@ def remove_dead_temporary_files(path: Path) -> None:
 
 @contextmanager
 def _flushed_temporary_file(path: Path, content: str | bytes, *, mode: int = 0o600,
-                            staging: StagingFile = StagingFile.UNIQUE) -> Generator[Path]:
+                            staging: StagingFile = StagingFile.UNIQUE, make_folder: bool = True) -> Generator[Path]:
     """Keep a complete, private sibling file until publication finishes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if make_folder:
+        path.parent.mkdir(parents=True, exist_ok=True)
     if staging in (StagingFile.WRITER_LOCKED, StagingFile.WRITER_LOCKED_REBUILDABLE):
         temporary = path.with_name(f".{path.name}.0.locked.tmp")
         temporary.unlink(missing_ok=True)
@@ -136,9 +137,12 @@ def prepared_replacement(path: Path, content: str | bytes, *, mode: int) -> Gene
 
 
 def write_text_atomic(path: Path, text: str, *, new_file_mode: int | None = None,
-                      before_replace: Callable[[], None] | None = None) -> None:
-    """Publish complete text; preserve existing permissions or use the supplied mode for a new file."""
-    _write_atomic(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
+                      before_replace: Callable[[], None] | None = None, make_folder: bool = True) -> None:
+    """Publish complete text and preserve existing permissions. Use new_file_mode for a new file.
+
+    With make_folder=False, a missing parent folder raises FileNotFoundError.
+    """
+    _write_atomic(path, text, new_file_mode=new_file_mode, before_replace=before_replace, make_folder=make_folder)
 
 
 def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None,
@@ -176,11 +180,12 @@ def _default_permissions(path: Path) -> int:
 
 def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
                   new_file_mode: int | None = None, staging: StagingFile = StagingFile.UNIQUE,
-                  before_replace: Callable[[], None] | None = None) -> None:
+                  before_replace: Callable[[], None] | None = None, make_folder: bool = True) -> None:
     """Own the single replacement boundary for text and binary evidence."""
     replaced = False
     try:
-        with _flushed_temporary_file(path, content, mode=mode if mode is not None else 0o600, staging=staging) as temporary:
+        with _flushed_temporary_file(path, content, mode=mode if mode is not None else 0o600,
+                                     staging=staging, make_folder=make_folder) as temporary:
             if mode is None:
                 try:
                     mode = path.stat().st_mode
@@ -194,6 +199,8 @@ def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
             if staging is not StagingFile.WRITER_LOCKED_REBUILDABLE:
                 sync_folder(path.parent)
     except OSError as error:
+        if not make_folder and isinstance(error, FileNotFoundError) and not path.parent.exists():
+            raise
         failure = AtomicDurabilityUnconfirmed if replaced else AtomicPublicationFailed
         state = "new content visible; durability unconfirmed" if replaced else "not replaced; previous content retained"
         raise failure(error.errno, f"{state}: {error}", str(path)) from error
