@@ -2553,6 +2553,9 @@ class SendTests(SendFixture):
                     self.assertEqual(send.main(args), 0)
                 self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
                 self.assertNotIn("Delivery failed", output.getvalue())
+                entry, = send.read_queue(send.queue_for(address))
+                self.assertEqual((entry["key"], entry["text"]), (key, key))
+                self.assertEqual(stop.call_count, 1 if options else 0)
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(send.main(args), 0)
                 if options:
@@ -2560,8 +2563,6 @@ class SendTests(SendFixture):
                                                  f"delivery {key} to {address}: no receipt")
                 else:
                     stop.assert_not_called()
-            entry, = send.read_queue(send.queue_for(address))
-            self.assertEqual((entry["key"], entry["text"]), (key, key))
             self.assertIn(key, send.pending(address))
             self.assertEqual(send.pending(address), "")
         self.assertEqual(len(self.relayed), 2)

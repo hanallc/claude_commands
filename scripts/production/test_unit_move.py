@@ -2263,8 +2263,16 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
             self.live = False
             return not self.starts or stopped
 
+        def wait_for_rows(_observe: object, _wanted: object, *, running: bool) -> bool:
+            if not self.starts:
+                return True
+            if not running:
+                clock.return_value = 100 + wait
+            return False
+
         with (self.native_session(), mock.patch.object(restart, "stop_row", side_effect=stop_row),
-              mock.patch.object(unit_move, "_wait_folder_rows", side_effect=[True, False, False]),
+              mock.patch.object(time, "monotonic", return_value=100) as clock,
+              mock.patch.object(unit_move, "_wait_folder_rows", side_effect=wait_for_rows),
               mock.patch.object(limit_stops, "record") as stop):
             result = self.move_showrunner()
         self.assertIn("the session did not stop for rollback", result.stderr)
@@ -2280,7 +2288,7 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.check_rollback_stop(stopped=False, wait=1, records=0)
 
     def test_rollback_skips_the_record_for_a_shorter_command_deadline(self) -> None:
-        self.check_rollback_stop(stopped=True, wait=120, records=0)
+        self.check_rollback_stop(stopped=True, wait=60, records=0)
 
     def test_showrunner_move_rolls_back_after_a_resume_failure(self) -> None:
         transcript = self.transcript_folder / f"{self.showrunner.current_session}.jsonl"

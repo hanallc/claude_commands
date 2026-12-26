@@ -1856,9 +1856,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                             if latest is None or not stop_row(latest, client):
                                 raise RenameRefused(refusal)
                             stop_limit = conf.read("production").number("rename_run_stop_wait_seconds")
-                            remaining = worker_lifecycle.effective_deadline() - time.monotonic()
                             if not _wait_folder_rows(observe, {row.id}, running=False):
-                                if remaining >= stop_limit:
+                                if time.monotonic() < worker_lifecycle.effective_deadline():
                                     limit_stops.record(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"),
                                                        stop_limit, f"Rollback could not stop {row.name}")
                                 raise RenameRefused(refusal)

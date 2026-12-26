@@ -487,6 +487,11 @@ def claude_account_model(model: str, home: Path, timeout: float) -> str:
     return selected
 
 
+def _profile_call_allowance(timeout: float, began: float) -> float:
+    """Measure the time available to Herdr even if the outer deadline has passed."""
+    return min(timeout, max(0.0, worker_lifecycle.effective_deadline() - began))
+
+
 def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: herdr.Herdr, *,
                               started_at: datetime) -> ProvedSwitchDestination:
     """Bind a new launch or verify the native ID saved for this pane."""
@@ -522,17 +527,18 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         limit = limit_stops.ConfigLimit("shutdown", "start_seconds")
         work = f"Profile move of {launch.member.name} has no confirmed start"
         began = time.monotonic()
+        allowed = _profile_call_allowance(timeout, began)
         try:
             started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal),
                 environment, launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(), int(timeout * 1000),
                 agent=launch.member.id, client=client,
                 agent_name=launch.agent_name or herdr.AgentNameSource.MEMBER_REFERENCE, configured=configured)
         except Exception:
-            limit_stops.record_spent(limit, timeout, timeout, time.monotonic() - began, work)
+            limit_stops.record_spent(limit, timeout, allowed, time.monotonic() - began, work)
             raise
         if (not isinstance(started.outcome, (herdr.PromptSubmissionNotRequired, herdr.ClaudeTrustNotWritten))
                 and started.outcome.state != "confirmed"):
-            limit_stops.record_spent(limit, timeout, timeout, time.monotonic() - began, work)
+            limit_stops.record_spent(limit, timeout, allowed, time.monotonic() - began, work)
         if isinstance(started.outcome, herdr.AgentNotStarted) and isinstance(client.pane_activity(pane), herdr.PaneAtShell):
             raise ProfileDestinationNotStarted(started.outcome.reason)
         if isinstance(started.outcome, herdr.PromptNotSubmitted):
@@ -706,13 +712,14 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         opening = herdr.OpeningPrompt(text, herdr.SessionTranscript(launch.home.path, published.current_session))
         saved_pane.verify(client)
         began = time.monotonic()
+        allowed = _profile_call_allowance(timeout, began)
         try:
             outcome = client.submit_opening_prompt(pane, opening, since, int(timeout * 1000))
         except Exception:
-            _record_profile_prompt_stop(published, timeout, timeout, began)
+            _record_profile_prompt_stop(published, timeout, allowed, began)
             raise
         if isinstance(outcome, herdr.PromptNotSubmitted):
-            _record_profile_prompt_stop(published, timeout, timeout, began)
+            _record_profile_prompt_stop(published, timeout, allowed, began)
     if not isinstance(outcome, herdr.PromptNotSubmitted) and not isinstance(published.paused, staff.Paused):
         worker_switch.confirm_task(published, task)
     return outcome

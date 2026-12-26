@@ -132,8 +132,9 @@ class ProfileSwitchPaneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _ = write_config_fixture(root / "shutdown.conf", "start_seconds=5\n")
-            cases: tuple[tuple[staff.NativeFamily, str, int, int], ...] = (
+            cases: tuple[tuple[staff.NativeFamily, str, float, float], ...] = (
                     ("claude", "launch", 10, 5), ("claude", "launch", 10, 1),
+                    ("claude", "launch", 4.999, 5.002), ("claude", "prompt", 4.999, 5.002),
                     ("claude", "prompt", 10, 5), ("codex", "prompt", 10, 5), ("codex", "prompt", 2, 5))
             for family, action, budget, elapsed in cases:
                 account = (accounts.CodexWorkersAccount("codex1", root) if family == "codex"
@@ -163,7 +164,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                         method = "prompt" if family == "codex" else "submit_opening_prompt"
                         with patch.object(client, method, side_effect=fail), self.assertRaises(TimeoutError):
                             _ = restart.resume_profile_work(launch, member, pane.pane, member, "claude", "move", at, client)
-                    if budget >= 5 and elapsed == 5:
+                    if budget >= 5 and elapsed >= 5:
                         stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "start_seconds"), 5, ANY)
                         self.assertIn(member.name, cast(str, stop.call_args.args[2]))
                     else:
