@@ -38,7 +38,7 @@ _PLANNED = {"eta", "next_check", "scheduled_check", "not_before", "parked_until"
             "schedule", "start", "repeat", "exceptions", "reasons"}
 _ITEM_FIELDS = {"number", "item", "part_of", "related_to", "blocked_by", "items", "earlier"}
 _TIME = r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)"
-_ITEM_PREFIX = r"\b(?:L|[Ii]tem |[Pp]lan |[Ll]ist )"
+_ITEM_PREFIX = r"\b(?:L|[Ii]tem |[Pp]lan |List )"
 _REFERENCE = re.compile(
     rf"(?P<time>{_TIME})"
     + r"|(?P<shown>[A-Z][a-z]{2} [0-3][0-9], [0-9]{4}, [0-2][0-9]:[0-5][0-9]) (?P<zone>[+-][0-9]{2}(?:[0-9]{2})?|[A-Z]{2,5})"

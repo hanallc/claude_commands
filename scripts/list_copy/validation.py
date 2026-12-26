@@ -1307,13 +1307,16 @@ def first_operations(part: Part, first: int) -> tuple[Operation, ...]:
 
 def close_copied_scan(keeper: staff.StaffId) -> None:
     # The validation clock makes the daily scan due. Its results depend on the items in the copy.
-    state = workflow_scan_job.read_state(list_records.folder(keeper))
-    if isinstance(state, workflow_scan_job.NoScan) or state.ended:
+    store = list_records.item_store(keeper)
+    state = workflow_scan_job.read_state(store.folder())
+    # The scan saves its number before its item, and its end before the close. The copy can hold either half.
+    if isinstance(state, workflow_scan_job.NoScan) or not store.path(f"L{state.scheduled}").is_file():
         return
-    identity = f"L{state.scheduled}"
-    if list_records.load(keeper, identity).state is not list_records.ItemState.CLOSED:
-        _ = the_list.close(keeper, identity, "Skip the daily scan during validation.",
-                           source="List validation", schedule_scope=the_list.ScheduleScope.ALL)
+    scan = list_records.load(keeper, f"L{state.scheduled}")
+    if scan.state is not list_records.ItemState.CLOSED:
+        repeated = isinstance(scan.schedule, list_records.ScheduledSeries)
+        _ = the_list.close(keeper, scan.id, "Skip the daily scan during validation.", source="List validation",
+                           schedule_scope=the_list.ScheduleScope.ALL if repeated else the_list.ScheduleScope.UNSPECIFIED)
 
 
 def main(revision: str, part: Part, first: int) -> int:

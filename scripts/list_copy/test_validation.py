@@ -238,6 +238,7 @@ class ResultTests(unittest.TestCase):
                            "exceptions": [{"number": number, "start": "+259200s"}]}
                 actual = names.normalize({
                     "message": f"List {number} changed type.",
+                    "words": f"Check the list {number} times.",
                     "schedule": json.dumps(schedule),
                     "log": [{"time": opened.isoformat(), "schedule": schedule}],
                     "eta": {"after": "2030-01-01/2030-01-01T06:00Z"},
@@ -249,6 +250,7 @@ class ResultTests(unittest.TestCase):
                 })
                 self.assertEqual(actual, {
                     "message": "repair changed type.",
+                    "words": f"Check the list {number} times.",
                     "schedule": json.dumps(planned),
                     "log": [{"time": "add", "schedule": planned}],
                     "eta": {"after": "+18000s/+21600s"},
@@ -465,26 +467,49 @@ class WorkReadTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    def test_a_scheduled_turn_leaves_the_copied_scan_unchanged(self) -> None:
+    def copied_scan(self) -> test_workflow_scan_job.WorkflowScanJobTests:
         fixture = test_workflow_scan_job.WorkflowScanJobTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
+        return fixture
+
+    def test_a_scheduled_turn_leaves_the_copied_scan_unchanged(self) -> None:
         keeper = test_workflow_scan_job.KEEPER
+        for name in ("repeated", "ended before its close", "one run"):
+            with self.subTest(scan=name):
+                fixture = self.copied_scan()
+                folder = list_records.folder(keeper)
+                scan = workflow_scan_job.start(keeper)
+                assert isinstance(scan, list_records.ListItem)
+                if name == "ended before its close":
+                    replace(fixture.state(), ended=True).save(folder)
+                elif name == "one run":
+                    scan = fixture.ordinary(1)
+                    replace(fixture.state(), scheduled=scan.number).save(folder)
+                    _ = the_list.close(keeper, f"L{scan.number - 1}", "Use one run.", source="test",
+                                       schedule_scope=the_list.ScheduleScope.ALL)
+                state = fixture.state()
+                validation.close_copied_scan(keeper)
+                before = list_records.load(keeper, scan.id)
+                self.assertIs(before.state, list_records.ItemState.CLOSED)
+                with redirect_stderr(io.StringIO()) as errors:
+                    fixture.fire(2)
+                self.assertEqual(errors.getvalue(), "")
+                self.assertEqual(fixture.state(), state)
+                self.assertEqual(list_records.load(keeper, scan.id), before)
+                fixture.doCleanups()
+
+    def test_a_copy_with_no_scan_item_stays_unchanged(self) -> None:
+        keeper = test_workflow_scan_job.KEEPER
+        _ = self.copied_scan()
         folder = list_records.folder(keeper)
-        with self.subTest(scan="absent"):
-            validation.close_copied_scan(keeper)
-            self.assertIs(workflow_scan_job.read_state(folder), workflow_scan_job.NoScan.ABSENT)
-        scan = workflow_scan_job.start(keeper)
-        assert isinstance(scan, list_records.ListItem)
-        state = fixture.state()
         validation.close_copied_scan(keeper)
-        before = list_records.load(keeper, scan.id)
-        self.assertIs(before.state, list_records.ItemState.CLOSED)
-        with redirect_stderr(io.StringIO()) as errors:
-            fixture.fire(1)
-        self.assertEqual(errors.getvalue(), "")
-        self.assertEqual(fixture.state(), state)
-        self.assertEqual(list_records.load(keeper, scan.id), before)
+        self.assertIs(workflow_scan_job.read_state(folder), workflow_scan_job.NoScan.ABSENT)
+        # The scan saves the number before it writes the item.
+        reserved = workflow_scan_job.ScanState(41, the_list.now().date())
+        reserved.save(folder)
+        validation.close_copied_scan(keeper)
+        self.assertEqual(workflow_scan_job.read_state(folder), reserved)
 
     def test_placeholders_give_the_values_of_the_operation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
