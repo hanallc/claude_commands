@@ -8,7 +8,7 @@ import shutil
 import sys
 import weakref
 import zlib
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
@@ -24,16 +24,19 @@ from unittest import mock
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from scripts.agents.remote import local_machine
 from scripts.lib import after_locks, conf, file_lock, urgency
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
 from scripts.production import list_exchange, list_records as records, list_settings, new_records, old_changes, record_store, the_list
+from scripts.production import proposal_issue, proposal_move, tidy_wrapped
 from scripts.production import staff, unrouted_alert, update_registration
 from scripts.production.item_refs import Visible
 from scripts.production.staff_test_support import production_staff_record
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
+from scripts.review_links import decision_store, new_item_dialog, review_items, review_submissions
 from scripts.review_links import answer_sources, change_page, image_store, review_actions, review_events, review_later
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, ListPageFixture
 
@@ -798,6 +801,185 @@ class ItemWrites(ListPageFixture):
             line, = review.take_back_changes([merge], self.root)
         self.assertIn("took back " + native, line)
         self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], review.WITHDRAWN)
+
+    @contextmanager
+    def concurrent_save[T](self, save: Callable[[], T], ready: Event, resume: Event) -> Generator[Future[T]]:
+        """Release the worker even if the second save fails before it requests the lock."""
+        with ThreadPoolExecutor(1) as worker:
+            result = worker.submit(Context().run, save)
+            result.add_done_callback(lambda _: ready.set())
+            try:
+                self.assertTrue(ready.wait(TEST_HANG_GUARD_SECS))
+                if result.done():
+                    _ = result.result()
+                    self.fail("The first save missed the lock.")
+                yield result
+            finally:
+                resume.set()
+            _ = result.result(TEST_HANG_GUARD_SECS)
+
+    def test_take_back_during_registration(self) -> None:
+        native = self.native()
+        merge = "bcdef123" + "0" * 32
+        image_lock = review.image_reference_lock
+        registering, withdrawing = Event(), Event()
+        caller = current_thread()
+
+        @contextmanager
+        def images() -> Generator[None]:
+            if current_thread() is caller:
+                if not withdrawing.is_set():
+                    withdrawing.set()
+                    self.assertFalse(record_store.holds_list_lock())
+                with image_lock():
+                    yield
+            else:
+                with image_lock():
+                    registering.set()
+                    self.assertTrue(withdrawing.wait(TEST_HANG_GUARD_SECS))
+                    yield
+
+        def register() -> list[str]:
+            shot = self.root / "light.png"
+            _ = shot.write_bytes(b"light")
+            change = Visible("New light", "Press it", "A green light.", image=image_store.register_change(shot))
+            return review.append_rows(self.path, [change], MOMENT.date(), "", self.root, producers=[MORTY.id],
+                                      record=staff.snapshot(), bind_items=True)
+
+        with (patch.object(review, "image_reference_lock", images),
+              patch.object(delivery_store, "records_for_merge", return_value=[True]),
+              self.concurrent_save(register, registering, withdrawing)):
+            line, = Context().run(review.take_back_changes, [merge], self.root)
+        self.assertIn("took back " + native, line)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], review.WITHDRAWN)
+        self.assertIn("New light", [row["Change"] for row in review.pending(self.path)])
+
+    def linked_proposal(self, extra: str = "") -> tuple[Path, str]:
+        path = record_store.state_root() / OWNER.id / "proposals/P1.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(f"---\nproposal_id: P1\nproduction_id: {OWNER.id}\nproposed_by: {OWNER.id}\n"
+                            + "tags: [issue, proposal]\nstatus: open\nstage: backlog\nreview_state: waiting\n"
+                            + f"waiting_why: Which switch?\n{extra}---\n\nUse the blue switch.\n")
+        item = self.add("Switch", records.ItemState.NEW, item_type=records.ItemType.PROPOSAL)
+        self.identity = item.id
+        key = f"proposal/{path}"
+        linked = the_list.link(MORTY.id, item.id, (key,), source="nate")
+        source: proposal_move.ProposalSource = {"key": key, "path": str(path), "digest": proposal_move.digest(key, path),
+                                                "group": "title only"}
+        proposal_move.save(MORTY.id, item.id, proposal_move.read(source, linked))
+        list_settings.write_routes(records.folder(MORTY.id), {list_settings.Family.PROPOSALS: list_settings.Route.MOVED})
+        return path, self.native()
+
+    def close_during_save[T](self, path: Path, native: str, save: Callable[[], T], *, later: bool) -> T:
+        caller = current_thread()
+        saved, closing = Event(), Event()
+        target = (review_later.path().with_suffix(".lock") if later else
+                  change_routing.review_root().resolve() / ".review-link-delivery.lock")
+        exclusive = file_lock.exclusive
+        held: list[file_lock.LockAvailability] = []
+
+        @contextmanager
+        def overlap(lock: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if lock == target and current_thread() is caller:
+                issue, = (self.root / ".local/state/proposal-issue/locks").glob("*.lock")
+                held.append(file_lock.probe_existing_exclusive(issue))
+                closing.set()
+            with exclusive(lock, wait=wait) as result:
+                yield result
+                if lock == target and current_thread() is not caller:
+                    # The page refuses an answer after the close. Keep its lock after the answer saves.
+                    saved.set()
+                    self.assertTrue(closing.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(file_lock, "exclusive", overlap),
+              patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[]),
+              self.concurrent_save(save, saved, closing) as result):
+            _ = Context().run(proposal_issue.edit, path, {"status": "closed"}, MOMENT.date())
+        self.assertEqual(held, [file_lock.LockAvailability.AVAILABLE])
+        self.assertIs(self.saved().state, records.ItemState.CLOSED)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+        return result.result()
+
+    def test_proposal_close_during_answer(self) -> None:
+        path, native = self.linked_proposal()
+        item = review_items.issue_item(proposal_issue.read_proposal(path), OWNER.id, staff.snapshot(),
+                                       zone=ZoneInfo("America/New_York"))
+        status = change_page.DeliveryStatus(change_routing.review_root())
+        answer = decision_store.prepare_answer(item, OWNER.name)
+
+        def reply() -> bool:
+            with status.locked():
+                return answer("Use blue.")
+
+        self.assertTrue(self.close_during_save(path, native, reply, later=False))
+        self.assertEqual(proposal_issue.review_log(proposal_issue.read_proposal(path))[-1].words, "Answer: Use blue.")
+
+    def test_proposal_close_during_proof_move(self) -> None:
+        submission: dict[str, object] = {"request_id": "request-1", "request_digest": "a" * 64, "evidence": {"kind": "none"},
+                                       "images": [], "reply_token": "r" + "b" * 42}
+        path, native = self.linked_proposal(f"review_submission: {json.dumps(submission)}\n")
+        _ = self.open_check(native)
+        review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+
+        def move() -> tuple[int, int]:
+            return review_submissions.move_reply_proofs(staff.snapshot(), dry_run=False)
+
+        self.assertEqual(self.close_during_save(path, native, move, later=True), (1, 1))
+        self.assertNotIn("reply_token", proposal_issue.read_proposal(path).value("review_submission"))
+        self.assertNotIn(native, review_later.times())
+
+    def test_refusal_close_during_question_transfer(self) -> None:
+        folder = records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        doc = self.root / "sdlc.md"
+        _ = doc.write_text("> **Status: PRODUCTION — running.**\n- **Merge branch:** main\n")
+        owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))
+        members = staff.StaffSnapshot((MORTY, DWIGHT, owner))
+        _ = staff.record_path().write_text(members.encode())
+        sent = review_submissions.submit(new_item_dialog.NewItemRequest(
+            f"r1-{1:032x}-question-{MORTY.id}", new_item_dialog.SubmissionKind.QUESTION, MORTY.id,
+            "Which layout should I use?", new_item_dialog.NoEvidence()))
+        refusal = update_registration.QuestionRecord(the_list.allocate_question(DWIGHT.id, members), owner.id, DWIGHT.id,
+            update_registration.OutstandingItem(since=MOMENT.strftime("%Y-%m-%dT%H:%M"), text="The unit needs approval.",
+                asked_by=DWIGHT.id, question="May the unit continue?", permission_refusals=["fixture"], review_id="Q2"), "open")
+        answer_sources.create_question(refusal, members)
+        first = records.load_question_item(refusal.path)
+        follower = the_list.make_work_item(MORTY.id, registered_question().path.stem, the_list.WorkItemKind.TASK,
+                                           source=records.PAGE_SOURCE, assignment=the_list.TaskAssignment(OWNER.id, "switch"))
+        _ = the_list.wait_after(MORTY.id, follower.id, (first.number,), "", source=OWNER.name)
+        earlier = update_registration.outstanding_path_for_owner(MORTY.id)
+        later = update_registration.outstanding_path_for_owner(owner.id)
+        caller = current_thread()
+        wrapping, starting = Event(), Event()
+        lock = update_registration.outstanding_lock
+        held: list[file_lock.LockAvailability] = []
+
+        @contextmanager
+        def owners(path: Path, *, existing_only: bool = False, wait: bool = True) -> Generator[None]:
+            if current_thread() is caller and path == earlier and not starting.is_set():
+                held.append(file_lock.probe_existing_exclusive(later.with_suffix(".lock")))
+                starting.set()
+                self.assertEqual(held, [file_lock.LockAvailability.AVAILABLE])
+            if current_thread() is not caller and path == later:
+                wrapping.set()
+                self.assertTrue(starting.wait(TEST_HANG_GUARD_SECS))
+            with lock(path, existing_only=existing_only, wait=wait):
+                yield
+
+        def wrap() -> None:
+            tidy_wrapped.keep_open_review_items(owner, (MORTY.id,), None, update_registration.QuestionStaff.for_record(members))
+
+        with (patch.object(update_registration, "outstanding_lock", owners),
+              patch.object(the_list, "_send_assignment_notice", return_value=the_list.AssignmentDelivery.ACCEPTED) as notice,
+              self.concurrent_save(wrap, wrapping, starting)):
+            _ = Context().run(the_list.close, MORTY.id, first.id, "Stopped in Studio.", source=records.PAGE_SOURCE)
+        self.assertEqual(held, [file_lock.LockAvailability.AVAILABLE])
+        self.assertIs(records.load_question_item(refusal.path).state, records.ItemState.CLOSED)
+        self.assertIs(records.load(MORTY.id, follower.id).state, records.ItemState.WORKING)
+        self.assertEqual(update_registration.read_review_question(sent.path).owner, owner.id)
+        notice.assert_called_once()
 
     def test_take_back_during_a_press(self) -> None:
         native = self.native()

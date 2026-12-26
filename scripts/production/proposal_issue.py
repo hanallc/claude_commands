@@ -25,7 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -35,7 +35,7 @@ from typing import Protocol, cast
 from scripts.list_stop.admission import admitted
 from scripts.console_text import check as console_text
 
-from scripts.lib import atomic_file, urgency  # noqa: E402
+from scripts.lib import after_locks, atomic_file, urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production.issues import PROPOSAL_TAG, Issue, frontmatter, header_fields, issue_text_header
 from scripts.production import list_exchange, list_records, list_settings, new_item_answer, new_records, record_store, staff, unit_names
@@ -320,11 +320,11 @@ def _path_lock(path: Path, existing_only: bool) -> Generator[None]:
     digest = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
     lock_path = folder / f"proposal-issue-{digest}.lock"
     if existing_only:
-        with atomic_file.existing_writer_lock(lock_path):
+        with after_locks.lock_scope(), atomic_file.existing_writer_lock(lock_path):
             yield
         return
     folder.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a") as lock:
+    with after_locks.lock_scope(), lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -1048,6 +1048,8 @@ def proposal_message(key: str, position: int, who: str, words: str,
 
 
 class ProposalWriter(Protocol):
+    def save_with_answer_recovery[T](self, save: Callable[[], T]) -> T: ...
+
     def save_proposal(self, keeper: staff.StaffId, identity: str,
                       change: Callable[[list_records.ListItem], list_records.ListItem]) -> None: ...
 
@@ -1216,7 +1218,14 @@ def _clear_waiting_mark(text: str, path: Path) -> tuple[str, list[str]]:
 
 @admitted
 def edit(path: Path, fields: dict[str, str], today: date, *, check: Callable[[], object] | None = None) -> list[str]:
-    """Set the fields and date_modified in the issue at path. Returns the keys whose lines changed."""
+    """Set the fields and date_modified. Return the keys that changed."""
+    save = partial(_edit, path, fields, today, check)
+    if fields.get("status") == "closed" and on_list(path):
+        return list_writer().save_with_answer_recovery(save)
+    return save()
+
+
+def _edit(path: Path, fields: dict[str, str], today: date, check: Callable[[], object] | None) -> list[str]:
     with issue_lock(path):
         if check is not None:
             _ = check()

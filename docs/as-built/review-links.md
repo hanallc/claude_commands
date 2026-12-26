@@ -6020,6 +6020,7 @@ It returns `VerdictSaved` with the output lines, or `VerdictRefused` with the re
 `save_verdict` serves the page and the `change_review.py verdict` command.
 Single and batch verdicts share the same stale-ID check.
 Both paths take the delivery lock before the list lock.
+When a merge fails, the withdrawal takes the delivery lock, the image lock and the List lock in that order.
 They check the current exchange and save while the delivery lock remains held.
 Batch verdicts use the validation message's ID in the `validation` field.
 A refused batch exchange leaves every list unchanged.

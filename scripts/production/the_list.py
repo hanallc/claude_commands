@@ -5002,7 +5002,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
                                          submission_question=submission_question, withdrawal=withdrawal,
                                          closing_source=closing_source)
     if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
-        _start_followers(destination.keeper, item)
+        after_locks.run_after_locks(partial(_start_followers, destination.keeper, item))
         initial = _closed_staff_prompt(item)
         if initial and confirmed_exchanges(key, destination, initial):
             _notify_question_asker(item, reservation, withdrawal, initial[0].asker, members)
@@ -6280,7 +6280,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     if before_done(result.item) and (
             isinstance(result, SavedEdit) and not before_done(result.before)
             or isinstance(result, UnchangedEdit) and _new_model(keeper) and not isinstance(what, _FollowerStart)):
-        _start_followers(keeper, result.item)
+        after_locks.run_after_locks(partial(_start_followers, keeper, result.item))
     return result
 
 
@@ -12531,7 +12531,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             return save_close(CloseWithoutRunSkip.ORDINARY)
         if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_staff_prompt(changed)):
             raise ListError("Cannot confirm the source question withdrawal. Repeat the close.")
-        _start_followers(keeper, changed)
+        after_locks.run_after_locks(partial(_start_followers, keeper, changed))
         reservation = locked.reservation
         notice_pending = isinstance(filing_close, update_registration.ListQuestionWithdrawal) and (
             _question_close_notice_pending(changed, reservation, filing_close, record.asker, members))

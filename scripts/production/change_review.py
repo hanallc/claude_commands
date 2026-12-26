@@ -4101,6 +4101,7 @@ def take_back_changes(merges: Iterable[str], production: Path) -> list[str]:
             try:
                 change_routing.review_root().mkdir(parents=True, exist_ok=True)
                 _ = locks.enter_context(review_delivery_lock(change_routing.review_root()))
+                _ = locks.enter_context(image_reference_lock())
                 _ = locks.enter_context(item_changes.take_back_batch(eligible))
             except (ChangeReviewError, OSError, ValueError) as error:
                 return [f"change review: {merge[:SHORT]} did not reach main; its entries stay: {error}" for merge in eligible]
