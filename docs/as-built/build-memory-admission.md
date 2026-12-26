@@ -3339,6 +3339,20 @@ Only the trace thread deletes an ended row, after it reads the row. A scope-loss
 The thread samples each running step every `sample.seconds`. A Mac test counter can start a trace before its first memory sample.
 Admission starts a remote trace when the caller consumes launch permission for an eligible Mac step, AWS gate test or Hana GPU step.
 
+After a reload, admission gives the trace thread the local reservations that still run.
+The thread matches each live file by reservation ID and compile reserve.
+For a scope, it also checks the publication time against the saved start.
+It reads the complete records and replaces a partial last line on the next write.
+It keeps the original header, sample counts, byte count, test start and first test reserve.
+If the trace lacks a test reserve, the next admission pass that reports one supplies it.
+At recovery, the thread reads up to the last 65,536 bytes of the Hana log or terminal capture for compile details.
+It ignores test markers in that prefix. The test phase record can supply the test start.
+The thread reads a log that appears after recovery from the start.
+A Hana trace without a new completion marker cannot supply a peak run.
+The chart shows a gap when samples span more than twice the original sample interval.
+A gap excludes the trace from peak runs. A shorter pause keeps the usual whole-run checks.
+The thread saves an incomplete copy with reason `RESTART` for an abandoned trace.
+
 For Mac placements, the thread shares each version of `mac-builds.json` across all attempts.
 It matches the placement label and the episode and attempt IDs. It excludes CI builds.
 Each sample sums the resident bytes of all matching build roots at `read_at`.
@@ -3365,7 +3379,7 @@ The feed uses the attempt ID in `RunningStep.trace_id` to read the same trace st
 Admission ends the trace when it records the terminal report, even if settlement continues.
 The trace thread checks the sample source once more. It ignores samples after the report time.
 A trace without an exit status cannot supply a peak run. A Spot retry or a change in vCPU count also excludes the run.
-After a restart, the thread saves the old segment and starts a new one with the same attempt ID and permission time.
+After a restart, the thread saves the old remote segment and starts a new one with the same attempt ID and permission time.
 The feed shows the chart again after the first new sample with a timestamp later than the restart.
 Neither segment can supply a peak run.
 If recovery removes a cached peak within the age limit, the feed reads all eligible files for that shape again.
