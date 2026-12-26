@@ -165,24 +165,22 @@ def pending_folder(mailbox: str) -> Path:
     return _mailboxes_folder() / mailbox / PENDING_FOLDER
 
 
-def has_mailboxes() -> bool:
-    """False if cargo-courier has no folder of mailboxes. A private record has no mailboxes."""
-    if "STAFF_FILE" in os.environ:
-        return False
-    try:
-        _ = _mailboxes_folder().stat()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        # The read of each mailbox reports the cause.
-        return True
-    return True
-
-
 def find_waiting(mailboxes: Iterable[str]) -> set[str]:
-    """The mailboxes with a message that waits. A folder that is not readable counts, and the first error gives one line."""
+    """The mailboxes with a message that waits. A folder that is not readable counts, and the first error gives one line.
+
+    A private record has no mailboxes. The names come from one read, because most members have no mailbox.
+    """
+    if "STAFF_FILE" in os.environ:
+        return set()
+    try:
+        present = set(os.listdir(_mailboxes_folder()))
+    except FileNotFoundError:
+        return set()
+    except OSError as error:
+        report_no_start(error)
+        return set(mailboxes)
     waiting, errors = set[str](), list[OSError]()
-    for name in mailboxes:
+    for name in present.intersection(mailboxes):
         try:
             with os.scandir(pending_folder(name)) as files:
                 if any(files):

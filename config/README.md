@@ -170,6 +170,9 @@ The job reads the current settings on each pass.
 ## waits.conf
 
 Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
+Do not add a wait limit to another config file. `scripts/lib/test_new_waits.py` fails if you do.
+`scripts/lib/old_time_keys.txt` names the older settings that this test permits. Add no line to it.
+When an old wait limit moves to `waits.conf`, remove its line from the list.
 Choose a kind or a size from the file.
 Use a key in the `# own` group only when its comment explains the separate limit.
 `wait_memory_limit_kb` is the most memory of one wait process, Pss plus swap.

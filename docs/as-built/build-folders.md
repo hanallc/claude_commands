@@ -24,7 +24,13 @@ The parent is `TMPDIR`, else `CARGO_TARGET_DIR`, else `target` in the root folde
 If the claim fails, the step prints one line and ends with exit 2.
 Verify gives `lint/invoke.sh` its own `verify` tool folder, so a Verify run has one folder.
 The background sweep can outlive the run, so it claims its own `lint-run` folder below its stamp folder.
-Two early files of Verify (`verify-plan.*` and `verify-helper.*`) are in the same parent, because Verify makes them before it claims the folder. Its `verify-exit.*` and `verify-result.*` files are there too, because Verify needs them after the removal of the folder. After a KILL, these early and late files stay. The `verify-tree` tool folder has the same parent.
+Two early files of Verify (`verify-plan.*` and `verify-helper.*`) are in the same parent, because Verify makes them before it claims the folder.
+Its `verify-exit.*` and `verify-result.*` files are there too, because Verify needs them after the removal of the folder.
+Each name holds the process id of the run (`verify-exit.<process id>.<random>`).
+A run removes its files at its end, also when it only starts a detached run or refuses its arguments.
+After a KILL, the next run with the same parent removes the files whose process does not run, with the `.signal` file of the helper.
+Without a next run with that parent, the files stay.
+The `verify-tree` tool folder has the same parent.
 
 AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
 The `cpu-gate-image` tool folder lasts for the upload scope.
@@ -1123,7 +1129,8 @@ A folder with no proof gets no record and stays. The command prints its reason.
 `end_old_phases.py` ends the open phases that had no event for `work_folder.keep_days` days, because an open phase keeps its folder.
 `scripts/direct/end_old_phases.py <unit> --dry-run` prints each such phase with its answer. `--all` covers each unit. Without `--dry-run`, the command ends the phases. It removes no file.
 - A pass, a wait, a file claim, an open List item or a commit that is not on main keeps the phase open. The newest open phase of a unit stays open.
-- A Closed item or a commit on main ends the phase as completed. A phase with no item and no commit ends as dropped.
+- A Closed item or a commit on main ends the phase as completed. A phase with no item, no commit and no style ticket ends as dropped.
+- The style ledger gives the answer for the phase of a style ticket with no item and no commit. A merged ticket ends the phase as completed, and a dropped ticket ends it as dropped. For each other answer, the phase stays open.
 - The work record ends at the time of the command, so the folder stays for `work_folder.keep_days` more days.
 `tmp_sweep.py --work <List item or id>` prints the same judgment for the folders of one piece of work. It removes nothing.
 Remove mode requires `ended-work-folder-removal-proof.json` and nate's approval of `ended-work-folder`.
