@@ -955,7 +955,7 @@ async function resume(id,pressedAt){
             self.assertGreaterEqual(self.confirmations[0][2], 120000)
 
     def test_a_confirmed_press_is_saved_only_with_the_facts_of_its_reply(self) -> None:
-        self.pages["/resume"] = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+        page = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
 (async()=>{
  const id='c'.repeat(24),key='console-save:'+id;
  localStorage.setItem(key,JSON.stringify({key,id,hold:id,path:'/answer?item=7',body:'words=Keep',headers:[],
@@ -966,12 +966,23 @@ async function resume(id,pressedAt){
 })();
 </script>"""
         self.completed.add("c" * 24)
-        cases: tuple[tuple[str, list[object]], ...] = (
-            (self.confirmed_reply, [200, {"saved": True}, []]),
-            ('{"hold_state":"confirmed"}', [503, {"reason": save_outbox.UNCONFIRMED_SAVE}, [["words=Keep", 503]]]))
-        for confirmed, expected in cases:
+        # This store has space for one record of the press only.
+        full = """<script>
+const store=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+ if(key.startsWith('console-refused:') && localStorage.length) throw new Error('Full');
+ store.call(this,key,value);
+};
+</script>"""
+        unproved: list[object] = [503, {"reason": save_outbox.UNCONFIRMED_SAVE}, [["words=Keep", 503]]]
+        cases: tuple[tuple[str, str, list[object]], ...] = (
+            ("", self.confirmed_reply, [200, {"saved": True}, []]),
+            ("", '{"hold_state":"confirmed"}', unproved),
+            (full, '{"hold_state":"confirmed"}', unproved))
+        for setup, confirmed, expected in cases:
             self.confirmed_reply = confirmed
-            with self.subTest(confirmed=confirmed), self.browser.page(self.origin + "/resume", 1000, 760):
+            self.pages["/resume"] = setup + page
+            with self.subTest(setup=setup, confirmed=confirmed), self.browser.page(self.origin + "/resume", 1000, 760):
                 self.until("document.body?.dataset.result && !localStorage.length")
                 self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.result);", []), expected)
                 self.assertEqual(self.posts, [])

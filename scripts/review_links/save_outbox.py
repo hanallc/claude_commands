@@ -422,7 +422,15 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function storeRefusal(entry,reply){
   const stored=read(entry.key);
   if(!entry.keepRefusal || !entry.stored || !stored || stored===unavailable || stored.final) return;
-  try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply}));}catch{}
+  const save=reply=>localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply}));
+  try{save(reply);}
+  catch{
+   // The browser store is full. The refusal takes the space of its press, which is larger.
+   try{
+    localStorage.removeItem(entry.key);
+    save({...reply,headers:reply.headers.filter(([name])=>name.toLowerCase()==='content-type')});
+   }catch{write(entry);}
+  }
  }
  async function replyFields(response){
   return {status:response.status,headers:[...response.headers],
