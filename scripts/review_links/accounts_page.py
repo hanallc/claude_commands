@@ -3050,13 +3050,17 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
 .move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
-.move-dialog[data-profile-mode] .move-hint{text-wrap:balance}
+.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);text-wrap:balance}
+/* The window keeps the height of its opening. The list of members takes the change of the other parts. */
+.move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
+.move-dialog[data-profile-mode] form>*{flex-shrink:0}
+.move-dialog[data-profile-mode] form>[data-move-preview]:not([hidden]){flex-shrink:1;min-height:76px}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){column-gap:5px;white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
-.move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+.move-dialog[data-profile-mode] .move-actions{margin-top:auto;position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
-.move-profile-fields{display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
+.move-profile-fields{position:relative;display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
 align-items:start;gap:8px 6px;margin:0 0 14px}
 .move-profile-fields[hidden]{display:none}
 .move-profile-fields label{display:grid;gap:4px;min-width:0}
@@ -3070,8 +3074,8 @@ color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-rad
 .move-model-width{visibility:hidden;overflow:hidden;white-space:nowrap;padding-inline:25px 8px}
 .move-model-input input{width:0;min-width:100%;padding-inline-start:24px}
 .move-model-input svg{width:13px;height:13px;align-self:center;margin-inline-start:7px;color:var(--ink-2);pointer-events:none}
-.move-model-options{grid-column:1/-1;width:max-content;max-width:100%;max-height:min(165px,32dvh);
-box-sizing:border-box;overflow:auto;list-style:none;margin:-4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
+.move-model-options{position:absolute;z-index:1;top:100%;left:0;width:max-content;max-width:100%;max-height:min(165px,32dvh);
+box-sizing:border-box;overflow:auto;scrollbar-gutter:stable;list-style:none;margin:4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
 border-radius:5px;box-shadow:0 3px 12px var(--edge)}
 .move-model-options li{padding:6px 4px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
@@ -4935,6 +4939,30 @@ async function refreshMoveReceipts(version){
  renderMemberProfiles();
  renderQueuedProfiles();
 }
+function moveSessions(){
+ const {liveRole,role}=pilotEntry;
+ return liveRole ? moveEndpoint.members.filter(member=>member.live && member.group===role.group && !member.override) : [];
+}
+// The window opens with room for the sessions and the times that a choice can add, so its height stays the same.
+function fixMoveHeight(){
+ moveDialog.style.height='';
+ if(!pilotEntry) return;
+ const {scope,member,liveRole,entry}=pilotEntry;
+ const sessions=moveSessions(), rows=[...movePreviewRows.children];
+ const added=[...(liveRole && !sessions.length ? [] : [movePreview]),
+  ...(member?.live || scope.profile_key || entry==='remove' ? [] :
+   [moveReset.closest('label'),moveWhenChoice('percent').closest('.move-percent')])].filter(part=>part.hidden);
+ if(movePreview.hidden) movePreviewRows.replaceChildren(...(liveRole ? sessions : [pilotEntry.role]).map(({name})=>{
+  const row=document.createElement('li');row.textContent=name;return row;
+ }));
+ const count=movePreview.querySelector('[data-move-preview-count]'), text=count.textContent;
+ count.textContent='0';
+ for(const part of added) part.hidden=false;
+ const height=moveDialog.offsetHeight;
+ for(const part of added) part.hidden=true;
+ count.textContent=text;movePreviewRows.replaceChildren(...rows);
+ moveDialog.style.height=height+'px';
+}
 function positionMoveDialog(){
  if(!moveDialog.open) return;
  if(pilotEntry || movePreview.hidden===false){
@@ -5050,7 +5078,7 @@ function openMoveDialog(button){
   configurePilotMove(button,accountRole);
   refreshPilotMove();
  }else showAccountMove();
- moveDialog.showModal();positionMoveDialog();
+ moveDialog.showModal();fixMoveHeight();positionMoveDialog();
  const focus=pilotEntry ? (pilotFields.hidden ? moveCancel : pilotModel) :
   moveChoiceFocus() ?? moveCancel;
  focus.focus({preventScroll:true});

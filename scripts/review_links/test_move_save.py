@@ -264,6 +264,27 @@ class MoveSaveTests(unittest.TestCase):
                              ("1 session restarts", "morty"))
             self.assertTrue(window.save_is_active())
 
+    def test_the_window_keeps_its_height_during_a_change(self) -> None:
+        window_box = f"document.querySelector({json.dumps(DIALOG.strip())}).getBoundingClientRect()"
+        with self.move_window() as window:
+            def places() -> tuple[int, int]:
+                save = f"document.querySelector({json.dumps(SAVE)}).getBoundingClientRect().top"
+                return round(cast(float, window.read(window_box + ".height"))), round(cast(float, window.read(save)))
+
+            for role, model in (("producer", "fable"), ("impl", "astra")):
+                with self.subTest(role=role):
+                    window.server.release.clear()
+                    window.browser.refresh(window.address)
+                    window.open(f"[data-pilot-role={role}] [data-move-profile-entry=role]")
+                    opened = places()
+                    window.click(DIALOG + "[data-pilot-model]")
+                    self.assertEqual(places(), opened, "The list of models covers the window and does not push it.")
+                    window.model(model)
+                    self.assertEqual(places(), opened, "The window waits at the same height.")
+                    window.server.release.set()
+                    self.assertTrue(window.wait(f"document.querySelector({json.dumps(DIALOG + '[data-move-hint]')}).textContent"))
+                    self.assertEqual(places(), opened, "The names of the sessions use the room of the window.")
+
     def test_a_model_without_the_selected_effort_selects_high(self) -> None:
         with self.move_window() as window:
             window.open("[data-pilot-role=producer] [data-move-profile-entry=role]")
