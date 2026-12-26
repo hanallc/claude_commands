@@ -955,6 +955,23 @@ class InstalledBinaryTests(StylePlanFixture):
             style_next_adapter.apply_effects(context, effects)
         renumber.assert_not_called()
 
+    def test_no_list_change_follows_a_rollback_during_the_effects(self) -> None:
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+
+        def interrupted(_unit: str) -> None:
+            # After an interrupt or a full disk, SQLite ends the full transaction.
+            ledger._connection.rollback()  # pyright: ignore[reportPrivateUsage]
+            raise sqlite3.OperationalError("interrupted")
+
+        with (mock.patch.object(style_proposals, "renumber") as renumber,
+              mock.patch.object(ledger, "wait_for_sync", new=interrupted),
+              self.assertRaises(sqlite3.OperationalError),
+              style_next_adapter.effects_write(context)):
+            style_next_adapter.apply_effects(context, [
+                {"kind": "renumber"}, {"kind": "wait_for_sync", "unit": ticket_owner_id("names")}])
+        renumber.assert_not_called()
+
     def test_a_decision_with_a_finding_filed_after_the_lock_stays_open(self) -> None:
         rule = self.rule("read")
         self.proposals_field(self.root)
@@ -966,6 +983,7 @@ class InstalledBinaryTests(StylePlanFixture):
               style_next_adapter.effects_write(context)):
             style_next_adapter.apply_effects(context, [{"kind": "close", "issue": str(issue), "reason": "resolved"}])
         command.assert_not_called()
+        self.assertEqual(context.kept_open, {issue})
 
     def test_a_finding_filed_during_selection_gains_approval(self) -> None:
         rule = self.rule("read")

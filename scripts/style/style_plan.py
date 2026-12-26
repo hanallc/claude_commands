@@ -3340,6 +3340,8 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         style_next_adapter.apply_effects(context, effects)
         outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
     for note in style_next_adapter.reply_list(reply, "notes"):
+        if note["kind"] == "decision_close" and Path(style_reader.json_text(note["issue"])).expanduser() in context.kept_open:
+            continue
         print(_note_line(note))
     for path, content in phase_files.items():
         atomic_write(path, content)

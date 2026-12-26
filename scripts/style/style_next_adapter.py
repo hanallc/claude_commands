@@ -403,6 +403,8 @@ class EffectContext:
     worktree: Path
     proposals: SelectionProposals = field(default_factory=SelectionProposals)
     list_effects: list[Mapping[str, object]] = field(default_factory=list)
+    # A decision that effects_write left open, because a finding came to it after the lock.
+    kept_open: set[Path] = field(default_factory=set)
 
 
 def _texts(value: object) -> tuple[str, ...]:
@@ -554,6 +556,7 @@ def _apply_list_effects(context: EffectContext) -> None:
                     issue = Path(json_text(effect["issue"])).expanduser()
                     # Another command can file a finding to the decision after the lock ends.
                     if style_proposals.left_to_build(style_proposals.issue_findings(context.ledger, issue)):
+                        context.kept_open.add(issue)
                         continue
                     style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
                 case "start":
@@ -568,7 +571,8 @@ def effects_write(context: EffectContext) -> Generator[None]:
     """Hold the ledger lock for the ledger effects. Then write the List effects that apply_effects kept.
 
     The List effects can wait for natedev, so they run without the lock. They run also when a later ledger effect
-    fails, because the ledger keeps the effects before it. A failed commit keeps nothing, so no List effect runs.
+    fails, because the ledger keeps the effects before it. A failed commit or a rollback keeps nothing, so no List
+    effect runs.
     The staff record comes from before the lock.
     """
     failure: BaseException | None = None
@@ -577,7 +581,8 @@ def effects_write(context: EffectContext) -> Generator[None]:
             try:
                 yield
             except BaseException as error:
-                failure = error
+                if context.ledger.keeps_writes():
+                    failure = error
                 raise
     except BaseException as error:
         if error is failure:

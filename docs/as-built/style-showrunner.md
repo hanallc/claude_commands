@@ -376,10 +376,16 @@ The Rust extension applies every ledger change on that connection. It can see ch
 It covers the board read, the selector call and publication of its effects.
 A new selection retry for a refused assignment uses the same lock.
 `Ledger.selection_write` holds the ledger write lock during reply verification and the ledger effects.
-In a refill, no question goes to natedev while the ledger write lock is held.
+No style command on the Mac asks natedev a question while it holds the ledger write lock.
+`Ledger._read_staff_before_lock` reads the staff record before the lock. An approval is also read before the lock.
+`ticket widen` and `ticket refuse` compare the ticket again under the lock. If it changed, they start again.
+This order has two known limits. List 1684 Part 5 closes them in Rust.
+- A refill does not compare the last approval with its first approval when a finding did not change (`_publish_rust_reply`).
+- An approval can end while the command waits for the lock after the read. The command then uses the old approval.
+
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
 These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.
-They do not run after a failed commit. A decision stays open when another command filed a finding to it after the lock.
+They do not run after a failed commit or a rollback. A decision stays open when another command filed a finding to it after the lock.
 `queue` takes no refill lock.
 
 **Selection order.** The Rust selector uses the unit's configured families and pilot scope.
@@ -1081,7 +1087,7 @@ The proof puts each candidate's new name at those offsets.
 
 **Site proof (phase 85).** When the existing proofs leave an open finding in place or unread, `Ledger.finding_site(finding, at) -> SiteEvidence` reads the source evidence. `judged_at_current_file` uses this result. `UnchangedSite(path, line)` follows the finding: a names or values finding needs its stored text on the old line, a byte-identical line in the zero-context diff and the same unambiguous owner chain; a types or modules finding also needs its complete anchored declaration, owner identity and imports unchanged, its original input scope and reads unchanged, and its proposed `before` subject located when applicable. The site proof never withdraws: changed or unproved subjects stay `NeedsJudgment`. Earlier proved declaration transitions keep their outcomes. Follow provenance preserves the finding's id, pinned rule, proposal, state and approval; it creates no cell verdict. Context rules and crate/manifest-scoped original inputs still refuse when an original input changes. Enclosing owners are recorded through the shared item scanner; a closed qualifier grammar accepts attributes/doc comments, `pub` and its restricted forms, `default`, `const`, `async`, `unsafe`, and `extern` with an optional ABI in order. Any unrecorded item keyword, unsupported prefix or unknown expression start refuses the affected owner; groups, paths, generics and `move` cannot conceal an item. Explicit field, variant, pattern, match-arm, attribute and qualified-path forms preserve expression continuations after brace groups. Unproved bodies and opaque macro bodies refuse sites inside their owner spans, without poisoning independent sibling owners, and the original owner is checked before the equal-file fast path. Tokenization failures fail closed. The repaired phase 90 census on a fresh backup copy carried **4,169 of 18,872 changed-file findings**, withdrew 0 and left **14,703** for judgment (carried: names 2,925, values 1,227, types 17, modules 0); shared follow time was **7,012.306 seconds**. Across all **30,300** open findings, **12,497** carried and **17,803** needed judgment. This is a net loss of 160 versus the pre-repair 4,329, and 3,749 more carries than round 1's 420. The committed classifier accepted 88 of these final site carries on the same backup; historical phase 85 counts were 1,972 before landing repair and 89 afterward on an older snapshot.
 
-All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses when the synced tip moved since the read (`...; rerun`), and reads `approved` again under the lock. Output lines: `follow`, `built`, `withdraw`, `left`, `kept`, `close`, `totals: follow <n>, built <n>, withdraw <n>, left <n>, kept <n>, close <n>`. Refill prints `waiting <decision>: <reason>` for left findings and makes no ticket for them.
+All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses when the synced tip moved since the read (`...; rerun`), and reads `approved` again under the lock. On the Mac, a step that moves, builds or withdraws a finding asks natedev again just before the lock. Output lines: `follow`, `built`, `withdraw`, `left`, `kept`, `close`, `totals: follow <n>, built <n>, withdraw <n>, left <n>, kept <n>, close <n>`. Refill prints `waiting <decision>: <reason>` for left findings and makes no ticket for them.
 
 ### Held-verdict refusal
 

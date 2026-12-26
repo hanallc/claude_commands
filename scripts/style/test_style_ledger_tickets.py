@@ -41,9 +41,9 @@ from scripts.style import style_plan
 from scripts.style import mechanical_classes
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.style import coverage_report
-from scripts.style import style_proposals, style_next_adapter
+from scripts.style import live_proposals, style_proposals, style_next_adapter
 from scripts.style import unit_files
-from scripts.production import staff
+from scripts.production import proposal_issue, staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 
@@ -5033,6 +5033,64 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                           [findings[0].rule], proposal=str(issue), proposals=decisions, finding_ids=ids)
         ledger.ticket_assign("2", "main")
         return ledger, issue, ids
+
+    def test_no_question_goes_to_natedev_while_a_ledger_command_holds_the_lock(self) -> None:
+        """A second writer gets the ledger lock while each ledger command on the Mac waits for natedev."""
+        seed, issue, ids = self.refusal_ticket()
+        record = staff.snapshot()
+        proposal = proposal_issue.read_proposal(issue)
+        extra = "crates/alpha/src/extra.rs"
+        questions: list[str] = []
+        busy = False
+
+        def ask(name: str) -> None:
+            questions.append(name)
+            with closing(sqlite3.connect(seed.database, timeout=0)) as second_writer, second_writer:
+                _ = second_writer.execute("BEGIN IMMEDIATE")
+                if busy:
+                    # Each write of another session makes the command start again. Its last attempt holds the lock.
+                    _ = second_writer.execute("UPDATE ledger_revision SET revision=revision+1")
+
+        def staff_record() -> staff.StaffSnapshot:
+            ask("staff")
+            return record
+
+        def proposal_answer(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            ask("proposals")
+            answer = proposal.fields if arguments[0] == "records" else live_proposals.supplied(proposal)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+
+        def widen(ledger: style_ledger.Ledger) -> object:
+            def allowed() -> frozenset[str]:
+                origin = ledger.ticket_origin("2")
+                assert isinstance(origin, style_ledger.ApprovedProposal)
+                return style_plan.approved_ticket(ledger, "2", origin).allowed
+
+            return ledger.ticket_widen("2", (extra,), "the move needs a new file", "showrunner", allowed)
+
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        rule, = {finding.rule for finding in seed.named_held(ids)}
+        definitions[rule] = replace(definitions[rule], blob="f" * 40)
+        cases: tuple[tuple[str, bool, Callable[[style_ledger.Ledger], object]], ...] = (
+            ("resume check", False, lambda ledger: ledger.check_ticket_pipeline("2")),
+            ("ticket base", False, lambda ledger: ledger.ticket_base("2")),
+            ("finding need", False, lambda ledger: ledger.finding_need(ids[0], self.sources[2])),
+            ("ticket widen", False, widen),
+            ("ticket refuse", False, lambda ledger: ledger.ticket_refuse("2", ids[:1], "Nate", "blocked")),
+            ("ticket refuse, last attempt", True, lambda ledger: ledger.ticket_refuse("2", ids[1:2], "Nate", "blocked")),
+            ("migrate staff ids", False, lambda ledger: ledger.migrate_staff_ids()),
+            ("ticket drop", False, lambda ledger: ledger.ticket_drop("2")),
+            ("withdraw superseded", False, lambda ledger: ledger.withdraw_superseded(definitions)),
+        )
+        for name, changes, command in cases:
+            with self.subTest(command=name), closing(style_ledger.open_ledger(self.repo)) as ledger:
+                questions.clear()
+                busy = changes
+                with (mock.patch.object(staff, "is_owner", return_value=False),
+                      mock.patch.object(staff, "authority_snapshot", new=staff_record),
+                      mock.patch.object(staff, "owner_read", new=proposal_answer)):
+                    _ = command(ledger)
+                self.assertTrue(questions)
 
     def test_ticket_refuse_keeps_other_findings_and_the_approved_gate_in_both_active_states(self) -> None:
         ledger, issue, ids = self.refusal_ticket()
