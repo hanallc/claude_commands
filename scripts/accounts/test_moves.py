@@ -2814,7 +2814,8 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture selection.",
                                                      datetime.now(timezone.utc).isoformat()))
         self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude2", test_member=False))
-        outcome = pane_moves.move_worker(worker, staff.local_snapshot(), "claude1", "account move by hand", fixture.run_dir,
+        record = staff.StaffSnapshot((fixture.owner, worker))
+        outcome = pane_moves.move_worker(worker, record, "claude1", "account move by hand", fixture.run_dir,
                                          operation="a" * 32, idle_account=accounts.IdleWorkerAccount.SAVE)
         self.assertEqual(outcome, accounts.SessionIdlePaneClosed(worker.id))
         self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
@@ -2845,7 +2846,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                     self.assertIsInstance(moves.admit_member_move(worker.id, prior, revision), moves.MemberMoveClaim)
                 if case == "superseded":
                     _ = scope.enter_context(patch.object(moves, "pin_member", return_value=False))
-                record = staff.local_snapshot()
+                record = staff.StaffSnapshot((fixture.owner, worker))
                 action = accounts.IdleWorkerAccount.LEAVE if case == "leave" else accounts.IdleWorkerAccount.SAVE
                 intent = moves.ExplicitMoveTarget.GROUP_ACCOUNT if case == "group" else moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
                 preview = pane_moves.preview_worker(worker, record, "claude1", "account move by hand", fixture.run_dir,
