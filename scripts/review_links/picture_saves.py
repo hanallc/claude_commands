@@ -236,8 +236,8 @@ def _list_notice(owner: staff.StaffId, label: str, key: str, line: str, *, quest
 
 
 def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: str,
-            media_type: str, data: bytes, *, missing_copy: send_hold.MissingPageCopy,
-            picture_arrived: Callable[[str], None], no_copy: bool, too_large: bool = False) -> dict[str, str]:
+            media_type: str, data: bytes, *, picture_arrived: Callable[[str], None], no_copy: bool,
+            too_large: bool = False) -> dict[str, str]:
     if not send_hold.valid_hold_id(hold) or not re.fullmatch("[1-9][0-9]*", number):
         raise InvalidPicture("Invalid picture address.")
     with _locks[int(hold, 16) % len(_locks)]:
@@ -247,18 +247,20 @@ def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: st
         result = saved["results"].get(number)
         if result is None:
             result = _store(saved, index, name, media_type, data, too_large)
-            holds.record_picture(hold, number, {**result, "notice": "pending"})
+            # A retry must repeat the change to the item until the first receipt reaches disk.
+            with holds.picture_receipt_turn(hold, saved) as current:
+                target = current["target"]
+                if index == current["count"] and "page_copy_key" in current and target["kind"] == "submission":
+                    if result["result"] == "stored":
+                        picture_arrived(current["page_copy_key"])
+                    elif no_copy and not data and not too_large:
+                        holds.missing_copy(current["page_copy_key"], target["submission"])
+                holds.record_picture(hold, number, {**result, "notice": "pending"})
         elif "notice" not in result:
             return result
         else:
             result = dict(result)
             del result["notice"]
-        target = saved["target"]
-        if index == saved["count"] and "page_copy_key" in saved and target["kind"] == "submission":
-            if result["result"] == "stored":
-                picture_arrived(saved["page_copy_key"])
-            elif no_copy and not data and not too_large:
-                missing_copy(saved["page_copy_key"], target["submission"])
         detail = result["path"] if result["result"] == "stored" else result["reason"]
         line = f"Picture {number} ({result['name']}) {detail}"
         key = hashlib.sha256(f"{hold}/{number}".encode()).hexdigest()[:32]

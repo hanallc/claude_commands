@@ -2646,6 +2646,7 @@ addEventListener('DOMContentLoaded', async () => {
         item = the_list.add(row.keeper, "Two requests", owner=other.id, source="nate", changes={})
         request, token = list_page.signed_item_request(list_page.ListRecord(row.keeper, item), list_page.form_secret(self.root))
         fields = {"keeper": row.keeper, "id": item.id, "request": request, "token": token, "action": "tell", "until": ""}
+        nonce = uuid4().hex
         draft = cast(dict[str, object], json.loads(body))
         with capture_sender("send_message"), capture_sender("send_to_staff"):
             for path, bodies in (
@@ -2655,7 +2656,10 @@ addEventListener('DOMContentLoaded', async () => {
             ):
                 key = send_hold.new_hold_id()
                 headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key}
-                if path != review_page.NEW_ITEM_PATH:
+                if path == review_page.NEW_ITEM_PATH:
+                    headers[send_hold.PICTURES_HEADER] = "1"
+                    headers[send_hold.PAGE_COPY_HEADER] = request_item.request_id + nonce
+                else:
                     headers["Content-Type"] = "application/x-www-form-urlencoded"
                 if path == review_page.PAGE_PATH:
                     headers[review_page.SAVE_ATTEMPT_HEADER] = uuid4().hex
@@ -2678,6 +2682,10 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
                     status, _, reply = self.held_result(endpoint)
                     self.assertEqual(status, 200, reply)
+                    if path == review_page.NEW_ITEM_PATH:
+                        submission = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
+                        batch = self.server.send_holds.pictures(hold)
+                        self.assertEqual(batch.get("page_copy_key"), submission.request_id[:35] + nonce)
                     if path == review_page.PAGE_PATH:
                         self.assertEqual(reply["words_saved"], True)
                         self.assertTrue(self.review_posts.wait_until_none_run())
@@ -5332,6 +5340,7 @@ addEventListener('DOMContentLoaded', async () => {
         from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
 
         _, cache, request = self.page_bug_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "save.receipt_alert_minutes=60\n")
         keeper = self.map_list_recipient(request.recipient_id)
         server = self.server
         folder = self.root / serve.PAGE_CAPTURE_FOLDER
@@ -5342,9 +5351,20 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(answer, item_details.ItemDetail)
             return answer.body().decode()
 
+        def check_alerts(stopped: bool = False) -> None:
+            receipt_alert.check_saves(server.send_holds, stopped=stopped)
+
+        def post_copy(key: str, *, failed: bool = False) -> None:
+            body = {"token": server.new_item_token, "page_capture": capture_fields(), "capture_key": key}
+            with (patch.object(shutil, "which", side_effect=fake_firefox),
+                  patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG),
+                               side_effect=OSError("Firefox failed") if failed else None)):
+                self.assertEqual(self.new_item_http(json.dumps(body).encode()).status, 202)
+                self.assertEqual(self.page_capture_preview(key).status, 404 if failed else 200)
+
         with (patch.object(change_page, "send_to_staff"),
               patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
-            for case in ("empty", "image failed", "late"):
+            for case in ("empty", "image failed", "expired", "prior reason", "interrupted", "stop", "late"):
                 with self.subTest(case=case):
                     hold = send_hold.new_hold_id()
                     draft = replace(request, request_id="r6-" + uuid4().hex)
@@ -5359,14 +5379,54 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertNotIn(line, detail(identity))
                     path = f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png"
                     options = {"Content-Type": "image/png"}
-                    if case == "late":
-                        _ = server.send_holds.update_picture_alert(hold, send_hold.StoredAlert(since=0, sent="prior"))
-                        receipt_alert.check_saves(server.send_holds, stopped=False, missing_copy=server.page_captures.missing_copy)
+                    key = headers["X-Save-Page-Copy"]
+                    if case == "image failed":
+                        post_copy(key, failed=True)
+                    if case == "expired":
+                        start = time.time()
+                        with patch.object(time, "time", return_value=start) as clock:
+                            post_copy(key)
+                            clock.return_value = start + 601
+                            server.page_captures.expire()
+                            self.assertEqual(self.page_capture_preview(key).status, 404)
+                            clock.return_value = start + 3601
+                            with (patch.object(server, "page_captures", serve.PageCaptures(folder)),
+                                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                                check_alerts()
+                                self.assertNotIn(hold, server.send_holds.picture_waits())
+                                self.assertNotIn(line, detail(identity))
+                        continue
+                    if case in ("late", "stop", "prior reason"):
+                        if case == "prior reason":
+                            target = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
+                            server.page_captures.unavailable(
+                                draft.request_id + uuid4().hex, target, item_details.ScreenshotFailure.FULL)
+                        alert = send_hold.StoredAlert(since=0, sent="prior")
+                        _ = server.send_holds.update_picture_alert(hold, alert)
+                        if case == "stop":
+                            check_alerts(stopped=True)
+                        check_alerts()
+                        if case == "stop":
+                            self.assertEqual(server.send_holds.pictures(hold).get("alert"), alert)
+                        if case == "prior reason":
+                            reason = "Too many screenshots were open at that time."
+                            with self.subTest(step="alert"):
+                                self.assertIn(reason, detail(identity))
+                            post_copy(key)
+                            self.assertIn(reason, detail(identity))
+                            continue
                         self.assertNotIn(hold, server.send_holds.picture_waits())
                     else:
-                        if case == "empty":
+                        if case in ("empty", "interrupted"):
                             options["X-No-Page-Copy"] = "1"
-                        self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
+                        if case == "interrupted":
+                            with patch.object(server.send_holds, "record_picture", side_effect=OSError("disk full")):
+                                self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 503)
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                self.assertIn(line, detail(identity))
+                                self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
+                        else:
+                            self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
                     if case == "image failed":
                         self.assertNotIn(line, detail(identity))
                         continue

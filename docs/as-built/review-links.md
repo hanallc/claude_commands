@@ -1463,7 +1463,9 @@ It sends the copy to the server and reads the image. It repeats both steps after
 A failed image gets one more try.
 If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
 The browser marks the empty picture with `X-No-Page-Copy` only if it has no copy.
-At the picture alert time, the server checks for a missing last picture and a missing page copy.
+The server records the arrival of the page copy in the picture batch before Firefox starts.
+The receipt survives a restart and the expiry of the preview.
+At the picture alert time, the server checks the batch for a missing last picture and a missing page copy.
 The alert stays the same.
 If the browser sent no copy, the item shows this text under **Attachments**.
 
@@ -1471,7 +1473,7 @@ If the browser sent no copy, the item shows this text under **Attachments**.
 
 A late picture removes the message. The server keeps the result after a restart.
 Questions do not show the message.
-When Send includes the capture key in the request body, the server saves the capture intent with the native item.
+When Send includes `defer_capture`, the server saves the capture intent with the native item.
 It links the List draft to that item.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.

@@ -626,7 +626,9 @@ class PageCaptures:
                 self._sessions[path.name] = capture
                 if (isinstance(state, UnavailableScreenshot) and state.cause
                         and isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
-                    self._failures[capture_evidence_key(capture.target)] = state
+                    evidence = capture_evidence_key(capture.target)
+                    if state.cause is not ScreenshotFailure.BROWSER_SENT_NO_COPY or evidence not in self._failures:
+                        self._failures[evidence] = state
             except conf.Unusable as error:
                 print(f"review-links page captures: {error}", file=sys.stderr)
             except (OSError, ValueError, RecursionError):
@@ -725,8 +727,6 @@ class PageCaptures:
         """Reserve one worker for the key from the dialog."""
         with self._lock:
             self._expire()
-            # A page copy can arrive after the picture alert.
-            self._clear_missing_copy(key)
             if key in self._sessions:
                 if isinstance(pending, PageCaptureToResume):
                     self._sessions[key].sent = True
@@ -768,23 +768,24 @@ class PageCaptures:
     def missing_copy(self, key: str, submission: str) -> None:
         self.unavailable(key, new_item_dialog.read_submission_key(submission), ScreenshotFailure.BROWSER_SENT_NO_COPY)
 
-    def _clear_missing_copy(self, key: str) -> None:
-        capture = self._sessions.get(key)
-        if (capture and isinstance(capture.state, UnavailableScreenshot)
-                and capture.state.cause is ScreenshotFailure.BROWSER_SENT_NO_COPY
-                and isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
-            self._remove(key)
-            evidence = capture_evidence_key(capture.target)
-            self._failures = {name: value for name, value in self._failures.items() if name != evidence}
-
     def picture_arrived(self, key: str) -> None:
+        """Clear only the missing copy reason when a late copy or picture arrives."""
         with self._lock:
-            self._clear_missing_copy(key)
+            capture = self._sessions.get(key)
+            if (capture and isinstance(capture.state, UnavailableScreenshot)
+                    and capture.state.cause is ScreenshotFailure.BROWSER_SENT_NO_COPY
+                    and isinstance(capture.target, new_item_dialog.ScopedSubmissionKey)):
+                self._remove(key)
+                evidence = capture_evidence_key(capture.target)
+                if self._failures.get(evidence) == capture.state:
+                    self._failures = {name: value for name, value in self._failures.items() if name != evidence}
 
     def unavailable(self, key: str, target: new_item_dialog.ScopedSubmissionKey,
                     cause: ScreenshotFailure = ScreenshotFailure.UNKNOWN) -> None:
         """Keep the outcome when the committed capture cannot produce an image."""
         with self._lock:
+            if cause is ScreenshotFailure.BROWSER_SENT_NO_COPY and capture_evidence_key(target) in self._failures:
+                return
             capture = self._sessions.get(key)
             if capture is None:
                 capture = self._sessions[key] = PageCapture(time.time(), UnavailableScreenshot(cause), target)
@@ -4071,7 +4072,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 with server.list_store_access(), server.staff_read_scope():
                     result = picture_saves.receive(
                         server.root, server.send_holds, fields["hold"][0], fields.get("number", [""])[0], fields["name"][0],
-                        self.headers.get_content_type(), data, missing_copy=server.page_captures.missing_copy,
+                        self.headers.get_content_type(), data,
                         picture_arrived=server.page_captures.picture_arrived, no_copy=self.headers.get("X-No-Page-Copy") == "1",
                         too_large=too_large or self.headers.get("X-Picture-Too-Large") == "1")
         except picture_saves.InvalidPicture as error:
@@ -4739,6 +4740,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if key:
             if len(key) <= 32:
                 raise record_store.SubmissionError("Use a key for this draft.")
+            server.send_holds.record_page_copy(key)
+            server.page_captures.picture_arrived(key)
             if server.ensure_page_capture(key, capture, limit=limit):
                 self.json_response(202, {"capture_key": key})
             else:
@@ -7765,6 +7768,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 draft["request_id"] = (
                     re.sub(r"(?<=-)[0-9a-f]{32}(?=-|$)", identity, previous, count=1)
                     if re.match(r"(?:s1|r[126])-[0-9a-f]{32}(?:-|$)", previous) else "r6-" + identity)
+                page_copy = self.headers.get(send_hold.PAGE_COPY_HEADER, "")
+                if new_item_dialog.capture_key_matches_draft(page_copy, previous):
+                    self.headers.replace_header(send_hold.PAGE_COPY_HEADER, str(draft["request_id"]) + page_copy[len(previous):])
                 capture = draft.get("capture_key")
                 if (isinstance(capture, str)
                         and new_item_dialog.capture_key_matches_draft(capture, previous)):
@@ -8890,6 +8896,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             else:
                 self.forward = RecordForwarder(self.root, self.new_item_token, self._shutdown_timeout)
                 self.send_holds = MacSendHolds(self.forward, replay, self.review_attempts, tracked)
+        self.send_holds.missing_copy = lambda key, submission: self.page_captures.missing_copy(key, submission)
         self._image_request_lock: threading.Lock = threading.Lock()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self._image_requests_started: deque[str] = deque(maxlen=256)
@@ -9285,7 +9292,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def retry_review_words(self) -> None:
         """Repeat only messages that no List item holds. Check the open saves and the receipts of those messages."""
-        receipt_alert.check_saves(self.send_holds, stopped=False, missing_copy=self.page_captures.missing_copy)
+        receipt_alert.check_saves(self.send_holds, stopped=False)
         receipt_alert.check_messages(self.delivery_status)
         self.retry_action_words()
         with reply_tokens.serving(self.store_folder):
