@@ -23,6 +23,7 @@ from http.client import HTTPResponse
 from pathlib import Path
 from types import FrameType
 from typing import TypedDict, cast
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from scripts.direct import plan_sequence
@@ -51,7 +52,7 @@ from scripts.production import (
     the_list,
 )
 from scripts.production.work_read import WorkRow, prepare
-from scripts.review_links import image_store, list_page, page_frame, review_link, staff_names, workflow_page
+from scripts.review_links import change_page, image_store, list_page, page_frame, review_link, staff_names, workflow_page
 
 START = datetime(2030, 1, 1, 12, tzinfo=UTC)
 ALL_PARTS = "all"
@@ -437,6 +438,8 @@ class PageWords(TypedDict):
     badges: list[str]
     steps: list[str]
     plan_count: list[str]
+    readiness: list[str]
+    description: str
     buttons: list[str]
 
 
@@ -448,6 +451,8 @@ const visible = selector => [...item.querySelectorAll(selector)]
 return {
   badges: visible('.list-row [data-label="State"] > :is(.list-state, [data-new-answer])'),
   steps: visible('.list-row [data-label="State"] > [data-item-step]'),
+  readiness: visible('.list-row [data-list-readiness]'),
+  description: arguments[1] ? visible('[data-description-text]').join('\\n') : '',
   plan_count: visible('.list-row [data-plan-count]'),
   buttons: visible('button:is([name="action"], [data-work-item-toggle], [data-task-choice], [data-later-toggle])')
 };
@@ -673,8 +678,15 @@ class Pages:
             self.finish()
             return result
 
-    def open_item(self, item: Item) -> str:
-        self.navigate(item)
+    def open_item(self, item: Item, *, timed: bool = False) -> str:
+        if timed:
+            # Studio can reuse a page when only the clock changes. Each timed row has a different item or owner.
+            self.finish()
+            query = urlencode({"key": item.key, "owner": item.record.owner})
+            self.open_tab("?" + query + page_frame.list_item_fragment(item.keeper, item.record.number))
+            self.current = item.key
+        else:
+            self.navigate(item)
         record = item.record
         index = last_shown_entry(item.keeper, record)
         stamp = record.log[index].time.isoformat()
@@ -687,10 +699,12 @@ class Pages:
         self.versions[item.key] = (record, str(version))
         return selector
 
-    def read(self, item: Item) -> dict[str, object]:
+    def read(self, item: Item, *, operation: str = "") -> dict[str, object]:
         with self.active():
-            selector = self.open_item(item)
-            words = cast(PageWords, self.page.script(PAGE_WORDS, selector))
+            timed = operation in ("readiness.not_before.passed", "wake.3", "wake.10.failed")
+            selector = self.open_item(item, timed=timed)
+            description = operation == "workflow.description"
+            words = cast(PageWords, self.page.script(PAGE_WORDS, selector, description))
         state = ""
         marks: list[str] = []
         for word in words["badges"]:
@@ -702,6 +716,11 @@ class Pages:
         steps = [self.words["steps"].get(word, f"shown: {word}") for word in words["steps"]]
         shown: dict[str, object] = {"state": state, "marks": marks, "step": ", ".join(steps) or "no step",
                                     "buttons": buttons}
+        if words["readiness"]:
+            # The work row holds the full time. Keep the reason independent of the local clock.
+            shown["readiness"] = re.sub(r"Not before [^,]+", "Not before", ", ".join(words["readiness"]))
+        if description:
+            shown["description"] = words["description"]
         if words["plan_count"]:
             shown["plan_count"] = words["plan_count"]
         return shown
@@ -865,6 +884,18 @@ def question_reply(lines: list[OutboxLine]) -> tuple[str, ...]:
             if command := REPLY_COMMAND.search(word):
                 return tuple(shlex.split(command["words"]))
     return ()
+
+
+def wait_for_question_delivery(item: Item, request: str) -> None:
+    """Check the delivery that Studio saves after the reply command reaches the outbox."""
+    page = change_page.ReviewPage(item.path, item.path.parent, (request,), "")
+    status = change_page.DeliveryStatus(review_link.review_root())
+
+    def delivered() -> bool:
+        saved = status.metadata_page(page)
+        return isinstance(saved, change_page.ReviewMessagePage) and saved.delivery_confirmed()
+
+    wait_for("Studio did not save the Question delivery.", delivered)
 
 
 def failed_send(line: OutboxLine) -> bool:
@@ -1158,7 +1189,7 @@ class Validation:
 
         return sorted(number for number in numbers if number not in self.names.items and not copied(number))
 
-    def name_additions(self, operation: Operation, after: StoreSnapshot) -> None:
+    def record_additions(self, operation: Operation, after: StoreSnapshot, pages: dict[str, object]) -> None:
         action = operation.action.action if isinstance(operation.action, (FailedSend, BrokenWrite)) else operation.action
         adds = isinstance(action, FileQuestion) or (
             isinstance(action, Tool) and not isinstance(action, Refusal) and action.arguments[0] == "add")
@@ -1172,8 +1203,12 @@ class Validation:
             if isinstance(action, FileQuestion):
                 registration = cast(list[object], json.loads(str(
                     record_fields(item.path, item.path.read_bytes())["question_registration"])))
-                details = cast(dict[str, str], registration[2])
-                self.names.questions[details["review_id"]] = name
+                details = cast(dict[str, object], registration[2])
+                self.names.questions[str(details["review_id"])] = name
+                if operation.name == "workflow.question":
+                    submission = cast(dict[str, str], details["review_submission"])
+                    wait_for_question_delivery(item, submission["request_id"])
+                    pages["delivery"] = "delivered"
         if len(numbers) != len(expected):
             raise Failed(f"The operation made {len(numbers)} items. Its row names {len(expected)}.")
 
@@ -1229,10 +1264,14 @@ class Validation:
             with collect("records", failures):
                 after = StoreSnapshot.capture(record_store.state_root())
                 with collect("items", failures):
-                    self.name_additions(operation, after)
+                    self.record_additions(operation, after, pages)
                 changed = self.baseline.diff(after, self.names)
                 if isinstance(action, Refusal) and refusal and without_projections(changed):
                     failures.append("The refused action changed a record.")
+                if isinstance(action, Tool) and action.arguments[0] == "set-hold":
+                    role = action.arguments[1]
+                    row = staff.local_snapshot().rows_by_id[self.roles[role].row.id]
+                    changed["staff"] = {role: "paused" if isinstance(row.paused, staff.Paused) else "active"}
                 records = self.names.normalize(changed)
                 self.baseline.preserve(after)
         # The operation can name its new items now.
@@ -1257,7 +1296,7 @@ class Validation:
             # A plan save can reserve the number before the item has a file.
             if (name in operation.items or name in changed) and item.path.exists():
                 with collect(f"pages.{name}", failures):
-                    pages[name] = self.names.normalize(self.pages.read(item))
+                    pages[name] = self.names.normalize(self.pages.read(item, operation=operation.name))
         if renamed:
             with collect("pages.workflow", failures):
                 pages["workflow"] = self.names.normalize(self.pages.workflow())

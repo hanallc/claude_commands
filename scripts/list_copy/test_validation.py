@@ -43,7 +43,7 @@ from scripts.production import (
     list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list, the_list,
 )
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
-from scripts.review_links import image_store, item_links, list_page, review_link, staff_names
+from scripts.review_links import change_page, image_store, item_links, list_page, review_link, staff_names
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 
 
@@ -453,7 +453,183 @@ class WorkReadTests(unittest.TestCase):
         self.assertIn((queued.id, "queued", True, "no place"), read()[RUNNER.name])
 
 
+def operation_named(name: str) -> Operation:
+    return next(row for part in PARTS for row in part.operations if row.name == name)
+
+
+@contextmanager
+def item_page(root: Path, body: str) -> Generator[validation.Pages]:
+    browser = shared_firefox()
+    document = root / "item.html"
+    _ = document.write_text(f'<!doctype html><section id="item">{body}</section>', encoding="utf-8")
+    with browser.page(document.as_uri(), 1024, 768):
+        browser.wait_for_load(document.as_uri())
+        with patch.dict(os.environ, {"CONF_DIR": str(conf.repository_root() / "config")}):
+            pages = validation.Pages(Mock(spec=inside.PageServer))
+        pages.tab_page = Page(browser, pages.server)
+        with patch.object(pages, "open_item", return_value="#item"):
+            yield pages
+
+
 class RunTests(unittest.TestCase):
+    def test_the_page_shows_when_the_wait_ends(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        body = '<div class="list-row"><small data-list-readiness></small></div>'
+        with (temporary_run(root) as run, item_page(root, body) as pages,
+              patch.object(run, "act", return_value=("", {})), patch.object(validation, "work_read", return_value={})):
+            run.pages = pages
+            list_records.item_store(RUNNER.id).folder().mkdir(parents=True)
+            save_item(41, "Waiting", OTHER.id)
+            for name, ready in (("readiness.not_before.passed", "Ready"), ("wake.3", "No owner"),
+                                ("wake.10.failed", "Ready")):
+                with self.subTest(name=name):
+                    operation = operation_named(name)
+                    key, = operation.items
+                    run.items = {key: Item(RUNNER.id, "L41")}
+                    waiting = ("No owner, " if ready == "No owner" else "") + "Not before 12:00 EST"
+                    results: list[object] = []
+                    for line in (waiting, ready):
+                        _ = pages.page.script("document.querySelector('small').textContent = arguments[0];", line)
+                        result = run.run(operation, validation.START)
+                        self.assertEqual(result.failures, ())
+                        results.append(result.pages)
+                    self.assertNotEqual(*results)
+                    self.assertIn("Not before", str(results[0]))
+                    self.assertNotIn("Not before", str(results[1]))
+                    self.assertIn(ready, str(results[1]))
+
+    def test_the_staff_record_shows_a_pause_and_a_resume(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "staff.json"
+        done = subprocess.CompletedProcess[str]([], 0, stdout="ok", stderr="")
+        with (temporary_run(root) as run, patch.dict(os.environ, {"STAFF_FILE": str(path)}),
+              patch.object(ScriptedRole, "tool", return_value=done), patch.object(validation, "work_read", return_value={})):
+            run.roles.update({PRODUCER: ScriptedRole(OTHER), "flow-west": ScriptedRole(RUNNER)})
+            pause = staff.Paused(validation.START.isoformat(), OTHER.name, "Check the pause.")
+            for name in ("rules.6", "rules.6.resume"):
+                with self.subTest(name=name):
+                    results: list[object] = []
+                    for hold in (staff.Active(), pause):
+                        row = replace(RUNNER, paused=hold)
+                        _ = path.write_text(json.dumps({"schema": 1, "rows": [row.to_json(), OTHER.to_json()]}))
+                        result = run.run(operation_named(name), validation.START)
+                        self.assertEqual(result.failures, ())
+                        results.append(result.records)
+                    self.assertNotEqual(*results)
+                    self.assertIn("active", str(results[0]))
+                    self.assertIn("paused", str(results[1]))
+
+    def test_a_reply_command_does_not_prove_question_delivery(self) -> None:
+        for delivered in (False, True):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            with (self.subTest(delivered=delivered), temporary_run(root) as run,
+                  patch.object(review_link, "review_root", return_value=root),
+                  patch.object(manifest, "wait_seconds", return_value=0),
+                  patch.object(validation, "work_read", return_value={})):
+                run.roles[PRODUCER] = ScriptedRole(OTHER)
+                store = list_records.item_store(RUNNER.id)
+                store.folder().mkdir(parents=True)
+                request = "a" * 32
+
+                def file_question(recipient: staff.StaffId, words: str) -> dict[str, object]:
+                    save_item(41, words, recipient)
+                    fields, body = store.read("L41")
+                    submission: dict[str, object] = {"request_id": request, "evidence": {}}
+                    fields["question_registration"] = json.dumps([recipient, "open", {
+                        "since": validation.START.isoformat(), "review_id": "Q1", "review_submission": submission}])
+                    store.write("L41", fields, body)
+                    path = store.path("L41")
+                    page = change_page.ReviewMessagePage(path, path.parent, (request,), "", {
+                        "source": str(path), "owner": recipient, "message": words, "saved": True,
+                        "submission_request": request, "submission_delivered": delivered})
+                    status = change_page.DeliveryStatus(root)
+                    status.write_slots(page, request, status.slots(page, request))
+                    command = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L41"
+                    add_outbox_line(root, ("--to", recipient, f"Answer with this command: {command} --text 'blue'"), "SENT")
+                    return {"later": "applied"}
+
+                with patch.object(run.pages, "file_question", file_question):
+                    result = run.run(operation_named("workflow.question"), validation.START)
+                if delivered:
+                    self.assertEqual(result.failures, ())
+                    self.assertIn("delivered", str(result.pages))
+                else:
+                    self.assertIn("delivery", str(result.failures))
+
+    def test_the_description_changes_in_the_record_and_on_the_page(self) -> None:
+        operation = operation_named("workflow.description")
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keeper = test_the_list.MORTY.id
+        key, = operation.items
+        body = '<div data-description-text>Old description</div>'
+        with (temporary_run(root) as run, patch.object(staff, "list_keeper_id", return_value=keeper),
+              item_page(root, body) as pages, patch.object(validation, "work_read", return_value={})):
+            run.roles[PRODUCER] = ScriptedRole(OTHER)
+            run.pages = pages
+            task = fixture.add(changes={"item_type": list_records.ItemType.TASK})
+            run.items[key] = Item(keeper, task.id)
+            run.names.items[task.number] = key
+
+            def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+                description = arguments[arguments.index("--description") + 1]
+                _ = the_list.update(keeper, arguments[arguments.index("--id") + 1], {"description": description},
+                                    source=role.row.name)
+                return subprocess.CompletedProcess([str(program), *arguments], 0, stdout="ok", stderr="")
+
+            with patch.object(ScriptedRole, "tool", tool):
+                result = run.run(operation, validation.START)
+            self.assertEqual(result.failures, ())
+            saved = cast(validation.Records, result.records)[key]["description"]
+            self.assertEqual(cast(validation.Records, result.pages)[key]["description"], "Old description")
+            _ = pages.page.script("document.querySelector('[data-description-text]').textContent = arguments[0];", saved)
+            self.assertEqual(pages.read(run.items[key], operation=operation.name)["description"], saved)
+
+    def test_tell_saves_the_words_and_sends_one_message(self) -> None:
+        operation = operation_named("buttons.tell")
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keeper = test_the_list.MORTY.id
+        key, = operation.items
+        body = ('<form data-feedback-form><textarea name="words"></textarea>'
+                '<button type="button" name="action" value="tell" onclick="window.told=this.form.words.value">Tell</button></form>')
+        with (temporary_run(root) as run, patch.object(staff, "list_keeper_id", return_value=keeper),
+              item_page(root, body) as pages, patch.object(validation, "work_read", return_value={}),
+              patch.object(manifest, "wait_seconds", return_value=0)):
+            run.pages = pages
+            press = pages.press_controls
+
+            def submit(selector: str, action: Press) -> None:
+                press(selector, action)
+                words = str(pages.page.script("return window.told;"))
+                notice = list_records.PageFeedback("b" * 32, words, recipient=list_page.feedback_recipient(item))
+                _ = the_list.save_feedback(keeper, item.id, notice)
+                if sent:
+                    add_outbox_line(root, ("--to", notice.recipient_id(keeper), "--text", words), "SENT")
+                    the_list.deliver_feedback(keeper, item.id, notice.request, lambda record, note: replace(note, state="sent"))
+
+            for sent in (True, False):
+                with self.subTest(sent=sent), patch.object(pages, "press_controls", submit):
+                    item = the_list.add(keeper, "Open item", owner=OTHER.id, source="nate",
+                                        changes={"item_type": list_records.ItemType.TASK, "producer": OTHER.id})
+                    run.items[key] = Item(keeper, item.id)
+                    run.names.items[item.number] = key
+                    result = run.run(operation, validation.START)
+                    words = pages.page.script("return window.told;")
+                    self.assertTrue(words)
+                    self.assertIn(str(words), str(cast(validation.Records, result.records)[key]["log"]))
+                    if sent:
+                        self.assertEqual(result.failures, ())
+                        line, = cast(list[inside.OutboxLine], result.outbox)
+                        self.assertEqual(line["arguments"], ["--to", OTHER.name, "--text", words])
+                    else:
+                        self.assertTrue(result.failures)
+                        self.assertEqual(result.outbox, [])
+
     def test_placeholders_give_the_values_of_the_operation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with temporary_run(root) as run:
