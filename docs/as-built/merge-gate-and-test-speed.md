@@ -210,6 +210,7 @@ The AWS route requires a current queue assignment and the prepared gate handoff.
 
 When a program exits with status 0, `hand_made.py` checks each nextest stress summary in the log.
 If any summary reports a failed round, a cancelled run or zero passed rounds, `hand_made.py` records and returns status 100.
+Limit: only `hand_made.py` does this check. A nextest stress run that starts directly through `copies.py run` or `detached_runs.py start` keeps the status of nextest, and nextest 0.9.143 can return 0 after a failed round.
 
 On natedev and on the Mac Linux guest, a hand made run starts its program under `bwrap` with a read limit.
 The rule set is in `scripts/build_targets/mac_linux.py` (`limit_words`), because the guest runner can read only that module; `scripts/production/hand_made_limit.py` adds the natedev paths.
