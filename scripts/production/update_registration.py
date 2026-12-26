@@ -51,7 +51,7 @@ from scripts.console_text import check as console_text
 from scripts.production import list_exchange, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header, source_paths
-from scripts.lib import urgency
+from scripts.lib import after_locks, urgency
 from scripts.lib.urgency import Urgency, UrgencyError
 from scripts.lib.atomic_file import write_locked_atomic, write_text_atomic
 from scripts.lib.git_exclude import require_untracked_ignored
@@ -1207,6 +1207,8 @@ class QuestionRecord:
     answer_words: str = field(default="", compare=False)
     check_owner: Callable[[list_records.ItemOwner], None] | None = field(default=None, compare=False)
     guard_action: QuestionAction | None = field(default=None, compare=False)
+    # An answer that nate gave in a session closes the question with no saved words.
+    closing_action: QuestionAction | None = field(default=None, compare=False)
 
     @property
     def assigned_id(self) -> QuestionId:
@@ -2762,7 +2764,7 @@ def outstanding_lock(outstanding: Path, *, existing_only: bool = False, wait: bo
             raise
         yield
         return
-    with stream as lock:
+    with after_locks.lock_scope(), stream as lock:
         wait = wait and not record_store.holds_list_lock()
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
@@ -3510,7 +3512,7 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
                 save_history = None if history is None else lambda: history(path, current.item, now)
                 saved = replace(current, status="closed" if close else current.status,
                                 guard_action=action if protect_followup else None, answer_words=answer_words,
-                                delivery_id=selected.delivery_id)
+                                closing_action=action if close else None, delivery_id=selected.delivery_id)
                 # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
