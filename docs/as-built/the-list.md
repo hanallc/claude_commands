@@ -380,6 +380,9 @@ An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
 It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
+The Studio shows such an event in plain words from `history_links.py`, without the key and the source.
+It names the title of the change, the different item that holds the record, or the kind of the record.
+A history line keeps the old title of a linked item until the next load of the page.
 Plain log notes keep their old text.
 Each report keeps its original evidence key in storage.
 Destination rows keep their numbers in a join, so an old destination key never names another change.
