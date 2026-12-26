@@ -700,7 +700,7 @@ An empty prompt ends with `%`, `$`, `#` or `❯` alone or directly after the pro
 zsh prints a bold, reverse `%` before the prompt when a program left a partial line.
 Spaces before that mark do not change the result.
 Status text of a stopped Codex before that mark is also accepted if the text has no background color and the line above shows one.
-The Codex input box has a background color, so a draft on that line keeps the tab open.
+The Codex input box has a background color. Text in that box, other than its `›` marker, is a draft and keeps the tab open.
 Retirement keeps the tab if the prompt has another form or a fact is unknown.
 For an unexplained process, the refusal names the tab, gives the reason and shows `agents retire STAFF_ID` for a retry.
 If a program runs in the foreground of the tab, the reason names the program and its process.
