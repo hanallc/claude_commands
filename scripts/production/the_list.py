@@ -6193,11 +6193,12 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     `closer` names the staff member that closes the item. Its source can be a sentence.
     `keep_changes_open` closes the item without a verdict for its linked changes.
     """
-    result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
-                            assigned_to=assigned_to, question_move=question_move, action_words=action_words,
-                            follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
-                            read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
-                            closer=closer, keep_changes_open=keep_changes_open)
+    save = partial(_change_locked, keeper, identity, edit, what, source, unread=unread, page_action=page_action,
+                   assigned_to=assigned_to, question_move=question_move, action_words=action_words,
+                   follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
+                   read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
+                   closer=closer, keep_changes_open=keep_changes_open)
+    result = save_with_answer_recovery(save)
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -6282,8 +6283,6 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                 + "A producer can change only its own items.")
             item = read_item(store, identity, fields, body)
         request = page_action
-        if not allocate:
-            _check_found_claims(keeper, item)
         if isinstance(page_action, _AllocateFoundWork):
             request = PageRequest(page_action.request, page_action.action, page_action.words)
         if isinstance(page_action, PageItemNotice):
@@ -6297,6 +6296,10 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
+        # The child inherits the owner and producer. A Sequence edit leaves the claim intact.
+        if not allocate and (changed.state is ItemState.CLOSED or changed.agent_questions != item.agent_questions
+                             or changed.owner != item.owner or changed.producer != item.producer):
+            _check_found_claims(keeper, item)
         direct = isinstance(what, _FollowerStart)
         removed = item.blocked_by != changed.blocked_by and followers.removed_link(item, changed)
         if removed:
@@ -12497,7 +12500,11 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
     # For you already holds these question locks and the owner lock.
     acquire = guarded is None
     if guarded is None:
-        guarded = open_question_ids(list_records.load(keeper, identity))
+        current = list_records.load(keeper, identity)
+        if (isinstance(assigned_to, ListCloseCaller) and not studio_remove
+                and current.question_kind is QuestionItemKind.TO_NATE):
+            _finish_item_answers(keeper, current)
+        guarded = open_question_ids(current)
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
         refusal_prompt = _refusal_prompt(list_records.load(keeper, identity)) if source == PAGE_SOURCE else None
@@ -12570,7 +12577,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                                      else ""))
         return _record_decision(result).item
 
-    with _question_locks(item_store(keeper).path(identity), guarded) if acquire else nullcontext():
+    with _question_locks(item_store(keeper).path(identity), guarded) if acquire and guarded else nullcontext():
         if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
             current = list_records.load(keeper, identity)
             native = question_item_exchanges(current)
@@ -12853,11 +12860,30 @@ def _finish_item_answers(keeper: staff.StaffId, item: ListItem) -> None:
             _finish_found_answer(keeper, item.id, q.question_id)
 
 
+class FoundClaimConflict(ListError):
+    """A pending answer conflicts with the edit."""
+
+    def __init__(self, row: ScannedListRow) -> None:
+        super().__init__(f"Retry the change after the saved answer for {row.item.id}.")
+        self.row: ScannedListRow = row
+
+
+def save_with_answer_recovery[T](save: Callable[[], T]) -> T:
+    """Finish a conflicting answer outside all lock scopes and retry the save once."""
+    try:
+        return save()
+    except FoundClaimConflict as conflict:
+        if after_locks.scope_open():
+            raise
+        recover_item_answers(conflict.row)
+    return save()
+
+
 def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     """Refuse a concurrent change if an answer stopped after the first check."""
     for q in list_questions.open_questions(item):
         if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
-            raise ListError(f"Retry the change after the saved answer for {item.id}.")
+            raise FoundClaimConflict(ScannedListRow(keeper, item))
 
 
 def recover_item_answers(row: ScannedListRow) -> None:
@@ -15792,13 +15818,18 @@ def _draft_marks(record: Path) -> set[str]:
     return set()
 
 
+def _lock_add_drafts(folder: Path) -> AbstractContextManager[LockResult]:
+    """Lock all add drafts of one caller."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return exclusive(folder.with_suffix(".lock"))
+
+
 @dataclass(frozen=True)
 class NewItemDraft:
     """The refusal draft of one new item, and the file that lets the next call of its caller find it.
 
     The title tells one item from another. A call with another title can be an edit of a refused item or a
-    different item. It uses the earlier refusal and takes the shared texts and the settings from that draft.
-    After this, only the texts that stay can find the earlier draft (List 2237).
+    different item. It takes the shared texts. The earlier draft keeps its settings until they expire.
     """
     key: review.QuestionKey
     record: Path
@@ -15806,13 +15837,16 @@ class NewItemDraft:
     # The draft that holds the refusal: this draft, or an earlier one with another title.
     refused_key: review.QuestionKey
     refused_record: Path
+    refusals: tuple[review.QuestionKey, ...]
 
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
-            with self._locked():
-                kept = _draft_marks(self.record)
-                write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+            with _lock_add_drafts(self.record.parent):
+                refused_at = now().timestamp()
+                marks = {f"{mark.partition('@')[0]}@{refused_at}" if mark.startswith(_SETTINGS_MARK) else mark
+                         for mark in _draft_marks(self.record) | self.marks}
+                write_text_atomic(self.record, "\n".join(sorted(marks)) + "\n", new_file_mode=0o600)
                 if self.refused_record != self.record:
                     console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
                     self._take_marks()
@@ -15821,7 +15855,7 @@ class NewItemDraft:
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
         """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
-        with suppress(OSError), self._locked():
+        with suppress(OSError), _lock_add_drafts(self.record.parent):
             if self.refused_record != self.record:
                 self._take_marks()
                 return
@@ -15829,16 +15863,10 @@ class NewItemDraft:
                 console_text.clear_refusal(key)
             self.record.unlink(missing_ok=True)
 
-    def _locked(self) -> AbstractContextManager[LockResult]:
-        """Lock all drafts of the caller while one call reads and writes them."""
-        folder = self.record.parent
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return exclusive(folder.with_suffix(".lock"))
-
     def _take_marks(self) -> None:
-        """Take the shared texts and all settings from the earlier draft. Remove that draft when no text stays."""
-        left = {mark for mark in _draft_marks(self.refused_record) - self.marks if not mark.startswith(_SETTINGS_MARK)}
-        if left:
+        """Take only shared texts. Remove the earlier draft when no text stays."""
+        left = _draft_marks(self.refused_record) - {mark for mark in self.marks if not mark.startswith(_SETTINGS_MARK)}
+        if any(not mark.startswith(_SETTINGS_MARK) for mark in left):
             write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
             return
         for key in console_text.draft_field_refusals(self.refused_key):
@@ -15864,22 +15892,40 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
         return console_text.draft_key("list-field", keeper, "new", caller, record.name)
 
     saved: list[tuple[Path, set[str]]] = []
-    for path in sorted(folder.glob("[!.]*")):
-        with suppress(OSError):
-            saved.append((path, set(path.read_text(encoding="utf-8").split())))
-    title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
-    record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
-    refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
-                    for path, kept in saved if wanted & kept), record)
-    return NewItemDraft(key(record), record, marks, key(refused), refused)
+    config = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    cutoff = (now() - timedelta(minutes=config.whole("refused_add.settings_keep_minutes"))).timestamp()
+    with _lock_add_drafts(folder):
+        for path in sorted(folder.glob("[!.]*")):
+            with suppress(OSError, ValueError):
+                kept: set[str] = set()
+                for mark in _draft_marks(path):
+                    if not mark.startswith(_SETTINGS_MARK):
+                        kept.add(mark)
+                    else:
+                        # Old settings marks have no refusal time.
+                        setting, _, refused_at = mark.partition("@")
+                        if not refused_at:
+                            continue
+                        moment = float(refused_at)
+                        if not math.isfinite(moment):
+                            raise ValueError("Invalid refusal time")
+                        if moment > cutoff:
+                            kept.add(setting)
+                saved.append((path, kept))
+        title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
+        record = next((path for path, kept in saved if title & kept), folder / review.question_part_digest(sorted(marks)))
+        refused = next((path for wanted in (title, status, set(texts.values()), {settings_mark})
+                        for path, kept in saved if wanted & kept), record)
+        refused_key = key(refused)
+        refusals = tuple(console_text.draft_field_refusals(refused_key))
+        return NewItemDraft(key(record), record, marks, refused_key, refused, refusals)
 
 
-def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
-                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
+def _review_cli_fields(draft: NewItemDraft | review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
+                       saved_title: str | None = None) -> list[review.QuestionKey]:
     """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
 
-    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
-    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
+    After one refusal, skip the sentence limit and the model. Keep all other checks (List 2474).
     A call that sends a field with an earlier refusal gets no model review. A save clears the
     refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
     A new item clears every refusal of its draft.
@@ -15887,18 +15933,20 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     """
     fields = _cli_review_texts(changes, add_evidence)
     limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
-    sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
-    prior = console_text.draft_field_refusals(draft)
-    refused = {key.text for key in prior}
-    keys = [key for _, _, key in sent] + (prior if new_item else [])
-    # One refusal for the item over all fields: after it, no field gets a model review.
-    spent = bool(refused)
+    draft_key = draft.refused_key if isinstance(draft, NewItemDraft) else draft
+    sent = [(name, words, console_text.draft_field_key(draft_key, name)) for name, words in fields if words.strip()]
+    keys = [key for _, _, key in sent]
+    if isinstance(draft, NewItemDraft):
+        spent = bool(draft.refusals)
+        keys.extend(draft.refusals)
+    else:
+        spent = bool(console_text.draft_field_refusals(draft))
     reasons: list[str] = []
     # Check every field so a refusal in this call does not hide feedback for later fields.
     for name, words, key in sent:
         limit = limits.get(name, "")
-        outcome = console_text.check(words, "list field", key=None if spent else key,
-                                     caller_refused=bool(limit))
+        outcome = (console_text.check_corrected_list_field(words) if spent else
+                   console_text.check(words, "list field", key=key, caller_refused=bool(limit)))
         if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field", name_fixed_rules=False)))):
             reasons.append(f"{name}: {found}")
     if reasons:
@@ -16826,7 +16874,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
         raise ListError(OWNER_REFUSAL)
     draft = _new_item_draft(keeper, caller_id, changes, add_evidence or "")
     try:
-        review_keys = _review_cli_fields(draft.refused_key, changes, add_evidence or "", new_item=True)
+        review_keys = _review_cli_fields(draft, changes, add_evidence or "")
     except ListError:
         draft.keep()
         raise

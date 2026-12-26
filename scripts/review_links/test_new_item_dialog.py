@@ -458,10 +458,13 @@ async function sendWithoutAnswer() {
    await openOwner();
    await sendOwner();
    const fallbackSend = ownerPosts.findLast(post => post.request_id);
+   const previewRequest = ownerPosts.findLast(post => post.page_capture);
    const fallback = fallbackSend.evidence;
    check(ownerPosts.slice(beforeFallback).filter(post => post.request_id).length === 1 &&
-         !fallbackSend.capture_key && fallback.kind === 'page-data' &&
-         fallback.rows.some(row=>row.includes('hana nextest')), 'No Firefox sends visible rows.' + ' Requests: ' + requestsSince(beforeFallback));
+         fallbackSend.capture_key === previewRequest.capture_key &&
+         fallbackSend.defer_capture?.document_gzip === previewRequest.page_capture.document_gzip &&
+         fallback.kind === 'page-data' &&
+         fallback.rows.some(row=>row.includes('hana nextest')), 'Send retries the failed preview with the same key, copy and visible rows.' + ' Requests: ' + requestsSince(beforeFallback));
    const running = fallback.sections?.find(section => section.label === 'Running');
    check(running?.columns[0] === 'Step' && running.columns[1] === 'Stage' &&
          running.rows.some(row => row[0] === 'hana nextest' && row[1] === 'testing'),
@@ -1627,7 +1630,8 @@ const open = async () => {
   const settled = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
   send.click();
   for (let step = 0; step < 120 && wire.length < 2; step++) await new Promise(requestAnimationFrame);
-  check(wire[1]?.evidence.kind === 'page-data' && !wire[1]?.capture_key, 'Send uses the page data.');
+  check(wire[1]?.evidence.kind === 'page-data' && wire[1].capture_key?.startsWith(wire[1].request_id) &&
+        wire[1].defer_capture === null, 'Send keeps the page data and reports no copy for this draft.');
   await settled;
   while (saveOutbox.active.size) await new Promise(requestAnimationFrame);
   large.remove();

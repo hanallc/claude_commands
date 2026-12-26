@@ -96,8 +96,14 @@ def batch(root: Path, count: str, saved: send_hold.PendingFile, response: send_h
         target = _destination(root, path, fields, reply)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, RuntimeError) as error:
         print(f"Studio picture destination fault for {path}: {error}", file=sys.stderr)
-        target = send_hold.UnknownDestination(kind="unknown", path=path)
-    return send_hold.PictureBatch(count=number, target=target, results={})
+        return send_hold.PictureBatch(count=number, target=send_hold.UnknownDestination(kind="unknown", path=path), results={})
+    pictures = send_hold.PictureBatch(count=number, target=target, results={})
+    if target["kind"] == "submission" and number > 0:
+        key = send_hold.replay_header(saved, send_hold.PAGE_COPY_HEADER)
+        # The hold identifies the submission. The browser keeps its key when the server changes the draft ID.
+        if len(key) > 32 and new_item_dialog.PAGE_CAPTURE_KEY.fullmatch(key):
+            pictures["page_copy_key"] = key
+    return pictures
 
 
 def _send(recipient: staff.StaffId, label: str, key: str, line: str) -> None:
@@ -228,7 +234,8 @@ def _list_notice(owner: staff.StaffId, label: str, key: str, line: str, *, quest
 
 
 def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: str,
-            media_type: str, data: bytes, *, too_large: bool = False) -> dict[str, str]:
+            media_type: str, data: bytes, *, picture_arrived: Callable[[str, str], None], no_copy: bool,
+            too_large: bool = False) -> dict[str, str]:
     if not send_hold.valid_hold_id(hold) or not re.fullmatch("[1-9][0-9]*", number):
         raise InvalidPicture("Invalid picture address.")
     with _locks[int(hold, 16) % len(_locks)]:
@@ -238,7 +245,15 @@ def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: st
         result = saved["results"].get(number)
         if result is None:
             result = _store(saved, index, name, media_type, data, too_large)
-            holds.record_picture(hold, number, {**result, "notice": "pending"})
+            # A retry must repeat the change to the item until the first receipt reaches disk.
+            with holds.picture_receipt_turn(hold, saved) as current:
+                target = current["target"]
+                if index == current["count"] and "page_copy_key" in current and target["kind"] == "submission":
+                    if result["result"] == "stored":
+                        picture_arrived(current["page_copy_key"], target["submission"])
+                    elif no_copy and not data and not too_large:
+                        holds.missing_copy(current["page_copy_key"], target["submission"])
+                holds.record_picture(hold, number, {**result, "notice": "pending"})
         elif "notice" not in result:
             return result
         else:

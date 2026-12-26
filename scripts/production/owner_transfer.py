@@ -86,7 +86,8 @@ def _takes_lines(path: Path) -> bool:
         return False
     text = path.read_text()
     sequence = plan_sequence.read(text)
-    return not (sequence.unread_lines or plan_sequence.order_problems(sequence) or plan_history.pending_phase_sections(text))
+    return not (sequence.unread_lines or plan_sequence.order_problems(sequence)
+                or plan_history.owner_move_phases(text).open_sections)
 
 
 def _answer(owner: staff.StaffRow, approval: NateApproval) -> str:
@@ -132,12 +133,16 @@ def _title(words: str) -> str:
 def _phase_body(section: str) -> str:
     body = section.partition("\n")[2]
     fields = re.compile(r"(?im)^[ \t]*(?:[-*] +)?\*\*(?:Status|Depends on|Owner|After):\*\*.*(?:\n|$)")
+
+    def prose(text: str) -> str:
+        return re.sub(r"(?m)^( {0,3})#{1,3}(?=[ \t]|$)", r"\1####", fields.sub("", text))
+
     parts: list[str] = []
     start = 0
     for fence in plan_history.MARKDOWN_FENCE_PATTERN.finditer(body):
-        parts.extend((fields.sub("", body[start:fence.start()]), fence.group()))
+        parts.extend((prose(body[start:fence.start()]), fence.group()))
         start = fence.end()
-    return "".join((*parts, fields.sub("", body[start:]))).strip()
+    return "".join((*parts, prose(body[start:]))).strip("\n")
 
 
 def _goal(body: str) -> str:
@@ -295,7 +300,7 @@ class Transfer:
         for plan, lines in self.plans.items():
             path = self.entries[plan].path
             text = path.read_text()
-            sections = plan_history.pending_phase_sections(text)
+            sections = plan_history.owner_move_phases(text).open_sections
             fences = [range(m.start(), m.end()) for m in plan_history.MARKDOWN_FENCE_PATTERN.finditer(text)]
             first = next((m.start() for m in plan_history.PHASE_HEADING_PATTERN.finditer(text)
                           if not any(m.start() in fence for fence in fences)), len(text))
@@ -540,6 +545,13 @@ def _publish(report: MoveReport) -> None:
     path = report_path(report.owner)
     lines = [f"# Owner move for {report.owner}", "", "## New items"]
     lines.extend(f"- L{row.items[0]} {row.entry.words}" for row in report.entries if row.made)
+    no_status = [row for row in report.entries if row.entry.no_status]
+    if no_status:
+        lines.extend(("", "## Phases with no status", "",
+                      "The plan gives no status for these phases. The move read them as open.", ""))
+        for row in no_status:
+            item = f"L{row.items[0]} " if row.items else ""
+            lines.append(f"- {item}{row.entry.words}")
     lines.extend(("", "## Dropped entries"))
     lines.extend(f"- {row.entry.words} — {row.result.reason}" for row in report.entries if isinstance(row.result, NotMoved))
     lines.extend(("", "## Differences"))

@@ -371,7 +371,7 @@ showrunner.fixture=claude:opus:high, codex:gpt-6-sol:high
         _ = write_registry(conf.path("models"), {"roles": {"worker": "claude:opus:high, codex:gpt-6-sol:high"}}, base_text=REGISTRY)
         before = registry_view()
         role_map.write_role_map(role_map.WorkersClaudeRouteChange(
-            role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END), "fixture",
+            role_map.NamedWorkersClaudeAccount("claude4", role_map.OPERATOR_CLAUDE_ROUTE_END), "fixture",
             self.now.isoformat()))
 
         quota_alert.move_workers_now("codex2", "nate")
@@ -703,7 +703,7 @@ showrunner.fixture=claude:opus:high, codex:gpt-6-sol:high
             swap.assert_not_called()
             check.assert_not_called()
             notice.assert_called_once_with("workers", "codex1", same.id,
-                                           quota_alert.TargetIsCurrentAccount(), self.now)
+                                           quota_alert.TargetIsCurrentAccount(), self.now, left_out="")
         self.assertEqual(len(self.relayed), 1)
         self.assertNotIn(same.id, self.relayed[0])
         for text in ("workers 1", "codex1", "due", "already the current account"):

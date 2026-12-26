@@ -2766,7 +2766,7 @@ def _finished_output(need: str) -> _FinishedOutput:
 def _checkout_check(path: Path, not_needed: Collection[str] = ()) -> build_copies.CheckoutCheck:
     """Give the checkout check of the disk cleanup for one numbered copy.
 
-    The check prints each commit from the reflog or HEAD that still keeps the copy.
+    The check prints each commit from HEAD, the reflog or their ancestors that still keeps the copy.
     The owner can discard the commits in not_needed.
     """
     def keep_without_notice(_path: Path, _reason: object) -> None:
@@ -2791,7 +2791,7 @@ def _kept_reason(path: Path, error: object) -> str:
 def remove_numbered_copy(path: Path, *, not_needed: Collection[str] = ()) -> None:
     """Remove an owned copy, leftover folder pair or test run folder.
 
-    not_needed holds the full hashes of the commits in the copy that the owner gives as waste.
+    not_needed lists the full hashes of commits that the owner discards. It can include HEAD outside origin/main.
     """
     from scripts.lib import build_copies, build_folders, removal_guard
 
@@ -3865,6 +3865,10 @@ def request_mirror_removal(mirror: RemoteMirror, *, mode: MirrorRemovalMode,
             detail = f"{label} status is {answer.receipt.value}; {detail}"
         raise failure(f"{mirror.host}:{mirror.path}: {detail}")
     if answer.status != 0:
+        if (mode is MirrorRemovalMode.CHECK and answer.status == 2
+                and any(line.rstrip().endswith("unrecognized arguments: --check") for line in answer.stderr.splitlines())):
+            detail = f"Update copies.py on {mirror.host} and run retirement again."
+            raise CopyError(f"{mirror.host}:{mirror.path}: mirror check failed with a usage error. {detail}")
         command_result = subprocess.CompletedProcess(launcher, answer.status, answer.output, answer.stderr)
         raise CopyError(f"{mirror.host}:{mirror.path}: rc={answer.status}; {failure_detail(command_result)}")
 
@@ -6102,8 +6106,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = remove.add_argument("--copy", default="", metavar="PATH",
                             help="remove an owned numbered copy, leftover folder pair, ended test run or empty copy parent")
     _ = remove.add_argument("--not-needed", nargs="+", action="extend", default=[], metavar="COMMIT",
-                            help="with --copy, give the full hash of HEAD if outside origin/main "
-                                 + "and each listed commit that no shared ref holds")
+                            help="with --copy, give the full hash of each listed commit to discard")
     _ = run.add_argument("--commit", required=True)
     _ = run.add_argument("--item", metavar="LNNNN")
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")

@@ -34,8 +34,10 @@ FAULT_STATE = "staff.index.fault.json"
 NOTICE_PROGRAM = "courier_index_notice.py"
 NOTICE_LOG = "staff.index.notice.log"
 NOTICE_FAILURES = 2
-# The time that a scan waits for its notice processes. Systemd stops them at the end of the scan.
-NOTICE_WAIT_SECONDS = 15
+# A scan waits this long for its notice processes, which systemd stops when the scan ends.
+# One send takes about 11 seconds under heavy load.
+# The index build, this wait and the group scan together must stay below the scan unit's limit (2 * director_batch_retry_seconds).
+NOTICE_WAIT_SECONDS = 20
 # Each file in this folder names a mailbox that needs a wake, or a restore of the timers. The file holds its reason:
 # the time when it became due and a unique word. Its change time is the time of the last start, and 0 before the first start.
 # A scan saves its try of a notice there also: `NOTICE_SENT` after a good send, or the time of a failed one.

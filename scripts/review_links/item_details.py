@@ -29,6 +29,7 @@ class ScreenshotFailure(StrEnum):
     FULL = "full"
     START = "start"
     OUTPUT = "output"
+    BROWSER_SENT_NO_COPY = "browser-sent-no-copy"
 
     def sentence(self, seconds: int) -> str:
         match self:
@@ -44,6 +45,8 @@ class ScreenshotFailure(StrEnum):
                 return f"The screenshot program did not start on {machines.this_machine()}."
             case ScreenshotFailure.OUTPUT:
                 return f"Firefox on {machines.this_machine()} gave no usable screenshot."
+            case ScreenshotFailure.BROWSER_SENT_NO_COPY:
+                return "Your browser did not send a copy of the page."
             case ScreenshotFailure.UNKNOWN:
                 return ""
 
@@ -78,9 +81,9 @@ def screenshot_view(failures: ScreenshotFailures) -> Generator[RenderScreenshots
         _screenshots.reset(token)
 
 
-def screenshot_failure(item: list_records.ListItem, evidence_key: str, *, detail: bool = True) -> UnavailableScreenshot:
+def screenshot_failure(evidence_key: str, *, detail: bool = True) -> UnavailableScreenshot:
     view = _screenshots.get()
-    if view is None or list_records.is_question_type(item):
+    if view is None:
         return NO_SCREENSHOT_FAILURE
     outcome = view.failures.get(evidence_key, NO_SCREENSHOT_FAILURE)
     if detail:
@@ -89,12 +92,15 @@ def screenshot_failure(item: list_records.ListItem, evidence_key: str, *, detail
 
 
 def screenshot_version(item: list_records.ListItem) -> tuple[UnavailableScreenshot, ...]:
-    report = list_records.ask_report(item)
-    if isinstance(report, list_records.ListReport):
-        failure = screenshot_failure(item, report.evidence_key, detail=False)
-        if failure.cause:
-            return (failure,)
-    return ()
+    native = item.native_question
+    if isinstance(native, list_records.NativeQuestionItem) and item.question_kind is list_records.QuestionItemKind.FROM_NATE:
+        key = native.source_key
+    elif isinstance(report := list_records.ask_report(item), list_records.ListReport):
+        key = report.evidence_key
+    else:
+        return ()
+    failure = screenshot_failure(key, detail=False)
+    return (failure,) if failure.cause else ()
 
 
 class DetailSource(StrEnum):
