@@ -343,10 +343,6 @@ def find_submission(owner: staff.StaffId, kind: InvestigationKind, request_id: s
     return NoListSubmission.ABSENT
 
 
-def is_work_request(request: str) -> bool:
-    return request.startswith("work/")
-
-
 def read_investigation(path: Path, sources: list[Path] | None = None) -> Investigation:
     keeper = staff.StaffId(path.parent.parent.name)
     item = list_records.load(keeper, path.stem, sources=sources)
@@ -380,7 +376,7 @@ def read_investigation(path: Path, sources: list[Path] | None = None) -> Investi
         from scripts.production import list_exchange
 
         first = conversation.messages[0]
-        report_question = not is_work_request(first.request) or first.request.startswith(list_exchange.work_prefix(key))
+        report_question = first.request.startswith(list_exchange.work_prefix(key))
         reply = conversation.replies().get(first.id)
         if report_question and reply and reply.sender == item.owner:
             state = InvestigationState.ANSWER_READY

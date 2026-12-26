@@ -1911,12 +1911,14 @@ class ListPageTests(ListPageFixture):
         _ = the_list.update(MORTY.id, saved.id, {"owner": OWNER.id, "state": list_records.ItemState.WORKING}, source="dwight")
         report = the_list.update(MORTY.id, saved.id, {"state": list_records.ItemState.DELIVERED,
                                  "next_step": "Check the filter."}, source="dwight")
+        store = list_records.item_store(MORTY.id)
+        unlinked = store.read(report.id)
         item, page, status = self.linked_change_records(report)
         self.move_linked_changes(item, page)
-        store = list_records.item_store(MORTY.id)
         original = store.read(item.id)
         old = question_record.Question("Q1", (NOW - timedelta(hours=3)).isoformat(), "Old question?",
             answer=question_record.Answer("Yes.", (NOW - timedelta(hours=2)).isoformat()))
+        answer = "The menu lost its selection."
         verdict = list_records.ReportVerdict
         for earlier in ((), (old,)):
             store.write(item.id, original.fields, original.body)
@@ -1939,7 +1941,6 @@ class ListPageTests(ListPageFixture):
                         if action is verdict.WORKS:
                             _ = the_list.reopen(MORTY.id, item.id, source="nate")
                     before = review_submissions.sent_item(saved.key)
-                    answer = "The menu lost its selection."
                     self.assertTrue(investigation.answer_submission(saved.path, new_item_dialog.read_submission_key(saved.key),
                                                                     answer, OTHER.id, owner=saved.owner))
                     self.assertTrue(before.awaiting_reply)
@@ -1950,6 +1951,39 @@ class ListPageTests(ListPageFixture):
                     change, = list_question_delivery.work_questions(after, "sdlc/C1")
                     assert change.answer is not None
                     self.assertEqual(change.answer.text, "Blue.")
+
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        fields = {**unlinked.fields, "owner": MORTY.id, "questions": json.dumps([question_record.stored(old)])}
+        for case in ("question back", "ordinary", "report"):
+            with self.subTest(case=case):
+                store.write(item.id, fields, unlinked.body)
+                status = change_page.DeliveryStatus(self.root / case)
+                words = "Which filter?"
+                if case == "report":
+                    key = review_submissions.sent_item(saved.key).record_key
+                    delivery = list_question_delivery.ask_work(MORTY.id, item.id, key, MORTY.id, words, status)
+                else:
+                    route: the_list.QuestionBack | the_list.OrdinaryQuestion = the_list.OrdinaryQuestion.ASK
+                    if case == "question back":
+                        prompt = the_list.ask_question(MORTY.id, item.id, MORTY, "Which view?", waits=True, request="view")
+                        route = the_list.QuestionBack(prompt.question_id)
+                    delivery = list_question_delivery.ask_question(
+                        MORTY.id, item.id, list_records.PageRequest(uuid4().hex, "question", words), status, route=route)
+                self.assertIsInstance(delivery, change_page.MessageDelivery)
+                asked = list_records.load(MORTY.id, item.id)
+                self.assertEqual(asked.questions[0], old)
+                self.assertEqual(asked.questions[1].words, words)
+                self.assertEqual(asked.questions[1].recipient_id(MORTY.id), MORTY.id)
+                with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+                    self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
+                                                    "--question", "Q2", "--text", "Blue."]), 0)
+                if case == "report":
+                    self.assertEqual(investigation.read_investigation(saved.path).answer, "Blue.")
+                    continue
+                self.assertTrue(investigation.answer_submission(saved.path, new_item_dialog.read_submission_key(saved.key),
+                                                                answer, OTHER.id, owner=saved.owner))
+                self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                 review_submissions.SavedAnswer(OTHER.id, answer))
 
     def test_reopened_bug_saves_a_new_question_after_a_late_answer(self) -> None:
         report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.BUG)
