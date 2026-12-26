@@ -7630,13 +7630,13 @@ class HerdrTests(unittest.TestCase):
         self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": panes}}))
         first = ["pane", "process-info", "--pane", "first"]
         self.configure_herdr(first, json.dumps({"result": {"process_info": {"shell_pid": 11}}}))
-        scan = pane_reader.CodexProcessScan(self.proc, [(33, ["codex"])], [], [])
 
         def placement() -> pane_reader.HerdrProcessPlacements:
             shells = pane_reader.LivePanePlaces("fixture").shells()
             return pane_reader.HerdrProcessPlacements({33: shells[11]})
 
         for fallback in (False, True):
+            scan = pane_reader.CodexProcessScan(self.proc, [(33, ["codex"])], [], [])
             self.log.unlink(missing_ok=True)
             with (self.subTest(fallback=fallback), operation_deadline.within(time.monotonic() + 30),
                   patch.object(pane_reader, "codex_process_scan", return_value=scan),
