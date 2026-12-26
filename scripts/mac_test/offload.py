@@ -5742,7 +5742,7 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
 
 
 def report_outage(request: OffloadRequest, result: MacRunOutage | MacOutageFenceFailure,
-                  place: QueuePlace, *, direct: bool) -> None:
+                  place: QueuePlace, *, direct: bool, published: bool) -> None:
     label = machine_label(request.target)
     minutes, seconds = divmod(result.wait_s, 60)
     count, unit = (result.wait_s, "second") if seconds else (minutes, "minute")
@@ -5754,6 +5754,8 @@ def report_outage(request: OffloadRequest, result: MacRunOutage | MacOutageFence
         action = "The run ends here. Start it again."
     elif request.copy:
         action = "The copy can try again while the local step compiles."
+    elif not published:
+        action = "The run ends, because its result could not be saved. Start it again."
     elif request.verb == "mend-fix":
         action = "The fix step asks the queue again."
     elif place is QueuePlace.KEPT:
@@ -5774,7 +5776,7 @@ def record_attempt_part(name: str) -> Generator[None]:
 
 
 def write_attempt_records(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult, started: float,
-                          *, direct: bool = False) -> None:
+                          *, direct: bool, published: bool) -> None:
     place = QueuePlace.UNCONFIRMED
     with record_attempt_part("the placement report"):
         place = report_placement_result(controller, request, result, direct=direct)
@@ -5782,7 +5784,7 @@ def write_attempt_records(controller: ProcessController, request: OffloadRequest
         persist_attempt(request, result, controller.attempt_evidence, started)
     if isinstance(result, (MacRunOutage, MacOutageFenceFailure)):
         with suppress(OSError, ValueError):
-            report_outage(request, result, place, direct=direct)
+            report_outage(request, result, place, direct=direct, published=published)
 
 
 def publish_offload_result(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult) -> int:
@@ -5810,7 +5812,7 @@ def report_offload_completion(controller: ProcessController, request: OffloadReq
             if published:
                 report_result_details(request, result)
         finally:
-            write_attempt_records(controller, request, result, started, direct=direct)
+            write_attempt_records(controller, request, result, started, direct=direct, published=published)
 
 
 def main() -> int:

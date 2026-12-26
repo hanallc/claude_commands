@@ -759,8 +759,11 @@ The remote claim stays available for recovery until the runner confirms cleanup.
     In this case, `verify.sh` exits with status 2.
   - A direct call prints `The run ends here. Start it again.`
   - A copy that `copy_watch.py` starts prints `The copy can try again while the local step compiles.`
-  - A `mend-fix` step prints `The fix step asks the queue again.` A later refusal can end the Mac fix pass.
-  - For other steps of `verify.sh`, including `--mac`, the runner checks the reply to the report.
+  - If the runner cannot save the result of a `verify.sh` step, it prints `The run ends, because its result could not be saved. Start it again.`
+    This includes `mend-fix`. In this case, `verify.sh` exits with status 2.
+  - If the runner saves the `mend-fix` result, it prints `The fix step asks the queue again.` A later refusal can end the Mac fix pass.
+  - For other steps of `verify.sh` with a saved result, the runner checks the reply to the report.
+    This includes runs that a producer pins to the Mac.
     If the queue closes this attempt as lost, the runner prints `The run waits in the queue again and keeps its place.`
     Otherwise it prints `The queue did not confirm the place of the run. The run asks the queue again.`
 - Each other lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`

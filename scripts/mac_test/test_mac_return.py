@@ -121,6 +121,15 @@ cat source > "$HOME/installed-berth-source"
         self.check_outage_message(self.command(), "45 seconds",
             "The run waits in the queue again and keeps its place.")
 
+    def test_outage_ends_the_run_when_the_result_write_fails(self) -> None:
+        self.set_transport_outage()
+        with mock.patch.object(offload, "write_result", side_effect=OSError("result write failed")):
+            result = self.command(separate_stderr=True)
+
+        self.assertIn("result write failed", result.stderr)
+        self.check_outage_message(result, "45 seconds",
+            "The run ends, because its result could not be saved. Start it again.")
+
     def test_queue_does_not_answer_the_outage_report(self) -> None:
         self.set_transport_outage()
 
