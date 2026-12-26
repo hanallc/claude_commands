@@ -1021,11 +1021,11 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     elif isinstance(content, list_records.AgentQuestionAsked):
         asked_by = content.question.asker
         body = (names.html(asked_by, owner_name(names.members, asked_by))
-                + f" asked {content.question.question_id} · " + html.escape(content.question.words))
+                + " asked · " + html.escape(content.question.words))
     elif isinstance(content, list_records.AgentQuestionAnswered):
         response = content.question.status
         assert isinstance(response, list_records.AgentQuestionAnswer)
-        parts = [f"You answered {content.question.question_id}"]
+        parts = ["You answered"]
         if isinstance(response.answer, list_records.FoundWorkAnswer):
             parts.append(response.answer.label)
         if isinstance(response.number, int):
@@ -1036,9 +1036,9 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     elif isinstance(content, list_records.AgentQuestionWithdrawn):
         withdrawal = content.question.status
         assert isinstance(withdrawal, list_records.AgentQuestionWithdrawal)
-        body = f"Withdrew {content.question.question_id} · " + html.escape(withdrawal.reason)
+        body = "Question withdrawn · " + html.escape(withdrawal.reason)
     elif isinstance(content, list_records.AskWithdrawn):
-        body = f"Ask {html.escape(content.ask.ask_id)} withdrawn" + by + " " + html.escape(content.reason)
+        body = "Ask withdrawn" + by + " " + html.escape(content.reason)
     elif isinstance(content, (list_records.AskOpened, list_records.GoGiven)):
         ask = content.ask
         target = names.html(ask.target, owner_name(names.members, ask.target))
@@ -1058,7 +1058,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = label + " not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
     elif isinstance(content, (list_records.GoStateChanged, list_records.GoReturned)):
         ask = content.ask
-        body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
+        body = f"Go request is {html.escape(ask.state.replace('_', ' '))}" + by
         if isinstance(content, list_records.GoReturned):
             body += ": " + item_text_html(content.reason)
         elif isinstance(ask.status, list_records.GoResult):
@@ -2513,7 +2513,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
             + '<input type="hidden" name="until" value="">'
             + f'<textarea class="list-composer" id="words-{heading}" name="words" rows="3" placeholder="Your words" '
-            + f'aria-label="Your words for {question.question_id}"></textarea>'
+            + 'aria-label="Your words"></textarea>'
             + page_frame.SAVE_WAIT + buttons + '<span role="alert" hidden></span></form></section>')
 
 

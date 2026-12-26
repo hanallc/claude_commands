@@ -981,9 +981,10 @@ class ListPageTests(ListPageFixture):
         saved = list_records.load(MORTY.id, item.id)
         detail = self.render_sequence_detail(saved)
         self.assertIn("The work waits for your answer.", detail)
-        self.assertIn("Which view?", detail)
+        self.assertIn(" asked · Which view?", detail)
         self.assertIn("Ask question back", detail)
         form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+        self.assertIn('aria-label="Your words"', form)
         fields = {match[1]: html.unescape(match[2]) for match in
                   re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         fields.update(action="question", words="Which views are available?")
@@ -1006,7 +1007,7 @@ class ListPageTests(ListPageFixture):
         self.assertIn("Use the wide view.", cast(str, sent.call_args.args[2]))
         assert state is not None
         self.assertNotIn('data-agent-reply=', state.get("detail_html", ""))
-        self.assertIn("You answered W1", state.get("detail_html", ""))
+        self.assertIn("You answered · Use the wide view.", state.get("detail_html", ""))
         self.assertNotIn("Waiting on question", state.get("item_marks", ""))
         list_settings.write_model(folder, list_settings.Model.OLD)
         self.assertNotIn("Question to you", self.render_sequence_detail(saved))
@@ -1216,7 +1217,7 @@ class ListPageTests(ListPageFixture):
  }
  reply.querySelector('[data-answer="add"]').click();
  check(reply.hidden,'immediate response');
- await until(()=>detail.textContent.includes('You answered W1') || reply.querySelector('[role=alert]').textContent);
+ await until(()=>detail.textContent.includes('You answered · Add it to this item') || reply.querySelector('[role=alert]').textContent);
  check(!detail.querySelector('[data-agent-reply="W1"]'),'completed answer');
  check(draft().value==='Use the body font.','other draft');
 """)
@@ -1241,7 +1242,7 @@ class ListPageTests(ListPageFixture):
  check(!form.querySelector('[value=tell]').disabled,'Tell can send both notes.');
 """)
         detail = self.render_sequence_detail(withdrawn)
-        self.assertIn("Withdrew W2", detail)
+        self.assertIn("Question withdrawn · ", detail)
         self.assertIn("The design specifies the font.", detail)
         self.assertNotIn("Question to you", detail)
 

@@ -4411,7 +4411,7 @@ An accepted click does these steps in this order:
 
 The green line stays while the Go ask is given, also after a reload.
 When the target runs the Go check, the ask becomes running and the line goes away.
-The log then shows “Go request A1 is running — <agent>”, and later “Go request A1 is done: <result>” or refused.
+The Log shows “Go request is running — <agent>”. It then shows “Go request is done — <agent>: <result>” or the refusal.
 The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
@@ -4459,7 +4459,7 @@ It marks the ledger record not used first. Then the List returns the running req
 After a stop between the two writes, the List still has the request as running, so a check refuses the Go.
 The same command then completes the return.
 An older Go has no running state. After the same stop it is valid again, but the log has no row with the reason.
-The card shows the green line again. The log shows “Go request A1 is given — <agent>: <reason>”.
+The card shows the green line again. The Log shows “Go request is given — <agent>: <reason>”.
 The return sends nothing to nate.
 
 Risks:
@@ -6286,7 +6286,7 @@ Saved words keep the line `Image: <path>`, so the recipient gets the path. The p
   The marker never shows. While it has no picture line, the page shows "Picture". The word `Image:` in a sentence stays.
 - A filed question without words has the title "Question about a picture". A New item without words has the title "Picture",
   after its type if the title has one, for example "Enhancement: Picture".
-- The Log line of a later picture names its question, for example `L5/Q2`. `the_list.shown_questions` adds the picture lines to the words
+- The saved log entry links a later picture to its question by ID. `the_list.shown_questions` adds the picture lines to the words
   for display on Studio and Review. Mockups reads them from `question_pictures` in the picture record.
   Studio reads the same record for a filed Mockups question. The saved words, the filed exchange and the signed revision
   of a change card do not contain these lines. The Log shows such a line with its question, not a second time.
