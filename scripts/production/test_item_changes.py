@@ -36,7 +36,7 @@ from scripts.production.item_refs import Visible
 from scripts.production.staff_test_support import production_staff_record
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
-from scripts.review_links import decision_store, new_item_dialog, review_items, review_submissions
+from scripts.review_links import decision_store, new_item_dialog, reply_proofs, review_items, review_submissions
 from scripts.review_links import answer_sources, change_page, image_store, review_actions, review_events, review_later
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, ListPageFixture
 
@@ -916,8 +916,9 @@ class ItemWrites(ListPageFixture):
         self.assertEqual(proposal_issue.review_log(proposal_issue.read_proposal(path))[-1].words, "Answer: Use blue.")
 
     def test_proposal_close_during_proof_move(self) -> None:
+        token = "r" + "b" * 42
         submission: dict[str, object] = {"request_id": "request-1", "request_digest": "a" * 64, "evidence": {"kind": "none"},
-                                       "images": [], "reply_token": "r" + "b" * 42}
+                                       "images": [], "reply_token": token}
         path, native = self.linked_proposal(f"review_submission: {json.dumps(submission)}\n")
         _ = self.open_check(native)
         review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
@@ -926,7 +927,15 @@ class ItemWrites(ListPageFixture):
             return review_submissions.move_reply_proofs(staff.snapshot(), dry_run=False)
 
         self.assertEqual(self.close_during_save(path, native, move, later=True), (1, 1))
-        self.assertNotIn("reply_token", proposal_issue.read_proposal(path).value("review_submission"))
+        issue = proposal_issue.read_proposal(path)
+        self.assertNotIn("reply_token", issue.value("review_submission"))
+        details = cast(new_records.ProposalDetails, self.saved().record_details[f"proposal/{path}"])
+        assert "review_submission" in details
+        self.assertNotIn("reply_token", details["review_submission"])
+        origin = proposal_issue.review_submission(issue)
+        assert isinstance(origin, new_item_dialog.ReviewSubmission)
+        self.assertTrue(new_item_dialog.matches_reply_reference(origin, token))
+        self.assertEqual(reply_proofs.read(origin.proof_identity(path.stem)).reply, origin.reply_proof)
         self.assertNotIn(native, review_later.times())
 
     def test_refusal_close_during_question_transfer(self) -> None:
