@@ -9184,7 +9184,7 @@ function bindValuePicker(field,{label,id,mode,values,selected,change,create,writ
   const textChanged=input.value!==text;
   if(textChanged) input.value=text;
   drawValuePills(pills,selected());
-  if(textChanged && document.activeElement===input) suggest();
+  if(textChanged && document.activeElement===input && (filter || shown())) suggest();
   else if(shown()){
    if(filter) suggest(menuState());
    else placeValueChoices(menu);
