@@ -7209,6 +7209,23 @@ def tickets_naming_run(run: Path) -> list[str]:
     return sorted(tickets)
 
 
+@dataclass(frozen=True)
+class TicketEnd:
+    """The state of a ticket and its saved commit. The commit is empty before the first checkpoint."""
+
+    state: TicketState
+    commit: str
+
+
+def ticket_ends(database: Path) -> dict[str, TicketEnd]:
+    """Read the state and the commit of each ticket of a ledger. Change nothing."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True,
+                                 timeout=BUSY_TIMEOUT_SECONDS)) as connection:
+        rows = cast(list[tuple[str, TicketState, str]],
+                    connection.execute("SELECT id,state,checkpoint FROM tickets").fetchall())
+    return {identity: TicketEnd(state, commit) for identity, state, commit in rows}
+
+
 def open_ledger(repo: Path, *, access: LedgerAccess = LedgerAccess.READ_WRITE,
                 resolver: session_staff.RowResolver | None = None) -> Ledger:
     location = ledger_location(repo)

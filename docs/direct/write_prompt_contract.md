@@ -53,7 +53,8 @@ For a console page change, name `docs/console_pages.md` in the prompt.
    (verdict, exit code or memory limit, log path, last lines) arrives as your next
    message, also after an account move or a stop. Never poll, sleep, call
    `wait`, loop on a status file, or post a waiting status.
-   The run's record and log stay until your pass ends; then they are deleted.
+   The run's record and log stay for 24 hours after the run ends, also after your pass ends.
+   A later cleanup then deletes them.
    A gate result stays in buildlog `gate_runs`, found by the commit.
    Status 77 means cancelled because the tree changed: resubmit after your
    edits are done; it is not a test failure.

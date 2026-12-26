@@ -120,7 +120,7 @@ class StartOrderTests(unittest.TestCase):
                 turns = self.start_jobs(order)
                 with self.assertRaises(queue.Empty):
                     _ = turns.ended.get(timeout=0.2)
-            read_ended = time.monotonic()
+                read_ended = time.monotonic()
             self.assertEqual([turns.next() for _ in StartJob], [(job, True) for job in StartJob])
             self.assertGreaterEqual(time.monotonic(), read_ended + 0.05)
 
@@ -279,9 +279,32 @@ class RestartedServerTests(ReviewLinksServerFixture):
             self.assertFalse(server.snapshot_sweep.is_alive())
             sweep.assert_not_called()
 
-    def test_no_job_waits_without_a_passed_page(self) -> None:
-        with self.restarted(passed_page=False):
-            self.assertEqual({self.turns.next() for _ in StartJob}, {(job, True) for job in StartJob})
+    def test_only_the_first_page_does_not_wait_without_a_passed_page(self) -> None:
+        release, build = threading.Event(), review_page.ReviewSnapshotCache._build_from_stores  # pyright: ignore[reportPrivateUsage]
+
+        def held(cache: review_page.ReviewSnapshotCache) -> review_page.ReviewSnapshot:
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return build(cache)
+
+        with (patch.object(review_page.ReviewSnapshotCache, "_build_from_stores", held),
+              self.restarted(passed_page=False) as server):
+            try:
+                self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
+                for waiting in self.turns.waiting.values():
+                    self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                order = server.studio_cache.readers.start_order
+                start_order.QUIET_SECONDS = 0.0
+                with order.item_read():
+                    pass
+                # No job after the Review build can start before its end, also with no item read.
+                self.assertGreater(order._end, -math.inf)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(order._start(StartJob.INDEX), order._end)  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(self.turns.ended.empty())
+            finally:
+                release.set()
+            self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
+            self.assertEqual([self.turns.next() for _ in range(3)],
+                             [(StartJob.INDEX, True), (StartJob.SWEEP, True), (StartJob.REPLY_PROOFS, True)])
 
     def test_a_server_stop_ends_each_wait(self) -> None:
         with self.restarted():

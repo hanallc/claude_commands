@@ -1334,10 +1334,6 @@ def _start_run(args: argparse.Namespace) -> None:
         )
     record = staff.initial_snapshot()
     owner = pass_recorder.resolve_run_owner(session_dir, {}, record, starting_director=main_agent["session_id"])
-    private_helper = pass_recorder.optional_arg(args, "private_helper")
-    if private_helper and (session_dir.resolve().parent != unit_runs.ASTRA_RUN_ROOT.resolve()
-            or isinstance(owner, staff.StaffRow) and unit_runs.points_to_run(owner, session_dir)):
-        raise SystemExit(f"{session_dir}: a private helper needs its own run")
     current = pass_recorder.staff_directory(
         {unit_runs.OWNER_FIELD: owner.id} if isinstance(owner, staff.StaffRow) else {}, record)
     working_dir_value = pass_recorder.string(current.get("working_dir")) or working_dir_value
@@ -1378,8 +1374,6 @@ def _start_run(args: argparse.Namespace) -> None:
     if isinstance(owner, staff.StaffRow):
         state[unit_runs.OWNER_FIELD] = owner.id
         _claim_run_pointer(owner, session_dir)
-    if private_helper:
-        state[unit_runs.PRIVATE_HELPER_SLOT] = private_helper
     _write_state(session_dir, state, create_only=True)
     _append_event(state, pass_recorder.record_event(state, "run_started", now))
     print(history_file)
@@ -8488,12 +8482,16 @@ def _record_phase_finish(state: dict[str, object], phase: dict[str, object], sta
 
 @dataclass(frozen=True)
 class OldPhase:
-    """An open phase with no event since a given time. `use` says what still uses it, or is empty."""
+    """An open phase with no event since a given time. `use` says what still uses it, or is empty.
+
+    `ticket` is the style ticket of the phase. It is empty for other work.
+    """
 
     id: str
     instance: str
     last_event: float
     item: str
+    ticket: str
     commit: str
     repository: str
     use: str
@@ -8568,12 +8566,21 @@ def _old_phases(session_dir: Path, state: dict[str, object], events: list[dict[s
             use = "a wait is open"
         else:
             use = _claim_use(session_dir, phase_id)
-        prompt = phase_paths.phase_directory(session_dir, phase_id) / "implementation_prompt.md"
+        folder = phase_paths.phase_directory(session_dir, phase_id)
+        work = recorded_work(state, phase, folder / "implementation_prompt.md")
         commit = commits.get(instance, {})
-        found.append(OldPhase(phase_id, instance, last_event, recorded_work(state, phase, prompt).item,
+        found.append(OldPhase(phase_id, instance, last_event, work.item, _style_ticket(phase, work, folder),
                               pass_recorder.string(commit.get("checkpoint_commit")), _existing_folder(
                                   commit.get("checkpoint_repository"), commit.get("working_dir"), state.get("working_dir")), use))
     return found
+
+
+def _style_ticket(phase: dict[str, object], work: work_names.Work, folder: Path) -> str:
+    """Return the ticket of a style phase. The work record gives the kind of a phase whose state has none."""
+    kind = work.kind
+    if not phase.get("kind") and isinstance(record := work_record.read(folder), work_record.WorkRecord):
+        kind = record.kind
+    return (work.title.removeprefix("style-") or work.phase) if kind is work_record.WorkKind.STYLE else ""
 
 
 def _existing_folder(*paths: object) -> str:
@@ -9194,7 +9201,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start_run.add_argument("--session-dir", required=True)
     _ = start_run.add_argument("--working-dir", required=True)
     _ = start_run.add_argument("--plan-doc", default="")
-    _ = start_run.add_argument("--private-helper", default="")
     pass_recorder.add_identity_options(start_run)
     start_run.set_defaults(handler=_start_run)
 

@@ -144,7 +144,7 @@ def queue_read_fixture(view: admission_records.QueueView, policy: admission_reco
             row["token_left_at"] = step.reason.left_at
         ordered.append((Path(f"{step.pid}-{step.pid}.waiting"), row))
     reservations = tuple(fixture_reservation(index, step.promise, step=step.step, folder=step.folder)
-                         for index, step in enumerate(view.running, 1) if gate.running_has_reservation(step))
+                         for index, step in enumerate(view.running, 1) if admission_records.running_has_reservation(step))
     host: admission_records.HostMemory | admission_records.ReadingUnavailable = admission_records.HostMemory(view.available, admission_records.UnknownHostTotal())
     pressure: admission_records.Pressure = admission_records.NoPressureHold()
     spacing: admission_records.StartSpacing = admission_records.ReadyToStart()

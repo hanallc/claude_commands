@@ -817,7 +817,10 @@ def with_revision(item: Item, action: Press) -> tuple[Press, str]:
 
 
 def await_approval(item: Item, revision: str) -> None:
-    """Wait for the end of the Plan press. After an approval, it must have the revision of the document."""
+    """Wait for the end of the Plan press. After an approval, it must have the revision of the document.
+
+    The page ends the press before it saves the corrections for the producer, so wait for that message too.
+    """
     wait_for("The plan approval did not end.",
              lambda: not isinstance(plan_press.read(item.keeper, item.identity), plan_press.OpenPress))
     if revision:
@@ -825,6 +828,9 @@ def await_approval(item: Item, revision: str) -> None:
         saved = press.value if isinstance(press, plan_press.NoPress) else press.revision
         if saved != revision:
             raise Failed(f"The page approved the wrong Plan document: {saved}. Expected {revision}.")
+        if isinstance(press, plan_press.CompletePress) and press.for_producer:
+            wait_for("The page did not save its message to the producer.",
+                     lambda: not isinstance(the_list.action_words_notice(item.record, press.request), the_list.NoPageRequest))
 
 
 def notice_waits(item: Item) -> bool:

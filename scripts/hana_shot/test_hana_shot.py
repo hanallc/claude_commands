@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from typing import NotRequired, TypedDict, cast, override
+from typing import IO, NotRequired, TypedDict, cast, override
 import unittest
 from unittest import mock
 import zlib
@@ -113,8 +113,11 @@ elif sys.argv[-2:] == ["uname", "-s"]:
     print({system!r})
 elif sys.argv[-len({ioreg!r}):] == {ioreg!r}:
     sys.stdout.buffer.write(Path({console!r}).read_bytes())
-elif sys.argv[2] == "rm":
-    (remote / Path(sys.argv[-1]).name).unlink(missing_ok=True)
+elif "mktemp -d" in sys.argv[2]:
+    print({folder!r}, flush=True)
+    sys.stdin.read()
+    for shot in remote.iterdir():
+        shot.unlink()
 else:
     print("awake", flush=True)
     sys.stdin.read()
@@ -3492,13 +3495,17 @@ class RemoteTests(HanaShotTest):
         _ = console.write_bytes(MAC_IOREG_UNLOCKED.read_bytes())
         source = FAKE_REMOTE.format(
             python=sys.executable, remote=str(remote), log=str(self.ssh_log), copies=copies, system=system,
-            ioreg=IOREG, console=str(console),
+            ioreg=IOREG, console=str(console), folder=self.remote_folder,
         )
         for name in ("scp", "ssh"):
             fake = bin_directory / name
             _ = fake.write_text(source)
             fake.chmod(0o755)
         return remote
+
+    @property
+    def remote_folder(self) -> str:
+        return f"{conf.read('build_folders').text('roots.scratch')}/hana-shot-a1B2c3"
 
     @property
     def ssh_log(self) -> Path:
@@ -3510,24 +3517,142 @@ class RemoteTests(HanaShotTest):
         return [cast(list[str], json.loads(line)) for line in self.ssh_log.read_text().splitlines()]
 
     @process_boundary
-    def test_remote_shot_copies_the_png_back_and_removes_it_there(self) -> None:
+    def test_remote_shot_copies_the_png_back_and_the_end_of_the_run_removes_it_there(self) -> None:
         remote = self.fake_remote(copies=True)
         result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.scratch / "shot.png").read_bytes().startswith(b"\x89PNG"))
         [screenshot] = self.fake.methods("brp_extras/screenshot")
         remote_path = cast(str, screenshot["path"])
-        self.assertRegex(remote_path, r"^/tmp/hana_shot_[0-9]+_1\.png$")
-        [uname, copy, removal] = self.ssh_calls()
+        self.assertEqual(remote_path, f"{self.remote_folder}/1.png")
+        [uname, folder, copy] = self.ssh_calls()
         self.assertEqual(uname, [*REMOTE_PROBE, "uname", "-s"])
         self.assertEqual(copy[:3], ["scp", "-q", f"{REMOTE_HOST}:{remote_path}"])
         self.assertEqual(Path(copy[3]).parent, self.scratch)
         self.assertEqual(self.fake.methods("world.mutate_components"), [], "a Linux host keeps its window level")
-        self.assertEqual(removal, ["ssh", REMOTE_HOST, "rm", "-f", remote_path])
+        self.assertEqual(folder[:2], ["ssh", REMOTE_HOST])
         self.assertEqual(list(remote.iterdir()), [])
         self.assertEqual([path.name for path in self.scratch.glob(".shot-*")], [])
         line = cast(dict[str, object], json.loads(self.timings.read_text()))
         self.assertEqual(line["host"], "mac")
+
+    def hold_folder(self, shell: str, root: Path, late_seconds: float) -> hana_shot.RemoteFolder:
+        """Run the folder command in a local shell. Check its folder before a test writes there."""
+        holder = subprocess.Popen([shell, "-c", hana_shot.remote_folder_command(str(root), late_seconds)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(holder.communicate)
+        self.addCleanup(holder.kill)
+        guard = threading.Timer(TEST_HANG_GUARD_SECS, holder.kill)
+        guard.start()
+        path = cast(IO[bytes], holder.stdout).readline().decode().strip()
+        guard.cancel()
+        self.assertRegex(path, f"^{re.escape(str(root))}/hana-shot-[A-Za-z0-9]{{6}}$")
+        return hana_shot.RemoteFolder(holder, path)
+
+    def shells(self) -> list[str]:
+        return [program for name in ("bash", "zsh") if (program := shutil.which(name)) is not None]
+
+    def test_the_remote_folder_goes_at_the_end_of_the_run(self) -> None:
+        root = self.scratch / "scratch root"
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                folder = self.hold_folder(shell, root, TEST_HANG_GUARD_SECS)
+                _ = (Path(folder.path) / "1.png").write_bytes(b"shot")
+                hana_shot.end_remote_folder(folder, conf.read("hana_shot"), capture_unanswered=False)
+                self.assertEqual((folder.holder.returncode, list(root.iterdir())), (0, []))
+
+    def test_a_shot_written_after_the_connection_ends_goes_too(self) -> None:
+        root = self.scratch / "scratch root"
+        waits = self.scratch / "waits"
+        programs = self.scratch / "programs"
+        programs.mkdir()
+        # The late shot comes during the wait of the holder.
+        late_shot = programs / "sleep"
+        write = f"cd {shlex.quote(str(root))}/hana-shot-* && echo late > 1.png"
+        _ = late_shot.write_text(f"#!/bin/sh\n{write} && echo $1 >> {shlex.quote(str(waits))}\n")
+        late_shot.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{programs}:{os.environ['PATH']}"}):
+            for shell in self.shells():
+                with self.subTest(shell=shell):
+                    waits.unlink(missing_ok=True)
+                    folder = self.hold_folder(shell, root, 7.5)
+                    cast(IO[bytes], folder.holder.stdin).close()
+                    _ = folder.holder.wait(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual((waits.read_text(), list(root.iterdir())), ("7.5\n", []))
+
+    def test_the_remote_folder_goes_when_nobody_reads_its_name(self) -> None:
+        root = self.scratch / "scratch root"
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                reader, writer = os.pipe()
+                os.close(reader)
+                try:
+                    _ = subprocess.run([shell, "-c", hana_shot.remote_folder_command(str(root), 0.0)], check=False,
+                                       stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.DEVNULL,
+                                       timeout=TEST_HANG_GUARD_SECS)
+                finally:
+                    os.close(writer)
+                self.assertEqual(list(root.iterdir()), [])
+
+    def test_a_remote_folder_that_cannot_be_made_removes_nothing(self) -> None:
+        kept = self.scratch / "kept"
+        kept.mkdir()
+        blocked = self.scratch / "file"
+        blocked.touch()
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                result = subprocess.run([shell, "-c", hana_shot.remote_folder_command(str(blocked), 0.0)], check=False,
+                                        env={**os.environ, "folder": str(kept)}, stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual((result.returncode, result.stdout, kept.is_dir()), (1, b"", True))
+
+    def test_a_remote_folder_whose_holder_ended_is_not_used_again(self) -> None:
+        session = hana_shot.Session(hana_shot.Brp(self.port), REMOTE_HOST)
+        ended, live = (mock.Mock(poll=mock.Mock(return_value=code), returncode=code) for code in (255, None))
+        ended.communicate = mock.Mock(side_effect=[None, ValueError("the script ended this holder before")])
+        folders = [hana_shot.RemoteFolder(ended, "/first"), hana_shot.Failure("no folder"), hana_shot.RemoteFolder(live, "/second")]
+        with mock.patch.object(hana_shot, "remote_folder", side_effect=folders), redirect_stderr(io.StringIO()) as errors:
+            files = [hana_shot.remote_file(session)]
+            with (mock.patch.object(session.brp, "call") as call, self.assertRaisesRegex(hana_shot.Failure, "SSH connection")):
+                _ = hana_shot.capture(session, {})
+            with self.assertRaisesRegex(hana_shot.Failure, "no folder"):
+                _ = hana_shot.remote_file(session)
+            files += [hana_shot.remote_file(session) for _ in range(2)]
+        call.assert_not_called()
+        self.assertEqual([shot.path for shot in files if shot is not None], ["/first/1.png", "/second/2.png", "/second/3.png"])
+        self.assertIn("could not confirm the removal of the remote folder /first", errors.getvalue())
+
+    def test_a_first_line_that_is_no_shot_folder_is_refused(self) -> None:
+        root = conf.read("build_folders").text("roots.scratch")
+        for line in ("", "Welcome", f"{root}/hana-shot-a1B2c3 banner", f"{root}/hana-shot-a1B2c3/.."):
+            with self.subTest(line=line):
+                kill = mock.Mock()
+                with (mock.patch.object(hana_shot, "hold_remote", return_value=(mock.Mock(kill=kill), line)),
+                      self.assertRaisesRegex(hana_shot.Failure, "could not make a folder for the shots")):
+                    _ = hana_shot.remote_folder(REMOTE_HOST, conf.read("hana_shot"))
+                kill.assert_called_once_with()
+
+    def test_the_end_of_a_run_waits_for_the_removal_only_when_hana_answered(self) -> None:
+        no_answer = hana_shot.Failure("no answer")
+        refused = hana_shot.BrpCallError("brp_extras/screenshot", 1, "refused")
+        for errors, unanswered in (([refused], False), ([no_answer], True), ([no_answer, refused], True)):
+            with self.subTest(errors=errors):
+                session = hana_shot.Session(hana_shot.Brp(self.port), REMOTE_HOST)
+                holder = mock.Mock(poll=mock.Mock(return_value=None))
+                session.remote_folder = folder = hana_shot.RemoteFolder(holder, "/first")
+                for error in errors:
+                    with mock.patch.object(session.brp, "call", side_effect=error), self.assertRaises(type(error)):
+                        _ = hana_shot.capture(session, {})
+                with mock.patch.object(hana_shot, "end_remote_folder") as end:
+                    session.close()
+                end.assert_called_once_with(folder, session.settings, capture_unanswered=unanswered)
+
+    def test_an_unproved_removal_of_the_remote_folder_is_named(self) -> None:
+        holder = subprocess.Popen(["false"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        with redirect_stderr(io.StringIO()) as errors:
+            hana_shot.end_remote_folder(hana_shot.RemoteFolder(holder, "/first"), conf.read("hana_shot"),
+                                        capture_unanswered=False)
+        self.assertIn("could not confirm the removal of the remote folder /first", errors.getvalue())
 
     def test_remote_copy_that_leaves_no_file_fails(self) -> None:
         remote = self.fake_remote(copies=False)
@@ -3535,13 +3660,12 @@ class RemoteTests(HanaShotTest):
         self.assertEqual(result.returncode, 1, result.stderr)
         [screenshot] = self.fake.methods("brp_extras/screenshot")
         self.assertIn(f"no PNG came back from {REMOTE_HOST}:{screenshot['path']}", result.stderr)
-        uname, copy = self.ssh_calls()
+        uname, _, copy = self.ssh_calls()
         self.assertEqual(
             [uname, copy[:3]],
             [[*REMOTE_PROBE, "uname", "-s"], ["scp", "-q", f"{REMOTE_HOST}:{screenshot['path']}"]],
-            "the remote shot is kept",
         )
-        self.assertEqual(len(list(remote.iterdir())), 1)
+        self.assertEqual(list(remote.iterdir()), [], "a failed copy leaves no shot there")
         self.assertFalse((self.scratch / "shot.png").exists())
         self.assertEqual(self.timing_lines()[0]["failure_reason"], "copy_failed")
 
@@ -3556,7 +3680,7 @@ class RemoteTests(HanaShotTest):
         ])
         self.assertEqual(self.fake.window_level, "Normal")
         calls = self.ssh_calls()
-        uname, before_start, awake, before_capture, copy = calls[:5]
+        uname, before_start, awake, _, before_capture, copy = calls[:6]
         self.assertEqual(uname, [*REMOTE_PROBE, "uname", "-s"])
         self.assertEqual(before_start, [*REMOTE_PROBE, *IOREG])
         self.assertEqual(before_capture, [*REMOTE_PROBE, *IOREG])

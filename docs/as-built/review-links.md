@@ -768,6 +768,9 @@ The group heading says "Stops work now · <n> · oldest first". The oldest reque
 The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
+The title, the reason and the other sentences of each row link item numbers and `#tag` words. A command and an answer button have no link.
+An item link opens the item dialog. A tag link shows the List filtered for that tag.
+The page reads the known tags only when a text has a `#word`. It does one read for all the rows (`the_list.known_tags`).
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
@@ -778,10 +781,30 @@ When neither group shows a row, the empty result returns without a reload.
 #### Saved answers that wait
 
 A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
-Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
+Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
-Until the server has the answer, the text is "Your answer is not saved yet. The page tries again."
-If the server has the answer but cannot save it, the text is "Your answer is not saved yet. The server tries again."
+If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
+For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
+Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
+If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
+`save_fault.py` has one text for each reason:
+
+| Cause | Reason in the text |
+| --- | --- |
+| The browser has no network. | "because this device has no network" |
+| The server does not reply. | "because the Studio does not answer" |
+| An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
+| The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
+| The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
+| Each other cause, and a name that the page does not know. | "because of a fault in the Studio" |
+
+After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
+After a server restart, a press that failed shows "a fault in the Studio" until its next try.
+Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
+When the save ends, each tab removes the text at once.
+While a press of the page is not saved, the page refreshes all other items (List 6338).
+The item of the press keeps its row, its words and its text, and shows its other changes after the save.
+A page with such a press does not reload for a new script before the save ends.
 The text of a row follows the state of the answer without a reload.
 An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
 `waiting_presses.py` joins two sources:
@@ -789,10 +812,18 @@ An open item shows the same text in the ask and hides its buttons. The item keep
 - The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
 - The browser lists the answers in its own save outbox.
 
-The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
+The page that has the press shows its usual result while the save does not fail. After a reload, and in each other window, the item is a saved answer.
+If the save fails, the item is a saved answer on the page of the press also. The buttons of the press stay away until the server refuses it.
+This applies to these presses, under each filter:
+
+- Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
+- Tell, Ask, the answer to a question and **Later**
+- **Start now**, **Schedule**, the end of a schedule and **Clear**
+
+A failed save of **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a mockup choice or a tag edit shows no such text.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
-The words of a Tell or an Ask that the server has not saved show in the box of their item, not as a saved answer.
+The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
@@ -935,24 +966,42 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 ### Builds memory tooltip
 
-Hover over a running local step with a program memory trace to see one memory chart.
-Module test steps, AWS runs and Mac runs have no chart.
-Only the steps in `MEMORY_CHART_STEPS` (`scripts/lib/build_steps.py`) have a chart. A step that can run a program and records no test start, such as cargo run, cargo test or a hand made command, has none.
-The chart shows program memory without file cache. It fills the width of the tooltip at the normal text size.
-The chart has a Compile part and a Test part. Before the tests start, a run without a peak run has no Test part in the chart; the table has the Test column. Only a nextest step, in each repository, has a Test part. For all other steps, the feed sends `test` as null.
-Only Hana nextest records a test reserve. A nextest run without a recorded test start is not used as the peak run.
-Blue shows this run. Purple shows the peak run: the whole run of the same build shape with the highest memory peak inside the chart age limit.
+Hover over a running step with a memory trace to see its chart.
+The chart fills the width of the tooltip at the normal text size.
+On natedev, the chart shows program memory without the file cache for steps in `MEMORY_CHART_STEPS` and gate runs that run tests.
+
+On the Mac, the chart shows the sum of the memory that the processes of the test run use.
+Mac test runs have no reserve.
+The chart shows one point every 30 seconds, so it can miss a short peak.
+
+On AWS, gate test runs and Hana GPU runs show memory use for the whole machine.
+The tooltip shows **Memory** with the value **whole machine** directly above **Reading age**.
+For a merge group or a run without a reading, **Memory** appears directly above the chart key.
+AWS runs have no reserve.
+The chart shows one point every 5 to 7 seconds for gate runs and every 60 seconds for GPU runs.
+A short peak can occur between samples and be absent from the chart.
+
+- A gate run that runs tests has one part called **Test**.
+- A nextest run has **Compile** and **Test** parts. Before tests start, a run without a peak run shows **Test** only in the table.
+- Other steps with a chart have one part called **Compile**.
+
+Only Hana nextest on natedev records a separate test reserve. The feed excludes nextest runs without a recorded test start from peak runs.
+Blue shows this run. Purple shows the complete run with the highest memory peak for the same build shape within the chart age limit.
+For a gate run, the shape includes the job. For a job with named modules, it also includes the module names.
 If two peaks are equal, the feed uses the newer run.
 The feed sends the start time of the peak run as `peak_run.started_at_ms`. The key shows it in the user's time zone, which comes from the AWS cost report.
 Without that report, the key shows the time in UTC.
-A dashed line shows the reserve of each part.
-Before the tests start, the Test part shows the test reserve of the peak run, with the source `past`.
+A dashed line shows the reserve for each part that has one.
+A run without a reserve has no dashed line, **Reserved** key or **Reserved** row.
+Before nextest starts the tests, the Test part shows the test reserve of the peak run if available.
 The parts share one time scale, but each part is at least 64 px wide.
-While the tests run, the Test part ends at the next whole minute, or at the end of the peak run if that is later.
-The **Now** line is at the last sample of the part that runs. A trace that ends before its step has no **Now** line.
+While nextest runs tests, the Test part ends at the next whole minute, or at the end of the peak run if that is later.
+The **Now** line marks the elapsed time of the part that runs.
+On the Mac, the last point can be to the left of this line.
+A trace that ends before its step has no **Now** line.
 Each peak has a dot and its value in GiB.
 A shade and a bracket show the time when the peak run compiled the final `hana` crate. With two or more such times, the last label gives the total.
-The table below the chart shows Reserved, Elapsed and Now for each part. Only the part that runs has a value for Now.
+The table shows Elapsed and Now for each part. It also shows Reserved for runs with a reserve. Only the part that runs has a value for Now.
 The Test column shows **not started** until the tests start.
 If the page has read the chart, the New item action adds to the item the start time of the peak run, the table values, the peak and the `hana` crate time of the peak run, and the last sample of a part that does not run.
 The tooltip shows **Past run** as **none recorded** when no whole run matches within the chart age limit. The chart then shows this run alone.
@@ -965,7 +1014,9 @@ A refresh that fails keeps the files of the last good reading. While no page is 
 The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
 A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
-On recovery, the worker saves an incomplete copy and keeps the original live trace.
+After a reload, the worker continues the same live trace for each matching local reservation.
+It saves an incomplete copy of an abandoned trace and keeps the live file.
+For AWS runs after a service restart, the worker saves an incomplete copy, removes the original live trace and starts a new one.
 The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
 The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.
 While the page is paused, an open tooltip keeps its chart. A tooltip with no chart yet reads its file one time.
@@ -1623,7 +1674,10 @@ This includes the Question, List handoff index and exchange receipt.
 A change to another entry in the same folder still triggers a check.
 If publication fails, the server retains the current snapshot and requests a full rebuild.
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
-Closing a List item records Works for each active linked change without a verdict. Withdrawing a question leaves change verdicts unchanged.
+A close command or an answer from nate that closes a question gives Works to each active linked change without a verdict.
+A withdrawal leaves the verdicts unchanged.
+The change log shows `nate` for a page answer and `nate, recorded by <agent name>` for an answer that an agent records.
+If a verdict or cleanup fails, the writer reports the cause and continues with the next change.
 A Change verdict uses the current staff assignment to select the production and the recipients.
 The server writes the cleanup intent and prepares the verdict file before feature-log closeout.
 The server cleans the Change scratch folders after the Review response and before delivery.
@@ -2604,6 +2658,9 @@ A real request failure uses the usual error status.
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once. A changed Review copy does not make it wait.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
+  The browser removes the mark when it applies the reply, or when the server confirms the page with `304`.
+  A refresh that an open item holds keeps the mark until a later refresh.
+  After a save, the Review copies are not available until Review checks the save. A load in this time marks a current page as old, and the refresh can confirm it.
 - After a save, an answer or an Undo from a browser, a load waits until a kept page includes it.
   It takes the first page whose render started after the save, even if a file changed during that render.
   An item that the user answered does not come back in an old page.
@@ -2620,7 +2677,9 @@ A page load does not wait for a render that only brings news from the files.
     A Studio load that needs a new page starts the Studio render at once.
   - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
   - A stop of the server ends each wait, and the job does not run.
-  - Without a start page from the server before the restart, no job waits. The recovery of open sends never waits.
+  - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
+    The first Review build and the first Studio render then start at once. The other jobs wait for them, with the same limits.
+  - The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -3495,14 +3554,25 @@ The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
-Descriptions, questions, answers, and Review change text link existing item numbers.
-The forms are `item N`, `#N`, `List N`, and `LN`.
+These texts of an item link existing item numbers and `#tag` words: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
+The What, Why and Then of an ask, the sentence for nate, a report and its evidence link them too.
+The answer and the waiting reason of a linked review and the Question and Answer of an old closed import link them too.
+These texts stay plain: the State note, the condition of a blocker, and the old proposal or change text of a closed import.
+Review change text links them too.
+The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link and no tag link.
+A `#tag` word is a link only if an item has that tag. The word starts with a letter, thus `#1` and `#90fe42` name no tag.
+A press on a tag link shows the List filtered for that tag and removes the other filters. It opens no row. An open row stays open if its item has the tag.
+The forms of an item number are `item N`, `items N, N and N`, `List N`, and `#N` and `LN` with two digits or more.
+These numbers name no item: a run number (`run #812`), a line range (`lines L10-L20`), `list 5 reasons`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
+An item has no link to itself.
+An open item reads each named item one time.
 The links use the Sequence number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
-An open card updates its links and hover titles when the targets change.
+An open card updates its links and hover titles when the targets change, and when a named tag appears or goes away.
 Filed questions use Review's item lookup for their links and card updates.
-On the full Review page, a link opens the console on Studio.
+On the full Review page, a link opens the console on Studio. There, a tag link shows the List filtered for that tag.
+A page outside Studio, such as Builds, shows an item with no List behind it. There, an item link shows the other item in the same place, and a tag link opens Studio with the List filtered for that tag.
 Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
@@ -4041,17 +4111,13 @@ Words that the action does not send also keep the row. A row that stays keeps it
   If the page closes before that Undo time ends, the answer stays unread.
   Words in the row do not keep it in Answered. The draft stays saved.
   Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
-  A Tell or an Ask brings its row back while the server has not saved its words, also after a reload.
-  The item then shows one of these texts above its box:
-  - The server cannot save the words: "Your words are not saved yet. The server tries again."
-  - The server does not reply: "The server does not answer. Your words are still here. The page tries again."
-  - The server replies with an error, so it does not have the words: "Your answer is not saved yet. The page tries again."
-
-  While the item is not open, the text shows above the rows, with the item number.
-  The box shows the words read-only, and Tell and Ask are off. The words are not a draft.
+  Each press of the list in "Saved answers that wait" brings its row back while its save fails, also after a reload.
+  The item then shows the text with the reason, from "Saved answers that wait", in the box of its ask or above its message box.
+  While the item is not open, the text shows above the rows, with the item number. It needs no loaded row.
+  The box shows the words read-only. Tell, Ask and the button of the press are off. The words are not a draft.
   Other presses on the item, for example a Go, do not send these words.
   A newer draft stays in the box, with the text above it.
-  A later action on the item does not remove the text above the rows. After Tell, Ask, Mark read and Works, the row also stays.
+  A later action on the item does not remove the text above the rows. The row also stays while a press is not saved.
   When the save succeeds, the text goes away and the row leaves Answered. The box is empty, or it keeps the newer draft.
   A refusal gives the words back one time, with the reason, also in a new tab after the first tab closed.
   A save that only waits for a delivery shows none of these texts, and its row stays away.
@@ -4223,9 +4289,9 @@ An accepted click does these steps in this order:
    The item becomes read only when it has no other unread change, such as an unread answer, an unread delivery or a newer update.
    When the save cannot confirm folder durability, the List reads the item again.
    If the ask holds this go id, the server keeps the record and continues.
-   When that read fails, the Go is on disk. The page shows “The Go is saved. The server sends it again until it arrives.”
+   When that read fails, the Go is on disk. The page shows that the answer is saved and waits.
    If the save fails, the server reads the item again.
-   If an ask holds this go id, the server keeps the record, and the page shows “The Go is saved. The server sends it again until it arrives.”
+   If an ask holds this go id, the server keeps the record, and the page shows that the answer is saved and waits.
    If no ask holds this go id, the server removes the ledger record, and the page shows “The Go could not be saved. Try again.”
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At startup and each minute, the server reads the item for each pending record. It removes the record when no ask holds its go id, and keeps it when the read fails.
@@ -4610,6 +4676,7 @@ The body holds the current view. The switch updates the pressed state of both bu
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
+If the first read fails, the view shows "The org chart is not here yet, because <reason>. You do nothing." The reasons are the same as for a save.
 
 - Each active producer has a column with its picture and the count of its own queue.
 - Columns go in the order of the producer tabs of the List view (`list_page.staff_order`): by the shown name.
@@ -5987,7 +6054,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index. It is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -6006,6 +6073,8 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     The detail of a List item and a linked change card read only the items that hold their changes. The rows name these items.
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
+    This version is not the version of the List index. A new index version keeps the rows, so the first List item after the restart does not wait for the new index.
+    Until the repair of the index, a page shows a List row from an older version, and the version of its links names this. An open card thus shows its detail again after the repair.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
   - `<unit history>/delivery_records.json` holds the text of each readable file in the `merge_records` folder beside it.
@@ -6099,8 +6168,11 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - **Schedule** sends the pictures of the instruction. **Start now**, **Unpark** on a schedule and each other action with a repeat scope end them at the press.
 - The ended pictures return to the draft after Undo, a failed save or an action that the server did not apply.
 - After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
-- The box marks such a picture and shows "The picture is not saved yet. The page tries again."
-- After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
+- The box marks such a picture and shows "The picture is not saved yet, because <reason>. Keep this page open until it is saved."
+  The reasons are the same as for an answer.
+- After a refusal by the server, the box shows "The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send."
+  The outbox then sends the picture.
+- If the browser cannot read the file, the box shows "The picture is not saved, because this device cannot read it. Delete it and paste it again."
 - A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
 - A reload keeps the saved pictures of the draft and loses a running upload.
 
@@ -6392,6 +6464,8 @@ The toast still reads the result and shows any delivery failure.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
 The reply has `save_failed` while the last try did not save the action. It has no `save_failed` while only a delivery waits.
+The reply has `save_applied` when the server applied the save and only its delivery waits. After a server start, the next try sets it again.
+The header `X-Save-Fault` of this reply, and of each JSON error reply of 500 or more, names the cause. It never has the text of the error or a path.
 It then gives the saved response, so each page shows its normal result.
 The outbox stores each request in localStorage under `console-save:<id>` before the first POST.
 All callers with the same ID share the entry and the promise of its reply.
@@ -6461,6 +6535,12 @@ Its `unsavedReason` is `save_failed` after a pending reply with `save_failed`.
 It is `server_error` after an error reply (500 or more) with a JSON body.
 It is `no_answer` after a time-out, an error from a proxy or two dropped connections in sequence. A reload drops one connection, so one drop does not count.
 A save that waits for an older save of its group gets `server_error` while the server runs, and `no_answer` while the server is down.
+Its `fault` is the name from `X-Save-Fault`, `no_answer`, `no_network` or `older_save`. Without a name, it is `other`.
+If an older save loses its connection, the newer save gets `no_answer`.
+When a pending reply says that the server applied the save, the entry gets `reached`. No later fault gives it a reason.
+If the server loses the press, the outbox removes `reached` and sends the press again.
+If the window closes before that, the entry keeps its reason.
+If the server saved a Go but cannot read it back, the result stays pending without `save_failed`.
 The next normal reply removes the reason. Each change sends `console-save-changed`, so each window of the browser shows the same state.
 The `hold` of an entry shows that the server has the press. The outbox removes it if the server lost the press.
 The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
@@ -6698,32 +6778,52 @@ An undo needs the console host and origin, as other POST requests do.
 
 `sweep_snapshots(root: Path, now: float, *, stopping) -> int` deletes expired snapshot folders and returns the number deleted.
 `ReviewLinksServer.start_snapshot_sweep` runs it in the `Snapshot sweep` thread, so the page answers during a sweep.
-The first sweep starts after the port is open. After a code restart it is the start job after the check of the List index (`start_order.py`).
+The first sweep starts after the port is open. On natedev, it is the start job after the check of the List index (`start_order.py`).
+The Mac checks no List index, so its first sweep does not wait.
 It waits at most 15 seconds for its turn. A server close during this wait runs no sweep.
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.
 One sweep runs at a time. If a sweep still runs when the next one is due, the server waits for the next interval.
-After a server close, the sweep stops at the next List item, or before the next delete. No sweep starts after the close.
+When the server closes, the sweep stops before it checks the next folder. No sweep starts after the close.
 The close waits for the sweep, and for all other workers together, at most `page_request_timeout_seconds`.
-The sweep does not check for a close while it waits for the image lock or reads the review lists.
 A code restart ends the sweep with the process image. A folder that is only partly deleted expires again after its retention time.
 The accept loop still expires Review receipts, page captures and send holds itself.
 
-On both routes, `sweep_change_images` keeps pictures from pending rows and reviewed rows with an Item.
-It also keeps each picture that a List item names in `record_details[key]["image"]`.
-If the sweep cannot read the List root, any item or a review list, it logs one line and deletes no change picture.
-It still deletes the expired snapshots.
-It removes other change pictures after `change_image_unclaimed_days`.
+The sweep skips `change-images/` at any age. It deletes no change picture.
 
-1. The sweep lists the old pictures. If there are none, it does not read the List.
-2. It reads the names in use without the image lock.
-   A full List read in the server at that time waits for this read and then uses its items.
-3. If an old picture has no name in use, it takes `change_review.image_reference_lock`, reads the names again and deletes.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list old pictures that no source names.
+The command only reads and takes no lock. A save can name a picture after the scan.
+Before removal, read all sources again under `change_review.image_reference_lock`.
+Keep the lock and remove only pictures that still have no name.
 
-A save of a change row checks its picture and writes the row under the same lock.
-So a picture that a save links during the first read stays, and a save after the delete reports that the picture is unavailable.
-The server keeps the decoded List items (`read_kept_items`), so the second read decodes only the items that changed.
-A save of a change row can wait for this second read and the delete.
+The command counts real picture folders with names that match `image_store.IDENTITY`.
+It skips symlinks. It prints the count of unclaimed folders older than `change_image_unclaimed_days` and the total count.
+It prints the counts even for zero matches. Then it prints each full path in name order.
+
+The command checks these sources in order, even when no picture qualifies.
+
+1. It reads each `Change-Review:` line in local commits outside `refs/remotes/origin/main`, including commits in linked worktrees.
+2. It reads the text of each file in `.change-publication/` under the review root.
+3. It reads the saved text of each open or closed List item, including its changes.
+4. It reads pending and reviewed rows with or without an Item.
+   It checks each list in the review folder and each list that a showrunner's production document on this machine names.
+
+The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
+It makes no fetch. It cannot see a commit that exists only on another machine.
+A missing plan folder means no saved plans. The command skips a plan that disappears before the read.
+It skips a named list without a file if the list folder exists.
+
+It returns 1 with one line on stderr and nothing on stdout for these errors.
+
+- The picture folder is missing, is a symlink or cannot be read.
+- The command cannot read a candidate folder. It skips a folder that disappears during the read.
+- A checkout or its `refs/remotes/origin/main` is missing. Git fails or exceeds its time limit.
+- The command cannot read the plan folder or a saved plan.
+- The List root is missing, the scan finds no item or the command cannot read an item.
+- The review folder is missing or contains no review list.
+- A review list is not a regular file, cannot be read or is in a missing folder.
+- The command cannot read the staff record or a production document.
+- A local live or wrapped production document is missing or is not a file.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.

@@ -765,15 +765,6 @@ class KeptCopy:
 CopyRelease = ReleasedCopy | KeptCopy
 
 
-def release_unit_copies(parent: Path) -> list[CopyRelease]:
-    """Remove each idle numbered copy of one unit folder under the pool locks. A busy copy stays."""
-    try:
-        numbers = build_folders.copy_numbers(parent)
-    except FileNotFoundError:
-        return []
-    return [_release_copy(parent / str(number), present=present) for number, present in sorted(numbers.items())]
-
-
 class CheckoutCheck(Protocol):
     """Check a copy checkout before its removal.
 
@@ -781,6 +772,20 @@ class CheckoutCheck(Protocol):
     """
 
     def __call__(self, location: Path, /, *, delete_started: bool) -> None: ...
+
+
+def release_unit_copies(parent: Path, *, check_for: Callable[[Path], CheckoutCheck] | None = None) -> list[CopyRelease]:
+    """Remove each idle numbered copy of one unit folder under the pool locks. A busy copy stays.
+
+    check_for gives the checkout check of one copy. A copy that its check refuses stays.
+    """
+    try:
+        numbers = build_folders.copy_numbers(parent)
+    except FileNotFoundError:
+        return []
+    paths = ((parent / str(number), present) for number, present in sorted(numbers.items()))
+    return [_release_copy(path, present=present, check_checkout=None if check_for is None else check_for(path))
+            for path, present in paths]
 
 
 def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedBuildFolder,
@@ -879,16 +884,17 @@ def _require_no_staff_home(path: Path, root: Path) -> None:
         raise BuildFolderInUse(f"{path}: {reason}")
 
 
-def _release_copy(path: Path, *, present: bool) -> CopyRelease:
+def _release_copy(path: Path, *, present: bool, check_checkout: CheckoutCheck | None = None) -> CopyRelease:
     try:
         with build_folders.authorized_removal_parent(path) as parent:
             if not present:
-                return _finish_saved_removal(path, parent=parent)
+                return _finish_saved_removal(path, parent=parent, check_checkout=check_checkout)
             expected = parent.check_entry(path.name)
             with _claim_unused_folder(path, parent.build_root, parent=parent) as claim:
                 copy = _copy_source(path, parent=parent)
                 size = _disk_bytes(path)
-                if _remove_claimed_copy(copy, claim, parent, expected) is not build_folders.FolderRemovalResult.REMOVED:
+                result = _remove_claimed_copy(copy, claim, parent, expected, check_checkout=check_checkout)
+                if result is not build_folders.FolderRemovalResult.REMOVED:
                     return KeptCopy(path, "the guarded removal kept the folder")
                 return ReleasedCopy(path, size)
     except BuildFolderInUse as error:
@@ -1127,9 +1133,13 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
 def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age",
                          parent: build_folders.AuthorizedRemovalParent | None = None,
                          require_owner: Callable[[dict[str, object]], None] | None = None,
-                         check_checkout: CheckoutCheck | None = None) -> CopyRemoval:
-    """Remove a free numbered copy or release the records of an absent copy."""
-    sweeping = unused_before != "any age" or check_checkout is not None
+                         check_checkout: CheckoutCheck | None = None,
+                         caller_records: bool = False) -> CopyRemoval:
+    """Remove a free numbered copy or release the records of an absent copy.
+
+    A sweep and a caller with caller_records write their own build log row.
+    """
+    sweeping = unused_before != "any age" or caller_records
     with ExitStack() as opened:
         if parent is None:
             parent = opened.enter_context(build_folders.authorized_removal_parent(path))

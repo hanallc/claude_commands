@@ -287,6 +287,18 @@ class ConversationReaderTests(StaffTestCase):
                 else:
                     self.assertEqual(fresh, herdr.StoppedConversation())
 
+    def test_a_group_of_reads_shares_one_process_scan(self) -> None:
+        self.codex()
+        evidence = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(self.identity), "1", {})
+        with (patch.object(pane_reader, "native_process", return_value=evidence),
+              patch.object(pane_reader, "codex_process_scan", wraps=pane_reader.codex_process_scan) as scan):
+            with herdr.share_codex_scan():
+                for _ in range(2):
+                    self.assertEqual(herdr.read_conversation(self.identity, "codex"), herdr.LiveConversation("codex", (998071,)))
+            scan.assert_called_once()
+            _ = herdr.read_conversation(self.identity, "codex")
+        self.assertEqual(scan.call_count, 2)
+
     def test_claude_read_ignores_codex_snapshot_and_never_scans(self) -> None:
         with (patch.object(herdr, "codex_conversations") as scan,
               patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(998071))):

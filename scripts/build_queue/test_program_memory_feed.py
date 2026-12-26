@@ -1,7 +1,9 @@
 """Check the program memory charts and trace cache."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 import errno
+from io import StringIO
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,7 @@ from typing import IO, override
 from unittest import mock
 
 from scripts.build_queue import admission_records, memory_trace, program_memory_feed
+from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.queue_fixture import fixture_reservation
 
 
@@ -67,7 +70,8 @@ class ProgramMemoryFeedTests(unittest.TestCase):
 
     def views(self, feed: program_memory_feed.ProgramMemoryFeed, rows: list[str]
               ) -> dict[int, program_memory_feed.ProgramMemoryView]:
-        return {index: view for index, _, view in feed.views(rows, self.reservations, TRACE_NOW, "fixture")}
+        return {index: view for index, _, view in feed.views(
+            rows, self.reservations, TRACE_NOW, "fixture", refreshed_at=TRACE_NOW)}
 
     def test_program_memory_uses_recorded_reserves_and_sealed_cache(self) -> None:
         store = self.trace_store()
@@ -117,7 +121,7 @@ class ProgramMemoryFeedTests(unittest.TestCase):
         rows = self.trace_rows("live-trace")
 
         def past_peak(now: float) -> tuple[int, int] | None:
-            (_, _, view), = feed.views(rows, self.reservations, now, "fixture")
+            (_, _, view), = feed.views(rows, self.reservations, now, "fixture", refreshed_at=now)
             return view["past"]["compile"]["peak"] if view["past"] is not None else None
 
         with mock.patch.object(memory_trace, "read_trace", wraps=memory_trace.read_trace) as read:
@@ -129,17 +133,36 @@ class ProgramMemoryFeedTests(unittest.TestCase):
             self.assertEqual(past_peak(TRACE_NOW + 120), (2000, 15))
             self.assertEqual(read.call_count, 5)
 
+            # Recovery removes the newest high peak. The older peak must become visible again.
+            self.seal_past_trace(store, "recovered", TRACE_NOW, peak=24)
+            self.assertEqual(past_peak(TRACE_NOW + 120), (2000, 24))
+            _ = store.resume_remote(memory_trace.TraceHeader("recovered", TRACE_SHAPE,
+                                    (TRACE_NOW - 8) * 1000, store.policy.sample_interval_ms, 4))
+            self.assertEqual(past_peak(TRACE_NOW + 120), (2000, 15))
+
     def test_program_memory_draws_a_test_part_only_for_general_steps_that_record_tests(self) -> None:
         store = self.trace_store()
         steps = ("clippy", "nextest", "gate", "run", "test", "bench", "miri", "hand-made", "node")
-        rows = self.trace_rows(*steps)
-        for identifier in steps:
-            reservation, entry = self.reservations[identifier][0]
-            self.reservations[identifier] = [({**reservation, "repo": "other", "step": identifier}, entry)]
-            shape = memory_trace.GeneralTraceShape("fixture", "git-root:other", identifier, ("cargo", identifier))
+        jobs = ("test-modules", "test-affected", "test-all", "pre-merge-test", "test-nightly", "integrate")
+        rows = self.trace_rows(*steps, *jobs, "promote", "missing-job")
+        for identifier in rows:
+            reservation = self.reservations[identifier][0][0]
+            reservation["repo"] = "other"
+            if identifier in steps:
+                reservation["step"] = identifier
+                shape = memory_trace.GeneralTraceShape("fixture", "git-root:other", identifier, ("cargo", identifier))
+            else:
+                job = "test-all" if identifier == "missing-job" else identifier
+                reservation["step"] = "test-affected" if job == "test-affected" else "gate"
+                if identifier != "missing-job":
+                    reservation["job"] = StepJob(job, modules=1 if job == "test-modules" else 0)
+                argv = ("a.py",) if job == "test-modules" else ()
+                shape = memory_trace.GeneralTraceShape("fixture", "git-root:other", job, argv)
+            if identifier == "test-all":
+                reservation["need"] = 0
             for trace_id, start in ((f"past-{identifier}", TRACE_NOW - 60), (identifier, TRACE_NOW - 6)):
                 writer = store.start(memory_trace.TraceHeader(trace_id, memory_trace.shape_key(shape),
-                    start * 1000, store.policy.sample_interval_ms, 10, shape))
+                    start * 1000, store.policy.sample_interval_ms, reservation["need"], shape))
                 _ = writer.append(self.compile_trace_sample(2000, 3))
                 if identifier == "nextest" and trace_id == "nextest":
                     _ = writer.append(memory_trace.TestStarted(3000, memory_trace.TestReserveUnavailable()))
@@ -147,7 +170,15 @@ class ProgramMemoryFeedTests(unittest.TestCase):
                 if trace_id != identifier:
                     _ = writer.seal(memory_trace.TraceEnd((start + 4) * 1000, 4000, 0, memory_trace.WholeRun()))
         views = self.views(program_memory_feed.ProgramMemoryFeed(store), rows)
-        self.assertEqual(set(views), {0, 1})  # The other steps run tests or a program without a recorded start.
+        self.assertEqual({rows[index]: view["part_name"] for index, view in views.items()},
+                         {"clippy": "Compile", "nextest": "Compile", **dict.fromkeys(jobs, "Test")})
+        modules = views[rows.index("test-modules")]
+        previous = modules["past"]
+        assert previous is not None
+        for run in (modules["live"], previous):
+            self.assertEqual(run["compile"]["peak"], (2000, 3))
+            self.assertIsNone(run["test"])
+        self.assertIsNone(views[rows.index("test-all")]["compile_reserve"])
         clippy, nextest = views[0], views[1]
         past = clippy["past"]
         assert past is not None
@@ -205,6 +236,15 @@ class ProgramMemoryFeedTests(unittest.TestCase):
             for _ in range(2):
                 self.assertIsNotNone(self.views(feed, rows)[0]["past"])
         self.assertEqual(opened, ["invalid", "past-trace", "past-trace"])
+
+        self.seal_past_trace(store, "higher", TRACE_NOW - 1, peak=20)
+        with (mock.patch.object(Path, "iterdir", side_effect=OSError(errno.EIO, "scan failed")),
+              redirect_stderr(StringIO()) as errors):
+            self.assertIsNone(self.views(feed, rows)[0]["past"])
+        self.assertIn("scan failed", errors.getvalue())
+        past = self.views(feed, rows)[0]["past"]
+        assert past is not None
+        self.assertEqual(past["compile"]["peak"], (2000, 20))
 
     def test_program_memory_skips_aggregate_rows(self) -> None:
         store = self.trace_store()

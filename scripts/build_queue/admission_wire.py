@@ -201,6 +201,8 @@ class RunPlace:
     session_id: str = field(default="", kw_only=True)
     folder: str = field(default="", kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
+    # A run outside the unit rules has no UnitPlace to record its withdrawal.
+    withdrawn: bool = field(default=False, kw_only=True)
     # --replace and withdraw name the run by this number.
     number: RunNumber | NoRunNumber = field(default=NO_RUN_NUMBER, kw_only=True)
 

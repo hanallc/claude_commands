@@ -21,7 +21,7 @@ from scripts.agents.member_launch import DOCUMENT_JOB_ENV as JOB_ENV
 from scripts.direct import recorder_state
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
-
+from scripts.production.document_callers import SessionAddress, StaffCaller
 
 if TYPE_CHECKING:
     from scripts.production.staff import DocumentJobRole, NativeFamily
@@ -94,10 +94,19 @@ class DocumentBrief:
     rulings: tuple[str, ...] = ()
     nate_decisions: tuple[str, ...] = ()
     request_digest: str = ""
+    caller_address: SessionAddress | StaffCaller = StaffCaller()
+
+    def fields(self) -> dict[str, object]:
+        """Give the saved fields. A brief of a caller with a staff row has no address field."""
+        fields = asdict(self)
+        del fields["caller_address"]
+        if isinstance(self.caller_address, SessionAddress):
+            fields["caller_address"] = str(self.caller_address)
+        return fields
 
     @property
     def digest(self) -> str:
-        fields = asdict(self)
+        fields = self.fields()
         if not self.request_digest:
             del fields["request_digest"]
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
@@ -185,7 +194,7 @@ def write_document_job(folder: Path, job: DocumentJob) -> None:
     launch_state = ("proved" if isinstance(launch, JobLaunchProved)
                     else "submitting" if isinstance(launch, JobBriefSubmitting)
                     else "unproved" if isinstance(launch, JobLaunchUnproved) else "not-started")
-    fields = {**asdict(job), "input_digest": job.brief.digest, "launch_state": launch_state}
+    fields = {**asdict(job), "brief": job.brief.fields(), "input_digest": job.brief.digest, "launch_state": launch_state}
     write_text_atomic(folder / JOB_FILE, json.dumps(fields, sort_keys=True) + "\n", new_file_mode=0o600)
 
 
@@ -203,7 +212,8 @@ def read_document_job(folder: Path) -> DocumentJob:
         cast(str, saved["profile_name"]), _text(saved, "checkout"), _text(saved, "prompt"), documents,
         tuple(cast(list[str], saved["plan_paths"])), tuple(cast(list[str], saved["prior_findings"])),
         tuple(cast(list[str], saved["rulings"])), tuple(cast(list[str], saved["nate_decisions"])),
-        cast(str, saved.get("request_digest", "")))
+        cast(str, saved.get("request_digest", "")),
+        SessionAddress.read(_text(saved, "caller_address")) if "caller_address" in saved else StaffCaller())
     identity = _text(fields, "id")
     if brief.digest != fields.get("input_digest") or identity != document_job_id(brief.caller, brief.request_id):
         raise ValueError("document job identity or brief changed")

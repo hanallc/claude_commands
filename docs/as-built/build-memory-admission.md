@@ -750,6 +750,10 @@ The command sends a `RunWithdrawRequest` with the service account.
 A run between two steps is a waiting run. A run works while it holds a grant, a machine, its Mac Linux guest or its AWS place.
 The service frees the memory and the verify place of the run at once.
 The next step request of the run gets the refusal. Its process then ends and releases its numbered copy.
+The same number removes a waiting step outside the unit line, such as a plain Cargo command or a launch.
+The service finds the number in the command scope of the process.
+A run with an identity can also leave between steps.
+Without a run identity, the service refuses only the withdrawn step. The script can request a new step.
 A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
 For a kept place, use the number of the failed run.
 The service records the unit and command when it removes the place.
@@ -2837,6 +2841,10 @@ The guard also judges these places:
 
 For a caller with no private `TMPDIR`, both refusals name `scratch.py new` in place of `$TMPDIR/<name>`.
 A folder or file that one of our programs makes does not pass the hook.
+Two rare forms of a command can get a wrong refusal:
+
+- A redirect after a group that changes the folder, for example `{ cd /tmp; } > file`. The guard uses the folder after the group for the file.
+- A background list with `${x}` or `$( )` in it. The guard loses the start of the list, so a `cd` before the `&` can count for the next command.
 Before its checks, the scratch guard uses the session-start path helper to restore only the input session id's missing temp folder with mode `0700`; an existing folder costs one `os.stat`, a missing or invalid id creates nothing, and a repair error allows the tool call to proceed to the checks.
 
 ### Claude session folders
@@ -3324,11 +3332,60 @@ An older reading leaves the request deferred.
 The reader sends exceptions to the loop and continues at the configured cadence.
 Direct test instances can supply a fixed reader.
 A second thread, `admission-memory-traces`, records program memory traces (`scripts/build_queue/memory_trace.py`).
-Admission writes one row for each traced local step in a trace table: at the grant, at the Hana test reserve, and at the release.
+Admission adds a row for each local trace at the grant. It updates the row at the Hana test reserve and at release.
 Each write wakes the trace thread. The lock covers only a dict write or a copy, with no file or process reads.
 The release keeps the end time and the exit status in the row.
 Only the trace thread deletes an ended row, after it reads the row. A scope-loss expiry deletes its row under the lock.
-The thread samples each running step every `sample.seconds`. A step that ends before its first sample gets no trace.
+The thread samples each running step every `sample.seconds`. A Mac test counter can start a trace before its first memory sample.
+Admission starts a remote trace when the caller consumes launch permission for an eligible Mac step, AWS gate test or Hana GPU step.
+
+After a reload, admission gives the trace thread the local reservations that still run.
+The thread matches each live file by reservation ID and compile reserve.
+For a scope, it also checks the publication time against the saved start.
+It reads the complete records and replaces a partial last line on the next write.
+It keeps the original header, sample counts, byte count, test start and first test reserve.
+If the trace lacks a test reserve, the next admission pass that reports one supplies it.
+At recovery, the thread reads up to the last 65,536 bytes of the Hana log or terminal capture for compile details.
+It ignores test markers in that prefix. The test phase record can supply the test start.
+The thread reads a log that appears after recovery from the start.
+A Hana trace without a new completion marker cannot supply a peak run.
+The chart shows a gap when samples span more than twice the original sample interval.
+A gap excludes the trace from peak runs. A shorter pause keeps the usual whole-run checks.
+The thread saves an incomplete copy with reason `RESTART` for an abandoned trace.
+
+For Mac placements, the thread shares each version of `mac-builds.json` across all attempts.
+It matches the placement label and the episode and attempt IDs. It excludes CI builds.
+Each sample sums the resident bytes of all matching build roots at `read_at`.
+The thread skips missing files, failed readings, repeated timestamps and empty matches.
+It reads a malformed file once per version. The next valid reading continues the trace.
+If any matching root lacks a memory value, the thread skips the memory sample and keeps the first test counter.
+The interval comes from `mac_activity_refresh_seconds`.
+The chart groups runs by Mac target, repository, step and command arguments from the placement constraints.
+All rows for one attempt share one chart without a reserve.
+Mac nextest changes from Compile to Test at the first `test:` counter on a matching root.
+Other steps in `MEMORY_CHART_STEPS` have one Compile part.
+
+For AWS gate tests and Hana GPU steps, the sample covers the whole machine.
+The trace thread reads `<sidecar>.remote-use.json` and records whole machine use from each new timestamp since permission.
+The first sample supplies the vCPU count. The chart groups past runs by target, vCPU count, repository, step or job, and arguments.
+The expected interval includes the log or progress interval and the result poll interval from `cloud_gate.conf`.
+The gate chart has one Test part. Hana GPU nextest changes from Compile to Test at the first test counter.
+Other eligible GPU steps have one Compile part. AWS charts have no memory reserve.
+
+For an active remote part, Now and Elapsed use the time from the part start to the current feed refresh.
+The feed uses one time for all remote charts, even when it reuses an admission snapshot.
+This rule includes Test before its first sample. Each point keeps its sample time.
+The feed uses the attempt ID in `RunningStep.trace_id` to read the same trace store as local charts.
+Admission ends the trace when it records the terminal report, even if settlement continues.
+The trace thread checks the sample source once more. It ignores samples after the report time.
+A trace without an exit status cannot supply a peak run. A Spot retry or a change in vCPU count also excludes the run.
+After a restart, the thread saves the old remote segment and starts a new one with the same attempt ID and permission time.
+The feed shows the chart again after the first new sample with a timestamp later than the restart.
+Neither segment can supply a peak run.
+If recovery removes a cached peak within the age limit, the feed reads all eligible files for that shape again.
+If the folder scan fails, the feed reports the error and shows no peak for that refresh.
+It keeps the cached history and retries the scan on the next refresh.
+
 Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.
 `query_timeout_seconds` stays 0.5.
@@ -3897,6 +3954,9 @@ The feed can also show the box type from an older saved command.
 After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
+The row box shows `Spot price`, then `Download` with the size of the input files and the price to bring them to the box (List 2208, Nate approved 2026-12-03).
+The feed reads both `Download` values from `download` in the box's `request.json`. Only GPU rows have this line.
+Inputs in the region of the box cost `$0.00`, but the first booking after a regional copy has the price of that copy. A request with no known size shows no `Download` line.
 
 Before a CPU gate selects a box, the feed shows the only eligible configured type when there is one.
 For an older saved gate command, the feed can show its box type.

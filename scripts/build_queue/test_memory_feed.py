@@ -62,6 +62,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
 from scripts.lib import build_folders, conf, journal_files, process_start, process_stop, socket_test_support, test_hang_guard, waits
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -69,7 +70,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
 from scripts.production import land_queue, land_runs, merge_bisect, merge_group_record, staff
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
@@ -144,6 +145,28 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def merge_checkout(self, repository: str, branch: str) -> staff.LiveDoc:
+        checkout = self.root / f"checkout-{repository}"
+        environment = fixture_git_environment(self.root)
+        for args in (["init", "-q", "-b", branch, str(checkout)],
+                     ["-C", str(checkout), "remote", "add", "origin", f"https://example.invalid/{repository}.git"]):
+            _ = subprocess.run(["git", *args], env=environment, check=True, capture_output=True,
+                               timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        doc = checkout / "production.md"
+        _ = doc.write_text("## Production Context\n")
+        return staff.LiveDoc(FIXTURE_MACHINE, doc)
+
+    def test_merge_repository_follows_the_document_when_a_production_name_is_reused(self) -> None:
+        owner = fixture_member("showrunner", name="sdlc", doc=self.merge_checkout("claude", "main"))
+        archive = self.merge_archive
+        self.assertEqual(archive.repository_label(owner.name, staff.StaffSnapshot((owner,))), "the tools in ~/.claude")
+        doc = self.merge_checkout("cargo-liner", "main")
+        members = staff.StaffSnapshot((replace(owner, doc=doc),))
+        self.assertEqual(archive.repository_label(owner.name, members), "cargo-liner")
+        doc.path.unlink()
+        self.assertEqual(archive.repository_label(owner.name, members), "an unknown repository")
+        self.assertEqual(archive.repository_label(owner.name, staff.StaffSnapshot(())), "an unknown repository")
+
     def test_merge_group_names_the_order_or_main_fix(self) -> None:
         group = self.merge_group_fixture(queued=True)
         row = land_queue.LineItem(label="alpha 2", batch="", commits=["d" * 40], added="now",
@@ -274,7 +297,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
     def test_outside_queue_excludes_a_detached_verify_between_steps(self) -> None:
         members, step = self.outside_verify_fixture(detached=True)
-        self.assertFalse(gate.running_has_reservation(step))
+        self.assertFalse(admission_records.running_has_reservation(step))
         inputs = captured_reading(running=(step,)).explanation.decided_from
         with mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)):
             self.assertEqual(memory_feed.outside_queue_processes(inputs, memory_feed.FeedStaff(members), for_table=True), [])
@@ -1075,17 +1098,19 @@ class MemoryFeedTests(MemoryFeedFixture):
         _ = writer.append(memory_trace.CompileSample(0, 7 * admission_records.GIB, memory_trace.CargoProgress(1, 2), "hana"))
         return writer
 
-    def publish_charts(self, *running: str) -> dict[str, Path]:
+    def publish_charts(self, *running: str, remote: tuple[admission_records.RunningStep, ...] = ()) -> dict[str, Path]:
         """Publish one reading with these runs. Return the chart file that each row names."""
         reservations: list[admission_records.Reservation] = []
         steps: list[admission_records.RunningStep] = []
-        for pid, name in enumerate(running, 101):
+        local_runs = dict(enumerate(running, 101))
+        for pid, name in local_runs.items():
             reservations.append({
                 **fixture_reservation(pid, 10, step="nextest"), "repo": "hana", "reservation_id": name,
                 "scoped": True, "admitted_at": datetime.fromtimestamp(CHART_STARTED, UTC).isoformat()})
             memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
             steps.append(admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
                 pid=pid, run=LiveBuildRun(pid, name, CHART_STARTED), started_at=CHART_STARTED))
+        steps.extend(remote)
         queue = gate.queue_read_from(admission_records.QueueInputs([], tuple(steps), tuple(reservations),
             admission_records.HostMemory(30 * admission_records.GIB, 60 * admission_records.GIB),
             admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), CHART_STARTED + 600), admission_policy_fixture())
@@ -1095,8 +1120,27 @@ class MemoryFeedTests(MemoryFeedFixture):
         page = cast(memory_feed.MemoryPage, json.loads((self.output / "memory.json").read_text()))
         self.assertTrue(page["ok"])
         self.assertNotIn("read_error", page)
-        charts = [self.output / row["program_memory"] for row in page["walk"] if "program_memory" in row]
-        return {path.stem: path for path in charts}
+        charts: dict[str, Path] = {}
+        if any(step.mac_placement for step in remote):
+            self.assertEqual({row["pid"]: row.get("program_memory") for row in page["walk"] if row.get("kind") == "mac-build"},
+                             {801: "program_memory/native.json", 802: "program_memory/native.json"})
+        for row in page["walk"]:
+            if "program_memory" not in row:
+                continue
+            path = self.output / row["program_memory"]
+            pid = row["pid"]
+            if row.get("kind") == "mac-build":
+                step, = (step for step in remote if step.mac_placement)
+                expected = step.trace_id
+            elif row.get("scaler_run"):
+                step, = (step for step in remote if not step.mac_placement)
+                expected = step.trace_id
+            else:
+                assert isinstance(pid, int)
+                expected = local_runs[pid]
+            self.assertEqual(path, self.output / "program_memory" / f"{expected}.json")
+            charts[expected] = path
+        return charts
 
     def test_each_running_row_names_its_own_chart_file(self) -> None:
         writer = self.start_chart_trace("run-0")
@@ -1110,15 +1154,68 @@ class MemoryFeedTests(MemoryFeedFixture):
         for name in names[1:]:
             _ = writer.path.with_stem(name).write_text(writer.path.read_text().replace("run-0", name))
         folder = self.output / "program_memory"
-        charts = self.publish_charts(*names)
-        self.assertEqual(set(charts), set(names))
+        shape = memory_trace.GeneralTraceShape("claude-aws/16", "fixture", "test-all", ())
+        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        now = CHART_STARTED + 600
+        gate_start = now - 10
+        mac_start = now - 100
+        gate_writer = store.start(memory_trace.TraceHeader("aws", memory_trace.shape_key(shape),
+                                  gate_start * 1000, 7000, 0, shape))
+        _ = gate_writer.append(memory_trace.CompileSample(5000, 13, memory_trace.CargoProgressUnavailable(),
+                                                         memory_trace.CompilingCrateUnavailable()))
+        candidate = placement.CandidateEligibility(placement.PlacementDestination(
+            "scaler", "claude-aws", "claude-aws", RepositoryScope("fixture")), placement.AllowedHost())
+        step = admission_records.RunningStep("gate-session", "fixture", "gate", "/fixture", 0,
+            admission_records.RemoteMemoryUnavailable("remote"), pid=admission_records.PidNotRecorded(),
+            started_at=gate_start, assignment_host="claude-aws", assignment_target="claude-aws",
+            placement_candidates=(candidate,), job=StepJob("test-all"), trace_id="aws")
+        mac_shape = memory_trace.GeneralTraceShape("mac", "fixture", "nextest", ("cargo", "nextest", "run"))
+        mac_writer = store.start(memory_trace.TraceHeader("native", memory_trace.shape_key(mac_shape),
+                                 mac_start * 1000, 30000, 0, mac_shape))
+        _ = mac_writer.append(memory_trace.CompileSample(30000, 20, memory_trace.CargoProgressUnavailable(),
+                                                        memory_trace.CompilingCrateUnavailable()))
+        _ = mac_writer.append(memory_trace.TestStarted(60000, memory_trace.TestReserveUnavailable()))
+        mac = admission_records.RunningStep("mac-session", "fixture", "nextest", "/fixture", 0,
+            admission_records.RemoteMemoryUnavailable("remote"), pid=admission_records.PidNotRecorded(),
+            started_at=mac_start, assignment_host="mac", assignment_target="mac",
+            mac_placement="episode/native", trace_id="native")
+        builds = [queue_view.MacBuild(pid, "/fixture", mac_start, "cargo nextest run", resident_bytes=10,
+                  gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=mac.mac_placement) for pid in (801, 802)]
+        _ = (self.root / "mac-builds.json").write_text(json.dumps({"read_at": now,
+            "builds": [queue_view.mac_build_record(build) for build in builds]}))
+        with mock.patch.object(time, "time", return_value=now):
+            charts = self.publish_charts(*names, remote=(step, mac))
+        self.assertEqual(set(charts), {*names, "aws", "native"})
         self.assertEqual(set(folder.iterdir()), set(charts.values()))
+        native = cast(program_memory_feed.ProgramMemoryView, json.loads(charts.pop("native").read_text()))
+        self.assertNotIn("whole_machine", native)
+        self.assertEqual((native["compile_reserve"], native["part_name"], native["live"]["compile"]["peak"]),
+                         (None, "Compile", [30000, 20]))
+        self.assertEqual(native["live"]["compile"]["duration_ms"], 60000)
+        tests = native["live"]["test"]
+        assert tests is not None
+        self.assertEqual((tests["state"], tests["duration_ms"]), ("no_samples", 40000))
+        aws = cast(program_memory_feed.ProgramMemoryView, json.loads(charts.pop("aws").read_text()))
+        self.assertEqual((aws.get("whole_machine"), aws["compile_reserve"], aws["part_name"],
+                          aws["live"]["compile"]["peak"]), (True, None, "Test", [5000, 13]))
+        self.assertEqual(aws["live"]["compile"]["duration_ms"], 10000)
         for name, path in charts.items():
             with self.subTest(name=name):
                 view = cast(program_memory_feed.ProgramMemoryView, json.loads(path.read_text()))
+                self.assertNotIn("whole_machine", view)
                 self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
                 self.assertEqual(view["live"]["compile"]["peak"], [254_000, 7 * admission_records.GIB + 127])
         written = charts["run-0"].stat()
+        _ = mac_writer.append(memory_trace.TestSample(90000, 15))
+        with mock.patch.object(time, "time", return_value=now):
+            updated = self.publish_charts(*names, remote=(step, mac))
+        tests = cast(program_memory_feed.ProgramMemoryView, json.loads(updated["native"].read_text()))["live"]["test"]
+        assert tests is not None
+        self.assertEqual((tests["duration_ms"], tests["peak"]), (40000, [30000, 15]))
+        with mock.patch.object(time, "time", return_value=now + 3):
+            later = self.publish_charts(*names, remote=(step, mac))
+        gate_view = cast(program_memory_feed.ProgramMemoryView, json.loads(later["aws"].read_text()))
+        self.assertEqual(gate_view["live"]["compile"]["duration_ms"], 13000)
         # The other runs ended. The chart of the last run did not change, so the feed does not write it.
         kept = self.publish_charts("run-0")["run-0"].stat()
         self.assertEqual((kept.st_ino, kept.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
@@ -2868,8 +2965,10 @@ process.stdout.write($("leftover-rows").innerHTML);
                 row, = (row for row in page["walk"] if row.get("machine") == target)
                 self.assertEqual(row.get("machine_name"), size)
                 self.assertNotIn("launch", row)
-        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt}))
-        _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused"}))
+        download = {"size_bytes": 10_415_295_693, "usd": "0.20830591386"}
+        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt, "download": download}))
+        _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused",
+                                                                "download": {"size_bytes": 1, "usd": "9"}}))
         _ = (first_box / "launch.json").write_text(json.dumps({"region": "us-east-2", "zone": "us-east-2a"}))
 
         region, zone, instance = "eu-south-2", "eu-south-2b", "i-current-gpu"
@@ -2905,6 +3004,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                     row, = (row for row in page["walk"] if row.get("machine") == target)
                     displayed_size = launch.get("instance_type", size)
                     self.assertEqual(row.get("machine_name"), displayed_size)
+                    self.assertEqual(row.get("download"), download)
                     if seconds is None:
                         self.assertEqual(row.get("launch"), {"launch_id": launch_id})
                     else:
@@ -2918,12 +3018,23 @@ process.stdout.write($("leftover-rows").innerHTML);
                     self.assertIn(f'<span class="machine" data-machine="{target}">{displayed_size}</span>', table)
                     self.assertRegex(table, rf'class="run-cost[^"<]*"[^>]*>{re.escape(cost)}</td>')
 
+            request = {"instance_type": size, "attempt": attempt}
+            for case, saved in (("older request", {}), ("no price", {"download": {"size_bytes": 1}}),
+                                ("wrong size", {"download": {"size_bytes": -1, "usd": "0"}})):
+                with self.subTest(case=case):
+                    _ = (box / "request.json").write_text(json.dumps({**request, **saved}))
+                    page = self.read_aws_rows_without_processes(reading)
+                    row, = (row for row in page["walk"] if row.get("machine") == target)
+                    self.assertNotIn("download", row)
+                    self.assertIn("spot_price", row)
+            read_book.reset_mock()
+
             with book.transaction() as evidence:
                 evidence.gate_reservations[0] = replace(evidence.gate_reservations[0],
                     state=ledger.GateTerminated(int(now), instance))
             launch_path.unlink()
             page = self.read_aws_rows_without_processes(reading)
-            self.assertEqual(read_book.call_count, 2)
+            self.assertEqual(read_book.call_count, 1)
             row, = (row for row in page["walk"] if row.get("machine") == target)
             self.assertEqual(row.get("machine_name"), "—")
             self.assertNotIn("launch", row)
@@ -4684,24 +4795,31 @@ process.stdout.write($("leftover-rows").innerHTML);
         _ = python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "$PYTHON_REPORT"\nexec {sys.executable} "$@"\n')
         python.chmod(0o755)
         chrome = self.root / "chrome"
-        _ = chrome.write_text('#!/bin/sh\ntouch "$CHROME_REPORT"\nexit 1\n')
-        chrome.chmod(0o755)
-        python_report = self.root / "python-started"
-        chrome_report = self.root / "chrome-started"
         caller = self.root / "caller"
         caller.mkdir()
-        environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
-                       "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
-        result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
-                                    str(self.root / "proof"), "--aws-cost-shots", str(source)],
-                                   env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        # The only Python program is the one that holds Chrome.
-        self.assertEqual(python_report.read_text(), textwrap.dedent("""\
-            -c
-            from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
-            """))
-        self.assertTrue(chrome_report.is_file(), result.stderr)
-        self.assertIn("Chrome closed before its debugger started", result.stderr)
+        for stage, output, status, expected in (
+            ("startup", "", 1, ("Chrome closed before its debugger started",)),
+            ("debugger", "DevTools listening on ws://127.0.0.1:1/browser\nfixture crash\n", 17,
+             ("Chrome debugger connection closed", "ended with status 17", "fixture crash")),
+        ):
+            with self.subTest(stage=stage):
+                _ = chrome.write_text(f'#!/bin/sh\ntouch "$CHROME_REPORT"\nprintf "%s" "{output}" >&2\nexit {status}\n')
+                chrome.chmod(0o755)
+                python_report = self.root / f"python-started-{stage}"
+                chrome_report = self.root / f"chrome-started-{stage}"
+                environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
+                               "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
+                result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
+                                            str(self.root / "proof"), "--aws-cost-shots", str(source)],
+                                           env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                # The only Python program is the one that holds Chrome.
+                self.assertEqual(python_report.read_text(), textwrap.dedent("""\
+                    -c
+                    from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
+                    """))
+                self.assertTrue(chrome_report.is_file(), result.stderr)
+                for message in expected:
+                    self.assertIn(message, result.stderr)
 
     def test_an_interrupted_page_publication_preserves_the_previous_page(self) -> None:
         self.output.mkdir()
@@ -4837,12 +4955,15 @@ class BuildsMergeGroupTests(unittest.TestCase):
         return cast(dict[str, object], result["result"]).get("value")
 
     def merge_group_browser(self, *, handoff: bool = False, finish: bool = False,
-                            shared_commit: bool = False) -> Chrome:
+                            shared_commit: bool = False, repository: str = "") -> Chrome:
         browser = shared_chrome(self)
         fixture = MemoryFeedTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         group = fixture.merge_group_fixture(keeper="fixture-producer", shared_commit=shared_commit, queued=handoff)
+        if repository:
+            doc = fixture.merge_checkout(repository, group.pinned.merge_branch)
+            _ = fixture_member("showrunner", name=group.pinned.production, doc=doc)
         feeds: list[_MergeFeedRows] = []
         idle = captured_reading() if handoff else None
         if idle is not None:
@@ -4943,7 +5064,7 @@ class BuildsMergeGroupTests(unittest.TestCase):
         ]"""), [False, True, [["prepare"], ["release"]]])
 
     def test_the_merge_icon_shows_the_merge_group_hover(self) -> None:
-        browser = self.merge_group_browser()
+        browser = self.merge_group_browser(repository="claude")
         center = cast(list[float], self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
           icon.scrollIntoView({block: 'center'});
@@ -5029,19 +5150,28 @@ class BuildsMergeGroupTests(unittest.TestCase):
         })()"""), [[None, 1], ["Search for the change that fails", 2], [None, 2]])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
-        browser = self.merge_group_browser()
+        for repository, title in (("claude", "Merge group for the tools in ~/.claude"),
+                                  ("cargo-liner", "Merge group for cargo-liner"),
+                                  ("", "Merge group for an unknown repository")):
+            with self.subTest(repository=repository):
+                browser = self.merge_group_browser(handoff=True, repository=repository)
+                self.check_merge_group_hover(browser, title)
+
+    def check_merge_group_hover(self, browser: Chrome, title: str) -> None:
         self.assertEqual(self.evaluate(browser, """(() => {
-          const group = {id: "g", repository: "the tools in ~/.claude", runner: "linus", changes: 63, units: 9,
+          const waiting = fixtureReadings[0].waiters.find(row => row.merge_group).merge_group;
+          const running = fixtureReadings.at(-1).walk.find(row => row.merge_group).merge_group;
+          const group = {id: "g", repository: running.repository, runner: "linus", changes: 63, units: 9,
             merged: 25, sent_back: 1, pending: 37, since: 1000, waiting: false, round: 52,
             now: "Test run 52 runs now. It tests main with none of the waiting changes."};
           const rows = value => mergeGroupFields(value, 1000 + 7260).map(line => [line.label, line.value]);
-          return [rows(group), rows({...group, units: 1, waiting: true, now: "waits for the merge unit to start test run 53"}),
+          return [rows(group), rows({...group, repository: waiting.repository, units: 1, waiting: true, now: "waits for the merge unit to start test run 53"}),
             mergeGroupLabel(group)];
         })()"""), [
-            [["Merge group for the tools in ~/.claude", ""],
+            [[title, ""],
              ["Changes", "63 from 9 units"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
              ["Started", "2h 1m ago"], ["", "Test run 52 runs now. It tests main with none of the waiting changes."]],
-            [["Merge group for the tools in ~/.claude", ""],
+            [[title, ""],
              ["Changes", "63 from 1 unit"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
              ["Started", "2h 1m ago"], ["Last test run", "52"], ["", "Waits for the merge unit to start test run 53"]],
             "Merge group: 63 changes"])
@@ -5155,7 +5285,8 @@ class BuildsMergeGroupTests(unittest.TestCase):
     def test_the_merge_change_fallback_opens_the_list_item_in_studio(self) -> None:
         browser = self.merge_group_browser()
         target = item_links.ItemLinkTarget("fixture-producer", 2467, "Change alpha", closed=False)
-        markup = item_links.link_html("L2467", lambda _number: target, item_links.ItemLinkLocation.STUDIO_PAGE)
+        markup = item_links.link_html("L2467", item_links.LinkTargets({2467: target}, frozenset()),
+                                      item_links.ItemLinkLocation.STUDIO_PAGE)
         expected = unescape(markup.split(' href="', 1)[1].split('"', 1)[0])
         self.assertEqual(self.evaluate(browser, """(() => {
           window.studioCard = undefined;

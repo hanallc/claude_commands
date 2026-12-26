@@ -5090,7 +5090,8 @@ async function pasteImage(id, png, scenario) {
   if (errors().length !== 1 || !errors()[0].textContent.includes('second.png'))
    throw new Error('Delete image must remove only the selected picture.');
   errors()[0].querySelector('button').click();
-  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent !== 'The picture is not saved. Send tries again.')
+  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent !==
+      'The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send.')
    throw new Error('The card must show only the state of the picture that stays.');
  }
  await preview().decode();
@@ -5822,7 +5823,8 @@ async function pasteImage(id, png, scenario) {
         with patch.object(change_page, "send_message", side_effect=RuntimeError("session gone")):
             status, _, answer = self.legacy_answer_post(body)
         self.assertEqual((status, cast(dict[str, str], json.loads(answer))),
-                         (503, {"reason": "shot-owner did not get the message (session gone). The server will send the saved feedback again.",
+                         (503, {"reason": "shot-owner did not get the message (session gone). "
+                                          + "Your answer is saved and waits. You do not need to do anything.",
                                 "saved": True}))
         status, _, answer = self.legacy_answer_post(body)
         self.assertEqual((status, json.loads(answer)),

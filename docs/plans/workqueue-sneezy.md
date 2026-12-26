@@ -286,23 +286,12 @@ class Programs(Protocol):  # restart(), facts(), check_pages()
 
 ### Phase 9 — The cutover (step 31)  · status: todo
 
-**Depends on:** Phases 5 and 8. Outside this plan: the report of step 30, and the change of dopey that reads the queue order files from the backup during a stop.
+**Depends on:** Phases 5 and 8. Outside this plan: the report of step 30.
 
 #### Work Order
 
-**Pending decision: the second approval of nate**
-
-Actual problem:
-The cutover changes the real List. It needs the second approval of nate after the report of step 30.
-
-What exists now:
-- The model switch is off.
-
-What should change:
-- workqueue tells this unit when the approval exists.
-
-Recommendation:
-Do not dispatch this phase before that message. Do not start the cutover before workqueue confirms that the change of dopey is on main.
+nate gave the second approval on Dec 25 at 23:22 +07. The cutover ran on Dec 26: the List stopped at 14:01 and opened at 14:03 +07 with the new model.
+Rows 9 and 10 of the runbook complete this phase.
 
 **Goal:** the real List runs the new model.
 
