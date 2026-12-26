@@ -11717,7 +11717,7 @@ function bindLinkedChange(card,view){
   const endPending=(stored=saved)=>{
    if(pendingChangeVerdicts.get(key)!==action) return;
    pendingChangeVerdicts.delete(key);
-   syncFeedbackRows(item,action,stored);
+   syncFeedbackRows(item,action,stored || action.repairSaved);
    // A saved question keeps its line until the new row arrives.
    if(!stored){updateNotes();restoreVerdict();}
   };
@@ -11731,12 +11731,14 @@ function bindLinkedChange(card,view){
   startListSave();
   const answer=startAnswerRead(data,itemKey,shownReplies);
   showNotice('');
-  const refused=async reason=>{
-   refresh=true;
+  const restoreChange=async reason=>{
    endPending();
    showNotice(reason);
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
+  const refused=reason=>{refresh=true;return restoreChange(reason);};
+  const notices={unconfirmed:showNotice,undone:showNotice,};
+  if(action.sendsFeedback && view!==tableView) notices.undone=restoreChange;
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
    filedReceipt:result=>result.sent_to && 'Sent to '+result.sent_to+'.'+
@@ -11755,8 +11757,12 @@ function bindLinkedChange(card,view){
     return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
-   failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
-   deliveryFailed:reason=>{refresh=true;showNotice(reason);},
+   failed:refused,recover:refused,...notices,
+   deliveryFailed:reason=>{
+    refresh=true;
+    action.repairSaved=action.outcome==='not works' && !data.has('feedback_retry');
+    showNotice(reason);
+   },
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
    foundSaved:()=>endUnconfirmedSave('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]'),
    finished:(_conflict,result)=>{

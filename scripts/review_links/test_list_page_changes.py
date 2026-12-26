@@ -4247,6 +4247,87 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(check.recipients, (OWNER.id,))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_feedback_undo_reads_the_saved_repair(self) -> None:
+        with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
+              self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries)):
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+            for number, case in enumerate(("window", "table", "queued"), 2):
+                if case == "table":
+                    _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.DELIVERED,
+                                        "next_step": item.next_step}, source=OTHER.name)
+                if case == "queued":
+                    _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.QUEUED,
+                                        "marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                                        "next_step": item.next_step}, source=OTHER.name)
+                self.check_studio_linked_changes(r"""
+ const scenario='__CASE__',number=__NUMBER__,overlay=scenario!=='table';
+ await refreshList();
+ await openRow(row(1));
+ if(overlay) await window.openCopy(row(1).dataset.key);
+ const copy=overlay ? await readyLinkedItem() : null;
+ const shown=()=>copy || row(1);
+ const card=n=>shown().querySelector('[data-studio-change="sdlc/C'+n+'"]');
+ const step=()=>shown().querySelector('[data-label="Next step"]').textContent;
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ const feedback=async()=>{
+  const details=card(5).querySelector('details');
+  if(!details.open) details.querySelector('summary').click();
+  const button=()=>card(5).querySelector('button[value="feedback"]');
+  await ready(button,'the feedback form',null);
+  const box=button().form.elements.feedback;
+  box.value='Keep the width.';
+  box.dispatchEvent(new Event('input',{bubbles:true}));
+  button().click();
+  await ready(undo,'Undo for C5',null);
+ };
+ const notice=()=>card(5)?.querySelector('[data-change-notice]')?.textContent;
+ if(scenario==='window'){
+  const panel=()=>recordDetails(shown()).querySelector('.list-field-next_step')?.textContent;
+  const before=step(),section=panel(),old=card(5);
+  await feedback();
+  undo().click();
+  await ready(()=>card(5)!==old && notice()==='Undone. Edit and send again.','the Undo notice',null);
+  check(card(5)!==old && shown().dataset.state==='Delivered' && step()===before && panel()===section,
+        'Undo alone reads the original item and restores its panel.');
+ }
+ const queued=scenario==='queued';
+ const post=window.fetch,release=Promise.withResolvers();
+ window.fetch=async(url,options)=>{
+  if(url==='/console/studio/card' && new URLSearchParams(options?.body).get('outcome')==='not works'){
+   const headers=new Headers(options.headers);
+   headers.delete('X-Undo-Hold');
+   headers.delete('X-Undo-Request');
+   const response=await post(url,{...options,headers});
+   await release.promise;
+   if(queued || !response.ok) return response;
+   return Response.json({...await response.json(),words_saved:false,send_failure:'Delivery failed.'});
+  }
+  return post(url,options);
+ };
+ try{
+  card(number).querySelector('[data-change-verdict="not works"]').click();
+  const finished=ready(()=>true,'the saved verdict');
+  await feedback();
+  release.resolve();
+  await finished;
+  if(!queued) check(card(number).querySelector('[data-change-notice]').textContent.includes('Delivery failed.'),
+                    scenario+' shows the delivery failure.');
+  const old=card(5);
+  undo().click();
+  check(shown().dataset.state!=='Delivered',scenario+' keeps the repair before the read.');
+  await ready(()=>card(5) && card(5)!==old && (!overlay || notice()==='Undone. Edit and send again.'),
+              'the result of Undo in '+scenario,null);
+  check(card(5)!==old && shown().dataset.state===(queued ? 'Queued' : 'Working'),scenario+' reads the saved state.');
+  check(!JSON.parse(shown().dataset.marks).includes('Needs me'),scenario+' clears Needs me.');
+  check(step()==='The team repairs the change.',scenario+' reads the repair step.');
+ }finally{window.fetch=post;if(overlay) close();}
+""".replace("__CASE__", case).replace("__NUMBER__", str(number)))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(saved.state, list_records.ItemState.QUEUED if case == "queued" else list_records.ItemState.WORKING)
+                self.assertEqual(saved.next_step, "The team repairs the change.")
+                self.assertNotIn(list_records.ItemMark.NEEDS_ME, saved.marks)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_feedback_returns_the_item_to_working(self) -> None:
         with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
               self.studio_linked_changes_fixture() as (item, _page, _status, deliveries)):
