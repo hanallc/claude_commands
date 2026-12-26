@@ -11771,16 +11771,11 @@ function bindLinkedChange(card,view){
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
-   deliveryFailed:reason=>{
+   deliveryFailed:async reason=>{
     refresh=true;
     if(saved){
-     // Retry sent the original words. Show the current draft in each open form.
-     const record=reviewDrafts.get(key);
-     for(const shown of changeCards(key)){
-      const current=shown.querySelector('[data-review-form]');
-      if(record && current && reviewFormEdits.get(current)!==record.edit) showReturnedReview(current,record);
-      showActionFailure(shown.querySelector('[data-change-notice]'),reason);
-     }
+     if(view!==tableView) await refreshListOverlay(item,view);
+     for(const shown of changeCards(key)) showActionFailure(shown.querySelector('[data-change-notice]'),reason);
      return;
     }
     action.repairSaved=action.outcome==='not works';
@@ -11796,7 +11791,7 @@ function bindLinkedChange(card,view){
     saving--;
     endPending(saved || (action.sendsFeedback && result?.words_saved===true));
     // A new verdict changes the revision. Keep old copies disabled until their replacements arrive.
-    const newVerdict=saved && !retrying && action.before.pressed!==action.outcome;
+    const newVerdict=saved && action.before.pressed!==action.outcome;
     if(!newVerdict && !pendingChangeVerdicts.has(key)) for(const shown of changeCards(key)){
      const form=setChangeSaving(shown,false);
      form.syncSendLabels?.();

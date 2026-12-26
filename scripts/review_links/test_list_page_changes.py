@@ -4331,6 +4331,81 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_change_saves_new_feedback_after_retry(self) -> None:
+        from scripts.message.send import RELAY_FAILED
+        deliver = change_page.deliver_with_outcome
+        finish = "answer.finish(result,saved || result?.words_saved===true);"
+        script = self.script_with_open_copy().replace(finish, finish + "window.changeFinished(result);", 1)
+        with (patch.object(list_page, "SCRIPT", script),
+              self.studio_linked_changes_fixture() as (_, page, _status, deliveries)):
+            confirm = change_page.deliver_with_outcome
+            first_delivery = True
+
+            def fail_first(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                           status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+                nonlocal first_delivery
+                if not first_delivery:
+                    return confirm(message, status)
+                first_delivery = False
+                failures = [OSError("Owner unavailable."), change_page.FinalSendFailure(RELAY_FAILED)]
+                with (patch.object(change_page, "send_to_staff", side_effect=failures),
+                      patch.object(status, "send_pending_alerts"), patch.object(change_page, "alert_delivery_failures")):
+                    return deliver(message, status)
+
+            with patch.object(change_page, "deliver_with_outcome", side_effect=fail_first):
+                self.check_studio_linked_changes(r"""
+ await window.openCopy(row(1).dataset.key);
+ const copy=await readyLinkedItem();
+ const card=()=>copy.querySelector('[data-studio-change="sdlc/C4"]');
+ const form=()=>card().querySelector('[data-review-form]');
+ const notice=()=>card().querySelector('[data-change-notice]').textContent;
+ const edit=text=>{
+  form().elements.feedback.value=text;
+  form().elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ };
+ const post=window.fetch;
+ window.fetch=(url,options)=>{
+  if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
+  const headers=new Headers(options.headers);
+  headers.delete('X-Undo-Hold');
+  headers.delete('X-Undo-Request');
+  headers.set('X-Review-Delivery-Result','1');
+  return post(url,{...options,headers});
+ };
+ try{
+  const submitChange=async button=>{
+   if(!button || button.disabled) throw new Error('The action is unavailable. '+notice());
+   const done=Promise.withResolvers();
+   window.changeFinished=done.resolve;
+   button.click();
+   const result=await done.promise;
+   delete window.changeFinished;
+   await ready(form,'the current feedback form',null);
+   return result;
+  };
+  const send=()=>submitChange(form().querySelector('button[value="feedback"]'));
+  card().querySelector('summary').click();
+  await ready(form,'the feedback form');
+  const first='Keep the width.',newer='Change the height.';
+  edit(first);
+  const failed=await send();
+  check(failed.send_failure==='Delivery failed: Owner unavailable.','The first delivery failed. '+notice());
+  edit(newer);
+  const retried=await submitChange(card().querySelector('[data-review-feedback-retry]'));
+  check(retried.words_saved && notice()==='Sent the original words. Your new words are in the box.',
+        'Retry sent the first words. '+notice());
+  check(form().elements.feedback.value===newer,'The box keeps the newer words.');
+  const saved=await send();
+  check(saved?.answer==='feedback sent' && !notice() && card().querySelector('.studio-change-card').textContent.includes(newer),
+        'The server accepts the newer feedback. '+notice()+' '+saved?.reason);
+ }finally{window.fetch=post;close();}
+""")
+            self.assertEqual(len(deliveries), 2)
+            row = next(row for row in change_review.review_rows(page.review_list) if row["#"] == "C4")
+            self.assertEqual([event.words for event in review_events.decode(row["Review log"])],
+                             ["feedback: Keep the width.", "feedback: Change the height."])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_change_retry_keeps_newer_words_from_the_window(self) -> None:
         target = self.add("Check the window", list_records.ItemState.DELIVERED, owner=OTHER.id)
         _ = self.add("Cover the editor")
@@ -4364,7 +4439,7 @@ class ListPageTests(ListPageFixture):
  window.fetch=(url,options)=>{
   if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
   const data=new URLSearchParams(options.body);
-  if(data.get('row')==='sdlc/C5') return other.promise;
+  if(data.get('row')==='sdlc/C5') return other.promise.then(()=>post(url,options));
   if(!data.has('feedback_retry')) return delivery.promise;
   retries.push(data.get('feedback'));
   return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,action_feedback:true}));
@@ -4388,15 +4463,17 @@ class ListPageTests(ListPageFixture):
   retry(row(1)).click();
   await done.promise;
   check(retries.length===1 && retries[0]===first,'Retry sends the original words once.');
-  check(box(row(1)).value===newer,'The List box shows the newer words.');
+  check(card(row(1)).dataset.changeSaving,'The old List form stays disabled until the refresh.');
   check(notice(row(1)).textContent==='Sent the original words. Your new words are in the box.',
         'The List shows the result of Retry.');
+  other.resolve();
+  await finished;
+  await openChange(4);
+  check(box(row(1)).value===newer,'The refreshed List box shows the newer words.');
   const reopened=await openCopy();
   check(box(reopened).value===newer,'The draft keeps the newer words.');
   check(notice(reopened).hidden && !retry(reopened),'The new card has no Retry result.');
   close();
-  other.resolve(Response.json({answer:'works',words_saved:true}));
-  await finished;
  }finally{window.fetch=post;delete window.retryFinished;}
 """)
 

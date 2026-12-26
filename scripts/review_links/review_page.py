@@ -5301,7 +5301,7 @@ async function saveReviewAction(data,{
     if(reviewDraftWords(key) && reviewDraftWords(key)!==data.get('feedback')){
      form.dataset.reviewSavedDraft='';
      hold.restore();
-     deliveryFailed('Sent the original words. Your new words are in the box.');
+     await deliveryFailed('Sent the original words. Your new words are in the box.');
      return;
     }
    }
