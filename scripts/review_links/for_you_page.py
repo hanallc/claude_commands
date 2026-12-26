@@ -10,7 +10,6 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime, tzinfo
 from functools import partial
-from pathlib import Path
 from typing import Literal, NamedTuple
 
 from scripts.for_you.action import ActionListItem
@@ -115,10 +114,7 @@ def _item_targets(rows: tuple[ForYouRow, ...],
     tags = the_list.known_tags() if any(True for text in texts for _ in item_links.reference_tags(text)) else frozenset[str]()
     if not numbers and not tags:
         return item_links.NO_ITEM_TARGETS
-    aliases: dict[Path, list[staff.StaffId]] = {}
-    items = the_list.display_list_references(numbers, aliases=aliases)
-    found = (item_links.item_target(keeper, item) for keeper, item in items)
-    return item_links.LinkTargets(item_links.item_link_targets(found, members, folder_aliases=aliases), tags)
+    return item_links.LinkTargets(item_links.named_items(numbers, members), tags)
 
 
 def question_link(row: ForYouRow, *, label: str = '', control: Literal['', 'ask', 'later'] = '') -> str:

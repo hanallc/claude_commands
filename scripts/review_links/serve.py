@@ -2444,6 +2444,10 @@ def video_range(header: str, size: int) -> tuple[int, int]:
     return start, end
 
 
+class MissingListReview(LookupError):
+    """The requested List file is absent or does not name this review."""
+
+
 class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
@@ -2927,7 +2931,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
                             legacy = fields.get('legacy', [''])[0]
                             list_item = fields.get('list-item', [''])[0]
-                            selection = (self.list_review_selection(server, list_item, key)
+                            selection = (self.list_review_selection(server, snapshot, list_item, key)
                                          if view is review_page.ReviewBodyView.STUDIO_QUESTION and list_item
                                          else review_page.ListReviewCopySelection.BY_KEY)
                             content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection,
@@ -4779,6 +4783,32 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(503, {"error": "The page screenshot is unavailable."})
 
+    def read_card[Result](self, key: str, read: Callable[[review_page.ReviewSnapshot], Result], *,
+                          saved_link: bool = False, body: bool = True, address: str = '',
+                          pasted: bool = False) -> Result:
+        """Leave the item read before asking the first build to resolve an uncertain link."""
+        server = cast(ReviewLinksServer, self.server)
+        cache = server.review_cache
+        if isinstance(cache.published(), review_page.ReviewSnapshot):
+            return read(cache.get())
+        if not (saved_link and self.may_open_document()):
+            with (server.studio_cache.readers.start_order.item_read(), item_changes.named((key,)),
+                  list_records.held_list_items()):
+                try:
+                    if address:
+                        with server.list_store_access(), server.staff_read_scope():
+                            linked = self.linked_list_item(address, key, pasted=pasted)
+                        snapshot = cache.for_card(key, linked=linked)
+                    else:
+                        snapshot = cache.for_card(key)
+                    if not snapshot.version:
+                        return read(snapshot)
+                except MissingListReview:
+                    raise
+                except (OSError, ValueError, LookupError, update_registration.RegistrationFailure):
+                    pass
+        return read(self.ready_review_cache(body=body).get())
+
     def review_attachment(self, route: SplitResult) -> BinaryIO | None:
         """Serve an image named by a saved record."""
         server = cast(ReviewLinksServer, self.server)
@@ -4802,26 +4832,32 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid attachment query.")
             key = fields["key"][0]
-            snapshot = self.ready_review_cache(body=True).retained()
-            if "list-copy" in fields:
-                copy = fields["list-copy"][0]
-                if not re.fullmatch(r"[0-9a-f]{20}", copy):
-                    raise ValueError("Invalid Review copy.")
-                item = snapshot.resolve_list_link(
-                    server.root, review_page.ListReviewLink(key, review_page.ListReviewCopy(copy)))
-            else:
-                item = snapshot.records.get(key)
-                if (item is None and key.startswith(("investigation/", "question/", "proposal/"))
-                        and re.fullmatch(r"[0-9a-f]{12}", fields["id"][0])):
-                    item = review_page.completed_item(server.review_cache.root, key, snapshot.members, legacy="")
-                if item is None:
+
+            def attachment(snapshot: review_page.ReviewSnapshot
+                           ) -> tuple[new_item_dialog.ReviewSubmission, new_item_dialog.ImageReference]:
+                if "list-copy" in fields:
+                    copy = fields["list-copy"][0]
+                    if not re.fullmatch(r"[0-9a-f]{20}", copy):
+                        raise ValueError("Invalid Review copy.")
+                    item = snapshot.resolve_list_link(
+                        server.root, review_page.ListReviewLink(key, review_page.ListReviewCopy(copy)))
+                else:
+                    item = snapshot.records.get(key)
+                    if (item is None and key.startswith(("investigation/", "question/", "proposal/"))
+                            and re.fullmatch(r"[0-9a-f]{12}", fields["id"][0])):
+                        item = review_page.completed_item(server.review_cache.root, key, snapshot.members,
+                                                          legacy="", copies=snapshot.completed_copies)
+                    if item is None:
+                        raise FileNotFoundError()
+                origin = review_items.submission_origin(item)
+                if not isinstance(origin, new_item_dialog.ReviewSubmission):
                     raise FileNotFoundError()
-            origin = review_items.submission_origin(item)
-            if not isinstance(origin, new_item_dialog.ReviewSubmission):
-                raise FileNotFoundError()
-            image = next((image for image in origin.images if image.id == fields["id"][0]), None)
-            if image is None:
-                raise FileNotFoundError()
+                image = next((image for image in origin.images if image.id == fields["id"][0]), None)
+                if image is None:
+                    raise FileNotFoundError()
+                return origin, image
+
+            origin, image = self.read_card(key, attachment)
             folder = review_submissions.image_folder(origin)
             path = folder / image.id / image.file
             media = ATTACHMENT_MEDIA[image.file]
@@ -4857,16 +4893,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             cast(ReviewLinksServer, self.server).studio_cache.readers.read_studio()
             key = fields["stored-question"][0]
             started = time.monotonic()
-            try:
-                snapshot = self.ready_review_cache(body=True).get()
+
+            def stored(snapshot: review_page.ReviewSnapshot) -> tuple[bytes, str]:
                 if moved_saves.stored_efficiency(key):
-                    records = review_items.records_by_key(review_link.review_root(), key, snapshot.members)
+                    records = snapshot.completed_copies or review_items.records_by_key(
+                        review_link.review_root(), key, snapshot.members)
                     question = next((item for item in records if item.state == review_items.ReviewState.DONE), None)
                 else:
                     question = snapshot.stored_question(key)
                 if question is None:
                     raise LookupError(key)
-                body = snapshot.render_list_history(question, review_page.list_review_copy(question))
+                return snapshot.render_list_history(question, review_page.list_review_copy(question)), snapshot.version
+
+            try:
+                body, version = self.read_card(key, stored)
             except review_page.ReviewStarting:
                 self.review_starting()
             except LookupError:
@@ -4874,7 +4914,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except (OSError, ValueError):
                 self.send_detail(key, b"Question unavailable.", started, status=503)
             else:
-                self.send_detail(key, body, started, version=snapshot.version)
+                self.send_detail(key, body, started, version=version)
             return
         if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"},
                                  {"body", "list-copy"}, {"body", "list-item"}, {"body", "list-copy", "list-item"})
@@ -4898,28 +4938,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         status = 200
         media = "text/html; charset=utf-8"
         saved_link = ""
-        try:
-            snapshot = self.ready_review_cache(body=True).get()
-            if item is None and list_copy is None and list_item is None and self.may_open_document():
+        direct = item is None and list_copy is None and list_item is None
+
+        def render(snapshot: review_page.ReviewSnapshot) -> tuple[bytes, str]:
+            nonlocal saved_link
+            if direct and self.may_open_document():
                 saved_link = snapshot.saved_item_url(key)
                 if saved_link and self.is_document_navigation():
-                    self.redirect(saved_link)
-                    return
-            version = snapshot.version
+                    raise review_page.OpenStudioReport(saved_link)
             with server.list_store_access() if item is not None or (list_copy is not None and list_item) else nullcontext():
                 if item is not None:
-                    body, version = server.review_cache.studio_inline_body(snapshot, key, item)
-                else:
-                    selection: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
-                    if list_copy is not None:
-                        if not re.fullmatch(r"[0-9a-f]{20}", list_copy):
-                            raise LookupError("Invalid Review copy.")
-                        selection = review_page.ListReviewCopy(list_copy)
-                    elif list_item is not None:
-                        selection = self.list_review_selection(server, list_item, key)
-                    body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
-                                                allow_shown_id=allow_shown_id, selection=selection,
-                                                list_item=list_item or "", surface=review_page.CardSurface.STUDIO_LINKED)
+                    return server.review_cache.studio_inline_body(snapshot, key, item)
+                selection: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
+                if list_copy is not None:
+                    if not re.fullmatch(r"[0-9a-f]{20}", list_copy):
+                        raise LookupError("Invalid Review copy.")
+                    selection = review_page.ListReviewCopy(list_copy)
+                elif list_item is not None:
+                    selection = self.list_review_selection(server, snapshot, list_item, key)
+                elif allow_shown_id and not snapshot.version and key not in snapshot.records:
+                    # Only the full index can rule out a second card with the same displayed number.
+                    raise LookupError(key)
+                card = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                                            allow_shown_id=allow_shown_id, selection=selection,
+                                            list_item=list_item or "", surface=review_page.CardSurface.STUDIO_LINKED)
+                return card, snapshot.version
+
+        try:
+            body, version = self.read_card(key, render, saved_link=direct, address=list_item or item or "",
+                                           pasted=list_item is not None and list_copy is None)
         except review_page.ReviewStarting:
             self.review_starting()
             return
@@ -5020,9 +5067,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value]
                             else review_page.StudioReportView.PAGE)
                     try:
-                        report = self.ready_review_cache(
-                            body=view is review_page.StudioReportView.LINKED_CARD).get().studio_report(
-                                server.root, fields["report"][0], view=view)
+                        key = fields["report"][0]
+                        report = self.read_card(key, lambda snapshot: snapshot.studio_report(server.root, key, view=view),
+                                                saved_link=view is review_page.StudioReportView.PAGE,
+                                                body=view is review_page.StudioReportView.LINKED_CARD)
                     except review_page.OpenStudioReport as target:
                         self.redirect(target.url)
                     except LookupError:
@@ -5297,24 +5345,39 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links queue start message: {error}", file=sys.stderr)
 
     @staticmethod
-    def list_review_selection(server: ReviewLinksServer, address: str, key: str) -> review_items.ReviewItem:
-        """Resolve a pasted Review key for its List item."""
-        keeper, _, identity = address.partition('/')
+    def linked_list_item(address: str, key: str, *, pasted: bool) -> list_records.ScannedListRow:
+        """Only a pasted link can prove that the requested review is absent."""
+        owner, _, identity = address.partition('/')
         message = 'This item is not in the current snapshot.'
-        if not keeper or not identity:
+        if not owner or not identity:
             raise LookupError(message)
+        keeper = staff.StaffId(owner)
+        try:
+            item = list_records.load(keeper, identity)
+        except (FileNotFoundError, list_records.ListError) as error:
+            if pasted:
+                try:
+                    exists = record_store.saved_path_exists(list_records.item_store(keeper).path(identity))
+                except (OSError, ValueError):
+                    raise LookupError(message) from error
+                if not exists:
+                    raise MissingListReview(message) from error
+            raise LookupError(message) from error
+        if pasted and key not in review_page.review_detail_keys(item):
+            raise MissingListReview(message)
+        return list_records.ScannedListRow(keeper, item)
+
+    @staticmethod
+    def list_review_selection(server: ReviewLinksServer, snapshot: review_page.ReviewSnapshot,
+                              address: str, key: str) -> review_items.ReviewItem:
+        """Resolve a pasted Review key for its List item."""
         with server.list_store_access(), server.staff_read_scope():
-            try:
-                item = list_records.load(staff.StaffId(keeper), identity)
-            except (FileNotFoundError, list_records.ListError) as error:
-                raise LookupError(message) from error
-            if key not in review_page.review_detail_keys(item):
-                raise LookupError(message)
-            members = staff.snapshot()
-            change = review_page.read_linked_changes(server.root, {key}, members, zone=user_zone()).get(key)
-            if change is not None and review_actions.linked_change_target(staff.StaffId(keeper), item, change) is not None:
-                return change
-            return server.review_cache.get().list_review_at(server.root, address, key)
+            row = ReviewLinksHandler.linked_list_item(address, key, pasted=True)
+            if review_items.change_key(key):
+                change = review_page.read_linked_changes(server.root, {key}, staff.snapshot(), zone=user_zone()).get(key)
+                if change is not None and review_actions.linked_change_target(row.keeper, row.item, change) is not None:
+                    return change
+            return snapshot.list_review_at(server.root, address, key)
 
     def studio_item_detail(self, key: str, delivery: bool, request_started: float, *, copy: bool) -> None:
         """Serve the details of one Studio item. A page that asks for a copy gets the last detail with no wait."""
