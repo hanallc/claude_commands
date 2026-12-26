@@ -2061,6 +2061,12 @@ Restoring the current profile restores the account and timing choices.
 A test profile change can run **Now**, at the destination account's weekly reset, or at a quota percent.
 A percent trigger uses the group's current account or the selected member's current account.
 The **Fable** measure requires a Claude trigger account. The account-only workers queue uses **all models**.
+The first workers entry uses the weekly quota of the named Claude account when both conditions apply.
+
+1. The first default worker profile uses Claude.
+2. The workers have a named Claude account with an end time after the current time.
+
+Otherwise, the entry uses the weekly quota of the selected Codex account.
 The profile queue can schedule either family for a pilot group.
 
 The pilot role preview shows live members in muted text. Only test members count and move.

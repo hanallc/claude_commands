@@ -4177,7 +4177,7 @@ def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownF
     return next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
 
 
-def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
+def group_model_families(group: ClaudeGroup | Literal["workers"]) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
     """Read every Claude model family the group launches."""
     try:
         # Resolve the registry from this call's HOME, as a launch does.
@@ -4189,7 +4189,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
     except (OSError, ValueError):
         return frozenset()
     known = refusals.registry_families(sections)
-    role = {"units": "unit", "showrunners": "showrunner", "producers": "producer"}[group]
+    role = {"units": "unit", "showrunners": "showrunner", "producers": "producer", "workers": "worker"}[group]
     families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
     for (section, key), value in roles.items():
         if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
