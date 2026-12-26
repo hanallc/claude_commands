@@ -17,6 +17,8 @@ import secrets
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
 from string import Template
 from typing import Literal, cast
@@ -212,13 +214,16 @@ def main(arguments: list[str]) -> int:
     _ = parser.add_argument("files", nargs="+", type=Path)
     _ = parser.add_argument("--name", default="review", help="accepted for compatibility; omitted from URLs")
     _ = parser.add_argument("--new", action="store_true", help="make a separate link instead of refreshing")
+    _ = parser.add_argument("--list-item", default="", help="select a Working study when you own several")
     args = parser.parse_args(arguments)
     try:
         urls = snapshot(cast(list[Path], args.files), cast(str, args.name), new=cast(bool, args.new))
     except SNAPSHOT_ERRORS as error:
         print(f"review_link: {error}", file=sys.stderr)
         return 2
-    print("\n".join(urls))
+    print("\n".join(urls), flush=True)
+    reporting = cast(Callable[[str], None], import_module("scripts.direct.item_steps").reporting)
+    reporting(cast(str, args.list_item))
     return 0
 
 
