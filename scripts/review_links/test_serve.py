@@ -272,13 +272,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             # Stop after the server stores the action and before the handler applies it.
             with previous.send_holds.direct(for_you_page.CLEAR_PATH, headers, body, send_hold.new_hold_id()) as save:
                 self.assertIsInstance(save, send_hold.DirectSave)
+                # Block retries before direct() exits because the first server cannot answer them.
+                _ = self.enterContext(patch.object(previous.send_holds, "_start_timer"))
             self.assertEqual(store.get(action.key).status, "open")
             self.assertTrue(previous.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
             # The stored action names this port. The next server takes the open socket, as in a restart.
             listener = os.dup(previous.socket.fileno())
         with (patch.dict(os.environ, {serve.LISTEN_FD: str(listener)}),
-              patch.object(serve, "tailscale_ip", return_value=address[0]), started_review_server(address, root)):
-            self.assertEqual(store.get(action.key).status, "done")
+              patch.object(serve, "tailscale_ip", return_value=address[0]),
+              patch.object(serve, "inherited_listener", wraps=serve.inherited_listener) as inherit):
+            try:
+                with started_review_server(address, root):
+                    self.assertEqual(store.get(action.key).status, "done")
+            finally:
+                # started_review_server restores LISTEN_FD even after inherited_listener takes the socket.
+                if not inherit.called and serve.LISTEN_FD in os.environ:
+                    os.close(listener)
 
     def test_mac_held_press(self) -> None:
         root = self.root.parent / "mac"
