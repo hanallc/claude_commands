@@ -118,7 +118,8 @@ class PassEndListTests(unittest.TestCase):
             folder.mkdir(parents=True)
         stores = manifest.Store("repository", repository), manifest.Store("shared", shared)
         settings = manifest.CopySettings("", 5, stores, base=manifest.BaseSettings(home / "bases", 1, stores[1:]))
-        with box.fresh_copy(settings, code=code, parent=run / "tmp", with_library=False) as copy:
+        with (mock.patch.object(tempfile, "tempdir", str(run / "tmp")),
+              box.fresh_copy(settings, code=code, with_library=False) as copy):
             lock, = (home / "bases").glob("base-*.lock")
             self.assertIs(probe_existing_exclusive(lock), LockAvailability.HELD)
             self.assertTrue((copy.path(repository) / ".git").is_dir())
