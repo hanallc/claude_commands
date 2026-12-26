@@ -7874,7 +7874,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = future.write_text(f"{change_review.LIST_HEADER} `{listing.with_name('no row yet.md')}`\n")
         owners = (replace(OWNER, doc=staff.LiveDoc(local_machine(), doc)),
                   replace(OWNER, id=staff.StaffId("7d1c4f0a-52be-4f0e-9a36-1b2f6c8e9d10"), name="future", doc=staff.LiveDoc(local_machine(), future)))
-        _ = self.enterContext(patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [

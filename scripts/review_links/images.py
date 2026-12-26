@@ -2881,17 +2881,21 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
              if path.match(change_review.PREFIX + "*.md")}
     if not lists:
         raise ValueError(f"{reviews} has no review lists.")
-    for path in map(change_review.review_list_source, change_review.named_review_lists()):
-        # A document can name a list that has no row yet. Its folder must be there.
-        if path.exists() or not path.parent.is_dir():
-            lists.add(path)
-    # Check after the read because named_review_lists() skips missing documents.
     here = local_machine()
     for member in staff.snapshot().find(kind="showrunner"):
         doc = member.doc
-        if isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) and staff.same_worktree_host(doc.machine, here):
-            if not doc.path.is_file():
-                raise ValueError(f"{doc.path} is not a production document file.")
+        if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) or not staff.same_worktree_host(doc.machine, here):
+            continue
+        try:
+            named = change_review.named_review_list(doc.path)
+        except UnicodeError as error:
+            raise ValueError(f"{doc.path}: {error}") from error
+        if isinstance(named, change_review.NoPublicationList):
+            continue
+        path = change_review.review_list_source(named)
+        # A document can name a list that has no row yet. Its folder must be there.
+        if path.exists() or not path.parent.is_dir():
+            lists.add(path)
     for path in sorted(lists):
         snapshot = change_review.source_snapshot(path)
         # A missing source gives an empty template to callers that create review lists.

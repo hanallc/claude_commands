@@ -6725,7 +6725,7 @@ The command checks these sources in order, even when no picture qualifies.
 2. It reads the text of each file in `.change-publication/` under the review root.
 3. It reads the saved text of each open or closed List item, including its changes.
 4. It reads pending and reviewed rows with or without an Item.
-   It checks each list in the review folder and each list that a showrunner's production document names.
+   It checks each list in the review folder and each list that a showrunner's production document on this machine names.
 
 The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
 It makes no fetch. It cannot see a commit that exists only on another machine.
