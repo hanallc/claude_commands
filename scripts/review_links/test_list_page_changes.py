@@ -14,6 +14,7 @@ import time
 import unittest
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -2269,6 +2270,76 @@ class ListPageTests(ListPageFixture):
         self.assertIn('data-waiting-for-answer="true"', list_page.render(
             status.root, status=status, rows_from=list_page.StudioRows.PUBLISHED).decode())
         self.assertNotIn(f'data-key="{MORTY.id}/{item.id}"', list_page.render_closed_rows(status.root).decode())
+
+    def test_linked_question_preserves_a_stopped_start(self) -> None:
+        from scripts.production.test_list_questions import WORK
+
+        item, page, status = self.linked_change_records()
+        self.backfill_change(page, "C2")
+        self.backfill_change(page, "C3")
+        self.move_linked_changes(item, page)
+        key = MORTY.id, item.id
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        start = list_records.FoundWorkAnswer.START
+
+        def withdraw(ready: threading.Event) -> None:
+            with file_lock.wait_limit(5), record_store.list_destination_lock():
+                ready.set()
+                with change_review.review_delivery_lock(status.root):
+                    pass
+
+        for number, case in enumerate(("delivered", "closed", "reopened"), 1):
+            with self.subTest(case=case):
+                if case == "reopened":
+                    _ = the_list.reopen(*key, source="nate")
+                question = the_list.found_work(*key, OTHER, WORK, request=f"ask-{case}")
+                claim = folder / f".found-work-{item.id}-{question.question_id}"
+                # A close finishes open answers. Only the cleanup can still be pending.
+                if case == "closed":
+                    unlink = Path.unlink
+
+                    def stop_cleanup(path: Path, missing_ok: bool = False) -> None:
+                        if path == claim:
+                            raise OSError("Stopped Start")
+                        unlink(path, missing_ok=missing_ok)
+
+                    stop = patch.object(Path, "unlink", stop_cleanup)
+                else:
+                    stop = patch.object(record_store.NumberedRecords, "write", side_effect=OSError("Stopped Start"))
+                with stop, self.assertRaisesRegex(OSError, "Stopped Start"):
+                    _ = the_list.answer_question(*key, question.question_id, start, "Use Studio.", f"start-{case}")
+                if case == "closed":
+                    with patch.object(change_review, "finish_close_verdicts"):
+                        _ = the_list.close(*key, "Finished.", source="nate")
+                pending = claim.read_bytes()
+                before = list_records.load(*key)
+                self.assertEqual(before.state is list_records.ItemState.CLOSED, case == "closed")
+                with ThreadPoolExecutor(max_workers=1) as pool, file_lock.wait_limit(2):
+                    with change_review.review_delivery_lock(status.root):
+                        # A checked change needs the destination lock to reopen its verdict.
+                        ready = threading.Event()
+                        withdrawal = pool.submit(withdraw, ready) if case == "delivered" else None
+                        if withdrawal is not None:
+                            self.assertTrue(ready.wait(5))
+                        delivery = self.press_change(before, status, number, "question", "Which filter?").delivery
+                        assert isinstance(delivery, change_page.PageQuestionSend)
+                        assert isinstance(delivery.job, change_page.QuestionJob)
+                        delivery.job.release()
+                        self.assertEqual(claim.read_bytes(), pending)
+                        self.assertEqual(self.open_work_question(before, f"C{number}").words, "Which filter?")
+                    if withdrawal is not None:
+                        withdrawal.result(timeout=5)
+                the_list.recover_found_answers()
+                self.assertFalse(claim.exists())
+                saved = list_records.load(*key)
+                self.assertIs(saved.state, before.state)
+                answer = saved.agent_questions[-1].status
+                assert isinstance(answer, list_records.AgentQuestionAnswer)
+                self.assertEqual((answer.answer, answer.words), (start, "Use Studio."))
+                child = list_records.load(MORTY.id, f"L{answer.number}")
+                self.assertEqual((child.title, child.state), (WORK.title, list_records.ItemState.WORKING))
+                self.assertEqual(self.open_work_question(saved, f"C{number}").words, "Which filter?")
 
     def test_change_answer_on_delivered_and_closed_items(self) -> None:
         item, page, status = self.linked_change_records()

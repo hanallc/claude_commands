@@ -6331,7 +6331,8 @@ class _LockedListStore:
 def lock_work_questions(keeper: staff.StaffId, identity: str, ids: frozenset[str]) -> Generator[_LockedListStore]:
     store = item_store(keeper)
     path = store.path(identity)
-    with _question_locks(path, ids), _item_question_lock(store, identity), _LockedListStore.hold(keeper, store=store) as locked:
+    with (_question_locks(path, ids), _item_question_lock(store, identity, finish_answers=False),
+          _LockedListStore.hold(keeper, store=store) as locked):
         locked.guarded_source = path
         locked.guarded_questions = ids
         yield locked
