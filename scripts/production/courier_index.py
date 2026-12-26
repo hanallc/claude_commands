@@ -20,8 +20,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import atomic_file, boot_identity, conf
+from scripts.lib import atomic_file, boot_identity
 
+COURIER_PROGRAM = "cargo-courier"
 # cargo-courier writes this file beside the staff record. A build of the live record takes less than 0.01 s.
 COURIER_INDEX = "staff.index.json"
 COURIER_INDEX_SECONDS = 5
@@ -87,16 +88,12 @@ class CourierAbsent(OSError):
     """This machine has no cargo-courier."""
 
 
-def courier_program() -> str:
-    return conf.read("send").value("courier.program", str, default="cargo-courier")
-
-
 def find_courier() -> str:
     """Return the path of cargo-courier. A service can have a PATH without the program folders of the home.
 
     The copy to the Mac uses the same folders after the PATH of the Mac.
     """
-    name, home = courier_program(), Path.home()
+    name, home = COURIER_PROGRAM, Path.home()
     program = shutil.which(name, path=os.pathsep.join(
         (*os.get_exec_path(), str(home / ".local/bin"), str(home / ".cargo/bin"))))
     if program is None:
@@ -110,7 +107,7 @@ def start_wake(record: Path, mailboxes: Sequence[str]) -> None:
     """Tell cargo-courier about mail in each mailbox. A failed start gives one line, and stops no other start and no caller."""
     try:
         program = find_courier()
-    except (OSError, conf.Unusable) as error:
+    except OSError as error:
         print(f"cargo-courier has no wake for {', '.join(mailboxes)}: {_one_line(error)}", file=sys.stderr)
         return
     for name in mailboxes:
@@ -143,7 +140,7 @@ def refresh_with_notice(record: Path) -> subprocess.Popen[bytes] | None:
                                timeout=COURIER_INDEX_SECONDS, check=False)
         if built.returncode:
             raise OSError(built.stderr or f"exit {built.returncode}")
-    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
+    except (OSError, subprocess.SubprocessError) as error:
         if isinstance(error, CourierAbsent) and not record.with_name(COURIER_INDEX).exists():
             # A saved failure would keep the scan at work for a machine that does not use cargo-courier.
             _forget_failures(state)
@@ -181,7 +178,7 @@ def pending_folder(mailbox: str) -> Path:
 
 
 def delivery_folder(mailbox: str) -> Path:
-    """The folder with one record for each delivery that is not complete."""
+    """The folder with claims for direct messages and incomplete deliveries."""
     return _mailboxes_folder() / mailbox / DELIVERY_FOLDER
 
 
@@ -311,7 +308,7 @@ def start_due(record: Path, mailboxes: Iterable[str], mailboxes_to_wake: Iterabl
         return
     try:
         program = find_courier()
-    except (OSError, conf.Unusable) as error:
+    except OSError as error:
         report_no_start(error)
         return
     for name, reason in starts.items():
@@ -379,7 +376,7 @@ def _owes_notice(last_start: float, since: float, now: float) -> bool:
 def _cause(record: Path, last_start: float, since: float) -> str:
     try:
         _ = find_courier()
-    except (OSError, conf.Unusable) as error:
+    except OSError as error:
         return _one_line(error)
     if not last_start:
         return "no start was made"

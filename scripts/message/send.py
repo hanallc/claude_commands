@@ -11510,19 +11510,18 @@ def queue_refusal_notice(fault: session_send.SendFault, member: str, reason: str
 
     `program` refused or started the send, and `outcome` is the result that its sender got.
 
-    Each wrong mailbox value gives one notice. A missing program gives one notice for each machine, program name and
-    day (UTC), for all members together. Thus a later loss of the same program gives a new notice.
+    Each wrong mailbox value gives one notice. If cargo-courier is absent, each machine gives one notice per UTC day
+    for all members together.
     """
     match fault:
         case session_send.SendFault.UNKNOWN_MAILBOX:
             key = f"missing-recipient:owner:mailbox:{text_hash(reason)}"
             advice = "Each send to this member is refused. Correct the mailbox field of its staff row."
         case session_send.SendFault.MISSING_PROGRAM:
-            host, courier = machines.this_machine(), courier_index.courier_program()
+            host = machines.this_machine()
             day = datetime.fromtimestamp(time.time(), timezone.utc).date().isoformat()
-            key = f"missing-recipient:owner:courier-program:{host}:{text_hash(courier)}:{day}"
-            advice = (f"cargo-courier delivers no message from {host}. "
-                      + f"Install cargo-courier on {host}, or correct courier.program in send.conf.")
+            key = f"missing-recipient:owner:courier-program:{host}:{day}"
+            advice = f"Install {courier_index.COURIER_PROGRAM} on {host}."
     target = STAFF_PREFIX + member
     if once_accepted(key):
         return
@@ -16387,7 +16386,7 @@ def _run_courier(options: Options, message: Message, attempt: CourierAttempt, *,
         if not repeated and message.key is not None:
             _forget_delivery(message.key, attempt.slot, attempt.started)
         raise
-    # cargo-courier keeps no record of direct urgent mail, so a second send could be a second copy. Ask for the result first.
+    # A second send of direct urgent mail could be a second copy. Ask for the result first.
     status = repeated and attempt.claim["urgent"]
     try:
         answer = _ask_courier(options, message, attempt.claim, status=status)
