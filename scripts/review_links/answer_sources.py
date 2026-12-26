@@ -20,7 +20,6 @@ from zoneinfo import ZoneInfo
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import change_review, item_changes, list_records, list_settings, new_records
-from scripts.lib import after_locks
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, investigation, list_exchange, new_item_answer, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
@@ -2142,27 +2141,12 @@ def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, 
         except the_list.RECORD_FAULTS as error:
             if must_file:
                 raise
-            if isinstance(error, the_list.FoundClaimConflict) and after_locks.scope_open():
-                after_locks.run_after_locks(partial(_retry_filing, plan, members, reload))
-            else:
-                print(f"List exchange {key}: {error}", file=sys.stderr)
+            print(f"List exchange {key}: {error}", file=sys.stderr)
         else:
             if isinstance(result, NoExchangeFiling) and must_file:
                 raise list_records.ListError(str(result))
             if result is NoExchangeFiling.UNRESOLVED_QUESTION:
                 print(f"List exchange {key}: {result}", file=sys.stderr)
-
-
-def _retry_filing(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges) -> None:
-    """Retry a best-effort filing after the caller releases its locks."""
-    key = plan.exchanges[0].source_key
-    try:
-        result = file_source(plan, members, reload)
-    except the_list.RECORD_FAULTS as error:
-        print(f"List exchange {key}: {error}", file=sys.stderr)
-    else:
-        if result is NoExchangeFiling.UNRESOLVED_QUESTION:
-            print(f"List exchange {key}: {result}", file=sys.stderr)
 
 
 def _list_review_links(entries: Iterable[list_records.ScannedListRow]) -> ReviewListLinks:

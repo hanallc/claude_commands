@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Collection, Generator, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -2027,47 +2027,22 @@ class AnswerSourceTests(unittest.TestCase):
                                          "The release needs all tests.")
         folder = list_records.folder(KEEPER.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        write = record_store.NumberedRecords.write
-
-        def interrupt(store: record_store.NumberedRecords, key: str, fields: Mapping[str, str], body: str) -> None:
-            if store.folder() == folder and key != parent.id:
-                raise OSError("Interrupted child write")
-            write(store, key, fields, body)
-
-        for stopped in (False, True):
-            with self.subTest(stopped=stopped):
-                record = self.cut_native_question("stopped" if stopped else "ordinary")
-                answer_sources.file_saved_question(record, MEMBERS)
-                target = answer_sources.filed_question_row(record)
-                assert target is not None
-                parent = target.item
-                work = the_list.found_work(KEEPER.id, parent.id, ASKER, subject, request="found")
-                before = set(folder.glob("L*.md"))
-                choice = list_records.FoundWorkAnswer.QUEUE
-                if stopped:
-                    with (patch.object(record_store.NumberedRecords, "write", interrupt),
-                          self.assertRaisesRegex(OSError, "Interrupted child write")):
-                        _ = the_list.answer_question(KEEPER.id, parent.id, work.question_id, choice, "Use Studio.", "queue")
-                question = change_browser.WaitingQuestion(review_items.question_record_key(record), OWNER.name,
-                                                          record, OWNER, OWNER.id, ASKER.name)
-                route = change_browser.question_route(record, MEMBERS)
-                with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)):
-                    if stopped:
-                        _ = change_browser.save_checked_queue_outcome(route, question, "answer", "Plan A.", ASKER.id)
-                        self.assertEqual(list_records.load(KEEPER.id, parent.id).agent_questions, (work,))
-                    else:
-                        _ = change_browser.submit_question(question, "answer", "Plan A.", change_page.DeliveryStatus(self.review),
-                                                           route=route)
-                closed = list_records.load(KEEPER.id, parent.id)
-                self.assertIs(closed.state, list_records.ItemState.CLOSED)
-                agent_question, = closed.agent_questions
-                if stopped:
-                    child, = set(folder.glob("L*.md")) - before
-                    answer = agent_question.status
-                    assert isinstance(answer, list_records.AgentQuestionAnswer)
-                    self.assertEqual((answer.answer, answer.words, f"L{answer.number}"), (choice, "Use Studio.", child.stem))
-                else:
-                    self.assertIsInstance(agent_question.status, list_records.AgentQuestionWithdrawal)
+        record = self.cut_native_question("ordinary")
+        answer_sources.file_saved_question(record, MEMBERS)
+        target = answer_sources.filed_question_row(record)
+        assert target is not None
+        parent = target.item
+        _ = the_list.found_work(KEEPER.id, parent.id, ASKER, subject, request="found")
+        question = change_browser.WaitingQuestion(review_items.question_record_key(record), OWNER.name,
+                                                  record, OWNER, OWNER.id, ASKER.name)
+        route = change_browser.question_route(record, MEMBERS)
+        with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)):
+            _ = change_browser.submit_question(question, "answer", "Plan A.", change_page.DeliveryStatus(self.review),
+                                               route=route)
+        closed = list_records.load(KEEPER.id, parent.id)
+        self.assertIs(closed.state, list_records.ItemState.CLOSED)
+        agent_question, = closed.agent_questions
+        self.assertIsInstance(agent_question.status, list_records.AgentQuestionWithdrawal)
 
     def test_staff_question_starts_on_the_list_and_keeps_the_reply_number(self) -> None:
         entry = update_registration.OutstandingItem(since=FILED, text="Choose a plan", question="Which plan?",
