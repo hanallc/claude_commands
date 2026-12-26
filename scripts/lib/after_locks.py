@@ -18,6 +18,11 @@ class _Scope(local):
 _scope = _Scope()
 
 
+def scope_open() -> bool:
+    """Return whether this thread has an open lock scope."""
+    return _scope.kept is not None
+
+
 @contextmanager
 def lock_scope() -> Generator[None]:
     """Open this scope before a lock. The end of the outermost scope runs the kept work, also after an error."""

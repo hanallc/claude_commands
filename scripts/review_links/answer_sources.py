@@ -14,7 +14,6 @@ from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from importlib import import_module
-from threading import Event
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
@@ -2050,16 +2049,7 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
                 ) -> list_destination.ListDestination | NoExchangeFiling:
     """Retry a conflicting close once after the first filing releases its locks."""
     save = partial(_file_source_once, plan, members, reload, question_filing, submission_question)
-    try:
-        return save()
-    except the_list.FoundClaimConflict as conflict:
-        # A caller can still hold the owner lock. Never recover under that lock or schedule a later retry.
-        unlocked = Event()
-        after_locks.run_after_locks(unlocked.set)
-        if not unlocked.is_set():
-            raise
-        the_list.recover_item_answers(conflict.row)
-    return save()
+    return the_list.save_with_answer_recovery(save)
 
 
 def _file_source_once(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges,
@@ -2152,12 +2142,27 @@ def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, 
         except the_list.RECORD_FAULTS as error:
             if must_file:
                 raise
-            print(f"List exchange {key}: {error}", file=sys.stderr)
+            if isinstance(error, the_list.FoundClaimConflict) and after_locks.scope_open():
+                after_locks.run_after_locks(partial(_retry_filing, plan, members, reload))
+            else:
+                print(f"List exchange {key}: {error}", file=sys.stderr)
         else:
             if isinstance(result, NoExchangeFiling) and must_file:
                 raise list_records.ListError(str(result))
             if result is NoExchangeFiling.UNRESOLVED_QUESTION:
                 print(f"List exchange {key}: {result}", file=sys.stderr)
+
+
+def _retry_filing(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges) -> None:
+    """Retry a best-effort filing after the caller releases its locks."""
+    key = plan.exchanges[0].source_key
+    try:
+        result = file_source(plan, members, reload)
+    except the_list.RECORD_FAULTS as error:
+        print(f"List exchange {key}: {error}", file=sys.stderr)
+    else:
+        if result is NoExchangeFiling.UNRESOLVED_QUESTION:
+            print(f"List exchange {key}: {result}", file=sys.stderr)
 
 
 def _list_review_links(entries: Iterable[list_records.ScannedListRow]) -> ReviewListLinks:
@@ -2308,12 +2313,7 @@ def file_saved_question(record: update_registration.QuestionRecord, members: sta
         filing = _LiveFiling.REQUIRED if record.status == "open" else _LiveFiling.EXISTING
     with nullcontext() if required else review_items.after_store_write(review_items.question_record_key(record)):
         key = _native_question_origin(record).source_key
-        save = partial(_file_live, _saved_question_reload(record, members, user_zone()), members, key, filing=filing)
-        if not required and record.status == "closed" and update_registration.closed_by_nate(record.item):
-            # The Review save still holds the owner lock. File Nate's answer after that lock ends.
-            after_locks.run_after_locks(save)
-        else:
-            save()
+        _file_live(_saved_question_reload(record, members, user_zone()), members, key, filing=filing)
 
 
 @dataclass(frozen=True)

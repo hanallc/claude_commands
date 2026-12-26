@@ -6198,11 +6198,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                    follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
                    read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
                    closer=closer, keep_changes_open=keep_changes_open)
-    try:
-        result = save()
-    except FoundClaimConflict:
-        # The first save released both locks. The second save finishes the late answer before it takes them.
-        result = save()
+    result = save_with_answer_recovery(save)
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -12581,7 +12577,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                                      else ""))
         return _record_decision(result).item
 
-    with _question_locks(item_store(keeper).path(identity), guarded) if acquire else nullcontext():
+    with _question_locks(item_store(keeper).path(identity), guarded) if acquire and guarded else nullcontext():
         if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
             current = list_records.load(keeper, identity)
             native = question_item_exchanges(current)
@@ -12870,6 +12866,17 @@ class FoundClaimConflict(ListError):
     def __init__(self, row: ScannedListRow) -> None:
         super().__init__(f"Retry the change after the saved answer for {row.item.id}.")
         self.row: ScannedListRow = row
+
+
+def save_with_answer_recovery[T](save: Callable[[], T]) -> T:
+    """Finish a conflicting answer outside all lock scopes and retry the save once."""
+    try:
+        return save()
+    except FoundClaimConflict as conflict:
+        if after_locks.scope_open():
+            raise
+        recover_item_answers(conflict.row)
+    return save()
 
 
 def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:

@@ -16,7 +16,7 @@ from typing import cast, override
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts.lib import file_lock
+from scripts.lib import after_locks, file_lock
 from scripts.production import list_exchange, list_questions, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production import list_records as r
 from scripts.production.staff_rows_test_support import RUNNER
@@ -352,6 +352,7 @@ done_when_length: "0"
         self.assertEqual(self.store.path(item.id).read_bytes(), before)
 
     def test_edits_during_found_answer(self) -> None:
+        from scripts.production import update_registration
         from scripts.review_links import answer_sources
 
         write = record_store.NumberedRecords.write
@@ -361,7 +362,8 @@ done_when_length: "0"
                 raise OSError("Interrupted write")
             write(store, key, fields, body)
 
-        for route in ("sequence-add", "sequence-unlink", "late-close", "linked-close", "linked-queue", "linked-open"):
+        for route in ("sequence-add", "sequence-unlink", "late-close", "locked-close",
+                      "linked-close", "linked-queue", "linked-open"):
             with self.subTest(route=route):
                 prompt = answer_sources.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{KEEPER}/{uuid4().hex}.md",
                     "initial", list_exchange.Direction.QUESTION_TO_NATE, "Use this runner?", START, RUNNER.id,
@@ -380,7 +382,7 @@ done_when_length: "0"
                     _ = the_list.save_sequence_add(*key, r.PageRequest("link", "sequence-add", words))
                 q = the_list.found_work(*key, RUNNER, WORK, request="ask")
                 before = set(self.store.folder().glob("L*.md"))
-                choice = (r.FoundWorkAnswer.QUEUE if route in ("sequence-unlink", "linked-queue")
+                choice = (r.FoundWorkAnswer.QUEUE if route in ("sequence-unlink", "locked-close", "linked-queue")
                           else r.FoundWorkAnswer.START)
                 with (patch.object(record_store.NumberedRecords, "write", interrupt),
                       self.assertRaisesRegex(OSError, "Interrupted write")):
@@ -398,18 +400,29 @@ done_when_length: "0"
                     self.assertEqual(claim.read_bytes(), pending)
                     the_list.recover_found_answers()
                     self.assertEqual(r.load(*key).related_to, (peer.number,) if route == "sequence-add" else ())
-                elif route == "late-close":
+                elif route in ("late-close", "locked-close"):
                     staged = claim.rename(claim.with_suffix(".pending"))
                     read = Path.read_text
 
                     def publish(path: Path, encoding: str | None = None, errors: str | None = None,
                                 newline: str | None = None) -> str:
                         try:
+                            if path == claim and not staged.exists():
+                                self.assertFalse(after_locks.scope_open())
                             return read(path, encoding, errors, newline=newline)
                         finally:
                             if path == claim and staged.exists():
                                 _ = staged.rename(claim)
 
+                    if route == "locked-close":
+                        original = self.store.path(item.id).read_bytes()
+                        outstanding = update_registration.outstanding_path_for_owner(KEEPER)
+                        with (update_registration.outstanding_lock(outstanding), patch.object(Path, "read_text", publish),
+                              self.assertRaises(the_list.FoundClaimConflict)):
+                            _ = the_list.close(*key, "Done.", source="nate")
+                        self.assertEqual(self.store.path(item.id).read_bytes(), original)
+                        self.assertEqual(claim.read_bytes(), pending)
+                        self.assertEqual(set(self.store.folder().glob("L*.md")), before)
                     with patch.object(Path, "read_text", publish):
                         self.assertIs(the_list.close(*key, "Done.", source="nate").state, r.ItemState.CLOSED)
                 else:
@@ -433,7 +446,11 @@ done_when_length: "0"
                         reservation = the_list.exchange_reservation(prompt.source_key)
                         expected = (list_exchange.FiledExchange.from_exchange(closed),)
 
+                        recovered: list[str] = []
+
                         def check_locks(row: r.ScannedListRow) -> None:
+                            recovered.append(row.item.id)
+                            self.assertFalse(after_locks.scope_open())
                             self.assertEqual(file_lock.held_fds_value(), before_locks)
                             self.assertFalse(record_store.holds_list_lock())
                             self.assertEqual(the_list.pending_exchanges(prompt.source_key), expected)
@@ -442,6 +459,7 @@ done_when_length: "0"
                         with patch.object(the_list, "recover_item_answers", check_locks):
                             filed = answer_sources.file_source(plan, staff.snapshot(), lambda: plan.exchanges)
                         self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
+                        self.assertEqual(recovered, [item.id])
                         self.assertEqual(filed, target)
                         self.assertEqual(the_list.exchange_reservation(prompt.source_key), reservation)
                         self.assertEqual(r.load(*key).filed_exchanges, expected)
