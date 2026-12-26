@@ -107,7 +107,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function triesEnded(entry){return Date.now()-entry.pressedAt>entry.keepSeconds*1000;}
  // The server makes the image from the saved copy of the page. A failed image gets one more try.
  async function captureImage(entry,{path,page,key},file){
-  if(!file.size) return new Blob();
   // A Response of this window can read a file that a closed frame made.
   const page_capture=await new Response(file).json();
   const request=(query,options)=>window.fetch(path+(query ? '?'+new URLSearchParams(query) : ''),
@@ -148,7 +147,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(entry.stored && read(entry.key)===null){active.delete(entry.key);return;}
     await retryAfter(delays[Math.min(attempt,delays.length-1)]);
    }
-   try{
+   if(row.capture && !file?.size) headers['X-No-Page-Copy']='1';
+   else try{
     // The tries can end before the server makes the image.
     if(row.capture && !(file=await captureImage(entry,row.capture,file))) return;
     body=await file.arrayBuffer();
@@ -375,7 +375,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const path=new URL(url,location.href);
   const batch=staged.get(id) ?? pasted;
   staged.delete(id);
-  if(batch) headers.set('X-Save-Pictures',String(batch.rows.length));
+  if(batch){
+   headers.set('X-Save-Pictures',String(batch.rows.length));
+   const capture=batch.rows.at(-1)?.capture;
+   if(capture) headers.set('X-Save-Page-Copy',capture.key);
+  }
   const older=unanswered().filter(entry=>entry.id!==id).map(entry=>entry.id);
   if(older.length) headers.set(olderHeader,older.join(' '));
   const entry={id,key,slot,order:++order,
