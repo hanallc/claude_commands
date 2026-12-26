@@ -50,9 +50,9 @@ class ListPageTests(ListPageFixture):
         _ = self.add("Read the questions")
         markup = list_page.render(self.root / "reviews", include_counts=False).decode()
         setup = r"""<script>
-history.replaceState(null,'',FRAGMENT);
+history.replaceState(STATE,'',FRAGMENT);
 const detailReply=Promise.withResolvers(),cardReplies=[];
-let stopReads=0,lastCardState;
+let stopReads=0,lastCardState,detailStarted=false;
 window.fetch=async url=>{
  const address=new URL(url,'http://fixture/');
  if(address.pathname==='/console/for-you.html'){
@@ -60,7 +60,10 @@ window.fetch=async url=>{
   stopReads++;
   return new Response('',{status:404});
  }
- if(address.searchParams.has('detail')) return detailReply.promise;
+ if(address.searchParams.has('detail')){
+  detailStarted=true;
+  return detailReply.promise;
+ }
  if(address.searchParams.has('body')){
   const reply=Promise.withResolvers();
   cardReplies.push(reply);
@@ -83,11 +86,11 @@ window.fetch=async url=>{
  try{
   if(mode==='plain') check(stopReads===1,'Read at once without an item.');
   else{
+   await until(()=>detailStarted,'Start the detail read.');
    dispatchEvent(new Event('focus'));
    document.dispatchEvent(new Event('visibilitychange'));
    check(!stopReads,'Wait for the detail after focus.');
-   if(mode==='close') document.querySelector('[data-list-item] .list-toggle').click();
-   else if(mode==='action'){
+   if(mode==='action'){
     dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
     check(stopReads===1,'Read at once after a saved answer.');
     await until(()=>!document.querySelector('[data-for-you-read-error]').hidden,'Finish the answer refresh.');
@@ -104,7 +107,9 @@ window.fetch=async url=>{
     const form='<form data-review-form><textarea name="feedback"></textarea><p data-send-status></p></form>';
     cardReplies[1].resolve(new Response(form+END));
     await until(()=>document.querySelector('[data-studio-question-card="two"]')?.dataset.loaded==='ready','Show the answer form.');
-   }else detailReply.resolve(new Response('',{status:mode==='missing' ? 404 : 500}));
+   }else if(mode!=='open'){
+    detailReply.resolve(new Response('',{status:mode==='missing' ? 404 : 500}));
+   }
    await until(()=>stopReads,'Read For you.');
    if(mode==='cards') check(lastCardState==='ready','Wait for the last card before the first For you read.');
    check(stopReads===1,'Read once when the wait ends.');
@@ -114,10 +119,16 @@ window.fetch=async url=>{
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 })();
 </script>"""
-        for mode in ("cards", "close", "failed", "missing", "plain", "action"):
-            fragment = "" if mode == "plain" else f"#item={MORTY.id}/L{99 if mode == 'missing' else 1}"
+        for mode in ("cards", "failed", "missing", "restored", "open", "action", "plain"):
+            key = f"{MORTY.id}/L{99 if mode == 'missing' else 1}"
+            state = {"recordTable": {"opened": [key], "linkedItem": ""}} if mode == "restored" else None
+            fragment = "" if mode == "plain" else f"#item={key}"
+            page = markup
+            if mode == "open":
+                fragment = "#L1"
+                page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="1"', markup, count=1)
             with self.subTest(mode=mode):
-                self.browser_actions(markup, setup.replace("FRAGMENT", json.dumps(fragment)),
+                self.browser_actions(page, setup.replace("FRAGMENT", json.dumps(fragment)).replace("STATE", json.dumps(state)),
                                      probe.replace("MODE", json.dumps(mode)).replace("END", json.dumps(page_frame.STUDIO_DETAIL_END)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

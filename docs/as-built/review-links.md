@@ -774,13 +774,14 @@ The title, the reason and the other sentences of each row link item numbers and 
 An item link opens the item dialog. A tag link shows the List filtered for that tag.
 The page reads the known tags only when a text has a `#word`. It does one read for all the rows (`the_list.known_tags`).
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
-Without a linked item, Studio reads these rows at once.
-With a linked item, Studio waits for the first detail read and the cards that open with it.
-A failed read or a timeout ends the wait for that read. Studio can retry it.
-A missing item, a close or a switch to another item ends the wait.
+Without an item in the address, Studio reads these rows at once.
+With an item in the address, Studio counts the active detail and card reads.
+After a read ends, Studio gives the detail one event loop turn to start its cards.
+If no reads remain, Studio reads the For you rows.
 Focus and visibility changes do not start a read during the wait.
-A user action that refreshes the rows starts the read at once.
-The repeat timer starts with the first read.
+A user action that refreshes the rows ends the wait at once.
+The repeat timer starts when the page opens.
+On a visible page, its first tick starts the read even if a detail still waits for a reply.
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.

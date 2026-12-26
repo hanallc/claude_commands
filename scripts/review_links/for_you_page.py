@@ -872,10 +872,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   }
  }
  function refresh(){
-  if(beforeFirstRead){
-   beforeFirstRead=null;
-   schedule();
-  }
+  beforeFirstRead=null;
   reading ??= (async()=>{
    const started=performance.now();
    void clearDelivered();
@@ -1067,14 +1064,14 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
  addEventListener('message',event=>{
   if(event.origin===location.origin && event.data==='for-you-completed') void refresh();
  });
- function schedule(){
+ (function schedule(){
   setTimeout(async()=>{
    if(document.visibilityState==='visible') await refresh();
    schedule();
   },Math.max(1,Number(seconds()) || 15)*1000);
- }
+ })();
  if(beforeFirstRead) void beforeFirstRead.then(()=>{if(beforeFirstRead) void refresh();});
- else{schedule();void refresh();}
+ else void refresh();
  return {
   section,
   /** The rows that stop work now and that nate has not answered yet. */
