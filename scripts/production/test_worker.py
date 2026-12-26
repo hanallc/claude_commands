@@ -454,6 +454,118 @@ class PaneCommandRouter:
         return result
 
 
+@contextmanager
+def move_units(count: int) -> Generator[tuple[Path, list[staff.StaffId], staff.StaffSnapshot]]:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        rows: list[staff.StaffRow] = []
+        parents: list[staff.StaffId] = []
+        for index in range(count):
+            parent = staff.StaffId(str(uuid4()))
+            parents.append(parent)
+            run = root / str(index)
+            run.mkdir()
+            _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": parent}))
+            rows.append(staff.StaffRow(parent, "unit", f"unit{index}", staff.StaffRoot(), current_session=parent))
+            for name in ("impl", "review"):
+                identity = staff.StaffId(str(uuid4()))
+                rows.append(staff.StaffRow(identity, "worker", name, staff.ReportsTo(parent), current_session=identity))
+        with (patch.dict(os.environ, {"HOME": directory, "STAFF_FILE": str(root / "staff"),
+                                      "ROSTER_RUN_ROOT": directory, "UNIT_RUN_DIR": "", "PLAN_DELEGATE_BOARD_DIR": ""}),
+              patch.object(staff, "_found_backends", return_value={})):
+            yield root, parents, staff.StaffSnapshot(tuple(rows))
+
+
+class MoveWorkerReadTests(unittest.TestCase):
+    def test_move_scans_once_and_reads_staff_once_per_unit(self) -> None:
+        with (move_units(51) as (root, parents, record),
+              patch.object(staff, "_found_backends", return_value={
+                  row.id: staff.CodexBackend(root) for row in record.rows if row.kind == "worker"}),
+              patch.object(unit_runs, "held_by_session", wraps=unit_runs.held_by_session) as scans,
+              patch.object(unit_runs, "run_folders", wraps=unit_runs.run_folders) as listings,
+              patch.object(staff, "snapshot", return_value=record) as snapshots):
+            reads = worker.MoveWorkerReads()
+            reads.prepare(parents, record)
+            self.assertEqual(len(reads.states), len(parents))
+            with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+                for parent in parents:
+                    self.assertEqual(len(worker.resume_workers(parent, record, reads=reads).panes), 2)
+            self.assertEqual([call.args[0] for call in opened.call_args_list if call.args[0] in reads.states], [])
+            self.assertEqual(scans.call_count, 1)
+            self.assertEqual(listings.call_count, 1 + len(parents))
+            self.assertEqual(snapshots.call_count, len(parents))
+
+    def test_move_uses_the_new_run_and_current_worker_parent_at_exit(self) -> None:
+        from scripts.lib.resume_message import IdleWorker, PaneWorkerResume, UnsubmittedAssignment
+
+        with move_units(2) as (root, parents, record):
+            first, second = parents
+            moved, stayed = record.children(first, "worker")
+            record = staff.StaffSnapshot(tuple(
+                replace(row, run=staff.OpenRun(root / "1")) if row.id == second else row for row in record.rows))
+            reads = worker.MoveWorkerReads()
+            reads.prepare(parents, record)
+            run = root / "new"
+            run.mkdir()
+            command = ("bash", "assign.sh", "--to", "impl")
+            _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": second, "pass": {"impl": {
+                "worker_id": moved.id, "status": "active", "instance_id": "new-pass",
+                "dispatch_kind": "assign", "launcher_command": command}}}))
+            finished, idle = record.children(second, "worker")
+            ended = root / "ended"
+            ended.mkdir()
+            _ = (ended / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": second, "pass": {"impl": {
+                "worker_id": finished.id, "kind": "impl", "status": "completed", "instance_id": "done"}}}))
+            progress_history.link_dispatch_state(finished.id, ended)
+            current = staff.StaffSnapshot(tuple(
+                replace(row, parent=staff.ReportsTo(second), name="extra") if row.id == moved.id else row for row in record.rows))
+            with (patch.object(staff, "snapshot", return_value=current),
+                  patch.object(staff, "local_snapshot", side_effect=AssertionError("extra staff read")),
+                  patch.object(worker, "resume_receipt", return_value=worker.DispatchNotSubmitted())):
+                old = worker.resume_workers(first, record, reads=reads)
+                new = worker.resume_workers(second, record, reads=reads)
+            self.assertEqual(old.panes, [PaneWorkerResume(stayed.id, IdleWorker())])
+            expected = ("bash", "assign.sh", "--to", "extra", "--retry-pass", "new-pass", "--session-dir", str(run))
+            self.assertCountEqual(new.panes, [
+                PaneWorkerResume(moved.id, UnsubmittedAssignment("new-pass", expected)),
+                PaneWorkerResume(idle.id, IdleWorker())])
+
+    def test_move_recovers_changed_and_unreadable_owners_at_exit(self) -> None:
+        with move_units(2) as (root, parents, record):
+            first, second = parents
+            for index, child in enumerate(record.children(second, "worker")):
+                path = root / str(index) / unit_runs.STATE_FILE
+                _ = path.write_text(json.dumps({"owner_staff_id": first if index == 0 else second, "pass": {"impl": {
+                    "worker_id": child.id, "kind": "impl", "status": "completed", "instance_id": str(index)}}}))
+            reads = worker.MoveWorkerReads()
+            read = reads.state
+
+            def temporary_failure(run: Path) -> dict[str, object]:
+                if run == root / "1":
+                    raise OSError("temporary error")
+                return read(run)
+
+            with patch.object(reads, "state", side_effect=temporary_failure):
+                reads.prepare(parents, record)
+            self.assertNotIn(root / "1" / unit_runs.STATE_FILE, reads.states)
+            path = root / "0" / unit_runs.STATE_FILE
+            atomic_file.write_text_atomic(path, path.read_text().replace(first, second))
+            current = staff.StaffSnapshot(tuple(
+                replace(row, current_session=str(uuid4())) if row.id == second else row for row in record.rows))
+            with patch.object(staff, "snapshot", return_value=current):
+                self.assertEqual(worker.resume_workers(second, record, reads=reads).panes, [])
+
+    def test_move_skips_run_folders_without_workers(self) -> None:
+        with move_units(1) as (_, parents, record):
+            empty = staff.StaffSnapshot((record.rows[0],))
+            with (patch.object(staff, "snapshot", return_value=empty),
+                  patch.object(unit_runs, "run_folders", side_effect=AssertionError("unexpected scan"))):
+                reads = worker.MoveWorkerReads()
+                reads.prepare(parents, empty)
+                self.assertEqual(worker.resume_workers(parents[0], empty, reads=reads).panes, [])
+                self.assertFalse(reads.states)
+
+
 @final
 class WorkerCommandTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:

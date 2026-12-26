@@ -1136,11 +1136,19 @@ Source release preserves each stop reason and gives the next action.
 The [family handoff](long-lived-workers.md#family-handoff-and-retry) defines its named results and native source evidence.
 A session move's opening message selects only its [own worker children](shutdown-and-restart.md#worker-resume-results).
 
-Each move batch shares one reader. A background task reads recorder files and plain transcripts while the units run.
+Each move batch shares one reader. A background task scans the run folders once for units with workers.
+It reads recorder files and plain transcripts while the units run.
 It skips units that already stopped. No unit waits for the task.
-After exit, the unit checks the device, inode, modification time in nanoseconds and size of each file.
-It reads changed files again. It reuses a transcript receipt only for the same path and pass.
-It checks legacy launchers, compressed transcripts and recorded events after exit.
+After exit, each unit reads current staff once to determine which workers belong to the unit.
+A check for active workers in a run without an owner can read staff again.
+A unit without workers skips run discovery.
+A unit with legacy Claude children checks their launchers separately before it lists pane runs.
+Each unit with workers lists the run folders once for pane recovery at exit.
+The unit checks each file's device, inode, modification time in nanoseconds and size.
+It reads new or changed recorder files and files that the shared scan could not read.
+For unchanged files, it uses the saved owner ID to find the current session in the staff record at exit.
+It reuses a transcript receipt only for the same path and pass.
+It checks compressed transcripts and recorded events after exit.
 Only work after exit counts toward `worker_recovery`. The batch discards the reader when it ends.
 
 ### Move of a paused or exited worker
