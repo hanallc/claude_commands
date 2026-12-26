@@ -142,6 +142,8 @@ class GateAbsent:
 
 @dataclass(frozen=True, slots=True)
 class GateTerminated:
+    """A confirmed termination. The saved at field ends the charge."""
+
     at: int
     instance_id: str
     additional_instances: tuple[str, ...] = ()
@@ -211,7 +213,7 @@ class GateCleanupTargets:
 
 @dataclass(frozen=True)
 class GateResultNotReceived:
-    """Use the termination confirmation time until a valid final result arrives."""
+    """Use the billing stop time or, without it, the confirmation time."""
 
 
 GATE_RESULT_NOT_RECEIVED = GateResultNotReceived()
@@ -328,6 +330,7 @@ class GateRuntimeObservation:
     at: int
     state: InstanceState
     reason_code: str = ''
+    stop_started_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -364,6 +367,7 @@ class GateReservation:
     guest_boot_at: int | None = None
     spot_interruption_observed_at: int | None = None
     client_token: str = ''
+    billing_stopped_at: int | None = None
 
     def with_runtime_observation(self, observation: GateRuntimeObservation | GateGuestRuntime) -> GateReservation:
         if isinstance(observation, GateGuestRuntime):
@@ -382,15 +386,19 @@ class GateReservation:
                 or self.termination_observed_at is None and observation.state in ('stopping', 'stopped', 'shutting-down')):
             reason = observation.reason_code
         interruption = self.spot_interruption_observed_at
-        if (observation.state in ('stopping', 'stopped', 'shutting-down', 'terminated')
-                and observation.reason_code in SPOT_INTERRUPTION_CODES):
-            interruption = at if interruption is None else min(interruption, at)
+        stopped = self.billing_stopped_at
+        if observation.state in ('stopping', 'stopped', 'shutting-down', 'terminated'):
+            transition = observation.stop_started_at
+            stop = transition if transition is not None and self.at <= transition <= at else at
+            stopped = stop if stopped is None else min(stopped, stop)
+            if observation.reason_code in SPOT_INTERRUPTION_CODES:
+                interruption = at if interruption is None else min(interruption, at)
         last_seen = self.instance_last_seen_at
         if observation.state != 'unknown':
             last_seen = at if last_seen is None else max(last_seen, at)
         return replace(self, running_started_at=start, termination_observed_at=end,
                        termination_reason_code=reason, instance_last_seen_at=last_seen,
-                       spot_interruption_observed_at=interruption)
+                       spot_interruption_observed_at=interruption, billing_stopped_at=stopped)
 
 
 def gate_booking(values: conf.ConfigRead, attempt: str, now: int, expires: int, *,
@@ -1407,7 +1415,7 @@ class LedgerEvidence:
                 yield row, RunExposure(row.at, end)
 
     def run_exposures(self, max_observation_age: int) -> Iterator[RunExposure]:
-        """Read every exposure that can run, with its confirmed end if present."""
+        """Read each exposure and its billing end when known."""
         yield from self.builder_run_exposures(max_observation_age)
         yield from (row.run_exposure() for row in self.compute_requests)
         yield from (exposure for _, exposure in self.gate_run_exposures())
@@ -1514,7 +1522,7 @@ class GateCleanupTransaction:
         targets: GateCleanupTargets, *, result_seen_at: int | GateResultNotReceived = GATE_RESULT_NOT_RECEIVED,
         observation: GateRuntimeObservation | None = None,
     ) -> GateCleanupPending | GateTerminated:
-        """Stage pending cleanup or return an exact confirmed end."""
+        """Stage cleanup or return the closed booking state."""
         state = self._state
         booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
         if (booking is not None and isinstance(booking.state, GateTerminated)
@@ -1921,6 +1929,7 @@ def _decode_gate_reservation(item: dict[str, object], attempt: str) -> GateReser
         termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
         instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
         guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None,
+        billing_stopped_at=instant(item, 'billing_stopped_at') if 'billing_stopped_at' in item else None,
         spot_interruption_observed_at=(instant(item, 'spot_interruption_observed_at')
                                        if 'spot_interruption_observed_at' in item else None),
         client_token=text(item, 'client_token') if 'client_token' in item else '')
@@ -2040,6 +2049,7 @@ def _encode_gate_reservation(r: GateReservation) -> dict[str, object]:
         **({'termination_reason_code': r.termination_reason_code} if r.termination_reason_code else {}),
         **({'instance_last_seen_at': r.instance_last_seen_at} if r.instance_last_seen_at is not None else {}),
         **({'guest_boot_at': r.guest_boot_at} if r.guest_boot_at is not None else {}),
+        **({'billing_stopped_at': r.billing_stopped_at} if r.billing_stopped_at is not None else {}),
         **({'spot_interruption_observed_at': r.spot_interruption_observed_at}
            if r.spot_interruption_observed_at is not None else {}),
         **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
@@ -3753,7 +3763,8 @@ def _with_open_gate_facts(booking: GateReservation, current: GateReservation) ->
                    termination_observed_at=current.termination_observed_at,
                    termination_reason_code=current.termination_reason_code,
                    instance_last_seen_at=current.instance_last_seen_at, guest_boot_at=current.guest_boot_at,
-                   spot_interruption_observed_at=current.spot_interruption_observed_at)
+                   spot_interruption_observed_at=current.spot_interruption_observed_at,
+                   billing_stopped_at=current.billing_stopped_at)
 
 
 @dataclass(frozen=True)
@@ -6001,6 +6012,9 @@ class CostLedger:
                     continue
             terms = launch_index.terms(reservation, launch)
             size, at = terms.instance_type, terms.at
+            if isinstance(reservation.state, GateTerminated):
+                # Recovery can record the launch after billing stops.
+                at = min(at, end)
             if (paid_days and isinstance(reservation.state, GateTerminated)
                     and isinstance(reservation.daily_limit, CountedInDailyLimit)
                     and _gate_fits_settled_days(at, min(now, reservation.state.at), paid_days)
@@ -6904,6 +6918,8 @@ class CostLedger:
         if unsent_client_token is not None and (booking is None or not isinstance(booking.state, GateLaunchPending)
                                                 or booking.client_token not in ('', unsent_client_token)):
             raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the booking has launch evidence')
+        now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
+        billing_stopped_at: int | None = None
         termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
         running_started_at: int | None = None
         instance_last_seen_at: int | None = None
@@ -6915,8 +6931,6 @@ class CostLedger:
                     or booking.cleanup.targets != cleanup or not isinstance(outcome, GateTerminated)
                     or outcome.instance_id not in cleanup.instances):
                 raise GateCleanupSuperseded(f'Skipped gate cleanup for {attempt}: the selected instances changed')
-            if isinstance(booking.cleanup.result_seen_at, int):
-                outcome = replace(outcome, at=booking.cleanup.result_seen_at)
             outcome = replace(outcome, additional_instances=tuple(
                 sorted(set(cleanup.instances) - {outcome.instance_id})))
         elif booking is not None and isinstance(booking.cleanup, GateCleanupPending):
@@ -6933,13 +6947,20 @@ class CostLedger:
                 instance_last_seen_at = booking.instance_last_seen_at
                 guest_boot_at = booking.guest_boot_at
                 termination_reason_code = booking.termination_reason_code
+                billing_stopped_at = booking.billing_stopped_at
                 spot_interruption_observed_at = booking.spot_interruption_observed_at
                 if booking.termination_observed_at is not None:
                     termination_observed_at = booking.termination_observed_at
                 elif instance_not_found:
                     termination_observed_at = next(at for at in (
                         instance_last_seen_at, running_started_at, booking.at) if at is not None)
-        now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
+            if isinstance(outcome, GateTerminated):
+                end = outcome.at
+                if isinstance(booking.cleanup, GateCleanupPending) and isinstance(booking.cleanup.result_seen_at, int):
+                    end = booking.cleanup.result_seen_at
+                if billing_stopped_at is not None:
+                    end = min(end, billing_stopped_at)
+                outcome = replace(outcome, at=end)
         quota_pause_seconds = inf
         if state.gate_quota_refusals:
             try:
@@ -6954,6 +6975,7 @@ class CostLedger:
                                            instance_last_seen_at=instance_last_seen_at,
                                            guest_boot_at=guest_boot_at,
                                            spot_interruption_observed_at=spot_interruption_observed_at,
+                                           billing_stopped_at=billing_stopped_at,
                                            cleanup=GATE_CLEANUP_NOT_STARTED)
                                    if row.attempt == attempt else row for row in state.gate_reservations]
         if (isinstance(outcome, GateRunning) and booking is not None
