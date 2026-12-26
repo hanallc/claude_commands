@@ -48,7 +48,10 @@ class StampedRowsTests(unittest.TestCase):
             changed = {"other": stamped_rows.StampedRow((4, 4, 4, 4, 4, 4), "new")}
             stamped_rows.save(saved, HEAD, {first: changed})
             self.assertEqual(load.read(saved, HEAD, first), changed)
-            self.assertEqual(load.read(saved, {"version": 2}, first), {})
+            with patch.object(json, "loads", wraps=json.loads) as parses:
+                for folder in folders:
+                    self.assertEqual(load.read(saved, {"version": 2}, folder), {})
+                self.assertEqual(parses.call_count, 1)
 
     def test_two_processes_that_save_leave_one_complete_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

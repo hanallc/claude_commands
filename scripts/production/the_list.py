@@ -9808,7 +9808,7 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
                           read_review_keys(cast(object, json.loads(fields["reviews"]))),
                           list_records.NoPlan.ABSENT if plan is None else plan,
                           ItemState(fields["state"]))
-    except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, zlib.error):
         return None
 
 

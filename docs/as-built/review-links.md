@@ -1731,7 +1731,9 @@ The link rows keep the review list names for native changes, including lists wit
 Recovery reads each review table once. The same revision supplies the rows and the complete text for production routing.
 For each matching delivery file, recovery checks the file for pending sends and the item header for a pending validation.
 An item can supply missing text for a question whose delivery attempt remains in the file.
-Recovery reads the full item only for possible sends or when it cannot read the delivery file or the change details.
+Recovery reads the full item for possible sends or when it cannot read the delivery file or the change details.
+Without a current index entry, the server reads the full item to build a missing link row.
+Recovery uses the complete List when the process keeps it in memory.
 Change recovery ignores delivery files that match no change.
 It reads the full List if the links cannot identify the holders or it cannot read a review list.
 It checks each unfinished delivery again under the delivery lock before it claims the send.

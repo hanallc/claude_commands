@@ -2999,7 +2999,6 @@ const savedStudioTop=""", 1)
             self.assertCountEqual([go.row.title for go in list_page.go_rows(root, failures=failures)], requests)
             decoded = [cast(dict[str, dict[str, str]], call.args[1])["fields"]["title"] for call in reads.call_args_list]
             self.assertCountEqual(decoded, ["Approval", "Current", "Stale"])
-            self.assertEqual(len([title for title in decoded if title in requests]), 2)
             self.assertCountEqual([call.args[1] for call in full.call_args_list], need_file)
             sources = record_store.RecordReadFailures()
             self.assertEqual(len(the_list.studio_request_items(sources)), len(requests) + 2)

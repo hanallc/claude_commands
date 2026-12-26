@@ -39,11 +39,11 @@ class FolderLoad:
     def read(self, path: Path, head: RowsHead, folder: Path) -> FolderRows:
         try:
             revision = path, file_stamp(path), head
-        except OSError:
+            if revision != self._revision:
+                self._folders = _parse_folders(path.read_text(encoding="utf-8"), head)
+                self._revision = revision
+        except (OSError, ValueError, RecursionError):
             return {}
-        if revision != self._revision:
-            self._folders = _folders(_text(path), head)
-            self._revision = revision if self._folders else None
         return _rows(self._folders.get(str(folder)))
 
 
@@ -83,9 +83,14 @@ def _text(path: Path) -> str:
 
 def _folders(text: str, head: RowsHead) -> dict[str, object]:
     try:
-        value = cast(object, json.loads(text))
+        return _parse_folders(text, head)
     except (ValueError, RecursionError):
         return {}
+
+
+def _parse_folders(text: str, head: RowsHead) -> dict[str, object]:
+    """A different head gives no rows. A failed parse raises so the next folder can retry."""
+    value = cast(object, json.loads(text))
     saved = cast(dict[str, object], value) if isinstance(value, dict) else {}
     folders = saved.get("folders")
     return cast(dict[str, object], folders) if saved.get("head") == head and isinstance(folders, dict) else {}
