@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 
 from scripts.lib import conf
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lib.showrunner_state import on_record_copy
 from scripts.message import send_result
 
 if TYPE_CHECKING:
@@ -182,7 +181,9 @@ def report_record_copy() -> None:
 
 def refuses_on_record_copy() -> bool:
     """A copy of the List can hold the addresses of real sessions, so a program on a copy sends nothing."""
-    if refused := on_record_copy():
+    from scripts.lib import showrunner_state
+
+    if refused := showrunner_state.on_record_copy():
         report_record_copy()
     return refused
 
