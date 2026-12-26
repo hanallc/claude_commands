@@ -2962,8 +2962,9 @@ color-mix(in srgb,var(--room) 75%,var(--ink)));
 .weekly-reset-exhausted{color:color-mix(in srgb,var(--reset-green),var(--reset-orange) var(--reset-orange-weight))}
 .inactive{color:var(--ink-3)}
 .color-swatch{width:18px;height:18px;vertical-align:middle;background:var(--ink);border:1px solid var(--ink-3);border-radius:4px;cursor:pointer}
-.color-picker{position:fixed;inset:auto;margin:0;padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
-max-height:calc(100vh - 16px);overflow:auto;
+.color-picker,.move-dialog{--window-top:max(8px,var(--page-window-top,8px));position:fixed;inset:auto;margin:0;
+top:max(var(--window-top),var(--anchor-top,0px));max-height:calc(100dvh - var(--window-top) - 8px);overflow:auto}
+.color-picker{padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
 border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);box-shadow:0 4px 20px var(--edge)}
 .color-picker label{display:block;margin:10px 0 6px}.color-title{font-weight:600;margin-bottom:12px}
 .color-picker input,.color-picker button{font:inherit}
@@ -2995,9 +2996,9 @@ background:var(--bg);color:var(--ink);cursor:pointer}
 background:transparent;color:var(--ink-2);cursor:pointer}
 .next-button:focus-visible{background:var(--hover)}
 .next-button svg,.next-minus svg{width:14px;height:14px;vertical-align:middle}
-.move-dialog{--move-next-width:min(330px,calc(100vw - 16px));position:fixed;inset:auto;margin:0;
+.move-dialog{--move-next-width:min(330px,calc(100vw - 16px));
 width:fit-content;min-width:var(--move-next-width);max-width:calc(100vw - 16px);
-max-height:calc(100vh - 16px);overflow:auto;padding:14px 16px;box-sizing:border-box;
+padding:14px 16px;box-sizing:border-box;
 border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);box-shadow:0 4px 20px var(--edge);
 font-size:.86rem;font-variant-numeric:tabular-nums}
 .move-dialog::backdrop{background:transparent}
@@ -3045,13 +3046,13 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .move-choice[hidden],.move-measure[hidden]{display:none}
 .move-dialog form>[data-move-preview]:not([hidden]){display:flex;flex-direction:column;min-height:0}
-.move-dialog[data-profile-mode]{inset:8px;margin:auto;width:min(max(340px,42ch),calc(100vw - 16px))}
+.move-dialog[data-profile-mode]{inset:var(--window-top) 8px 8px;margin:auto;width:min(max(340px,42ch),calc(100vw - 16px))}
 .move-dialog[data-profile-mode] [data-move-submit]{border-color:var(--ink-2)}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
 .move-dialog[data-profile-mode] [data-move-accounts]{margin-inline:-8px;padding-inline:8px}
 .move-dialog[data-profile-mode] [data-move-capacity-note]{min-height:1lh}
-.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);margin-top:auto;text-wrap:balance}
+.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3lh);text-wrap:balance}
 /* The session list shrinks first when the window reaches the viewport limit. */
 .move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
 .move-dialog[data-profile-mode] form>*{flex-shrink:0}
@@ -3061,11 +3062,12 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] [data-sessions] .move-preview-rows{
  height:calc(min(2,var(--sessions)) * var(--row-height));max-height:none;margin-bottom:0}
 [data-move-preview][data-sessions] .move-preview-status{min-height:1lh}
-[data-move-preview][data-sessions]+.move-hint [data-move-hint]{display:block}
+[data-move-preview][data-sessions]+.move-footer [data-move-hint]{display:block}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
-.move-dialog[data-profile-mode] .move-hint[hidden]~.move-actions{margin-top:auto}
-.move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+.move-footer{display:contents}
+.move-dialog[data-profile-mode] .move-footer{display:block;position:sticky;bottom:-14px;margin-top:auto;background:var(--card)}
+.move-dialog[data-profile-mode] .move-actions{padding-block:6px}
 @media(max-height:840px){
  .move-dialog[data-profile-mode] .move-choice{padding-block:3px}
  .move-dialog[data-profile-mode] :is(.move-group,.move-current,.move-profile-fields,.move-hint){margin-bottom:8px}
@@ -3212,12 +3214,13 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 </div></div>
 </fieldset>
 {preview}
+<div class="move-footer">
 <p class="move-hint" data-move-instructions><span data-move-hint aria-live="polite"></span></p>
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
 <button type="submit" data-move-submit>Save</button>
-</div></form></dialog>"""
+</div></div></form></dialog>"""
 
 QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-labelledby="quota-title" hidden>'
                + '<strong id="quota-title"></strong><p data-quota-description></p>'
@@ -3915,7 +3918,7 @@ function position(){
  if(!selected) return;
  const box=selected.getBoundingClientRect(), size=popup.getBoundingClientRect();
  popup.style.left=Math.max(8,Math.min(box.left,innerWidth-size.width-8))+'px';
- popup.style.top=Math.max(8,Math.min(box.bottom+8,innerHeight-size.height-8))+'px';
+ popup.style.setProperty('--anchor-top',Math.min(box.bottom+8,innerHeight-size.height-8)+'px');
 }
 // Every swatch and word of one key, such as units on each units row, shows one color.
 function swatches(key){return [...document.querySelectorAll('[data-color-key]')].filter(button=>button.dataset.colorKey===key);}
@@ -5023,14 +5026,14 @@ function fixMoveHeight(){
 function positionMoveDialog(){
  if(!moveDialog.open) return;
  if(pilotEntry || movePreview.hidden===false){
-  moveDialog.style.left='';moveDialog.style.top='';
+  moveDialog.style.left='';moveDialog.style.removeProperty('--anchor-top');
   return;
  }
  const box=moveButton.getBoundingClientRect(), size=moveDialog.getBoundingClientRect();
  moveDialog.style.left=Math.max(8,Math.min(box.left,innerWidth-size.width-8))+'px';
  const below=box.bottom+4, above=box.top-size.height-4, bottomEdge=innerHeight-size.height-8;
- const top=below<=bottomEdge ? below : above>=8 ? above : Math.max(8,bottomEdge);
- moveDialog.style.top=top+'px';
+ const top=below<=bottomEdge ? below : above>=8 ? above : bottomEdge;
+ moveDialog.style.setProperty('--anchor-top',top+'px');
 }
 function pilotRoleForGroup(group){
  if(!moveEndpoint.ready || !group) return;

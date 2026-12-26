@@ -462,7 +462,7 @@ These are the windows:
 1. The picture zoom window in `page_frame.py`.
 2. The New item window in `new_item_dialog.py`.
 3. The List review box in `list_page.py`.
-4. The Accounts color picker in `accounts_page.py`.
+4. The Accounts color picker and Move window in `accounts_page.py`.
 A modal dialog makes the rest of the page inert, and a popover shown after it is also inert.
 Thus the frame adds a copy of the action area to each window when the window starts to open (`beforetoggle`).
 The copy is the last child of the window.
@@ -486,7 +486,7 @@ A centered window stays centered on both axes.
 Its maximum height is `100dvh - 2 * max(16px, --page-window-top)`, so a tall window that meets the area clears the copy.
 New item and the other console dialogs use this limit. The zoom panel starts at `max(16px, --page-window-top)` and ends 16px above the bottom of the view.
 A window that does not meet the area has no value, so it keeps the place and the height limit of main.
-The Accounts color picker keeps its place next to its swatch, and the copy covers none of its controls.
+The Accounts Move window and color picker keep at least 8 px above and below them and start below any page buttons they meet.
 The List review box is placed at the top of the view, so it starts below the action area.
 The keyboard reaches the copy in the window: press Tab after the last control of the window.
 Escape, the backdrop and the focus return of each window do not change.
@@ -2081,7 +2081,7 @@ A role default change keeps each member’s own profile.
 **Move** on a role row changes the role default, names each session that restarts and offers the three times.
 The account block of the **Move** window has the height of the longest account list across the available models.
 The other parts of the window stay in place when the model changes.
-The text that explains **Save** is directly above **Save**.
+In the role and session forms, the note and any error stay visible directly above **Cancel** and **Save** as the list scrolls.
 The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
 It shows **Pending:** and the reason while a session of the role did not confirm its restart.
 On the pilot registry, a role move changes only test members.
