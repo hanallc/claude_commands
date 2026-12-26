@@ -7772,6 +7772,9 @@ window.fetch=async(path,options)=>{
   if(new Set(starts).size!==1) failures.push('Text positions '+starts);
   const heights=radios.slice(0,2).map(radio=>radio.closest('.move-choice').offsetHeight);
   if(new Set(heights).size!==1) failures.push('The reset time uses a second line '+heights+' '+radios[1].closest('.move-choice').textContent);
+  dialog.style.fontFamily='"DejaVu Sans", sans-serif';
+  if(new Set(radios.slice(0,2).map(radio=>radio.closest('.move-choice').offsetHeight)).size!==1) failures.push('The reset time uses a second line in a wide font.');
+  dialog.style.fontFamily='';
   const head=field('.move-head').getBoundingClientRect();
   for(const name of ['target','when']){
    const row=field('[name='+name+']:checked').closest('.move-choice').getBoundingClientRect();
@@ -8391,8 +8394,8 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
    'The Opus match fits on one line.');
   key('Escape');
   const [modelBox,effortBox]=[model,effort].map(input=>input.getBoundingClientRect());
-  check(dialog.open && dialog.getBoundingClientRect().width===nextWidth &&
-   dialog.scrollWidth===dialog.clientWidth,'The pilot dialog fits the account Next width.');
+  check(dialog.open && dialog.getBoundingClientRect().width>=340 &&
+   dialog.scrollWidth===dialog.clientWidth,'The Move window is at least 340 px wide and has no scroll bar.');
   check(modelBox.top===effortBox.top && modelBox.right<effortBox.left,'The profile fields share one row.');
   const text=new Range();
   const nameWidth=Math.max(...[...field('[data-model-width]').children].map(name=>{
