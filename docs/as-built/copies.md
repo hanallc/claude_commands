@@ -198,28 +198,34 @@ Each completed release writes a `sweep_trim` row with the `copy release` cause a
 
 Both commands use the checkout check of the disk cleanup, `finished_output.check_numbered_checkout` (List 6506).
 The remover does the check under the claim lock and the lease lock, directly before it moves and deletes the folder.
-Only `--not-needed` takes away one reason, for exact commits. The copy stays for each of these reasons:
+The copy stays for any of these reasons.
 
 - The checkout has a changed tracked file or an untracked file.
-- HEAD is a commit outside `origin/main`, or Git cannot prove that it is not.
+- HEAD is outside `origin/main` and the owner did not name HEAD with `--not-needed`.
+- Git cannot check ancestry, or HEAD changes during the check.
 - The checkout has an ignored file that no build or tool makes again.
 - The checkout holds a lint copy that must stay.
-- Only the HEAD reflog of the copy names a commit that was made in the copy.
-- The HEAD reflog of the copy is absent, empty or damaged, or Git cannot read one of its commits.
-- The Git status or the process scan gives no answer, or a process works in the checkout.
+- The owner did not name each required commit from the HEAD reflog or the history of HEAD.
+- The HEAD reflog is absent, empty or damaged, or Git cannot read an existing commit.
+- Git cannot report the status, the process scan fails, or a process works in the checkout.
 
-A copy of an unmerged commit thus stays until `origin/main` holds that commit.
-After an interrupted delete, the checkout at its staging path can miss files. The next command then does only the process check and finishes the delete.
-After a delete that failed with an OSError, the partly deleted checkout is back at its own path. The full check then finds the deleted files and keeps the copy.
+After an interrupted delete, the checkout at its staging path can lack files. The next command checks only the processes and finishes the delete.
+After an OSError, the remover returns the partly deleted checkout to its own path. The full check then finds the deleted files and keeps the copy.
 
-The reflog of a copy goes with the copy, so a commit that only this reflog names is then lost.
-The check reads the entries of `logs/HEAD` that are no checkout: commit, amend, merge, cherry-pick, rebase and reset, for example.
-A checkout only puts in a commit that was made in another place.
-Git writes the first entry with no message when it creates the copy. A later entry with no message counts as made in the copy.
-The copy stays if no ref of the repository reaches the commit of such an entry. An entry whose object is gone from the repository does not keep the copy, because the copy cannot save that commit. The refs `refs/bisect`, `refs/worktree` and `refs/rewritten` of the copy do not count, because they go with it.
-Each command prints `only in <path>: <hash> <date> <subject>` for each such commit. The reason names the short hashes and the unit that owns the copy.
-The owner puts each commit on a branch, or names it as not needed: `copies.py remove --copy <path> --not-needed <full hash> ...`.
-`--not-needed` accepts full hashes only and needs `--copy`. The command refuses a hash that is not in its own list for the copy. It changes no other reason.
+Removal deletes HEAD and its reflog. To discard commits, use `copies.py remove --copy <path> --not-needed <full hash> ...`.
+The command requires the full hash of HEAD outside `origin/main`, even when a branch holds HEAD.
+When HEAD is on `origin/main`, the command refuses its hash.
+
+Also name each commit in these groups that no shared ref reaches.
+
+- Commits from `logs/HEAD` that the copy made. The check skips checkout entries and the initial entry without a message.
+  A later entry without a message counts. The check skips a commit if the repository no longer contains its object.
+- When HEAD is outside `origin/main`, all ancestors of HEAD. This includes commits that a checkout brought into the copy.
+
+The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
+After the HEAD check passes, the command prints `only in <path>: <hash> <date> <subject>` for each missing commit hash.
+The owner can save these commits on a branch instead. The command refuses extra hashes. All other checks still apply.
+The disk cleanup supplies no hashes, so it keeps each copy with HEAD outside `origin/main`.
 `worktrees.py finish` and the cleanup of finished worktrees do not read the reflog.
 The Hana guest has no module for the check, so a copy there stays.
 

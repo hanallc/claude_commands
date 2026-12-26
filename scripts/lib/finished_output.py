@@ -2411,8 +2411,8 @@ def check_numbered_checkout(path: Path, location: Path,
     A started delete renamed the checkout to its stage and can have deleted files in it.
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check,
     because the checkout can have changed since.
-    A copy stays when only its own reflog names a commit that was made in it. on_commit gets each such commit.
-    The owner names the commits in not_needed as waste.
+    The owner must name HEAD in not_needed if HEAD is outside origin/main for ordinary removal.
+    on_commit gets each remaining commit from the reflog or HEAD that no shared ref holds.
     """
     read = read_directories or (checkout_safety.process_directories if retired else _numbered_copy_directories)
     if delete_started:
