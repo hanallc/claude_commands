@@ -2897,7 +2897,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                     self.assertEqual((fixture.world.closed, fixture.world.launches, fixture.world.requests), ([], [], []))
                     self.assertFalse(any(command[:2] == ("agent", "prompt") for command in fixture.world.commands))
                     fixture.stop.assert_not_called()
-                    current = staff.local_snapshot().by_id(worker.id)
+                    current = staff.by_id(worker.id)
                     assert current is not None
                     self.assertEqual((current.current_session, current.paused, current.exited),
                                      (worker.current_session, worker.paused, worker.exited))
@@ -3023,7 +3023,8 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 moves.write_move_progress(moves.TrackedMove(progress, owner, now))
 
                 def save(operation: str) -> accounts.SessionMoveOutcome:
-                    return pane_moves.move_worker(worker, staff.local_snapshot(), "claude1", "Fixture save.", fixture.run_dir,
+                    record = staff.StaffSnapshot((fixture.owner, worker))
+                    return pane_moves.move_worker(worker, record, "claude1", "Fixture save.", fixture.run_dir,
                                                   operation=operation)
 
                 if case in stops:
@@ -3042,7 +3043,8 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                     self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
                                      note_file.NumberedAccountLabel("claude", 2 if before_pin else 1))
                 if case == "group":
-                    result = pane_moves.move_worker(worker, staff.local_snapshot(), "claude1", "Fixture group.", fixture.run_dir,
+                    record = staff.StaffSnapshot((fixture.owner, worker))
+                    result = pane_moves.move_worker(worker, record, "claude1", "Fixture group.", fixture.run_dir,
                                                     intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT)
                     self.assertEqual(result, stop_results.ClaudeUp(worker.id, "w1:p1", "claude1"))
                     self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
