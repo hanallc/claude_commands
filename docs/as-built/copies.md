@@ -219,15 +219,16 @@ Removal deletes HEAD and its reflog. To discard commits, use `copies.py remove -
 The command requires the full hash of HEAD outside `origin/main`, even when a branch holds HEAD.
 When HEAD is on `origin/main`, the command refuses its hash.
 
-For the following groups, name each commit that no shared ref reaches unless Git proves equal changes on `origin/main`.
+Also name each of the following commits that no shared ref reaches, unless Git proves equal changes on `origin/main`.
 
 - The new commit in each entry of `logs/HEAD`. This includes the first entry, checkout entries and entries without a message.
   The check skips a commit if the repository no longer contains its object.
-- When HEAD is outside `origin/main`, all ancestors of HEAD. This includes commits that a checkout brought into the copy.
+- All ancestors of these commits and of a HEAD outside `origin/main`. The hash of a commit does not discard its ancestors.
 
 The proof covers the commit and all its ancestors outside `origin/main`.
 Git must reproduce each merge without a conflict and with the same tree.
 If the proof fails or exceeds the time limit, the commit still needs a hash.
+Its unshared ancestors then get no proof of their own, so the refusal lists them too. After the owner names the commit, the check tries a proof for each ancestor.
 The command also accepts the hash of an unshared commit with equal changes.
 Equal changes never remove the requirement to name HEAD outside `origin/main`.
 

@@ -319,7 +319,7 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
                   command: list[str], timeout: float, outside_heads: set[str], check: ReflogCheck) -> OwnCommits:
     """Return unshared commits without a discard or proof on main, and unknown discard hashes.
 
-    Check each reflog commit and the ancestors of a named HEAD outside main.
+    Check each reflog commit, a named HEAD outside main, and all their ancestors.
     """
     logged = set(_head_reflog_commits(checkout.registration))
     if logged:
@@ -344,29 +344,26 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
              *(f"--exclude={name}" for name in _WORKTREE_REFS), refs],
             cwd=child.work_tree, env=env, pass_fds=checkout.descriptors, capture_output=True,
             timeout=timeout, check=True)
-        # Git lists children before parents. Follow parents only from HEAD, never from an unrelated reflog entry.
-        reachable = outside_heads.copy()
-        covered: set[str] = set()
+        # Git lists each unshared ancestor too, and children before parents. The copy can hold the last name of each.
+        proven: set[str] = set()
+        unproven: set[str] = set()
         for line in listed.stdout.decode(errors="replace").split("\n"):
             if not line:
                 continue
             commit, parents, date, subject = line.split("\t", 3)
             if not _COMMIT_ID.fullmatch(commit.encode()):
                 raise ValueError("Git gave a commit list that cannot be read")
-            ancestors = parents.split()
-            if commit in reachable:
-                reachable.update(ancestors)
-            candidate = commit in reachable or commit in logged
-            if candidate:
-                unknown.discard(commit)
-            # Pass the proof through parents even when the reflog does not name them.
-            if commit in covered:
-                covered.update(ancestors)
-            elif candidate and commit not in check.not_needed:
-                if equal_changes.on_main(git_files.directory_path(checkout.worktree), commit, "refs/remotes/origin/main"):
-                    covered.update(ancestors)
-                else:
+            unknown.discard(commit)
+            if commit not in proven:
+                if commit in check.not_needed:
+                    continue
+                # A proof costs time, and a commit without one already keeps the copy. So its ancestors get no proof.
+                if commit in unproven or not equal_changes.on_main(
+                        git_files.directory_path(checkout.worktree), commit, "refs/remotes/origin/main"):
                     own.append(OwnCommit(commit, date, display_field(subject)))
+                    unproven.update(parents.split())
+                    continue
+            proven.update(parents.split())
     return OwnCommits(tuple(own), tuple(sorted(unknown)))
 
 

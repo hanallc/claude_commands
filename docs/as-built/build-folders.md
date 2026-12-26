@@ -777,8 +777,8 @@ The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has change
 It also keeps a copy whose HEAD is outside `origin/main` when main has equal changes.
 The sweep also keeps a copy if it cannot complete the Git or process check.
 Each kept copy gets a line `kept '<copy>': <reason>`. A copy that a process uses gets the reason and the process.
-For each existing HEAD reflog commit that no shared ref holds, the sweep checks for equal changes on `origin/main`.
-The copy stays if the proof fails for the commit or any ancestor outside main.
+For each existing HEAD reflog commit that no shared ref holds, the sweep checks for equal changes on `origin/main`. The proof covers the ancestors of the commit too.
+The copy stays if one proof fails.
 A merge passes only if Git reproduces the same tree without a conflict.
 The sweep checks the new commit in each entry, including the first entry and each checkout. The line names the commits and the owner. See `copies.md`.
 The hand commands and the unit release make the same check.

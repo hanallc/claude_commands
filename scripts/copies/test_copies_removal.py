@@ -282,6 +282,22 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertFalse(tree.exists())
 
+    def test_a_named_reflog_commit_does_not_discard_its_parent(self) -> None:
+        self.publish_head()
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        parent = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Parent")
+        child = self.git(self.source, "commit-tree", "HEAD^{tree}", "-p", parent, "-m", "Child")
+        for checkout in (child, self.head):
+            _ = self.git(tree, "checkout", "-q", "--detach", checkout)
+        result = self.cli("remove", "--copy", str(tree), "--not-needed", child)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"only in {tree}: {parent} ", result.stdout)
+        self.assertTrue(tree.is_dir())
+        result = self.cli("remove", "--copy", str(tree), "--not-needed", child, parent)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertFalse(tree.exists())
+
     def test_copy_removal_checks_equal_changes_in_the_reflog(self) -> None:
         cases = (("equal", False), ("clean merge", False), ("conflict repair", True),
                  ("unpublished parent", True), ("named equal", False))
