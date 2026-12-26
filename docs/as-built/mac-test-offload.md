@@ -443,8 +443,14 @@ The views place the same `MAC IDLE` alert first.
 The failed probe stops contributing to this alert at its deadline.
 Running Mac CI makes the reading busy after the connection backoff when eligible steps wait.
 A GitHub job does not end an idle outage.
-A lost connection does not end the outage of the idle watch while a step waits.
-During a GitHub job or a lost connection, `alert.json` keeps the outage in `continuing_outage`.
+While a step waits, the idle watch keeps the outage in `continuing_outage` during a GitHub job.
+It also keeps the outage there if the Mac does not answer or the watch cannot read its state.
+The outage and the block keep their start times.
+If the watch already sent the idle message, it sends no second message for that outage.
+Otherwise, the watch records the first good reading after the failure in `idle_recovered_at`.
+It keeps this time even if a GitHub job or a mirror backoff makes the Mac busy.
+The message and the views count idle minutes from the later of the idle start and this reading.
+The watch waits at least `alert_seconds` from that time before it sends the idle message.
 The machine watch starts a new outage when a step has waited for `alert_seconds` during the loss, because the notice kind changes.
 It can thus send a second message for the same idle Mac.
 While the job runs, the watches send no message about an idle Mac.
