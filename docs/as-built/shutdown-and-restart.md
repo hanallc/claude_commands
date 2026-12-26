@@ -664,7 +664,10 @@ Each staff member can hold a set of duties. See `staff-accessors.md` for the dut
 Supply the staff ID or unique name of an active unit, showrunner, or producer. An exited member cannot receive duties.
 Use `agents retire NAME --duty-to STAFF` to retire a holder.
 Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
-Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+For an active unit, the worktree host moves the duties after all checks pass.
+If that host uses an older command, the caller moves the duties after the checks.
+Retirement also moves the duties of active showrunners and producers. Old unit records hold no active duties.
+A retry after all moves can omit `--duty-to`.
 Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
 Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.
 A change of the staff between this check and a later move can still refuse that move. The earlier duties then stay with their new holders.

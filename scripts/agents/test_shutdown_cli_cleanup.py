@@ -377,6 +377,11 @@ class RetireUnitTests(RetireUnitFixture):
                     case.assertEqual(staff.by_id(row.id), row)
                     case.assertEqual(case.stops(), [])
                     saved = journal.read_bytes()
+                    with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=staff.StaffNotFound(row.id)):
+                        code, output = case.retire()
+                    case.assertEqual(code, 1, output)
+                    case.assertIn("The unit changed before retirement. Retirement is incomplete.", output)
+                    case.assertEqual(staff.by_id(row.id), row)
                     if token:
                         facts = cast(dict[str, object], json.loads(saved))
                         case.assertEqual(facts["cleanup_token"], token)
@@ -927,7 +932,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertTrue(journal.exists())
         self.assertTrue(unit_retirement.retirement_journal(row).exists())
 
-    def test_staff_id_retirement_retry_exits_one_when_ssh_fails(self) -> None:
+    def test_staff_id_retirement_retry_exits_zero_when_ssh_fails(self) -> None:
         row = self.move_to_other_machine()
         journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
         with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
@@ -941,15 +946,20 @@ class RetireUnitTests(RetireUnitFixture):
             self.assertEqual(stdin, "")
             return 255, "fixture remote completion failed"
 
-        with mock.patch.object(shutdown, "run_remote", side_effect=fail_completion):
-            code, output = self.retire()
-        self.assertEqual(code, 1, output)
-        self.assertEqual(output.splitlines(), [
-            "Remote cleanup is incomplete: fixture remote completion failed. Cleanup journal retained. "
-            + f"Run agents retire {row.id} again.",
-        ])
-        self.assertTrue(journal.exists())
-        self.assertTrue(unit_retirement.retirement_journal(row).exists())
+        forwarding = unit_retirement.retirement_journal(row)
+        for retained in (True, False):
+            with self.subTest(retained=retained), mock.patch.object(shutdown, "run_remote", side_effect=fail_completion):
+                if not retained:
+                    forwarding.unlink()
+                code, output = self.retire()
+                self.assertEqual(code, 0, output)
+                detail = "Cleanup journal retained. " if retained else ""
+                self.assertEqual(output.splitlines(), [
+                    "Remote cleanup is incomplete: fixture remote completion failed. "
+                    + f"{detail}Run agents retire {row.id} again.",
+                ])
+                self.assertTrue(journal.exists())
+                self.assertEqual(forwarding.exists(), retained)
 
     def test_retirement_reports_a_remote_checkout_race(self) -> None:
         row = self.move_to_other_machine()

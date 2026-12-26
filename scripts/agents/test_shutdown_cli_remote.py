@@ -568,6 +568,7 @@ class RetireUnitTests(RetireUnitFixture):
         before = staff.authority_snapshot()
         journal = unit_retirement.retirement_journal(row)
         actions: list[object] = []
+        deliver_request = False
 
         def lose_retire(args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT,
                         *, propagate_timeout: bool = False) -> tuple[int, str]:
@@ -577,6 +578,8 @@ class RetireUnitTests(RetireUnitFixture):
                 actions.append(action)
                 if action == shutdown.RetirementRun.RETIRE.value:
                     self.assertTrue(journal.is_file())
+                    if deliver_request:
+                        _ = self.remote_call(args, stdin, limit, propagate_timeout=propagate_timeout)
                     return 255, ""
             return self.remote_call(args, stdin, limit, propagate_timeout=propagate_timeout)
 
@@ -590,6 +593,15 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(staff.authority_snapshot(), before)
         self.assertEqual(self.stops(), [])
         self.assertTrue(journal.is_file())
+
+        deliver_request = True
+        with (mock.patch.object(shutdown, "run_remote", side_effect=lose_retire),
+              mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure"))):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("Remote cleanup is incomplete", output)
+        self.assertNotIn("Cannot confirm retirement", output)
+        self.assertIsNone(staff.by_id(row.id))
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn("alpha retired", output)
@@ -794,15 +806,30 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertFalse(journal.exists())
         self.assertFalse(worktree_journal.exists())
 
-    def test_remote_retirement_refuses_to_lose_duties_on_an_older_host(self) -> None:
+    def test_remote_retirement_moves_duties_for_an_older_host(self) -> None:
+        for failure in ("none", "retire-check", "retire", "second move", "lock"):
+            with self.subTest(failure=failure):
+                case = RetireUnitTests()
+                case.setUp()
+                try:
+                    case.check_older_host_retirement(failure)
+                finally:
+                    case.doCleanups()
+
+    def check_older_host_retirement(self, failure: str) -> None:
         row = self.move_to_other_machine()
         duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        extra = staff.Duty.SIMPLIFY_REPORTS
         _ = staff.move_duty(duty, row.id)
+        if failure == "second move":
+            _ = staff.move_duty(extra, row.id)
         before = staff.authority_snapshot()
-        holder = before.by_id(row.id)
         parent = before.parent_of(row)
-        assert holder is not None and parent is not None
-        actions: list[object] = []
+        assert parent is not None
+        journal = unit_retirement.retirement_journal(row)
+        lock = journal.with_suffix(".lock")
+        requests: list[dict[str, object]] = []
+        refuse = failure
 
         def older_host(args: list[str], stdin: str = "",
                        limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
@@ -810,26 +837,68 @@ class RetireUnitTests(RetireUnitFixture):
                 return self.remote_call(args, stdin, limit)
             payload = cast(dict[str, object], json.loads(stdin))
             action = payload["action"]
-            actions.append(action)
             if action == "retire":
-                # The old host removes the row and ignores the requested duty transfer.
-                staff.remove_unit_for_retirement(holder, parent, before.children(row.id, "worker"), "a" * 32)
-                return 1, ""
-            code, output = self.remote_call(args, stdin, limit)
+                requests.append(payload.copy())
+            if action == "retire-check" or action == refuse:
+                code = int(action == refuse)
+                return code, json.dumps({
+                    "code": code, "identity": row.id, "session": row.current_session,
+                    "machine": "mac", "worktree": str(self.worktree), "output": "refused" if code else "",
+                })
+            _ = payload.pop("duty_to", None)
+            code, output = self.remote_call(args, json.dumps(payload), limit)
             reply = cast(dict[str, object], json.loads(output))
-            self.assertEqual(code, 0, output)
-            del reply["retirement_protocol"]
+            _ = reply.pop("retirement_protocol", None)
             return code, json.dumps(reply)
 
+        move = staff.move_duty
+
+        def stop_second_move(duty: staff.Duty, to: str, *, expected_holder: staff.StaffId | None = None) -> staff.DutyMove:
+            if duty == extra:
+                raise staff.StaffRefused("fixture second move failed")
+            return move(duty, to, expected_holder=expected_holder)
+
         with mock.patch.object(shutdown, "run_remote", side_effect=older_host):
-            code, output = self.retire("--duty-to", parent.id, "--duty-to", f"{duty}={parent.id}")
-        self.assertEqual(code, 1, output)
-        self.assertEqual(actions, ["retire-check"])
-        self.assertIn("Update the retirement command on mac", output)
-        self.assertIn(f"agents retire {row.id} --duty-to {parent.id} --duty-to {duty}={parent.id}", output)
-        self.assertEqual(staff.authority_snapshot(), before)
-        self.assertFalse(unit_retirement.retirement_journal(row).exists())
-        self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
+            with ExitStack() as attempt:
+                if failure == "second move":
+                    _ = attempt.enter_context(mock.patch.object(staff, "move_duty", side_effect=stop_second_move))
+                if failure == "lock":
+                    _ = self.staff.staff_config(lock_seconds=0.01)
+                    lock.parent.mkdir(parents=True, exist_ok=True)
+                    stream = attempt.enter_context(lock.open("w"))
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                code, output = self.retire("--duty-to", parent.id, "--duty-to", f"{duty}={parent.id}")
+            if failure != "none":
+                self.assertEqual(code, 1, output)
+                self.assertFalse(journal.exists())
+                self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / journal.name).exists())
+                if failure in ("retire-check", "lock"):
+                    self.assertEqual(staff.authority_snapshot(), before)
+                    self.assertEqual(self.stops(), [])
+                    if failure == "lock":
+                        self.assertIn(f"Another retirement of {row.id} is in progress. Run agents retire {row.id} again.", output)
+                    self.assertEqual(requests, [])
+                    return
+                current = staff.authority_snapshot()
+                self.assertEqual(staff.duty_holder(current, duty), replace(parent, duties=(duty,)))
+                refuse = "none"
+                if failure == "second move":
+                    self.assertIn("Retirement is incomplete", output)
+                    self.assertNotIn("Retirement removed nothing", output)
+                    self.assertEqual(staff.duty_holder(current, extra), replace(row, duties=(extra,)))
+                    code, output = self.retire("--duty-to", parent.id)
+                else:
+                    self.assertEqual(current.by_id(row.id), row)
+                    code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(requests), 2 if failure == "retire" else 1)
+        for request in requests:
+            self.assertEqual(request["duty_to"], [])
+            self.assertIn(row.to_json(), cast(list[object], request["rows"]))
+        final_record = staff.authority_snapshot()
+        self.assertIsNone(final_record.by_id(row.id))
+        self.assertEqual(staff.duty_holder(final_record, duty), final_record.by_id(parent.id))
+        self.assertFalse(lock.exists())
 
     def test_legacy_mirror_check_preserves_the_old_callers_status_codes(self) -> None:
         before = staff.authority_snapshot()
