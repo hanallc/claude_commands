@@ -15,7 +15,7 @@
 [[ -n "${LINT_INVOKE_SOURCED:-}" ]] && return 0
 
 BUILD_FOLDERS_SCRIPT="$(cd -- "${BASH_SOURCE[0]%/*}/../lib" && pwd)/build_folders.py"
-# The Mac runs have no TMPDIR, so their run folder is in the target folder of the checkout.
+# Native Mac offload sets TMPDIR to the private folder of the run.
 LINT_TEMP_PARENT="${TMPDIR:-${CARGO_TARGET_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/target}}"
 [[ "$LINT_TEMP_PARENT" == /* ]] || LINT_TEMP_PARENT="$PWD/$LINT_TEMP_PARENT"
 if [[ ! -d "$LINT_TEMP_PARENT" ]]; then
