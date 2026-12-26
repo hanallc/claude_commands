@@ -289,6 +289,14 @@ class ResultTests(unittest.TestCase):
         expected = {"review_id": "review:scan", "draft": "draft:scan", "sha256": "proof:scan"}
         self.assertEqual(actual, {"question_registration": json.dumps(["north", "open", expected])})
 
+    def test_the_evidence_of_a_question_tells_only_if_each_table_has_rows(self) -> None:
+        names = Names({}, {}, validation.START)
+        names.questions["Q12"] = "scan"
+        details: dict[str, object] = {"review_submission": {"evidence": {"rows": [1], "sections": [{"rows": []}]}}}
+        actual = names.normalize({"question_registration": json.dumps(["north", "open", details])})
+        expected = {"review_submission": {"evidence": {"sections": [{"has_rows": False}], "has_rows": True}}}
+        self.assertEqual(actual, {"question_registration": json.dumps(["north", "open", expected])})
+
     def test_outbox_preserves_the_request_without_the_session_or_style_text(self) -> None:
         names = Names({}, {}, validation.START)
         names.operation("add", validation.START)
