@@ -28,7 +28,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.copies.standing_copy_test_support import StandingCopyFixture
 
 
-OWN_COMMITS = "the copy has commits that are not on main and that no branch or other ref holds"
+OWN_COMMITS = "the copy has commits that are not on main and that no branch, tag or rescue ref holds"
 
 
 class StandingTests(StandingCopyFixture):
@@ -393,8 +393,9 @@ class StandingTests(StandingCopyFixture):
                                    ("unreadable commit", f"{entries}{self.head} {unreadable} Name <n@example.invalid> 1 +0000\tcommit: x\n",
                                     "Git could not check the reflog of the copy"),
                                    ("first entry", f"{'0' * 40} {commit} Name <n@example.invalid> 1 +0000\n",
-                                    f"no branch or other ref holds: {commit[:12]}; "),
-                                   ("no message", f"{entries}{entry}\n", f"no branch or other ref holds: {commit[:12]}; ")):
+                                    f"no branch, tag or rescue ref holds: {commit[:12]}; "),
+                                   ("no message", f"{entries}{entry}\n",
+                                    f"no branch, tag or rescue ref holds: {commit[:12]}; ")):
             with self.subTest(case=case):
                 reflog.unlink(missing_ok=True)
                 if text is not None:
@@ -421,7 +422,7 @@ class StandingTests(StandingCopyFixture):
                     _ = reflog.write_text(text + lost)
                     result = self.cli("remove", "--copy", str(tree))
                     self.assertEqual(result.returncode, 2, result.stdout)
-                    self.assertIn(f"no branch or other ref holds: {commits[0][:12]}; ", result.stderr)
+                    self.assertIn(f"no branch, tag or rescue ref holds: {commits[0][:12]}; ", result.stderr)
                     self.assertTrue((tree / "tracked.txt").is_file())
 
     def test_both_remove_commands_remove_a_clean_copy(self) -> None:

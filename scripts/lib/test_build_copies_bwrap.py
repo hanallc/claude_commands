@@ -8,6 +8,7 @@ import tempfile
 from typing import cast
 import unittest
 
+from scripts.lib import git_files
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory
 from scripts.lint import sweep
 
@@ -140,10 +141,16 @@ class NumberedCopyRemovalProofTests(unittest.TestCase):
         before = {root: inventory(sandbox.host_path(root)) for root in LINUX_PRIVATE_PATHS}
         outside = sandbox.outside.read_bytes()
 
+        copies = sandbox.build / "proof/unit"
+        removed = ("1", "8", "9", "12")
+        worktrees = sandbox.home / "rust/proof/.git/worktrees"
+        registrations = tuple(
+            git_files.linked_registration_path(copies / name, sandbox.host_path(copies / name / ".git").read_text())
+            for name in removed
+        )
         result = sandbox.python("-c", SWEEP, str(LINUX_CHECKOUT))
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
-        copies = sandbox.build / "proof/unit"
         self.assertIn(f"removed numbered copy {str(copies / '1')!r}", printed)
         self.assertIn("the worktree has tracked or untracked changes", printed)
         self.assertIn("pid 18 works in it", printed)
@@ -155,20 +162,20 @@ class NumberedCopyRemovalProofTests(unittest.TestCase):
             self.assertIn(f"kept {str(copies / str(number))!r}: the copy has commits that are not on main", printed)
         self.assertIn(f"kept {str(copies / '10')!r}: no build tool makes these names: notes.txt", printed)
         self.assertIn(f"kept {str(copies / '11')!r}: the folder contains Git metadata", printed)
-        removed = ("1", "8", "9", "12")
         for name in removed[1:]:
             self.assertIn(f"removed numbered copy {str(copies / name)!r}", printed)
             self.assertFalse(sandbox.host_path(copies / name).exists())
 
         permitted = (
             *(copies / (name + suffix) for name in removed for suffix in ("", ".lock", ".lease.json")),
-            sandbox.home / "rust/proof/.git/worktrees",
+            *registrations,
             sandbox.home / "buildlog", sandbox.home / "sweep", sandbox.home / ".local/state/removal-lists",
         )
         for root, entries in before.items():
             with self.subTest(root=root):
                 after = inventory(sandbox.host_path(root))
                 changes = {root / path for path in entries.keys() | after.keys() if entries.get(path) != after.get(path)}
+                changes.discard(worktrees)
                 self.assertEqual({path for path in changes if not any(path.is_relative_to(p) for p in permitted)}, set())
         self.assertEqual(sandbox.outside.read_bytes(), outside)
 

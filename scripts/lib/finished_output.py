@@ -2438,8 +2438,15 @@ def check_numbered_checkout(path: Path, location: Path,
             if copy := checkout_lint_copy_keep(location):
                 raise CopyCheckoutKept(copy)
             target = location / "target"
-            if removal_guard.is_real_directory(target) and (unknown := unknown_names_keep(target)):
-                raise CopyCheckoutKept(unknown)
+            try:
+                mode = target.lstat().st_mode
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise CopyCheckoutKept(f"cannot inspect target: {removal_guard.single_line(error)}") from error
+            else:
+                if not stat.S_ISLNK(mode) and (unknown := unknown_names_keep(target)):
+                    raise CopyCheckoutKept(unknown)
         if isinstance(reason, checkout_safety.CheckedRetiredHead):
             return reason
     if reason is not None:

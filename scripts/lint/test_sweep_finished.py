@@ -3414,6 +3414,16 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 send.assert_called_once_with(((path, reason),), mock.ANY)
         self.assertNotIn('"copy release"', self.records())
 
+    def test_numbered_copy_with_an_ignored_file_named_target_stays(self) -> None:
+        path = self.idle_copy(1)
+        _ = (self.source / ".git/info/exclude").write_text("/target\n")
+        target = path / "target"
+        target.rmdir()
+        _ = target.write_text(CANARY)
+        with self.assertRaisesRegex(finished_output.CopyCheckoutKept, "cannot read the output: .*target"):
+            _ = finished_output.check_numbered_checkout(path, path, lambda _, reason: self.fail(reason.value),
+                                                       delete_started=False)
+
     def test_expired_copy_with_a_lint_copy_stays(self) -> None:
         listed, late, nested = self.idle_copy(1), self.idle_copy(2), self.idle_copy(3)
         # Git status shows no empty folder.
@@ -3590,7 +3600,8 @@ sys.exit(status)
             return finished_output.check_numbered_checkout(path, path, observed.__setitem__, delete_started=False, retired=True)
 
         observed: dict[Path, checkout_safety.WorktreeKeepReason] = {}
-        with self.assertRaisesRegex(finished_output.CopyCheckoutKept, f"no branch or other ref holds: {other[:12]}; owner: unit"):
+        with self.assertRaisesRegex(finished_output.CopyCheckoutKept,
+                                    f"no branch, tag or rescue ref holds: {other[:12]}; owner: unit"):
             _ = check()
         self.assertEqual(observed, {path: checkout_safety.WorktreeKeepReason.OWN_COMMITS})
         _ = worktrees.git(self.source, "branch", "saved", other)

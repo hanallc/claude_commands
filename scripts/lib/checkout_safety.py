@@ -217,7 +217,7 @@ class WorktreeKeepReason(Enum):
     RESCUE_FAILED = "Git could not preserve the commits"
     HEAD_CHANGED = "the checkout HEAD changed after the save"
     COMMIT_UNTOLD = "no message names its commit"
-    OWN_COMMITS = "the copy has commits that are not on main and that no branch or other ref holds"
+    OWN_COMMITS = "the copy has commits that are not on main and that no branch, tag or rescue ref holds"
     REFLOG_UNAVAILABLE = "Git could not check the reflog of the copy"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
