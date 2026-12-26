@@ -15929,7 +15929,7 @@ def _review_cli_fields(draft: NewItemDraft | review.QuestionKey, changes: ItemCh
     A call that sends a field with an earlier refusal gets no model review. A save clears the
     refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
     A new item clears every refusal of its draft.
-    The refusal ends with one line that names each length limit and each fixed rule, so the corrected call can keep them.
+    The refusal ends with the length limits and the fixed rules that apply to this call.
     """
     fields = _cli_review_texts(changes, add_evidence)
     limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
@@ -15953,7 +15953,8 @@ def _review_cli_fields(draft: NewItemDraft | review.QuestionKey, changes: ItemCh
         # The command prints the refusal on one line, so the last finding ends before the limits start.
         findings = "\n".join(reasons)
         end = "" if findings.endswith((".", "?", "!")) else "."
-        raise ListError("\n".join(filter(None, (findings + end, text_limit_words(), console_text.FIXED_RULES))))
+        rules = console_text.FIXED_RULES_AFTER_REFUSAL if spent else console_text.FIXED_RULES
+        raise ListError("\n".join(filter(None, (findings + end, text_limit_words(), rules))))
     return keys
 
 

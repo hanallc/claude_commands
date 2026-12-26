@@ -68,9 +68,9 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
-REFUSAL_LIMITS = ("Keep the length limits: --title 200 characters, --latest-status 80 characters, --next-step 72 characters, "
-                  + "--description 80 characters, --evidence 90 characters per line, --add-evidence 90 characters per line. "
-                  + console_text.FIXED_RULES)
+LENGTH_LIMITS = ("Keep the length limits: --title 200 characters, --latest-status 80 characters, --next-step 72 characters, "
+                 + "--description 80 characters, --evidence 90 characters per line, --add-evidence 90 characters per line. ")
+REFUSAL_LIMITS = LENGTH_LIMITS + console_text.FIXED_RULES
 LIST_ROW_EXAMPLES = Path(__file__).with_name("fixtures") / "list_rows"
 LIST_CACHE_SETTINGS = "# whole: 1..\ndetail_cache_bytes=16777216\n# whole: 1..\nprojection_cache_rows=8192\n"
 
@@ -4084,7 +4084,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertIn("omit-file-path: /tmp/proof.txt", step)
                 self.assertTrue("Name the fix." in status and "Name the fix." in step, errors)
                 self.assertEqual("Keep the length limits:" + limits, REFUSAL_LIMITS + "\n")
-                # One model call for each sent field, and none for the corrected call.
+                self.assertEqual(reader.call_count, fields)
+                self.assertIn("point-at-most-three-sentences", limits)
+                code, _, errors = self.command(*command, "--latest-status", four, "--next-step", "Read /tmp/proof.txt.")
+                self.assertEqual(code, 1)
+                findings, _, rules = errors.partition("Keep the fixed rules:")
+                self.assertIn("omit-file-path: /tmp/proof.txt", findings)
+                self.assertIn("omit-file-path", rules)
+                self.assertNotIn("point-at-most-three-sentences", rules)
+                # The model checks each field once.
                 self.assertEqual(reader.call_count, fields)
                 self.assertEqual(self.command(*command, "--latest-status", four, "--next-step", "It merges today.")[::2],
                                  (0, ""))
@@ -5269,7 +5277,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (working, "--latest-status", "x" * (limit + 1),
              f"latest_status: --latest-status limit is {limit} characters. write it for nate: two short sentences. {REFUSAL_LIMITS}"),
             (working, "--next-step", "Read /tmp/proof.txt.",
-             f"next_step: Revise the list field draft. omit-file-path: /tmp/proof.txt. {REFUSAL_LIMITS}"),
+             "next_step: Revise the list field draft. omit-file-path: /tmp/proof.txt. "
+             + LENGTH_LIMITS + console_text.FIXED_RULES_AFTER_REFUSAL),
             (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
         )
         with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):

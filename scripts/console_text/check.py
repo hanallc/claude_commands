@@ -73,7 +73,14 @@ def _quoted_word(match: re.Match[str]) -> str:
     return "Q"
 
 
-def _length_failures(text: str, kind: Kind) -> list[review.RuleFailure]:
+_SENTENCE_RULE = "point-at-most-three-sentences"
+
+
+def _without_sentence_limit(failures: tuple[review.RuleFailure, ...]) -> tuple[review.RuleFailure, ...]:
+    return tuple(failure for failure in failures if failure.rule != _SENTENCE_RULE)
+
+
+def _first_point(text: str, kind: Kind) -> str:
     blocks = re.split(r"\n[ \t]*\n", text.strip())
     point_index = int(len(blocks) > 1 and (kind == "question" or blocks[0].startswith("#")))
     if blocks[point_index].strip("* ").casefold() == "the point" and len(blocks) > point_index + 1:
@@ -81,13 +88,20 @@ def _length_failures(text: str, kind: Kind) -> list[review.RuleFailure]:
     point = blocks[point_index]
     if kind == "question" and (_ITEM.match(point) or point.startswith(("Choices:", "Recommended:"))):
         point = blocks[0]
-    failures: list[review.RuleFailure] = []
+    return point
+
+
+def _sentence_count(point: str) -> int:
     counted = _QUOTED.sub(_quoted_word, point)
     sentences = len(_SENTENCE_END.findall(counted))
     if _SENTENCE_END.split(counted)[-1].strip():
         sentences += 1
-    if sentences > 3:
-        failures.append(review.RuleFailure("point-at-most-three-sentences", point))
+    return sentences
+
+
+def _length_failures(text: str, kind: Kind) -> list[review.RuleFailure]:
+    points = text.splitlines() if kind == "image caption" else [_first_point(text, kind)]
+    failures = [review.RuleFailure(_SENTENCE_RULE, point) for point in points if _sentence_count(point) > 3]
     choices = _YES_NO.search(text)
     if choices and choices[1].casefold() != choices[2].casefold():
         facts = [line for line in text[:choices.start()].splitlines() if _ITEM.match(line)]
@@ -293,10 +307,9 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
                  key: review.QuestionKey | None, *, list_item: str | None = None, runner: review.ProcessRunner | None = None,
                  caller_refused: bool = False,
                  accepted_lines: Collection[str] = ()) -> review.QuestionOutcome:
-    """Refuse a keyed draft one time at most. A fixed rule refuses each draft that breaks it.
+    """Give model feedback once per key, even when a fixed rule fails.
 
-    A fixed-rule refusal is the one refusal too, and it also gives the model findings (List 2474).
-    The next draft that keeps the fixed rules is accepted.
+    Check fixed rules on each call. Skip the sentence limit for a corrected caption.
     The model gives no finding on the accepted lines, which an earlier check of the same request accepted (List 2237).
     """
     failures = _draft_failures(draft, kind, list_item) if kind == "image caption" else ()
@@ -307,9 +320,11 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
         return review.QuestionAccepted(draft.text)
     if kind != "image caption":
         failures = _draft_failures(draft, kind, list_item)
-    fixed = review.QuestionReviewFailed(draft.text, (), failures, model_refusal=False)
     marker = _refusal_path(key) if key is not None else None
     refused_before = marker is not None and marker.is_file()
+    if refused_before and kind == "image caption":
+        failures = _without_sentence_limit(failures)
+    fixed = review.QuestionReviewFailed(draft.text, (), failures, model_refusal=False)
     if failures and (key is None or refused_before):
         if key is not None:
             review.save_question_review(key, fixed)
@@ -393,9 +408,11 @@ class ConsoleRefusal:
 
 # A model refusal names the fixed rules too. An edit for the model findings then keeps them, so a
 # second refusal of the edited text names no rule that the first refusal did not name (List 2474).
-FIXED_RULES = ("Keep the fixed rules: point-at-most-three-sentences (at most 3 sentences in the first block), "
-               "yes-no-at-most-three-fact-lines, omit-file-path, omit-commit-hash, omit-session-id, omit-run-id "
-               "and command-for-user-only.")
+_OTHER_RULES = ("yes-no-at-most-three-fact-lines, omit-file-path, omit-commit-hash, omit-session-id, omit-run-id "
+                "and command-for-user-only.")
+FIXED_RULES = (f"Keep the fixed rules: {_SENTENCE_RULE} (at most 3 sentences in the first block "
+               f"or on each line of a picture caption), {_OTHER_RULES}")
+FIXED_RULES_AFTER_REFUSAL = f"Keep the fixed rules: {_OTHER_RULES}"
 
 
 def _model_refused(held: HeldDraft) -> bool:
@@ -468,8 +485,7 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
 
 def check_corrected_list_field(text: str) -> review.QuestionOutcome:
     """After one List add or update refusal, keep all fixed checks except the sentence limit."""
-    failures = tuple(failure for failure in fast_check(text, "list field")
-                     if failure.rule != "point-at-most-three-sentences")
+    failures = _without_sentence_limit(fast_check(text, "list field"))
     if failures:
         return review.QuestionReviewFailed(text, (), failures, model_refusal=False)
     return review.QuestionAccepted(text)

@@ -23,6 +23,12 @@ class ConsoleTextCheckTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
         self.enterContext(unavailable_console_rewrite())
 
+    def test_first_caption_check_quotes_only_the_line_with_four_sentences(self) -> None:
+        line = "Look for: Open the card. Select a date. Press Save. The card closes."
+        caption = f"The card shows the date.\n{line}\nDecision: Approve the date position."
+        self.assertEqual(check.fast_check(caption, "image caption"),
+                         (review.RuleFailure("point-at-most-three-sentences", line),))
+
     def test_image_caption_requires_no_work_history(self) -> None:
         words = ("Item 585", "List 585", "L585", "l2929u", "merge", "On main", "branch", "commit",
                  "tip", "gate", "phase", "whole-item")

@@ -433,6 +433,28 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main([*command, "--title", caption]), 0)
         self.assertEqual([record["title"] for record in images.records(self.root)], [caption])
 
+    def test_register_stores_a_caption_with_six_sentences_on_separate_lines(self) -> None:
+        record = images.register(self.shot, "The card shows both labels.", self.owner_id(), "Change sdlc/C9",
+                                 look_for=("The date appears first.", "The name appears below the date."),
+                                 review_brief={"purpose": "Identify the card.",
+                                               "changes": "The card shows the date.",
+                                               "decision": "Approve the date position."})
+        self.assertEqual(images.records(self.root), [record])
+
+    def test_corrected_caption_skips_only_the_sentence_limit_and_model(self) -> None:
+        refused = review.QuestionReviewFailed("", ("Name the card.",))
+        with patch.object(review, "review_question", return_value=refused) as reader:
+            with self.assertRaisesRegex(ValueError, "Name the card"):
+                _ = self.register("Cards")
+            with self.assertRaisesRegex(ValueError, 'Replace "On main"'):
+                _ = self.register("On main the card shows a date.")
+            with self.assertRaisesRegex(ValueError, "omit-file-path: /tmp/card.png"):
+                _ = self.register("Read /tmp/card.png.")
+            self.assertEqual(images.records(self.root), [])
+            record = self.register("The date card", look_for=("Open it. Select a date. Press Save. The card closes.",))
+            reader.assert_called_once()
+        self.assertEqual(images.records(self.root), [record])
+
     def test_a_title_limit_refusal_is_the_one_refusal(self) -> None:
         """List 2237: the title limit refusal also gives the review, and the next title that keeps the limit is stored."""
         refused = review.QuestionReviewFailed("", ("Name the card.",))
