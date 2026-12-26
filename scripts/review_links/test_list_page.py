@@ -5790,6 +5790,7 @@ addEventListener('load',async()=>{
         self.assertRegex(self.render_sequence_detail(item), r"See item <a [^>]+>62</a> and <a [^>]+>#gpuhana</a>")
 
     def test_delivery_lines_and_log_fields_match_the_saved_references(self) -> None:
+        before = self.add("The earlier task", number=5)
         item = self.add("Show separate fields", number=71)
         target = self.add("The target", number=2275)
         _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
@@ -5806,6 +5807,16 @@ addEventListener('load',async()=>{
                 card = self.render_sequence_detail(shown).split(place, 1)[1].split("</section>", 1)[0]
                 labels = re.findall(r'<a class="list-number-reference"[^>]*>#([^<]+)</a>', card)
                 self.assertEqual(labels, [str(facts[0][0]), facts[1][0]])
+
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for dependency in (before, target):
+            with self.subTest(after=dependency.number):
+                after = list_records.ItemDependency(dependency.number, the_list.AFTER_CONDITION)
+                change = list_records.FieldChange("Updated", {"blocked_by": (after,)})
+                task = replace(item, log=(list_records.ItemChange(NOW, change, "nate"),))
+                entry = list_page.ListRecord(MORTY.id, task)
+                self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), ([dependency.number], []))
+                self.assertRegex(self.render_sequence_detail(task), rf"After</dt><dd>item <a [^>]+>{dependency.number}</a>")
 
     def test_each_text_of_an_item_links_existing_items_and_tags(self) -> None:
         """List 2268 and List 2517: a missing item or tag, code and a URL get no link."""
@@ -5978,6 +5989,16 @@ addEventListener('load',async()=>{
             self.assertTrue(list(list_page.field_markups(entry, list_page.facts_log(entry))))
             with self.assertRaisesRegex(ValueError, "The record is damaged."):
                 _ = self.render_sequence_detail(imported)
+
+        key = investigation.investigation_record_key(study)
+        report = list_records.ListReport(list_records.ReportKind.INVESTIGATION, key, "See item 62.")
+        history = dict(investigation.history_fields(replace(study, title="Read item 71"), report))
+        for missing, numbers in (("", [62, 71]), ("review_log", [62])):
+            with self.subTest(missing=missing):
+                fields = {name: value for name, value in history.items() if name != missing}
+                moved = replace(imported, reviews=(), report=report, record_details={key: fields})
+                entry = list_page.ListRecord(MORTY.id, moved)
+                self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), (numbers, []))
 
     def test_a_card_changes_when_an_item_or_a_tag_that_its_status_names_changes(self) -> None:
         target = self.add("The named item", number=62)

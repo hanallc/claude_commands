@@ -173,6 +173,7 @@ class ItemLinkTests(unittest.TestCase):
             ("list 2262", (2262,), f"list {anchor}2262</a>"),
             ("review item 2262.", (2262,), f"review item {anchor}2262</a>."),
             ("Lists 1079 and 1112", (1079, 1112), f"Lists {link1079} and {link1112}"),
+            ("Lists 1079 and 1112(1.5s)", (1079, 1112), f"Lists {link1079} and {link1112}(1.5s)"),
             ("Lists 1079, 9999, and 1112", (1079, 9999, 1112), f"Lists {link1079}, 9999, and {link1112}"),
             ("items 1079-1112.", (1079, 1112), f"items {link1079}-{link1112}."),
             ("items 120", (120,), f"items {low_link(120, '120')}"),

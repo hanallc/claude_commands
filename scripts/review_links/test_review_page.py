@@ -132,10 +132,10 @@ class ReviewPageTests(ReviewPageFixture):
         for form, text in (('saved', saved), ('old', old)):
             for paragraphs in (False, True):
                 with self.subTest(form=form, paragraphs=paragraphs):
-                    markup = list_page.exchange_question_html(text, None, paragraphs=paragraphs).encode()
+                    markup = list_page.exchange_question_html(text, str, paragraphs=paragraphs).encode()
                     self.assert_command_only_in_closed_detail(markup, command)
                     self.assertIn(b'The archive needs the file.', markup)
-        plain = list_page.exchange_question_html('Run this?\n\n```\nls\n```', None)
+        plain = list_page.exchange_question_html('Run this?\n\n```\nls\n```', str)
         self.assertNotIn('refusal-command', plain)
 
     def test_filed_question_uses_its_actual_studio_keeper_in_the_dialog(self) -> None:

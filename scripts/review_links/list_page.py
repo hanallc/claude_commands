@@ -938,7 +938,8 @@ class VisibleLogField(NamedTuple):
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
                    visible_fields: Sequence[VisibleLogField], *, unread: bool = False,
-                   definition: workflow.Definition, use_new_model: bool, link: Callable[[str], str]) -> str:
+                   definition: workflow.Definition, model: list_settings.Model | Literal["both"],
+                   link: Callable[[str], str]) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -965,9 +966,12 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                                 if field == "needs_me_sentence" else FIELD_LABELS[label_field])
                 label = names.role_label(label_field, heading_word)
                 text = log_field_html(field, value, today, names, evidence_id, record, definition=definition)
-                if field == "blocked_by" and use_new_model and list_records.item_type(record.item) is list_records.ItemType.TASK:
+                if (field == "blocked_by" and model is not list_settings.Model.OLD
+                        and list_records.item_type(record.item) is list_records.ItemType.TASK):
                     dependencies = cast(tuple[list_records.ItemDependency, ...], value)
                     if dependencies and all(link.condition == the_list.AFTER_CONDITION for link in dependencies):
+                        if model == "both":
+                            _ = link(text)
                         label = "After"
                         text = item_names(tuple(link.number for link in dependencies))
                     else:
@@ -1085,7 +1089,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
              unread_answers: frozenset[list_records.UnreadAnswerId], *,
              extra_rows: Sequence[tuple[datetime, str]] = (), link: Callable[[str], str] = str,
              shown_filed_answers: Collection[list_records.ReturnedAnswerId] = (),
-             show_list_questions: bool = False, model: list_settings.Model | Literal["read"] = "read",
+             show_list_questions: bool = False, model: list_settings.Model | Literal["read", "both"] = "read",
              definition: workflow.Definition = workflow.FIXED) -> ItemLog:
     item = record.item
     row_id = html.escape(record.key.replace("/", "-"), quote=True)
@@ -1093,7 +1097,9 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     answer_entries: dict[str, list_records.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[list_records.ItemChange] = []
-    use_new_model = new_model(record.keeper) if model == "read" else model is list_settings.Model.NEW
+    if model == "read":
+        model = list_settings.read_model(list_records.folder(record.keeper))
+    use_new_model = model is list_settings.Model.NEW
     asked = asked_words(item)
     kept_unread = ({id(change) for change in list_records.unread_changes(item)}
                    if the_list.question_read_kept_updates(item) else set[int]())
@@ -1131,7 +1137,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                     and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):
                 continue
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
-                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model, link=link)
+                                    unread=id(change) in kept_unread, definition=definition, model=model, link=link)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -2166,8 +2172,15 @@ def field_markups(entry: ListRecord, log: LogFacts) -> Iterator[str]:
         _ = agent_question_fields(question, texts.collect)
     for report in list_records.item_reports(item):
         yield review_page.section(report.kind.value, report.words)
-    if item.record_details:
-        texts.extend(investigation_history(entry, today, names, [], texts.collect))
+    for key in investigation.moved_keys(item):
+        history = LinkTexts()
+        try:
+            sections = investigation_history(entry, key, today, names, [], history.collect, show_report=False)
+        except (KeyError, TypeError, ValueError):
+            # The open card reports the damage. Keep the other records in the index.
+            continue
+        yield from sections
+        yield from history
     yield from texts
     if item.state is list_records.ItemState.CLOSED:
         for key in linked_review_keys(item):
@@ -2180,10 +2193,10 @@ def field_markups(entry: ListRecord, log: LogFacts) -> Iterator[str]:
 
 
 def facts_log(entry: ListRecord) -> LogFacts:
-    """Collect each log field before the renderer joins the fields. The old model shows all fields."""
+    """Collect each log field once. Collect both forms of a Task dependency."""
     names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
     texts = LinkTexts()
-    log = item_log(entry, datetime.now(UTC), names, frozenset(), model=list_settings.Model.OLD, link=texts.collect)
+    log = item_log(entry, datetime.now(UTC), names, frozenset(), model="both", link=texts.collect)
     return LogFacts(texts, log.url_candidates)
 
 
@@ -3578,42 +3591,41 @@ def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames
     return f"Answered by {who}."
 
 
-def investigation_history(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                          rows: list[tuple[datetime, str]], link: Callable[[str], str]) -> list[str]:
-    """Show each moved report and put its original owner and events in the item log."""
+def investigation_history(entry: ListRecord, key: str, today: datetime, names: staff_names.StaffNames,
+                          rows: list[tuple[datetime, str]], link: Callable[[str], str], *, show_report: bool) -> list[str]:
+    """Show one moved report and put its original owner and events in the item log."""
     item = entry.item
     sections: list[str] = []
-    for key in investigation.moved_keys(item):
-        record = investigation.item_record(item, entry.destination, key, read_proof=False)
-        report = investigation.investigation_report(item, key)
-        if report is not list_records.ask_report(item):
-            sections.append(review_page.section(report.kind.value, report.words))
-        if record.question != report.words:
-            sections.append(review_page.section("Question", record.question))
-        source = (f"submission/{record.kind}/{record.submission.request_id}"
-                  if isinstance(record.submission, new_item_dialog.ReviewSubmission) else key)
-        filed_answers = {exchange.answer.text for exchange in item.filed_exchanges
-                         if exchange.source_key == source and isinstance(exchange.answer, list_exchange.ExchangeAnswer)}
-        if record.answer and record.answer not in filed_answers:
-            sections.append(review_page.answer_section(record.answer))
-        if isinstance(record.submission, new_item_dialog.ReviewSubmission):
-            sections.append(review_page.submission_assets(key, record.submission))
-        if record.state is investigation.InvestigationState.OPEN and record.waiting_why:
-            sections.append(review_page.waiting_reason_html(record.waiting_why))
-        zone = user_zone()
-        filed = review_items.aware(datetime.fromisoformat(record.filed), zone)
-        prefix = html.escape(key, quote=True)
-        owner = names.html(record.source_owner, names.members.page_name(record.source_owner))
-        body = f" <small>— {owner}</small>" + item_text_html(record.title)
-        rows.append((filed, log_row(prefix, filed, link(body), today)))
-        for index, event in enumerate(record.log):
-            if event.words.startswith("Answer: ") and event.words[8:] in filed_answers | {record.answer}:
-                continue
-            speaker = names.html(event.who, names.members.page_name(event.who))
-            body = f" <small>— {speaker}</small>" + pasted_image.render_joined_words(
-                event.words, lambda words: item_text_html(words, paragraphs=True))
-            moment = review_items.aware(event.time, zone)
-            rows.append((moment, log_row(f"{prefix}-{index}", moment, link(body), today)))
+    record = investigation.item_record(item, entry.destination, key, read_proof=False)
+    report = investigation.investigation_report(item, key)
+    if show_report and report is not list_records.ask_report(item):
+        sections.append(review_page.section(report.kind.value, report.words))
+    if record.question != report.words:
+        sections.append(review_page.section("Question", record.question))
+    source = (f"submission/{record.kind}/{record.submission.request_id}"
+              if isinstance(record.submission, new_item_dialog.ReviewSubmission) else key)
+    filed_answers = {exchange.answer.text for exchange in item.filed_exchanges
+                     if exchange.source_key == source and isinstance(exchange.answer, list_exchange.ExchangeAnswer)}
+    if record.answer and record.answer not in filed_answers:
+        sections.append(review_page.answer_section(record.answer))
+    if isinstance(record.submission, new_item_dialog.ReviewSubmission):
+        sections.append(review_page.submission_assets(key, record.submission))
+    if record.state is investigation.InvestigationState.OPEN and record.waiting_why:
+        sections.append(review_page.waiting_reason_html(record.waiting_why))
+    zone = user_zone()
+    filed = review_items.aware(datetime.fromisoformat(record.filed), zone)
+    prefix = html.escape(key, quote=True)
+    owner = names.html(record.source_owner, names.members.page_name(record.source_owner))
+    body = f" <small>— {owner}</small>" + item_text_html(record.title)
+    rows.append((filed, log_row(prefix, filed, link(body), today)))
+    for index, event in enumerate(record.log):
+        if event.words.startswith("Answer: ") and event.words[8:] in filed_answers | {record.answer}:
+            continue
+        speaker = names.html(event.who, names.members.page_name(event.who))
+        body = f" <small>— {speaker}</small>" + pasted_image.render_joined_words(
+            event.words, lambda words: item_text_html(words, paragraphs=True))
+        moment = review_items.aware(event.time, zone)
+        rows.append((moment, log_row(f"{prefix}-{index}", moment, link(body), today)))
     return sections
 
 
@@ -3683,7 +3695,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     shown_cards, logged_rows = shown_question_cards(cards)
     evidence_sections = [report_evidence]
     if item.record_details and (plan_shown or not item.display_only):
-        evidence_sections.extend(investigation_history(entry, today, names, logged_rows, link))
+        for key in investigation.moved_keys(item):
+            evidence_sections.extend(investigation_history(entry, key, today, names, logged_rows, link, show_report=True))
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
     show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
