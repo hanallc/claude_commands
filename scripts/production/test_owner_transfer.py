@@ -310,6 +310,7 @@ class OwnerTransferTests(unittest.TestCase):
         return self.move()
 
     def test_units_share_one_plan(self) -> None:
+        self.enterContext(patch.dict(os.environ, USER_ZONE="Asia/Bangkok"))
         project = the_list.add(self.keeper, "Mail project", owner=self.parent.id, source="nate",
                                changes={"item_type": ItemType.ENHANCEMENT, "state": ItemState.WORKING,
                                         "eta": list_records.EtaStatus.NO_ETA_YET})
@@ -337,14 +338,20 @@ class OwnerTransferTests(unittest.TestCase):
         self.end("release")
         plan = self.item(project.number)
         self.assertEqual((first.documents, plan_document.document(plan), len(lines())), ((document,), document, 1))
-        said = "nate answered the check of the plan of {} at 2026-12-25T10:12:00+00:00: " + json.dumps(yes.words, ensure_ascii=False)
+        said = "nate answered the check of the plan of {} on Dec 25 17:12 +07: " + json.dumps(yes.words, ensure_ascii=False)
         self.assertEqual((answers(), waits()), ([(owner_transfer.SOURCE, said.format("letters"))], False))
         # The move is not an action of nate.
         moved = plan.log[len(project.log):]
         notice, = the_list.feedback_requests(plan).values()
         self.assertEqual(notice.recipient, self.parent.id)
-        self.assertEqual(notice.words, f"The owner move changed {plan.id} to a Plan. You no longer own this item.")
-        self.assertEqual([change.what for change in moved if list_records.is_page_source(change.source)], [notice])
+        self.assertEqual(notice.words, f"The owner move changed List {plan.id[1:]} to a Plan. You no longer own this item.")
+        self.assertFalse(any(list_records.is_page_source(change.source) or change.source.startswith("nate")
+                             for change in moved))
+        self.assertEqual([change.source for change in moved if change.what == notice], ["Owner move"])
+        self.assertIs(notice.origin, list_records.PageNoticeOrigin.OWNER_MOVE)
+        self.assertFalse(notice.has_user_words)
+        self.assertFalse(notice.goes_to_producer)
+        self.assertEqual(notice.form_words, "")
 
         before = self.snapshot()
         second = self.join("labels", project.number, yes)

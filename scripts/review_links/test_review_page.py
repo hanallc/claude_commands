@@ -3,7 +3,7 @@ from __future__ import annotations
 from scripts.review_links import review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, issues as issue_store, list_exchange, refused_actions, change_review,
+    list_destination, list_records, list_settings, issues as issue_store, list_exchange, refused_actions, change_review,
     change_routing, investigation, investigation_items, proposal_issue, record_store, staff, the_list,
     update_registration,
 )
@@ -1945,14 +1945,18 @@ function installCardTransport(view){
    if(options?.method==='POST') return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
    if(url==='/send-hold/'+hold){
     resultRead=true;
+    await until(()=>!row(key),'The row did not leave the page.');
+    await nextFrame(3);
     return Response.json({reason:'This send was undone.',hold_state:'undone'},{status:404,headers:{'X-Send-Hold-Outcome':'undone'}});
    }
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>resultRead && entry(key) && !currentForm(key)?.querySelector('[value="read"]')?.disabled,'Undo did not finish.');
-  check(filings.length===0 && noAlert() && currentForm(key)?.elements.feedback.value===words,
-   'A confirmed Undo keeps the words without a save failure or Bug report.');
+  await until(()=>resultRead && entry(key) && currentForm(key)?.querySelector('[value="read"]')?.disabled===false,
+   'Undo did not finish.');
+  check(filings.length===0,'A confirmed Undo files no Bug report.');
+  check(noAlert(),'A confirmed Undo shows no save failure alert.');
+  check(currentForm(key).elements.feedback.value===words,'A confirmed Undo restores the feedback words.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -2684,11 +2688,13 @@ function installCardTransport(view){
                     self.assertIn(html.escape(line), detail)
                 self.assertIn('Context remains visible.', detail)
 
-    def test_question_links_its_ask_and_context_to_the_saved_list_item(self) -> None:
+    def test_question_links_its_ask_and_context_to_the_saved_list_item_and_tag(self) -> None:
         keeper = fixture_member('producer', name='morty').id
         target = the_list.add(keeper, 'Compare <the> results', owner=self.fixture.unit.id,
                               source='test', changes={}, number=2262)
-        key = self.fixture.file_user_question(question='Can we check item 2262?\n\nUse List 2262 after 3 runs.')
+        _ = the_list.add_tag(keeper, target.id, list_records.Tag('gpuhana'), source='test')
+        key = self.fixture.file_user_question(
+            question='Can we check item 2262?\n\nUse List 2262 after 3 runs. Read #gpuhana, not #other.')
         snapshot = review_page.build_snapshot(self.root)
         with patch.object(list_records, 'load', side_effect=AssertionError('A Review body read a List item.')):
             body = snapshot.body(key).decode()
@@ -2698,6 +2704,9 @@ function installCardTransport(view){
                   ' title="Compare &lt;the&gt; results">2262</a>')
         self.assertIn(f'check item {anchor}?', body)
         self.assertIn(f'Use List {anchor} after 3 runs.', body)
+        studio = '/console/?' + urlencode({'page': 'studio', 'at.studio': page_frame.STUDIO_PAGE_PATH
+                                           + page_frame.list_tag_fragment('gpuhana')})
+        self.assertIn(f'Read <a class="list-number-reference" target="_top" href="{html.escape(studio)}">#gpuhana</a>, not #other.', body)
 
     def test_question_at_the_title_limit_shows_its_full_text_once_in_details(self) -> None:
         key = self.question()
@@ -3057,6 +3066,46 @@ function installCardTransport(view){
         for key in destinations:
             self.assertFalse(review_items.on_list(after.records[key]))
             self.assert_studio_report(after, key, page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': key}))
+
+    def test_delivered_efficiencies_share_list_reads(self) -> None:
+        def full_scans(reads: Mock) -> int:
+            all_items = list_records.AllItems.INCLUDED
+            return sum(call.kwargs.get("only_items", all_items) is all_items for call in reads.call_args_list)
+
+        keeper = fixture_member("producer", name="morty").id
+        list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.EFFICIENCY: list_settings.Route.MOVED})
+        ledger = self.fixture.temporary / "ledger.md"
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f"- **Efficiency ledger:** {ledger}\n")
+        before = review_page.build_snapshot(self.root)
+        index = the_list.handoff_index_path()
+        keys: list[str] = []
+        counts: list[tuple[int, int]] = []
+        for count in (0, 1, 4):
+            pending = [candidates.ledger_candidate(f"- 2026-11-01 tests: Faster check {n} — proposed")
+                       for n in range(len(keys), count)]
+            with redirect_stdout(io.StringIO()):
+                filed = decision_items.file_new_efficiencies(ledger, self.root / "report.md",
+                                                             pending, before.members)
+            for identity in filed:
+                _ = the_list.update(keeper, identity, {"state": list_records.ItemState.WORKING}, source="morty")
+                item = the_list.update(keeper, identity, {"state": list_records.ItemState.DELIVERED,
+                                                           "next_step": "Nothing is open."}, source="morty")
+                assert isinstance(item.report, list_records.ListReport)
+                keys.append(item.report.evidence_key)
+            self.assertEqual(len(keys), count)
+            with patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as reads:
+                refreshed = review_page.refresh_list_handoffs(
+                    before, {index: review_page.source_stamp(index)}, review_root=self.root)
+                refresh_reads = full_scans(reads)
+                reads.reset_mock()
+                full = review_page.build_snapshot(self.root)
+                full_reads = full_scans(reads)
+                counts.append((refresh_reads, full_reads))
+            for snapshot in (refreshed, full):
+                for key in keys:
+                    self.assertEqual(snapshot.list_detail_records[key].state, review_items.ReviewState.DONE)
+        self.assertEqual(counts, [(0, 1), (1, 2), (1, 2)])
 
     def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
@@ -3774,7 +3823,7 @@ function installCardTransport(view){
             snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(reads, [path])
         self.assertIn(key, snapshot.list_detail_records)
-        self.assertEqual(snapshot.item_targets[int(identity[1:])].title, 'Check the current question')
+        self.assertEqual(snapshot.item_targets.items[int(identity[1:])].title, 'Check the current question')
 
     def test_snapshot_reuses_question_history_for_a_linked_done_copy(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()

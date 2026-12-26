@@ -18,6 +18,7 @@ from typing import final, override
 from scripts.style import style_footprint
 
 from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.lib.git_test_support import make_fixture_repository
 
 
 SCRIPT = Path(__file__).with_name("style_footprint.py")
@@ -37,13 +38,7 @@ class StyleFootprintTests(unittest.TestCase):
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
-        _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
-        (fixture.repo / ".git/info").mkdir(exist_ok=True)
-        _ = fixture.git("config", "maintenance.auto", "false")
-        _ = fixture.git("config", "user.name", "Footprint tests")
-        _ = fixture.git("config", "user.email", "footprint@example.invalid")
-        _ = fixture.git("config", "commit.gpgsign", "false")
-        _ = fixture.git("config", "core.fsync", "none")
+        make_fixture_repository(cls.template_repo, "Footprint tests", "footprint@example.invalid")
         fixture.write("Cargo.toml", '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n')
 
     @override

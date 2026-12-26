@@ -189,6 +189,8 @@ WATCH_DEFAULTS = r"""sender_batch_seconds=90
 sender_cleanup_seconds=2
 delivery_reserve_seconds=10
 prompt_grace_seconds=120
+idle.restart_age_seconds=3600
+idle.bumps_per_pass=5
 login_limit_pattern=Login reached its time limit
 paused_status_pattern=\bpaus(?:e[ds]?|ing)\b
 external_wait_pattern=\b(?:wait(?:ing)?|held|holding|blocked)\b.*?\b(?:on|for)\s+(?:the\s+)?(?P<owner>.+)

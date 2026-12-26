@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.style import approved_renames
 from scripts.style.ledger_test_support import ticket_owner_id
 
+import json
 import subprocess
 import unittest
 from dataclasses import replace
@@ -20,6 +21,7 @@ from scripts.style import style_proposals
 from scripts.lib import berth_board
 from scripts.style import rules
 from scripts.style import style_ledger
+from scripts.production import staff
 from scripts.production.issues import Issue, frontmatter
 
 from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
@@ -237,9 +239,23 @@ class StylePlanTests(StylePlanFixture):
             origin = ledger.ticket_origin(ticket["id"])
             assert isinstance(origin, style_ledger.ApprovedProposal)
             self.assertEqual(len(style_plan.approved_ticket(ledger, ticket["id"], origin).findings), 3)
+            decisions = {staff.owner_path(path): frontmatter(path) for path in (first, second)}
+            requests: list[set[str]] = []
+
+            def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                requests.append(set(arguments[1:]))
+                fields = {path: decisions[path] for path in arguments[1:]}
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(fields), "")
+
             _ = second.write_text(second.read_text().replace("plan: approved", "style_answer: declined\nstyle_answer_words: rejected"))
             with self.assertRaisesRegex(style_ledger.LedgerError, "approval"):
                 _ = style_plan.approved_ticket(ledger, ticket["id"], origin)
+            # The local file says declined. The owner still approves both decisions.
+            with (mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "owner_read", new=natedev)):
+                approved = style_plan.approved_ticket(ledger, ticket["id"], origin)
+                self.assertEqual(tuple(item.finding_id for item in approved.findings), origin.finding_ids)
+                self.assertEqual(requests, [set(decisions)])
 
     def test_mechanical_restructure_uses_the_read_cap_and_respects_busy_and_declined_sites(self) -> None:
         rule = self.rule("module-structure")

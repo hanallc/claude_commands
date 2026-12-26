@@ -513,16 +513,22 @@ def runtime_observation(row: dict[str, object], at: int, *,
     if state == 'unknown' or state not in get_args(ledger.InstanceState):
         return None
     reason = instance_state_reason(row) if state in ('stopping', 'stopped', 'shutting-down', 'terminated') else ''
-    return ledger.GateRuntimeObservation(at, cast(ledger.InstanceState, state), reason)
+    transition = row.get('StateTransitionReason')
+    stop_started_at = None
+    if isinstance(transition, str) and '(' in transition:
+        with suppress(ValueError):
+            stamp = datetime.strptime(transition.rpartition('(')[2], '%Y-%m-%d %H:%M:%S GMT)')
+            stop_started_at = int(stamp.replace(tzinfo=UTC).timestamp())
+    return ledger.GateRuntimeObservation(at, cast(ledger.InstanceState, state), reason, stop_started_at)
 
 
 def termination_observations(reply: dict[str, object], at: int) -> dict[str, ledger.GateRuntimeObservation]:
-    """Read the terminated instances in the termination reply."""
+    """Read shutdown and termination observations from the AWS reply."""
     observations: dict[str, ledger.GateRuntimeObservation] = {}
     with suppress(ledger.LedgerUnavailable):
         for row in ledger.rows({'TerminatingInstances': reply.get('TerminatingInstances', [])}, 'TerminatingInstances'):
             observed = runtime_observation(row, at, state_field='CurrentState')
-            if observed is not None and observed.state == 'terminated':
+            if observed is not None and observed.state in ('shutting-down', 'terminated'):
                 observations[ledger.text(row, 'InstanceId')] = observed
     return observations
 
@@ -1262,10 +1268,12 @@ class GateWorker:
                                 break
                             reply = self.regional_api(self.box_region).call('terminate-instances', '--instance-ids',
                                                                           instance, timeout_s=timeout)
-                            termination = termination_observations(reply, int(self.clock())).get(instance)
-                            if termination is not None:
-                                self.record_spot_pause(attempt, owner, termination.reason_code)
-                                record_gate_runtime(self.book, attempt, instance, termination)
+                            response = termination_observations(reply, int(self.clock())).get(instance)
+                            if response is not None:
+                                self.record_spot_pause(attempt, owner, response.reason_code)
+                                record_gate_runtime(self.book, attempt, instance, response)
+                                if response.state == 'terminated':
+                                    termination = response
                             requested = True
                         operation = 'describe-instances'
                         api = self.regional_api(self.box_region)

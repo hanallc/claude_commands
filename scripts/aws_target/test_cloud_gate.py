@@ -4746,13 +4746,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.fake.has_result = result_state != 'absent'
                 if result_state == 'invalid':
                     self.fake.result['tree'] = 'other-tree'
-                self.fake.state = 'shutting-down'
+                self.fake.state = 'running' if valid_result else 'shutting-down'
                 received_at = int(self.now)
                 if receipt_write_failed:
                     self.fake.result['result_put_started_at'] = received_at - 1
 
                 def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
                     if 'terminate-instances' in arguments:
+                        pending = self.book.read_gate_booking(attempt)
+                        assert pending is not None and isinstance(pending.cleanup, ledger.GateCleanupPending)
+                        self.assertEqual(pending.cleanup.result_seen_at,
+                                         received_at if valid_result else ledger.GATE_RESULT_NOT_RECEIVED)
                         self.advance(16)
                     return self.fake(arguments, **options)
 
@@ -4774,8 +4778,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(outcome['status'], 'complete' if valid_result else 'machine-lost')
                 reservation = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
-                self.assertEqual(reservation.state, ledger.GateTerminated(
-                    received_at if valid_result else received_at + 16, 'i-fixture'))
+                self.assertEqual(reservation.state, ledger.GateTerminated(received_at, 'i-fixture'))
+                self.assertEqual(reservation.termination_observed_at, received_at + 16)
                 self.assertTrue(self.fake.terminated)
                 if result_state == 'receipt write failed':
                     self.assertIn('Cannot save the cloud gate result receipt.', errors.getvalue())
@@ -5478,6 +5482,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         calls = [command[command.index('--instance-ids') - 1] for command in self.fake.commands]
         self.assertEqual(calls, ['terminate-instances', 'describe-instances'])
 
+    def test_gpu_hours_match_the_bill_during_slow_shutdown(self) -> None:
+        attempt, instance = 'gpu', 'i-gpu'
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation(
+                attempt, 1797990493, 1797994093, Decimal(1), Decimal(0), ledger.GateRunning(instance),
+                instance_type='g6.2xlarge', region='fixture-region'))
+        self.book.record_gate_runtime(attempt, instance, ledger.GateRuntimeObservation(1797990510, 'running'))
+        reply: dict[str, object] = {'TerminatingInstances': [{'InstanceId': instance, 'CurrentState': {'Name': 'shutting-down'}}]}
+        for observed in cloud_gate.termination_observations(reply, 1797992339).values():
+            self.book.record_gate_runtime(attempt, instance, observed)
+        self.book.resolve_gate(attempt, ledger.GateTerminated(1797992737, instance),
+                               observation=ledger.GateRuntimeObservation(1797992737, 'terminated'))
+        booking, = self.book.read_snapshot().gate_reservations
+        interval = run_cost.counted_gate_running_interval(booking)
+        assert interval is not None
+        start, end = interval
+        self.assertLess(abs((end - start) / 3600 - 0.508), 0.15 * 0.508)
+
+    def test_billing_stop_uses_the_first_valid_stop_time(self) -> None:
+        booking = ledger.GateReservation('stop', 1797990493, 1797994093, Decimal(1), Decimal(0))
+        for state, reason, expected in (
+            ('stopping', 'User initiated (2026-12-23 02:18:59 GMT)', 1797992339),
+            ('stopped', '', 1797992400),
+            ('shutting-down', 'User initiated (2026-12-32 02:18:59 GMT)', 1797992400),
+            ('terminated', 'User initiated (2026-12-23 02:21:00 GMT)', 1797992400),
+            ('terminated', 'User initiated (2026-12-22 02:18:59 GMT)', 1797992400),
+            ('terminated', '', 1797992400),
+        ):
+            with self.subTest(state=state, reason=reason):
+                row: dict[str, object] = {'State': {'Name': state}, 'StateTransitionReason': reason}
+                observation = cloud_gate.runtime_observation(row, 1797992400)
+                assert observation is not None
+                self.assertEqual(booking.with_runtime_observation(observation).billing_stopped_at, expected)
+
     def test_cleanup_retry_syncs_pending_ledger_before_termination(self) -> None:
         for retry_in_batch in (False, True):
             with self.subTest(retry_in_batch=retry_in_batch):
@@ -5488,6 +5526,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 owner = ledger.GateWorkerOwner(101, 'fixture-start', str(self.folder))
                 self.record_running_gate(attempt, 'm7a.8xlarge', region)
                 self.book.gate_owner(attempt, owner)
+                stopped_at = int(self.now)
                 synced: list[int] = []
                 fsync = os.fsync
                 file_inode = 0
@@ -5500,6 +5539,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     if 'terminate-instances' in arguments:
                         self.assertEqual(self.book.path.stat().st_ino, file_inode)
                         self.assertEqual(synced, [file_inode, self.book.path.parent.stat().st_ino])
+                        result = self.fake(arguments, **options)
+                        reply = {'TerminatingInstances': [{'InstanceId': instance, 'CurrentState': {'Name': 'shutting-down'}}]}
+                        result.stdout = json.dumps(reply)
+                        return result
+                    if 'describe-instances' in arguments:
+                        pending = self.book.read_gate_booking(attempt)
+                        assert pending is not None
+                        self.assertTrue(ledger.gate_is_open(pending))
+                        self.assertIsNone(pending.termination_observed_at)
+                        self.advance(5)
                     return self.fake(arguments, **options)
 
                 worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=transport),
@@ -5523,6 +5572,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     else:
                         _ = worker.terminate(attempt, instance, owner)
                 self.assertEqual(self.fake.terminated_instances, {instance})
+                closed = self.book.read_gate_booking(attempt)
+                assert closed is not None
+                self.assertEqual(closed.state, ledger.GateTerminated(stopped_at, instance))
+                self.assertEqual(closed.termination_observed_at, stopped_at + 5)
 
     def test_cleanup_confirmation_requires_the_same_region_and_instance_set(self) -> None:
         self.record_running_gate('group', 'm7a.8xlarge', 'fixture-region')
@@ -6037,7 +6090,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                           clock=lambda: self.now, pause=self.advance)
         recovered.reconcile()
         booking, = ledger.CostLedger(self.state).gate_claim_reservations(attempt)
-        self.assertEqual(booking.state, ledger.GateTerminated(confirmed_at, instance))
+        self.assertEqual(booking.state, ledger.GateTerminated(interrupted_at, instance))
         self.assertEqual(booking.termination_observed_at, confirmed_at)
         self.assertEqual(booking.spot_interruption_observed_at, interrupted_at)
         self.assertIsNone(run_cost.counted_gate_running_interval(booking))

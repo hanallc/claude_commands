@@ -372,7 +372,7 @@ class ReviewBodyInputs:
     names: staff_names.StaffNames
     view: ReviewBodyView = ReviewBodyView.TABLE
     linked_change: change_page.LinkedChange | None = None
-    item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
+    item_targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS
 
 
 @dataclass(frozen=True)
@@ -401,7 +401,7 @@ class StudioReviewReads:
 
     publication: ref[ReviewCardRecords]
     links: dict[ListReviewKeys, dict[ListReviewKey, ReviewItem]] = field(default_factory=dict)
-    targets: dict[tuple[str, str], tuple[item_links.ItemLinkTarget, ...]] = field(default_factory=dict)
+    targets: dict[tuple[str, str], tuple[item_links.ItemLinkTarget | str, ...]] = field(default_factory=dict)
 
     def current(self, records: Mapping[str, ReviewItem]) -> bool:
         if not isinstance(records, ReviewCardRecords):
@@ -417,7 +417,7 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
     """Give the console the Review cards and a lookup for List detail."""
     cards: dict[str, ReviewItem]
     list_detail_records: Mapping[ListReviewKey, ReviewItem]
-    item_targets: Mapping[int, item_links.ItemLinkTarget]
+    item_targets: item_links.LinkTargets
     studio_reads: StudioReviewReads | None = None
 
     @override
@@ -435,21 +435,21 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
     def copy(self) -> ReviewCardRecords:
         return ReviewCardRecords(self.cards.copy(), self.list_detail_records, self.item_targets)
 
-    def inline_question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget, ...]:
-        """Give the targets used by the Review question on this Studio item."""
+    def inline_question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget | str, ...]:
+        """Give the items and the tags that the Review question on this Studio item links."""
         targets = self._question_targets(key, studio_item)
         if self.studio_reads is not None:
             self.studio_reads.targets[key, studio_item] = targets
         return targets
 
-    def _question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget, ...]:
+    def _question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget | str, ...]:
         item = self.cards.get(key)
-        if (not self.item_targets or item is None or not studio_question_at(item, studio_item)
+        if (item is None or not studio_question_at(item, studio_item)
                 or not isinstance(item.source, review_items.QuestionSource)):
             return ()
         markup = question_body(item.source.record.item, shown_filed_followups(item, studio_card=True))
-        numbers = sorted(set(item_links.reference_numbers(markup)))
-        return tuple(self.item_targets[number] for number in numbers if number in self.item_targets)
+        return item_links.named_targets(self.item_targets, sorted(set(item_links.reference_numbers(markup))),
+                                        sorted(set(item_links.reference_tags(markup))))
 
 
 def published_list_reviews(records: Mapping[str, ReviewItem], request: ListReviewKeys
@@ -621,7 +621,7 @@ class ReviewSnapshot:
     list_detail_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     list_detail_sources: frozenset[Path] = frozenset()
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
-    item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
+    item_targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS
     saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
     list_view: record_store.ListView = field(default_factory=record_store.list_view)
 
@@ -740,7 +740,7 @@ class ReviewSnapshot:
         if not family_routes.is_moved(item.key):
             return ""
         number = source.row.get(change_page.change_review.ITEM, "").removeprefix("L")
-        target = self.item_targets.get(int(number)) if number.isdecimal() else None
+        target = self.item_targets.target(int(number)) if number.isdecimal() else None
         return target.studio_url() if target is not None else ""
 
     def list_review_at(self, root: Path, address: str, key: str) -> ReviewItem:
@@ -919,7 +919,7 @@ class ReviewSnapshot:
         if kind in ('question', 'investigation'):
             copies = self.read_numbered_list_copy(link, kind, value)
         elif kind in ('proposal', 'efficiency'):
-            copies = read_linked_project_records(root, kind, link.key, value, self.members, self.zone,
+            copies = read_linked_project_records(root, (link.key,), self.members, self.zone,
                                                  ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True))
         else:
             copies = read_linked_change_candidates(root, frozenset((link.key,)), self.members, zone=self.zone)
@@ -1068,7 +1068,7 @@ def report_url(destination: ListDestination) -> str:
 
 
 def studio_report_url(item: ReviewItem, *, view: StudioReportView = StudioReportView.PAGE,
-                      targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS) -> str:
+                      targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS) -> str:
     if view is StudioReportView.LINKED_CARD:
         return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key, 'view': view.value})
     destination = studio_report_destination(item)
@@ -1087,10 +1087,10 @@ def studio_report_destination(item: ReviewItem) -> ListDestination | investigati
 
 
 def filed_item_target(destination: ListDestination,
-                      targets: Mapping[int, item_links.ItemLinkTarget]) -> item_links.ItemLinkTarget:
+                      targets: item_links.LinkTargets) -> item_links.ItemLinkTarget:
     """Keep the filed keeper even when another List has the same number."""
     keeper, number = destination.keeper, destination.number
-    shown = targets.get(number)
+    shown = targets.target(number)
     closed = shown is None or shown.keeper != keeper or shown.closed
     return item_links.ItemLinkTarget(keeper, number, '', closed)
 
@@ -1350,7 +1350,7 @@ def pack_complete_snapshot(snapshot: ReviewSnapshot, started: float) -> ReviewSn
                      snapshot.card_motion, snapshot.zone.key, snapshot.notices,
                      sorted(snapshot.unavailable_cards), snapshot.later, snapshot.title_limit,
                      snapshot.delivery_window_seconds, snapshot.names.colors, snapshot.log_max_height_rem,
-                     snapshot.undo_enabled, snapshot.item_targets))
+                     snapshot.undo_enabled, snapshot.item_targets.items, sorted(snapshot.item_targets.tags)))
     version = hashlib.sha256((index+retained).encode()).hexdigest()[:20]
     return pack_snapshot(replace(snapshot, version=version), index, started)
 
@@ -1473,30 +1473,44 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
-def _efficiency_paths(keys: Iterable[str]) -> dict[str, Path]:
-    """Find the List item or the ledger of each efficiency key. All the keys share one read of the List."""
-    wanted = tuple(keys)
-    items = {saved.key: saved.path for saved in candidates.list_candidates()} if wanted else {}
+def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
+                             zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
+    """Use the same List rows for the paths and the Review items."""
+    wanted = dict.fromkeys(key for key in keys if key.startswith(candidates.KEY_START))
+    if not wanted:
+        return []
+    documents = review_items.local_review_documents(members)
+    saved_candidates = tuple(candidates.list_candidates())
     paths: dict[str, Path] = {}
+    for saved in saved_candidates:
+        if saved.key in wanted:
+            sources.append(saved.path)
+            paths[saved.key] = saved.path
+    grouped: dict[Path, set[str]] = {}
     for key in wanted:
         ledger, _, position = key.removeprefix(candidates.KEY_START).rpartition("/")
-        paths[key] = items.get(key) or (Path(ledger) if position.isdecimal() else Path())
-    return paths
+        path = paths.get(key) or (Path(ledger) if position.isdecimal() else Path())
+        if path.is_absolute():
+            grouped.setdefault(path, set()).add(key)
+    if not grouped:
+        return []
+    selection = review_items.ReviewRecordPaths({path: frozenset(group) for path, group in grouped.items()})
+    return review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection,
+                                         saved_candidates=saved_candidates)
 
 
-def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
+def read_linked_project_records(root: Path, keys: Sequence[str], members: staff.StaffSnapshot,
                                 zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
-    """Use the main projection for linked proposals and efficiency ledger rows."""
-    if kind == 'proposal':
-        path, review_type = Path(value), ReviewType.PROPOSAL
-    elif kind == 'efficiency':
-        path, review_type = _efficiency_paths((key,))[key], ReviewType.EFFICIENCY
-    else:
-        return []
-    if not path.is_absolute():
-        return []
-    return review_items.project(root, members, (review_type,), review_items.REVIEW_STATES, None, sources,
-                                review_items.ReviewRecordPaths({path: frozenset({key})}), zone)
+    """The sorted keys put efficiencies before proposals."""
+    efficiencies = read_linked_efficiencies(keys, members, zone, sources)
+    items = review_items.ordered(review_items.with_later(efficiencies, sources, zone=zone), sources, zone)
+    items.sort(key=lambda item: item.key)
+    for key in keys:
+        kind, _, value = key.partition('/')
+        if kind == 'proposal' and (path := Path(value)).is_absolute():
+            items.extend(review_items.project(root, members, (ReviewType.PROPOSAL,), review_items.REVIEW_STATES,
+                                              None, sources, review_items.ReviewRecordPaths({path: frozenset({key})}), zone))
+    return items
 
 
 def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff.StaffSnapshot,
@@ -1506,7 +1520,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
     """Read the Review stores that can supply the requested List links."""
     questions: dict[staff.StaffId, set[str]] = {}
     reports: dict[staff.StaffId, set[str]] = {}
-    projects: dict[ReviewType, dict[Path, set[str]]] = {ReviewType.PROPOSAL: {}, ReviewType.EFFICIENCY: {}}
+    proposals: dict[Path, set[str]] = {}
     for key in keys:
         kind, _, value = key.partition('/')
         if kind == 'question':
@@ -1521,10 +1535,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
             path = Path(value.removeprefix(proposals_table.BACKLOG_KEY).split(': ', 1)[0]
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
             if path.is_absolute():
-                projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
-    for key, path in _efficiency_paths(key for key in keys if key.startswith(candidates.KEY_START)).items():
-        if path.is_absolute():
-            projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
+                proposals.setdefault(path, set()).add(key)
 
     items: list[ReviewItem] = []
     items.extend(read_linked_change_candidates(root, keys, members, zone=zone, sources=sources))
@@ -1534,15 +1545,12 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
     if reports:
         items.extend(review_items.investigation_items(members, owners=tuple(sorted(reports)), zone=zone, sources=sources,
                                                       linked_ids=reports))
-    proposals, efficiencies = projects[ReviewType.PROPOSAL], projects[ReviewType.EFFICIENCY]
-    documents = review_items.local_review_documents(members) if proposals or efficiencies else ()
     if proposals:
+        documents = review_items.local_review_documents(members)
         selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in proposals.items()})
         items.extend(review_items.proposal_items(members, documents, sources=sources, include_registered=True,
                                                  zone=zone, selection=selection))
-    if efficiencies:
-        selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in efficiencies.items()})
-        items.extend(review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection))
+    items.extend(read_linked_efficiencies(keys, members, zone, sources))
     ordered = review_items.ordered(review_items.with_later(items, sources, zone=zone), sources, zone)
     return review_items.apply_page_handoffs([item for item in ordered if item.key in keys], zone,
                                             sources=sources, members=members, opened=opened)
@@ -1578,7 +1586,7 @@ class PublishedListRecords:
     saved_links: Mapping[str, str]
     details: dict[ListReviewKey, ReviewItem]
     sources: frozenset[Path]
-    item_targets: Mapping[int, item_links.ItemLinkTarget]
+    item_targets: item_links.LinkTargets
 
 
 def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members: staff.StaffSnapshot,
@@ -1598,9 +1606,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
         if not wanted:
             return
         selected = list(read_linked_change_candidates(root, wanted, members, zone=zone, sources=inputs))
-        for key in sorted(wanted - {item.key for item in selected}):
-            kind, _, value = key.partition('/')
-            selected.extend(read_linked_project_records(root, kind, key, value, members, zone, inputs))
+        remaining = sorted(wanted - {item.key for item in selected})
+        selected.extend(read_linked_project_records(root, remaining, members, zone, inputs))
         items = [item for item in selected if item.key in wanted]
         yield from review_items.ordered(review_items.with_later(items, inputs, zone=zone), inputs, zone)
 
@@ -1627,7 +1634,10 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     published.update(zip(pending, items, strict=True))
     return PublishedListRecords(saved_item_links(publication.rows, numbered_reviews), published,
                                 frozenset(inputs.before_read.keys() - inputs.entries.keys()),
-                                item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases))
+                                item_links.LinkTargets(
+                                    item_links.item_link_targets(map(item_links.row_target, publication.rows), members,
+                                                                 folder_aliases=publication.aliases),
+                                    frozenset(tag.text for row in publication.rows for tag in row.item.tags)))
 
 
 def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[ListReviewKey, ReviewItem],
@@ -3024,7 +3034,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
          receivers: Mapping[str, page_frame.SendReceiver] = NO_SEND_RECEIVERS,
          names: staff_names.StaffNames | None = None, view: ReviewBodyView = ReviewBodyView.TABLE,
          linked: change_page.LinkedChange | None = None,
-         item_targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+         item_targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
          item_link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG,
          list_action: str = '', list_item: str = '') -> str:
     if view is ReviewBodyView.LIST_HISTORY:
@@ -3662,7 +3672,7 @@ def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[i
 
 def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
                   heading: str = "Question", read_only: bool = False,
-                  targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                  targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
     """Render the question with its List links when targets are available."""
     body_question = question.copy()
@@ -3672,8 +3682,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     text = question.get('question', '')
     if (refusal := update_registration.refusal_card(question)) is not None:
         followups = change_browser.followup_sections(body_question)
-        if targets:
-            followups = item_links.link_html(followups, targets.get, location)
+        followups = item_links.link_html(followups, targets, location)
         return refusal_content(question['text'], refusal, targets=targets, link_location=location) + followups
     if ('permission_refusals' in question
             and (refused := update_registration.refused_command_text(text, refusal=True)) is not None):
@@ -3682,8 +3691,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
                 + page_frame.refused_command_detail(refused.command, tool=refused.tool)
                 + change_browser.question_paragraphs(refused.after)
                 + change_browser.followup_sections(body_question))
-        if targets:
-            body = item_links.link_html(body, targets.get, location)
+        body = item_links.link_html(body, targets, location)
         return f'<section><h3>{html.escape(heading)}</h3>' + body + '</section>'
     ask = question['parts']['ask'] if 'parts' in question else change_browser.question_text(question)[0]
     if 'parts' in question:
@@ -3691,9 +3699,7 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     content, choices = change_browser.question_parts(body_question, targets=targets, location=location)
     if read_only:
         choices = choices.replace('<input type="radio"', '<input type="radio" disabled')
-    lead = change_page.review_text_html(ask, inline=True)
-    if targets:
-        lead = item_links.link_html(lead, targets.get, location)
+    lead = item_links.link_html(change_page.review_text_html(ask, inline=True), targets, location)
     return f'<section><h3>{heading}</h3>'+lead+content+choices+'</section>'
 
 
@@ -3788,10 +3794,9 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                 +inputs.assets[item.key]+'</div></section>')
     else:
         body = section('Proposal', item.title)
-    if inputs.item_targets and (response is not None or isinstance(source, (review_items.ChangeSource,
-                                                                            review_items.InvestigationSource))):
-        body = item_links.link_html(body, inputs.item_targets.get, link_location)
-        exchange = item_links.link_html(exchange, inputs.item_targets.get, link_location)
+    if response is not None or isinstance(source, (review_items.ChangeSource, review_items.InvestigationSource)):
+        body = item_links.link_html(body, inputs.item_targets, link_location)
+        exchange = item_links.link_html(exchange, inputs.item_targets, link_location)
     if isinstance(source, review_items.QuestionSource) and question_route is change_browser.QuestionRouteReading.RESOLVE:
         question_route = change_browser.shown_question_route(source.record, inputs.members)
     studio_target = (review_actions.studio_question_target(item) if studio_card and studio_question
@@ -3812,8 +3817,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         question['followups'] = [pair for index, pair in enumerate(question.get('followups', ()))
                                  if index not in filed_followups]
         body = change_browser.followup_sections(question)
-        if inputs.item_targets:
-            body = item_links.link_html(body, inputs.item_targets.get, question_location)
+        body = item_links.link_html(body, inputs.item_targets, question_location)
     if not studio_card:
         body += inputs.assets.get('question-delivery:'+item.key, '')
     submission = inputs.assets.get('submission:'+item.key, '')
@@ -4597,6 +4601,8 @@ const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' 
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewUnreadableSave=''' + json.dumps(page_frame.UNREADABLE_SAVE) + r''';
 const reviewUnconfirmedSave=''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''';
+// A page can add words after the reason.
+const reviewUnprovedReason=text=>text.startsWith(reviewUnconfirmedSave);
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function createReviewSaveReports(drafts,requestSignal,changed){
@@ -4658,6 +4664,9 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    }
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
+   // The report can hold other words than the box, for example after Retry. Only equal words leave the box.
+   const boxWords=draft.edit.draft.feedback;
+   if(result.words_saved===true && boxWords && boxWords!==report.body.get('feedback')) result.words_saved=false;
    if(!reviewReceiptSavedWords(result)){
     if(report.outcomeUnknown && typeof result.reason==='string') draft.message=result.reason;
     if(result.outcome==='undone') draft.message='This send was undone.';
