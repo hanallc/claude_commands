@@ -587,6 +587,16 @@ def replacement_refusal(conversation: Conversation | None, key: str) -> str:
     return "This request has a replacement." + (f" Answer question {waiting}." if waiting else "")
 
 
+def uncancelled_questions(
+    questions: tuple[question_record.Question, ...], conversation: Conversation,
+) -> tuple[question_record.Question, ...]:
+    """Exclude legacy questions that the conversation ended."""
+    if not conversation.cancelled:
+        return questions
+    ended = {ask.local_question for ask in conversation.messages if ask.id in conversation.cancelled}
+    return tuple(q for q in questions if q.answer is not None or q.question_id not in ended)
+
+
 def project_questions(
     saved: tuple[question_record.Question, ...], conversation: Conversation | None,
 ) -> tuple[question_record.Question, ...]:
