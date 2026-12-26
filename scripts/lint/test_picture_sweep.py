@@ -118,12 +118,20 @@ class PictureChangeTests(PictureCase):
         self.assertEqual((self.pictures / FREE[1] / "image.png").read_bytes(), b"replacement")
         self.assertIn("changed", printed)
 
-    def test_a_bad_review_after_publication_keeps_every_picture(self) -> None:
+    def test_a_bad_source_after_publication_keeps_every_picture(self) -> None:
         before = inventory(self.pictures)
-        printed, rows = self.sweep(AFTER_LIST.replace("EVENT", 'review.write_bytes(bytes([255]))', 1))
-        self.assertCountEqual([row.path.name for row in rows], FREE, printed)
-        self.assertEqual(inventory(self.pictures), before, printed)
-        self.assertEqual(printed.count("picture sweep:"), 1, printed)
+        cut_item = """from scripts.production import list_records
+    record, = list_records.scan_list_records()
+    item = list_records.item_store(record.keeper).path(record.item.id)
+    item.write_text(item.read_text().partition("## ")[0])"""
+        for damage in (cut_item, "review.write_bytes(bytes([255]))"):
+            with self.subTest(damage=damage):
+                saved = self.item.read_bytes()
+                printed, rows = self.sweep(AFTER_LIST.replace("EVENT", damage, 1))
+                self.assertCountEqual([row.path.name for row in rows], FREE, printed)
+                self.assertEqual(inventory(self.pictures), before, printed)
+                self.assertEqual(printed.count("picture sweep:"), 1, printed)
+                _ = self.item.write_bytes(saved)
 
     def test_an_unreadable_source_keeps_pictures_and_allows_build_cleanup(self) -> None:
         build = self.sandbox.host_path(self.sandbox.build)

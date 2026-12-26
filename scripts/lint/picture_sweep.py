@@ -17,6 +17,12 @@ CAUSE = removal_approval.SweepCause.UNUSED_PICTURE
 RULE = removal_proof.RemovalProof(KIND.value, f"{KIND.value}-removal-proof.json", frozenset({REASON}))
 
 
+def print_error(message: str) -> None:
+    """A closed error output must not end the sweep."""
+    with suppress(OSError, ValueError):
+        print(f"picture sweep: {message}", file=sys.stderr)
+
+
 @contextmanager
 def report_read_error() -> Generator[None]:
     from scripts.production import change_review, staff
@@ -25,7 +31,7 @@ def report_read_error() -> Generator[None]:
     try:
         yield
     except (OSError, ValueError, RuntimeError, staff.StaffRefused, staff.StaffNotFound, change_review.ChangeReviewError) as error:
-        print(f"picture sweep: {removal_guard.single_line(error)}", file=sys.stderr)
+        print_error(removal_guard.single_line(error))
 
 
 def picture_rows(plan: removal_guard.RemovalList | removal_guard.ListMode,
@@ -40,7 +46,7 @@ def picture_rows(plan: removal_guard.RemovalList | removal_guard.ListMode,
         except FileNotFoundError:
             return rows
     except (OSError, ValueError, RuntimeError) as error:
-        print(f"picture sweep: {removal_guard.single_line(error)}", file=sys.stderr)
+        print_error(removal_guard.single_line(error))
         return rows
 
     from scripts.review_links import images
@@ -90,10 +96,7 @@ def report_removal(path: Path, size: int, extent: Literal["whole", "partial"], m
     try:
         print(message, flush=True)
     except (OSError, ValueError) as error:
-        # The build log has the record. A closed error output must not end the sweep.
-        with suppress(OSError, ValueError):
-            print(f"picture sweep: could not print the removal of {str(path)!r}: {removal_guard.single_line(error)}",
-                  file=sys.stderr)
+        print_error(f"could not print the removal of {str(path)!r}: {removal_guard.single_line(error)}")
         return 1
     return int(not recorded or extent == "partial")
 
@@ -114,6 +117,8 @@ def remove_picture_rows(rows: Sequence[removal_guard.ListedEntry], stop_requeste
     with report_read_error():
         root = review_link.review_root().resolve()
         limit = conf.read("lint").whole("disk_cleanup.lock_wait_seconds")
+        # A search for one name skips other damaged items. This full search without the lock stops at each of them.
+        _ = images.unclaimed_change_images(root, time.time())
         for row in rows:
             if removal_stops(stop_requested):
                 break

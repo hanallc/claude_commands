@@ -1069,7 +1069,8 @@ The sweep lists a folder only after `change_image_unclaimed_days` days and only 
 - Review lists that local production documents name
 
 Only the full sweep can remove these folders. Removal needs the proof of three lists and nate's approval for this kind.
-The sweep takes `image_reference_lock` for one picture at a time.
+Before the first removal, the sweep reads all sources again without the lock. A damaged List item stops removal here.
+The sweep then takes `image_reference_lock` for one picture at a time.
 It checks all sources for that name again and releases the lock before the next picture.
 The List scan checks for item files and decodes matching items. An empty List stops removal.
 A failed read or a lock timeout keeps all remaining pictures.
