@@ -249,7 +249,7 @@ padding:0 20px;border-bottom:1px solid var(--line);background:var(--card)}
 border-radius:5px;background:none;color:var(--ink-3);cursor:grab;touch-action:none}
 .org-grip svg{width:10px;height:16px;fill:currentColor}
 .org-place{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
-.org-num{color:var(--working,#5aa8ff);font-weight:600;font-variant-numeric:tabular-nums;text-decoration:none}
+.org-num{color:var(--accent-text);font-weight:600;font-variant-numeric:tabular-nums;text-decoration:none}
 .org-num:hover{text-decoration:underline}
 .org-by{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .org-item{display:flex;align-items:center;gap:8px;min-width:0}

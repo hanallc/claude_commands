@@ -3205,7 +3205,14 @@ def sequence_eta(eta: list_records.Eta, today: datetime) -> str:
     if isinstance(eta, datetime) and eta.astimezone(today.tzinfo).date() == today.date():
         return "today " + list_time(eta, today)
     if isinstance(eta, list_records.EtaRange):
-        return sequence_eta(eta.earliest, today) + " – " + sequence_eta(eta.latest, today)
+        start = eta.earliest.astimezone(today.tzinfo)
+        end = eta.latest.astimezone(today.tzinfo)
+        first = sequence_eta(start, today)
+        if start.tzname() == end.tzname():
+            first = first.removesuffix(f" {start:%Z}")
+        if start.date() == end.date():
+            return f"{first}–{end:%H:%M %Z}"
+        return first + " – " + sequence_eta(end, today)
     return eta_cell_text(eta, today)
 
 
@@ -8867,7 +8874,7 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 .change-notice{display:block;font-size:13px;color:var(--ink-2)}
 .item-links .item-link-label{color:var(--accent);font-weight:600;text-decoration:none}
 .item-links .item-link-label:is(:hover,:focus-visible){text-decoration:underline}
-a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:anywhere;text-decoration:underline}
+a:is(.list-top-link,[data-list-linked-card],[data-record-jump]){color:var(--accent-text);overflow-wrap:anywhere;text-decoration:underline}
 ''' + item_links.NUMBER_STYLE + '''
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
@@ -8913,7 +8920,8 @@ overflow-wrap:anywhere}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note],[data-start-delay-note]){display:none}
 .list-state.scheduled{color:light-dark(#12666d,#62d7dd);background:light-dark(#e7f7f8,#103238)}
-.list-type{display:inline-flex;vertical-align:-3px;margin-inline-end:6px}.list-type svg{width:16px;height:16px}
+.list-type{display:inline-flex;vertical-align:-3px;margin-inline-end:6px}.list-type svg{width:16px;height:16px;
+ color:light-dark(color-mix(in srgb,currentColor 65%,black),currentColor)}
 .list-type-chip{display:inline-flex;vertical-align:-3px;margin-inline-end:5px}.list-type-chip svg{width:15px;height:15px}
 [data-filter-row] button[aria-pressed=true] .list-type-chip{color:currentColor!important}
 .list-state.state-new{color:light-dark(#4f4f4f,#d2d2d2);background:light-dark(#f0f0f0,rgb(255 255 255/.06))}

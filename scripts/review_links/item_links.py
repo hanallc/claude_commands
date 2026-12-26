@@ -109,8 +109,9 @@ _REFERENCE = re.compile(
 )
 
 NUMBER_STYLE = """
+:root{--accent-text:color-mix(in srgb,var(--accent) 85%,var(--ink))}
 a.list-number-reference,.link-table .link-item>a{
- color:var(--accent);font-weight:600;text-decoration:none;font-variant-numeric:tabular-nums}
+ color:var(--accent-text);font-weight:600;text-decoration:none;font-variant-numeric:tabular-nums}
 a.list-number-reference{font-size:inherit}
 a.list-number-reference:is(:hover,:focus-visible){text-decoration:underline}
 """

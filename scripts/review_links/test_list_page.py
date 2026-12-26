@@ -5901,8 +5901,7 @@ addEventListener('load',async()=>{
  const longLink=longTitle.closest('li').querySelector('a');
  const titleStyle=getComputedStyle(longLink);
  const topStyle=getComputedStyle(document.querySelector('[data-top-band] .list-top-link'));
- // Item 941 gives each state pill its own color, so the accent comes from --accent.
- const accent=document.createElement('span');accent.style.color='var(--accent)';links().append(accent);
+ const accent=document.createElement('span');accent.style.color='var(--accent-text)';links().append(accent);
  const accentColor=getComputedStyle(accent).color;accent.remove();
  check(longLink!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
   titleStyle.fontWeight==='600','The unfocused link is a bold number in the accent color.');

@@ -223,7 +223,7 @@ white-space:normal;vertical-align:middle;line-height:1.5;border:0;color:var(--in
 .plan-items table :is(th,td):first-child{width:58%}
 .plan-items table :is(th,td):nth-child(2){min-width:92px}
 .plan-items table td:nth-child(3){color:var(--ink-2);font-size:13px}
-.list-item-fields .plan-items table td a{color:var(--accent);font-size:inherit;font-weight:600;text-decoration:none}
+.list-item-fields .plan-items table td a{font-size:inherit;font-weight:600;text-decoration:none}
 .list-item-fields .plan-items table td a:is(:hover,:focus-visible){text-decoration:underline}
 .plan-items .list-state{font-size:11px;height:20px;padding:0 8px}
 @media(max-width:620px){

@@ -13,9 +13,11 @@ from typing import NamedTuple
 from scripts.production import list_records, the_list, workflow
 
 
-def sequence_note(definition: workflow.Definition) -> str:
+def sequence_note(definition: workflow.Definition, steps: int) -> str:
     delivered = definition.word(list_records.ItemState.DELIVERED)
-    return f"Items in one step can run in parallel. The next step starts when all items before it are {delivered}."
+    hidden = ' hidden="hidden"' if steps < 2 else ''
+    return ('Items in one step can run in parallel.'
+            + f'<span{hidden}> The next step starts when all items before it are {html.escape(delivered)}.</span>')
 
 
 class Hold(NamedTuple):
@@ -157,7 +159,7 @@ def sequence_html(sequence: SequenceGroup, cards: Mapping[int, Card | MissingCar
             + f' data-sequence-holds="{holds}" data-sequence-version="{sequence.version}:{plan_number}"'
             + f' data-unlink-request="{html.escape(request)}" data-unlink-token="{token}">'
             + f'<h3>Sequence <span data-sequence-place>{place}</span><span>{parent}</span></h3>'
-            + f'<p class="sequence-note">{html.escape(sequence_note(definition))}</p><div class="sequence-frame">'
+            + f'<p class="sequence-note">{sequence_note(definition, len(shown))}</p><div class="sequence-frame">'
             + '<div class="sequence-scroll" tabindex="0" role="region" aria-label="Sequence">'
             + stack + '<ol class="sequence-line">' + ''.join(steps) + '</ol>' + SEQUENCE_PICKER + '</div>'
             + '<div class="sequence-fade"></div></div><p data-unlink-error role="status" hidden></p></section>')
@@ -179,18 +181,17 @@ padding:4px 0;list-style:none;border:1px solid var(--line);border-radius:8px;bac
 box-shadow:0 8px 24px rgb(0 0 0 / .35);font-size:13px}
 .link-add-matches li{padding:7px 12px;cursor:pointer;overflow-wrap:anywhere}
 .link-add-matches li:hover,.link-add-matches li[aria-selected="true"]{background:var(--hover)}
-.link-add-matches b{margin-right:6px;color:var(--accent)}
-.link-order{min-height:26px;margin:0;padding:0 6px;border:1px solid var(--line);border-radius:5px;
-background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
+.link-add-matches b{margin-right:6px;color:var(--accent-text)}
+.link-order{min-height:26px;margin:0;padding:3px 21px 3px 6px;border:1px solid var(--line);border-radius:5px;
+ appearance:none;color:var(--ink);font:inherit;font-size:12px;cursor:pointer;
+ background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888888' stroke-width='1.4'/%3E%3C/svg%3E") right 6px center no-repeat}
 @media(pointer:coarse){.link-order{min-height:44px}}
 .link-order:disabled{cursor:default;opacity:.6}
 .sequence-start{display:flex;flex-wrap:wrap;align-items:center;gap:5px;font-size:12px;color:var(--ink-2)}
 .sequence-start>svg{flex:none;width:14px;height:14px;fill:none;stroke:var(--ink-3);stroke-width:2;stroke-linecap:round;
 stroke-linejoin:round}
-.sequence-start .link-order{width:auto;max-width:105px;padding:3px 4px;font-size:12px}
 
-.item-sequence{margin-block:16px;min-width:0;container-type:inline-size;line-height:1.4;
- --accent-text:color-mix(in srgb,var(--accent) 85%,var(--ink))}
+.item-sequence{margin-block:16px;min-width:0;container-type:inline-size;line-height:1.4}
 .item-sequence h3,.list-panel-column .item-sequence h3{margin:0;font-size:17px;font-weight:700}
 .item-sequence h3>span{color:var(--ink-2);font-weight:500}
 .sequence-note{margin:4px 0 16px;color:var(--ink-2);font-size:13px}
@@ -235,17 +236,16 @@ stroke-linejoin:round}
  background:color-mix(in srgb,var(--ink) 3%,var(--frame));overflow-wrap:anywhere}
 .sequence-item.here{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .sequence-item:hover{background:var(--hover)}
-.sequence-item[data-state="Working"]{--stripe:light-dark(#835600,#f0b648)}
-.sequence-item[data-state="Queued"]{--stripe:#8a6fe0}
-.sequence-item[data-state="New"]{--stripe:#4f7ddb}
-.sequence-item[data-state="Delivered"]{--stripe:light-dark(#1d7a3c,#6fd08c)}
-.sequence-item[data-state="Scheduled"]{--stripe:light-dark(#12666d,#62d7dd)}
-.sequence-step .sequence-item{border-left:3px solid var(--stripe,var(--ink-3))}
+.sequence-step .sequence-item{position:relative;border-left:3px solid var(--ink-3)}
+.sequence-step .sequence-item:has(.list-state){border-left-color:transparent}
+/* The first label draws the card edge in its own color. */
+.sequence-state>.list-state:first-child::before{content:"";position:absolute;inset:-1px -1px -1px -3px;
+ pointer-events:none;border-left:3px solid currentColor;border-radius:9px}
 .sequence-top{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-2);min-height:17px}
 .sequence-top .list-type{display:inline-flex;margin:0;flex:none}
 .sequence-top .list-type svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;
  stroke-linecap:round;stroke-linejoin:round}
-.sequence-top>.list-number-reference{font-size:12px;font-weight:600;color:var(--accent);flex:none}
+.sequence-top>.list-number-reference{font-size:12px;flex:none}
 .sequence-owner{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .sequence-here{margin-left:auto;white-space:nowrap;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--accent-text)}
 .sequence-title{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;
@@ -277,16 +277,15 @@ stroke-linejoin:round}
  .sequence-item:is(:hover,:focus-within) .sequence-here:has(+[data-unlink-item]){opacity:0}
 }
 @media(hover:none){
- .sequence-step{width:314px;padding-right:52px}
+ /* Leave 18 px of padding and a 1 px frame on each side. */
+ .sequence-step{width:min(314px,100cqw - 38px);padding-right:52px}
  .sequence-add,.sequence-top [data-unlink-item]{opacity:1;width:44px;height:44px;min-height:44px;
   border-width:0;background:none;isolation:isolate}
  :is(.sequence-add,.sequence-top [data-unlink-item])::before{content:"";position:absolute;inset:11px;z-index:-1;
   border:1px solid;border-color:inherit;border-radius:6px;background:var(--card)}
  .sequence-top [data-unlink-item]{margin-block:-14px;margin-right:-11px}
- .sequence-parallel,.sequence-stack>.sequence-label{height:44px;line-height:44px}
- .sequence-add[data-sequence-add="related"]{top:0;right:41px}
- .sequence-add[data-sequence-add="after"]{right:4px;top:108px}
- .sequence-top{gap:4px}
+ .sequence-add[data-sequence-add="related"]{top:-18px;right:41px}
+ .sequence-add[data-sequence-add="after"]{right:4px;top:80px}
 }
 '''
 
@@ -385,6 +384,7 @@ function layoutSequence(section){
   }
  }
  section.querySelector('[data-sequence-place]').textContent=current ? '· step '+current+' of '+count : '';
+ section.querySelector('.sequence-note span').hidden=count<2;
  stack.hidden=!completed;
  stack.querySelector('.sequence-label').textContent=!completed ? '' : completed===1 ? 'Step 1' : 'Steps 1 to '+completed;
  stack.querySelector('small').textContent=completed ? stack.dataset.completedStates : '';
@@ -403,14 +403,16 @@ function updateSequenceState(detail,state,badges){
  layoutSequence(card.closest('[data-sequence]'));
 }
 function revealInFrame(frame,element){
+ const sequence=frame.matches('.sequence-scroll');
  const area=frame.getBoundingClientRect(),box=element.getBoundingClientRect();
  const left=area.left+frame.clientLeft,top=area.top+frame.clientTop;
  const shift=(start,end,size,fade)=>{
   if(end-start>size) return start;
-  const margin=frame.matches('.sequence-scroll') ? Math.min(fade,(size-(end-start))/2) : 0;
+  const margin=sequence ? Math.min(fade,(size-(end-start))/2) : 0;
   return start<margin ? start-margin : Math.max(0,end-size+margin);
  };
- frame.scrollBy(shift(box.left-left,box.right-left,frame.clientWidth,90),
+ const bounds=sequence ? element.closest('.sequence-step').getBoundingClientRect() : box;
+ frame.scrollBy(shift(bounds.left-left,bounds.right-left,frame.clientWidth,90),
                 shift(box.top-top,box.bottom-top,frame.clientHeight,70));
 }
 function revealSequence(element){

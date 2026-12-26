@@ -572,7 +572,7 @@ STOPS_STYLE = REFUSAL_STYLE + REBUILD_STYLE + '''
 .stop-main .unapplied-save{color:var(--ink-2);font-size:14px;line-height:21px}
 .stop-pill{border-radius:6px;padding:2px 9px;font-size:12px;line-height:19px;font-weight:700;
  background:color-mix(in srgb,currentColor 16%,transparent)}
-.stop-go,.stop-row a{color:var(--accent)}
+.stop-go,.stop-row a:not([aria-haspopup]){color:var(--accent)}
 .stop-refused{color:var(--error)}
 .stop-command,.stop-waits.old-request{color:var(--warning)}
 .stop-rebuild{color:var(--done,var(--ink))}

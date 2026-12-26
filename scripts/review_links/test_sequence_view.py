@@ -13,7 +13,7 @@ from typing import cast
 from unittest.mock import patch
 
 from scripts.production import list_records, list_settings, staff, the_list, workflow
-from scripts.review_links import list_page, sequence_unlinks, sequence_view, studio_page
+from scripts.review_links import list_page, sequence_unlinks, studio_page
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, NOW, OWNER, WAIT_FOR_LIST_CHANGE, load_tests as load_tests, sequence_numbers, sequence_section,
 )
@@ -54,7 +54,7 @@ class SequenceViewTests(ListPageFixture):
                          [None, None, self.sequence_fixture_eta()])
 
     def sequence_fixture_eta(self) -> str:
-        return "ETA today 14:00 EST – today 15:00 EST"
+        return "ETA today 14:00–15:00 EST"
 
     def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
         closed = self.add("Close this check", number=210)
@@ -123,6 +123,13 @@ class SequenceViewTests(ListPageFixture):
         shown = the_list.update(MORTY.id, second.id, {"eta": list_records.EtaStatus.NO_ETA_YET,
                                                      "related_to": (first.number,)}, source="morty")
         section = sequence_section(self.render_sequence_detail(shown))
+        for hours, expected in ((2, "ETA today 14:00–15:00 EST"), (26, "ETA today 14:00 – Nov 17 15:00 EST")):
+            with self.subTest(hours=hours):
+                interval = list_records.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=hours))
+                card = sequence_section(self.render_sequence_detail(replace(shown, eta=interval)))
+                self.assertEqual(card.findtext(".//li[@aria-current='true']/div/span[@class='sequence-eta']"), expected)
+        self.assertEqual(section.findtext("p"), "Items in one step can run in parallel.")
+        self.assertIsNotNone(section.find("p/span[@hidden]"))
         self.assertEqual([eta.text for eta in section.findall(".//span[@class='sequence-eta']")],
                          ["ETA Nov 17", "No ETA yet"])
 
@@ -346,7 +353,11 @@ class SequenceViewTests(ListPageFixture):
                 heading = sequence.find("h3")
                 assert heading is not None
                 self.assertEqual("".join(heading.itertext()), f"Sequence · step {current} of 2")
-                self.assertEqual(sequence.findtext("p"), sequence_view.sequence_note(workflow.FIXED))
+                note = sequence.find("p")
+                assert note is not None
+                self.assertEqual("".join(note.itertext()), "Items in one step can run in parallel. "
+                                 + "The next step starts when all items before it are Delivered.")
+                self.assertIsNone(note.find("span[@hidden]"))
                 self.assertEqual([step.text for step in sequence.findall(".//span[@data-step-number]")], ["1", "2"])
                 self.assertEqual([item.get("data-sequence-number") for item in sequence.findall(
                     ".//ol[@class='sequence-line']/li/ol/li[@aria-current='true']")], [str(entry.number)])
@@ -374,7 +385,8 @@ class SequenceViewTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_sequence_add_buttons_align_and_have_contrast(self) -> None:
-        first = self.add("Check the first result", number=1)
+        first = self.add("Check the first result", list_records.ItemState.QUEUED, number=1,
+                         item_type=list_records.ItemType.ENHANCEMENT)
         second = self.add("Check the second result", number=2)
         third = self.add("Check the parallel result", number=3)
         self.add_after(second, first.number)
@@ -454,7 +466,17 @@ void (async()=>{
   sample.style.color='var(--hover)';section.append(sample);
   const surface=getComputedStyle(section.querySelector('.sequence-frame')).backgroundColor;
   const cardColors=[getComputedStyle(item).backgroundColor,getComputedStyle(sample).color];
-  const texts=[[here,cardColors],[section.querySelector('.sequence-toggle'),[surface]]].flatMap(([element,colors])=>
+  const owner=item.querySelector('.sequence-owner'),number=item.querySelector('.list-number-reference');
+  check(Math.abs(box(owner).left-box(number).right-8)<0.01,'The owner starts 8 px after the number.');
+  for(const entry of section.querySelectorAll('.sequence-item')){
+   const label=entry.querySelector('.list-state'),edge=getComputedStyle(label,'::before');
+   check(edge.borderLeftWidth==='3px' && edge.borderLeftColor===getComputedStyle(label).color &&
+    contrast(edge.borderLeftColor,surface)>=3,
+    'The edge matches the state label and has 3:1 contrast. '+entry.dataset.sequenceNumber);
+   const icon=getComputedStyle(entry.querySelector('.list-type svg')).color;
+   check(cardColors.every(color=>contrast(icon,color)>=3),'The type icon has 3:1 contrast. '+icon);
+  }
+  const texts=[[here,cardColors],[number,cardColors],[section.querySelector('.sequence-toggle'),[surface]]].flatMap(([element,colors])=>
    colors.map(color=>contrast(getComputedStyle(element).color,color)));
   sample.remove();
   check(texts.every(ratio=>ratio>=4.5),'The blue text has at least 4.5:1 contrast: '+texts);
@@ -470,6 +492,19 @@ void (async()=>{
    check(button.matches(':focus-visible') && getComputedStyle(button,'::after').content===JSON.stringify(label),
     'The tooltip shows the button label.');
    button.blur();
+  }
+  const inside=button=>box(button).left>=box(frame).left && box(button).right<=box(frame).left+frame.clientWidth;
+  check(inside(after[1]),'The frame shows the entire right button.');
+  check(getComputedStyle(item.querySelector('[data-start-delay-choice]')).appearance==='none','The select uses the thin arrow.');
+  if(touch){
+   frame.scrollLeft=0;
+   const heading=box(steps[0].querySelector('.sequence-parallel'));
+   check(heading.height===16 && heading.top-box(frame).top===heading.left-box(frame).left,
+    'The heading keeps its 16 px line and equal top and left margins.');
+   after[0].click();
+   await paint();
+   check(after[0].getAttribute('aria-expanded')==='true' && inside(after[0]),
+    'The frame shows the entire button that opened the picker.');
   }
   parallel[1].click();
   await paint();
