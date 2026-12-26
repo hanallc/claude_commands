@@ -568,6 +568,14 @@ def work_prefix(key: str) -> str:
     return "work/" + hashlib.sha256(key.encode()).hexdigest() + "/"
 
 
+def waiting_work_questions(conversation: Conversation | None) -> frozenset[str]:
+    """Return the local IDs of unanswered questions from work cards."""
+    if conversation is None:
+        return frozenset()
+    return frozenset(message.local_question for message in conversation.waiting()
+                     if message.local_question and message.request.startswith("work/"))
+
+
 def work_questions(item_questions: tuple[question_record.Question, ...], conversation: Conversation | None,
                    key: str) -> tuple[question_record.Question, ...]:
     if conversation is None:

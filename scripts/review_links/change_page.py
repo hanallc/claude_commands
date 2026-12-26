@@ -1066,10 +1066,10 @@ def _saved_list_question(listing: record_store.NumberedRecords,
         raise OSError(f"Cannot read the List question source: {error}") from error
     if fields.get("id") != source.item_id:
         raise ValueError("The List question source has a different item ID.")
-    if fields["state"] == "Closed":
+    conversation = list_exchange.decode_conversation(fields.get("conversation", ""))
+    if fields["state"] == "Closed" and source.question_id not in list_exchange.waiting_work_questions(conversation):
         raise ClosedQuestionSource("The List question source is Closed.")
-    questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")),
-                                                list_exchange.decode_conversation(fields.get("conversation", "")))
+    questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")), conversation)
     return fields, _verify_open_question(record, questions)
 
 

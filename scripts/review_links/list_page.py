@@ -376,6 +376,12 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = list_records.NoQuestionItem.ORDINARY
     membership = conversation_membership(item)
+    if (item.state is list_records.ItemState.WORKING and item.question_kind is list_records.QuestionItemKind.TO_NATE
+            and not (open_ask or open_question or unread_reply or parked or item.marks) and the_list.has_closed_prompt(item)):
+        return ListReply(the_list.OrdinaryStateChip.FROM_ITEM_STATE, None)
+    if (item.state is list_records.ItemState.CLOSED and unread_reply
+            and membership is list_exchange.ConversationMembership.QUESTIONS):
+        return ListReply(ListChip.ANSWERED, reply_pill(item, ListChip.ANSWERED))
     if membership is list_exchange.ConversationMembership.ANSWERED and not parked and not unread_reply:
         # nate read the answer, so the item shows its own state.
         question_state = list_records.NoQuestionItem.ORDINARY
@@ -3700,7 +3706,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     count = log.markup.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
     reply = item_reply(item, parked=parked, unread_reply=bool(replies),
-                       open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
+                       open_question=the_list.has_open_question(item),
                        open_ask=bool(the_list.needs_me_asks(item, names.members)),
                        agent_question=the_list.question_needs_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
@@ -4155,7 +4161,7 @@ def plan_item_cells(row: the_list.ListProjection, today: datetime, members: staf
                     definition: workflow.Definition) -> str:
     item = row.studio.display
     reply = item_reply(item, parked=plan_panel.parked(item, row.studio.facts, today), unread_reply=row.summary.has_unread_reply,
-                       open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
+                       open_question=the_list.has_open_question(item),
                        open_ask=bool(the_list.needs_me_asks(item, members)),
                        agent_question=the_list.question_needs_nate(item), open_followup=row.studio.facts["followup"])
     badge = item_state_badges(item, reply.state_pill, show_saved_answer=False, definition=definition)
@@ -4185,7 +4191,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is list_records.ItemState.CLOSED:
-        return closed_detail(entry, today, secret, names, progress, replies, pictures=pictures, linked_items=linked_items,
+        return closed_detail(entry, today, secret, names, progress, replies, visibility=visibility,
+                             pictures=pictures, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
                              changes_html=changes_html, change_keys=change_keys, definition=definition)
     approval_buttons = approval_status = ""
@@ -4339,6 +4346,7 @@ def import_verdict(keys: Sequence[str]) -> str:
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   progress: ListProgress, replies: UnreadItemReplies, *,
+                  visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
                   reviews: ReviewRecords, pictures: PictureLinkStore | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
                   changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "",
                   links: ListLinks | None = None, definition: workflow.Definition) -> str:
@@ -4359,8 +4367,9 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     answer_links = AnswerLinks(entry.keeper, links, item.number)
     sections = linked_html(_report_review_details(item, reviews), answer_links) + closed_note(item, names, today.tzinfo)
     menu = work_item_menu(entry, names.members, definition=definition)
-    if replies:
-        sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
+    if replies or the_list.has_open_question(item):
+        failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
+        sections += panel_questions(entry, item.questions, today, replies.list_ids, names, failed,
                                     answer_links=answer_links, show_unread=False)
     if replies or menu:
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=bool(replies),
@@ -4408,7 +4417,7 @@ def _render_item_detail(root: Path, entry: ListRecord, status: change_page.Deliv
         reviews = {review_page.review_key(key): value for key, value in selected.items()}
     item_details.end_step("reviews")
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
-                  if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
+                  if the_list.has_open_question(item)
                   else list_question_delivery.QuestionAttention())
     item_details.end_step("question")
     schedule = schedule_display(item)
@@ -4992,7 +5001,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     scheduled = not isinstance(schedule, list_records.NoSchedule)
     unread = item.unread_at
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
-    open_question = item.state != list_records.ItemState.CLOSED and the_list.has_open_question(item)
+    open_question = the_list.has_open_question(item)
     visibility = (list_question_delivery.question_visibility(owner, item, reading) if open_question
                   else list_question_delivery.QuestionAttention())
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
@@ -5103,7 +5112,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                     if read_closed or has_detail else '')
     if read_closed:
         secret = form_secret(reading.root)
-        body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews,
+        body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews, visibility=visibility,
                              pictures=PictureLinkStore(reading.root), changes_html=changes_html, change_keys=changes.keys, links=read_links(),
                              definition=definition)
         saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
@@ -7722,7 +7731,8 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "replies": replies,
         "search_words": search_words_for_item(item),
         "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
-                                 for notice in notices) or bool(the_list.open_questions_back(item)),
+                                 for notice in notices) or bool(the_list.open_questions_back(item))
+                             or bool(list_exchange.waiting_work_questions(item.conversation)),
     }
     if item.state is not list_records.ItemState.CLOSED:
         return facts, None
@@ -7923,7 +7933,8 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     names = staff_names.StaffNames(members)
     scan = the_list.list_projections()
     closed = sorted((row for row in scan.rows if not row.summary.has_unread_reply
-                     and row.closed is not the_list.NoClosedRow.OPEN), key=lambda row: the_list.order(row.summary))
+                     and row.closed is not the_list.NoClosedRow.OPEN
+                     and not the_list.has_open_question(row.studio.display)), key=lambda row: the_list.order(row.summary))
     zone = user_zone()
     today = datetime.now(zone)
     secret = form_secret(root)
@@ -8063,6 +8074,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
     changes = list_changes(root, snapshot, members, zone)
     closed = [entry for entry in snapshot if entry.item.state is list_records.ItemState.CLOSED
+              and not the_list.has_open_question(entry.item)
               and not projected_replies(facts[entry.key], item_changes(entry, changes))]
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
@@ -8125,7 +8137,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         mark = top_priority_mark(TopPriority.SHOWN, members, entry.item)
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
-        open_question = entry.item.state != list_records.ItemState.CLOSED and the_list.has_open_question(entry.item)
+        open_question = the_list.has_open_question(entry.item)
         visibility = (list_question_delivery.question_visibility(entry.keeper, entry.item, status, answer_seen=row_facts["answer_seen"]) if open_question
                       else list_question_delivery.QuestionAttention())
         linked_changes = item_changes(entry, changes)
