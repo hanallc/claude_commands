@@ -340,6 +340,8 @@ An unchecked or failed change keeps the item open when nate finishes another rep
 The item keeps questions and replies in filed exchanges and the conversation.
 The producer of the item is the recipient of a waiting change question. The conversation turn follows the usual List rule.
 Each validation keeps its own attempt ID and result. A repeat of a validation gives that saved result.
+**Ask showrunner to check** goes to an open item that holds the change or an earlier check request for it.
+If no such item is open, the request files a new item for the showrunner. The Closed item keeps the change.
 A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
