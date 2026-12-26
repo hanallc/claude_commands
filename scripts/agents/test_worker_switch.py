@@ -3090,7 +3090,11 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assert_account_saved(row, "claude2")
             moved = self.fixture.move("claude2")
             self.assertEqual(moved.returncode, 0, moved.stderr)
-            self.assert_account_saved(row, "claude2")
+            # The group move clears the saved account. The worker follows the route to the same account.
+            self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            self.assertEqual(moves.member_pin(row.id, moves.member_group(row), test_member=False), moves.FollowMemberGroup())
+            self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
+            self.assertEqual((self.fixture.world.stops, self.fixture.world.requests, self.prompts), ([], [], []))
         self.assertEqual(splits, [])
 
     def assign_task(self, row: staff.StaffRow) -> None:
