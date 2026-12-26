@@ -10,7 +10,7 @@ import os
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import replace
-from typing import cast
+from typing import cast, final
 from scripts.mac_test import mac_transport
 from scripts.production import retired_units
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
@@ -32,6 +32,7 @@ from scripts.agents.shutdown_cli_test_support import (
 )
 
 
+@final
 class RetireUnitTests(RetireUnitFixture):
     def test_remote_retirement_retries_failed_steps_before_or_after_row_removal(self) -> None:
         delayed = ("delayed copy helper after owner reuse", "delayed copy helper after a new receipt")
@@ -528,7 +529,9 @@ class RetireUnitTests(RetireUnitFixture):
         write_text_atomic(self.staff.staff_file, replace(snapshot, rows=tuple(
             unknown if member.id == row.id else member for member in snapshot.rows)).encode())
         before = staff.authority_snapshot()
-        code, output = self.retire("--duty-to", parent.id, reference=unknown.id)
+        with mock.patch.object(shutdown, "save_retirement_completion", wraps=shutdown.save_retirement_completion) as save:
+            code, output = self.retire("--duty-to", parent.id, reference=unknown.id)
+        save.assert_not_called()
         self.assertEqual(code, 1, output)
         self.assertIn("holds duties unknown to this copy", output)
         self.assertIn("Retirement removed nothing", output)
@@ -542,7 +545,9 @@ class RetireUnitTests(RetireUnitFixture):
             with self.subTest(targets=targets):
                 arguments = {"action": "retire", "identity": row.id, "merge_branch": "main", "duty_to": targets,
                              "rows": [member.to_json() for member in before.rows]}
-                code, output = self.remote_call(["_unit-local"], json.dumps(arguments))
+                with mock.patch.object(shutdown, "save_retirement_completion", wraps=shutdown.save_retirement_completion) as save:
+                    code, output = self.remote_call(["_unit-local"], json.dumps(arguments))
+                save.assert_not_called()
                 self.assertEqual(code, 1, output)
                 reply = cast(dict[str, object], json.loads(output))
                 self.assertIs(reply.get("retirement_started"), False)
@@ -666,6 +671,66 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertFalse(journal.exists())
         self.assertFalse(worktree_journal.exists())
         self.assertFalse(self.worktree.exists())
+
+    def test_staff_id_retry_keeps_both_journals_until_the_host_records_retirement(self) -> None:
+        row = self.move_to_other_machine()
+        journal = unit_retirement.retirement_journal(row)
+        host_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn(row.id, staff.authority_snapshot().retirement_cleanup)
+        record = retired_units.record_retirement
+
+        def fail_host_record(member: staff.StaffRow) -> None:
+            if remote.local_machine() == "mac":
+                raise OSError("fixture host record failure")
+            record(member)
+
+        with mock.patch.object(retired_units, "record_retirement", side_effect=fail_host_record):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("fixture host record failure", output)
+        self.assertNotIn("alpha retired", output)
+        self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertTrue(journal.exists())
+        self.assertTrue(host_journal.exists())
+        self.assertEqual(retired_units.read_records().records, ())
+
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines().count("alpha retired"), 1, output)
+        self.assertEqual([item.staff_id for item in retired_units.read_records().records], [row.id])
+        self.assertFalse(journal.exists())
+        self.assertFalse(host_journal.exists())
+
+    def test_local_retirement_reports_failure_after_duties_move(self) -> None:
+        for failure in (OSError("fixture staff removal failure"), staff.StaffNotFound(self.unit_staff_id)):
+            with self.subTest(failure=failure):
+                case = RetireUnitTests()
+                case.setUp()
+                try:
+                    case.check_local_duty_retry(failure)
+                finally:
+                    case.doCleanups()
+
+    def check_local_duty_retry(self, failure: Exception) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        recipient = fixture_member("unit", name="other-unit", parent=row.parent)
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=failure):
+            code, output = self.retire("--duty-to", recipient.id)
+        self.assertEqual(code, 1, output)
+        self.assertIn("Retirement is incomplete", output)
+        self.assertNotIn("Retirement removed nothing", output)
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), replace(recipient, duties=(duty,)))
+        self.assertEqual(staff.by_id(row.id), row)
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn("alpha retired", output)
+        self.assertIsNone(staff.by_id(row.id))
 
     def test_remote_retirement_keeps_both_journals_after_a_duty_transfer(self) -> None:
         for split in (False, True):
@@ -910,6 +975,13 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertFalse(self.worktree.exists())
 
     def test_remote_retirement_can_retry_by_staff_id_without_a_forwarding_journal(self) -> None:
+        snapshot = staff.authority_snapshot()
+        short_id = staff.StaffId("s12345678901")
+        rows = tuple(replace(member, id=short_id) if member.id == self.unit_staff_id else
+                     replace(member, parent=staff.ReportsTo(short_id)) if member.reports_to(self.unit_staff_id) else member
+                     for member in snapshot.rows)
+        write_text_atomic(self.staff.staff_file, replace(snapshot, rows=rows).encode())
+        self.unit_staff_id = short_id
         row = self.move_to_other_machine()
         with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
             code, output = self.retire()
