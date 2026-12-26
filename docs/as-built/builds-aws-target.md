@@ -2097,27 +2097,43 @@ This estimate covers Standard snapshot storage.
 The source snapshot size comes from `FullSnapshotSizeInBytes`.
 The AWS Price List provides each regional rate.
 
-Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
-It checks the network and image in each additional region.
-It reports each image copy when it sends the copy request.
-It checks that the CPU image in use is available and keeps it unless the removal list names it.
-Without a removal list, `up` omits the `kept:` lines and does not request image names for those lines.
-An empty file requests the report but permits no removals.
-If the registration is missing or the packages differ, `up` checks both the launch record and the saved image records.
+Approved `up` uses the registered image in each configured region when the revision and packages match the live settings.
+It finds each regional copy by name and requests a copy only if necessary.
+The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
+Then the command limits image permissions to the current images.
+Without a removal list, `up` names the image in use and each other CPU image that stays in each region.
+The old image and its snapshots stay in AWS.
+The image record stays in `regional-images.json`. The fixed inventory includes both snapshot costs.
+
+To use the previous image again, specify its build folder in the first command.
+The revision and packages must still match.
+`gate-image` finds the image by name in Ohio without an upload. Then `up` uses the existing regional copies.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py gate-image --image old-build-folder --approve-resources
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources
+```
+
+To remove old images later, put one old EC2 image name per line in `remove.txt`.
+The next command removes only the listed old CPU images and their unshared snapshots in regions with replacements.
+It prints a `kept:` line for each image that stays. An empty file permits no removals.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources --image-removal-list remove.txt
+```
+
+Run the same approved `up` command again if a copy or deletion stops before completion.
+Running instances retain their own root volumes during this cleanup.
+If the registration is missing or the revision or packages differ, `up` checks the launch record and the saved image records.
 It also checks pending copy requests that have a saved copy token.
 It refuses before it changes AWS resources if the removal list omits a saved CPU image.
 Run the image step or include the old image name in the removal list.
-The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
-Then the command limits image permissions to the current images.
-It removes only the old CPU images on the list and their snapshots.
-The fixed inventory includes the cost of every recorded snapshot until cleanup.
-Run the same approved `up` command again if a copy or deletion stops before completion.
-Running instances retain their own root volumes during this cleanup.
+
 Both image steps print the image status of each configured region and the total available.
 `gate-image` counts the Ohio registration and deployed copies only when EC2 reports them as available for the live packages.
 If EC2 cannot read a region's image, `gate-image` reports the region as unknown.
 It prints the total and returns the first error.
-`up` exits with status 1 when any configured region lacks a CPU image for the live packages.
+`up` exits with status 1 when any configured region does not use the registered CPU image for the live revision and packages.
 After the image summary and any page notice, `up --workload gates` prints `Deploy passed.` or the first failure and exit code.
 The command `up --approve-resources` also runs the gate deployment.
 The first failure determines the verdict. Later errors appear on stderr.

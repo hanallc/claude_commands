@@ -1563,6 +1563,17 @@ class Deployment:
                        timeout_s=conf.read(self.settings_path).whole('stack_wait_timeout_s'))
         return image
 
+    @contextmanager
+    def _cpu_image_region(self, region: str) -> Generator[None]:
+        try:
+            yield
+        except (AwsUnavailable, ValueError, OSError, subprocess.SubprocessError) as error:
+            # Keep the original AWS header for aws_error_code.
+            message = self.admin.redact(str(error) or type(error).__name__)
+            if region not in message.partition('\n')[0]:
+                self._remember_gate_failure(f'{region}: {message}')
+            raise
+
     def _cpu_gate_images(self, api: AwsCli, settings: DeploymentSettings, regions: tuple[str, ...],
                          account: str, revision: str, values: conf.ConfigRead) -> dict[str, str]:
         try:
@@ -1575,8 +1586,9 @@ class Deployment:
         if settings.region != CPU_GATE_IMAGE_REGION:
             raise DeploymentRefused('Deploy the CPU gate image from us-east-2')
         image = ledger.text(registered, 'image')
-        source = self._cpu_gate_source(api, settings, account, image, ledger.text(registered, 'name'), tools)
-        snapshot = cpu_gate_snapshot(source, settings.root_device_name)
+        with self._cpu_image_region(settings.region):
+            source = self._cpu_gate_source(api, settings, account, image, ledger.text(registered, 'name'), tools)
+            snapshot = cpu_gate_snapshot(source, settings.root_device_name)
         monthly: dict[str, Decimal] = {}
         if not isinstance(self.mode, plan_run.PlanRun):
             root_gib = ledger.nonnegative_integer(ledger.mapping(ledger.rows(source, 'BlockDeviceMappings')[0]['Ebs']),
@@ -1588,9 +1600,12 @@ class Deployment:
             self._record_cpu_gate_image(settings.region, image, image, name, (snapshot,))
             self._record_cpu_snapshot_cost(settings.region, name, monthly[settings.region])
         cpu_settings = replace(settings, ami_id=image)
-        return {settings.region: image, **{
-            region: self.regional_image(api, cpu_settings, region, home_image=source,
-                                        cpu_snapshot_monthly=monthly.get(region)) for region in regions[1:]}}
+        images = {settings.region: image}
+        for region in regions[1:]:
+            with self._cpu_image_region(region):
+                images[region] = self.regional_image(api, cpu_settings, region, home_image=source,
+                                                     cpu_snapshot_monthly=monthly.get(region))
+        return images
 
     def regional_network(self, api: AwsCli, settings: DeploymentSettings, region: str,
                          *, home_image: dict[str, object] | None = None) -> RegionalNetwork:
@@ -2154,8 +2169,7 @@ class Deployment:
         manifest_path = self.directory / 'gate-deployment.json'
         previous = remote.read_record(manifest_path) if manifest_path.exists() else {}
         previous_regions = ledger.rows(previous, 'regions') if 'regions' in previous else ()
-        retained_images = self._retain_cpu_gate_images(api, previous_regions, regions, registered, registration_reason,
-                                                       previous.get('cpu_gate_packages') == packages, image_status)
+        self._check_cpu_gate_replacement(api, previous_regions, regions, registered, registration_reason, image_status)
         gate_probe.invalidate_record(self.directory)
         saved = deployment_record(self.directory)
         stack_id = ledger.text(saved, 'stack_id')
@@ -2165,10 +2179,10 @@ class Deployment:
         subnets = gate_subnets(api, settings.vpc_id)
         account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
         partition = stack_id.split(':')[1]
-        copy_regions = (settings.region, *(region for region in regions[1:] if region not in retained_images))
-        cpu_images = (self._cpu_gate_images(api, settings, copy_regions, account, revision, values)
-                      if registered and not registration_reason else {})
-        cpu_images.update(retained_images)
+        cpu_images: dict[str, str] = {}
+        if not registration_reason:
+            cpu_images = self._cpu_gate_images(api, settings, regions, account, revision, values)
+            self._check_registered_copies(regions, registered, cpu_images, image_status)
         # The home scaler policies cover every gate region, so the scaler user's policy count stays fixed.
         timings = GateRegionTimings.read(self.directory)
         additional = regions[1:]
@@ -2233,13 +2247,20 @@ class Deployment:
                 if publish_progress:
                     cloud_gate.save(manifest_path, manifest)
         if cpu_images:
-            for row in regional:
-                if image := cpu_images.get(ledger.text(row, 'region')):
-                    row['cpu_image'] = image
+            for region, row in zip(regions, regional, strict=True):
+                if row.get('region') != region:
+                    raise DeploymentRefused(f'{region}: the gate stack belongs to another region')
+                row['cpu_image'] = cpu_images[region]
             manifest['cpu_gate_packages'] = packages
         if not publish_progress:
             cloud_gate.save(manifest_path, manifest)
-        image_status.update({ledger.text(row, 'region'): '' for row in regional if row.get('cpu_image')})
+        if cpu_images:
+            published = ledger.rows(remote.read_record(manifest_path), 'regions')
+            deployed = {ledger.text(row, 'region'): row.get('cpu_image') for row in published}
+            for region, image in cpu_images.items():
+                if deployed.get(region) != image:
+                    raise DeploymentRefused(f'{region}: the launch record does not use the registered CPU gate image')
+                image_status[region] = ''
         for region in regions:
             reason = image_status.get(region, registration_reason or NO_CPU_GATE_REGISTRATION)
             if reason:
@@ -2259,11 +2280,11 @@ class Deployment:
             image = row.get('cpu_image') or row.get('image')
             if isinstance(image, str) and image:
                 replacements.add((ledger.text(row, 'region'), image))
-        if registered and not registration_reason:
-            replacements.add((settings.region, ledger.text(registered, 'image')))
         removal = teardown.SupersededCpuImages(frozenset(replacements))
         if teardown.remove_regional_images(api, self.directory, removal, self.image_removal):
             print('CPU gate cleanup removed the old images and snapshots', flush=True)
+        if cpu_images and not self.image_removal.supplied:
+            self._print_cpu_gate_selection(api, cpu_images, ledger.text(registered, 'name'))
         shared_cost = {'gate-shared': money(str(values.number('shared_usd_per_month')))} if cpu_images else {}
         teardown.record_cpu_snapshot_costs(self.directory, self.clock, shared_cost, pause=self.pause)
         if not self.gate_failure:
@@ -2277,10 +2298,9 @@ class Deployment:
         cloud_gate.save(manifest_path, {**manifest, 'source_tool_paths': list(tools)})
         return True
 
-    def _retain_cpu_gate_images(self, api: AwsCli, previous: tuple[dict[str, object], ...],
-                                regions: tuple[str, ...], registered: dict[str, object],
-                                registration_reason: str, packages_match: bool,
-                                image_status: dict[str, str]) -> dict[str, str]:
+    def _check_cpu_gate_replacement(self, api: AwsCli, previous: tuple[dict[str, object], ...],
+                                    regions: tuple[str, ...], registered: dict[str, object],
+                                    registration_reason: str, image_status: dict[str, str]) -> None:
         path = self.directory / 'regional-images.json'
         records = remote.read_record(path) if path.exists() else {}
         saved: dict[tuple[str, str], dict[str, object]] = {}
@@ -2306,12 +2326,12 @@ class Deployment:
             candidates[source] = None
         if registration_reason:
             candidates.update(dict.fromkeys(sorted(saved_cpu)))
-        retained: dict[str, str] = {}
         image_records = [(key, saved.get(key, {})) for key in candidates]
         for key, recorded in (*image_records, *pending_copies):
             region, image = key
             target = api.in_region(region)
             current = key == source and key not in active and not registration_reason
+            name = ''
             if self.image_removal.supplied:
                 identity: dict[str, object] = {'image': image, **recorded}
                 if key == source and registered.get('name'):
@@ -2325,12 +2345,16 @@ class Deployment:
                     continue
             if current:
                 continue
-            reason = registration_reason or (CPU_GATE_PACKAGES_DIFFER if not packages_match else '')
+            reason = registration_reason
             if not reason and region in regions:
-                if cpu_gate_image_available(target, image):
-                    retained[region] = image
-                    image_status[region] = ''
+                if recorded:
                     continue
+                if cpu_gate_image_available(target, image):
+                    # The inventory uses the release name to retain the snapshot price.
+                    name = name or teardown.saved_image_name(target, {'image': image})
+                    if name:
+                        self._record_cpu_gate_image(region, image, image, name, ())
+                        continue
                 reason = NO_CPU_GATE_REGISTRATION
             if reason:
                 image_status[region] = reason
@@ -2339,7 +2363,45 @@ class Deployment:
                                         + f'{teardown.IMAGE_REMOVAL_OPTION}.')
         if self.gate_failure:
             raise DeploymentRefused(self.gate_failure)
-        return retained
+
+    def _check_registered_copies(self, regions: tuple[str, ...], registered: dict[str, object],
+                                 images: dict[str, str], image_status: dict[str, str]) -> None:
+        source = ledger.text(registered, 'image')
+        path = self.directory / 'regional-images.json'
+        saved = remote.read_record(path) if path.exists() else {}
+        for region in regions:
+            image = images.get(region)
+            expected = source
+            if region != regions[0]:
+                copy = ledger.mapping(saved.get(f'{region}:{source}', {}))
+                expected = str(copy.get('image', '')) if copy.get('release') == registered['name'] else ''
+            if not image:
+                image_status[region] = NO_CPU_GATE_REGISTRATION
+            elif image != expected:
+                image_status[region] = 'the region does not use the registered CPU gate image'
+            else:
+                image_status[region] = ''
+                continue
+            self._remember_gate_failure(f'{region}: {image_status[region]}')
+        if self.gate_failure:
+            raise DeploymentRefused(self.gate_failure)
+        image_status.clear()
+
+    def _print_cpu_gate_selection(self, api: AwsCli, images: dict[str, str], name: str) -> None:
+        saved = remote.read_record(self.directory / 'regional-images.json')
+        others: dict[str, dict[str, str]] = {region: {} for region in images}
+        for value in saved.values():
+            row = ledger.mapping(value)
+            if row.get('cpu_gate') is not True or row.get('deregistered') or not row.get('image'):
+                continue
+            region, image = ledger.text(row, 'region'), ledger.text(row, 'image')
+            if region in images and images[region] != image:
+                if image not in others[region] or teardown.recorded_image_name(row):
+                    others[region][image] = teardown.saved_image_name(api.in_region(region), row) or image
+        for region, retained in others.items():
+            print(f'CPU gate image: {region}: {name} in use')
+            for other in retained.values():
+                print(f'CPU gate image: {region}: {other} stays')
 
     def _gate_scaler_api(self, settings: DeploymentSettings, timeout: float) -> AwsCli:
         # Use the GPU worker's profile and credential file without inherited admin credentials.

@@ -1503,6 +1503,12 @@ sys.exit(7)
 
             def fixture_cpu_images(_api: aws_target.AwsCli, _settings: aws_config.DeploymentSettings,
                                    regions: tuple[str, ...], *_args: object) -> dict[str, str]:
+                path = self.state / 'regional-images.json'
+                saved = remote.read_record(path) if path.exists() else {}
+                for region in regions:
+                    saved[f'{region}:ami-fixture-cpu'] = {'region': region, 'image': 'ami-fixture-cpu',
+                        'cpu_gate': True, 'release': 'nixos-cpu-gate-fixture'}
+                write_text_atomic(path, json.dumps(saved))
                 return {region: 'ami-fixture-cpu' for region in regions}
 
             _ = self.enterContext(mock.patch.object(subject, '_cpu_gate_images', side_effect=fixture_cpu_images))
@@ -1894,6 +1900,8 @@ up: updating the stack done in N s
 cloud-gate: updating the gate stack in 1 regions: expected total is not yet measured
 cloud-gate: us-west-2: updating the gate stack (1 of 1)
 cloud-gate: us-west-2: updating the gate stack done in N s
+CPU gate image: us-east-2: nixos-cpu-gate-fixture in use
+CPU gate image: us-west-2: nixos-cpu-gate-fixture in use
 cloud-gate: the stacks and images are ready
 cloud-gate: Spot prices and quotas read
 gate-setup probe: get-caller-identity: pass (OK)
@@ -4495,25 +4503,158 @@ Deploy passed.
         self.assertNotIn('kept:', output.getvalue())
         self.assertFalse(any('deregister-image' in args or 'delete-snapshot' in args for args in commands))
 
-    def test_gate_up_keeps_the_cpu_image_that_a_region_uses(self) -> None:
-        subject, commands = self.gate_fixture(cpu_images=True)
+    def test_gate_up_keeps_the_snapshot_price_for_an_image_only_in_the_launch_record(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
         region = 'us-east-2'
+        release = 'nixos-cpu-gate-old'
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'regions': [{'region': region, 'cpu_image': 'ami-old'}]}))
+        price = teardown.cpu_snapshot_cost_name(region, release)
+        teardown.record_cpu_snapshot_costs(self.state, subject.clock, {price: Decimal('0.40')})
+        self.set_clock(self.now + 1)
+        with mock.patch.object(teardown, 'saved_image_name', return_value=release):
+            output = self.gate_command(subject, 0)
+        inventory = ledger.CostLedger(self.state).read_snapshot().inventories[-1]
+        costs = {row.name: row.usd_per_month for row in inventory.resources}
+        self.assertEqual(costs.get(price), Decimal('0.40'))
+        saved = remote.read_record(self.state / 'regional-images.json')
+        self.assertEqual(ledger.mapping(saved[f'{region}:ami-old'])['release'], release)
+        self.assertIn(f'{region}: {release} stays', output)
+
+    def test_gate_up_names_the_region_of_a_cpu_image_failure(self) -> None:
+        subject, _ = self.gate_fixture()
+        east, west = 'us-east-2', 'us-west-2'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'{east} {west}')
+        _, name, tools = self.cpu_gate_artifact()
+        write_text_atomic(self.state / deploy.CPU_GATE_IMAGE_STATE, json.dumps({
+            'image': 'ami-new', 'name': name, 'tools': tools}))
+        root = aws_config.read_deployment_settings(self.settings).root_device_name
+        source = {'Name': name, 'Architecture': 'x86_64', 'VirtualizationType': 'hvm', 'RootDeviceName': root,
+                  'BlockDeviceMappings': [{'DeviceName': root, 'Ebs': {'SnapshotId': 'snap-new', 'VolumeSize': 20}}]}
+        missing = deploy.DeploymentRefused('EC2 did not confirm the registered CPU gate image')
+        copy = aws_target.AwsUnavailable('An error occurred (CopyFailed) when calling the CopyImage operation: copy failed')
+        for region, failure in ((east, missing), (west, copy), (west, aws_target.AwsUnavailable('image wait failed'))):
+            with (self.subTest(reason=str(failure)),
+                  mock.patch.object(subject, '_cpu_gate_source', return_value=source,
+                                    side_effect=missing if region == east else None),
+                  mock.patch.object(deploy, 'check_cpu_gate_copy_cost', return_value=dict.fromkeys((east, west), Decimal('0.40'))),
+                  mock.patch.object(subject, 'regional_image', side_effect=failure)):
+                output = self.gate_command(subject, 1)
+                verdict = output.splitlines()[-1]
+                self.assertIn(str(failure), verdict)
+                self.assertEqual(verdict.count(region), 1, verdict)
+
+    def test_gate_up_switches_cpu_images_and_reuses_the_previous_release(self) -> None:
+        subject, commands = self.gate_fixture()
+        east, west = 'us-east-2', 'us-west-2'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'{east} {west}')
+        result, old, tools = self.cpu_gate_artifact()
+        new = 'nixos-cpu-gate-new'
         manifest = self.state / 'gate-deployment.json'
-        packages = list(cloud_gate.settings().words('packages'))
-        write_text_atomic(manifest, json.dumps({
-            'regions': [{'region': region, 'cpu_image': 'ami-kept'}],
-            'cpu_gate_packages': packages,
-        }))
-        write_text_atomic(self.state / 'regional-images.json', json.dumps({'kept': {
-            'region': region, 'image': 'ami-kept', 'release': 'nixos-cpu-gate-kept', 'cpu_gate': True,
-        }}))
-        with redirect_stdout(StringIO()) as output:
-            self.assertTrue(subject.gate_up(approve_resources=True))
-        self.assertEqual(output.getvalue().splitlines()[-2:], [
-            f'CPU gate image: {region}: available', 'CPU gate images: 1 of 1 regions',
-        ])
-        self.assertEqual(ledger.rows(remote.read_record(manifest), 'regions')[0]['cpu_image'], 'ami-kept')
-        self.assertFalse(any('deregister-image' in args or 'delete-snapshot' in args for args in commands))
+        records = self.state / 'regional-images.json'
+        registration = self.state / deploy.CPU_GATE_IMAGE_STATE
+        write_text_atomic(registration, json.dumps({'image': 'ami-new-east', 'name': new, 'tools': tools}))
+        write_text_atomic(manifest, json.dumps({'cpu_gate_packages': tools['packages'], 'regions': [
+            {'region': east, 'cpu_image': 'ami-old-east'}, {'region': west, 'cpu_image': 'ami-old-west'}]}))
+        previous = {f'{region}:ami-old-east': {'region': region, 'image': 'ami-old-' + suffix, 'cpu_gate': True,
+                    'release': old, 'snapshots': ['snap-old-' + suffix]} for region, suffix in ((east, 'east'), (west, 'west'))}
+        write_text_atomic(records, json.dumps(previous))
+        rates = {teardown.cpu_snapshot_cost_name(region, old): Decimal('0.40') for region in (east, west)}
+        teardown.record_cpu_snapshot_costs(self.state, subject.clock, rates)
+
+        def advance(seconds: float) -> None:
+            self.set_clock(self.now + math.ceil(seconds))
+
+        subject.pause = advance
+        root = aws_config.read_deployment_settings(self.settings).root_device_name
+        base = self.gate_admin_api
+        assert base is not None
+        operations: list[str] = []
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            args = list(arguments)
+            region = args[args.index('--region') + 1]
+            operation = args[args.index('--region') + 3]
+            operations.append(operation)
+            reply: dict[str, object]
+            if operation == 'describe-images':
+                matches: list[dict[str, object]] = []
+                for name, label in ((old, 'old'), (new, 'new')):
+                    suffix = label + ('-east' if region == east else '-west')
+                    if 'ami-' + suffix not in args and 'Name=name,Values=' + name not in args:
+                        continue
+                    if region == west and name == new and 'copy-image' not in operations:
+                        continue
+                    matches.append({'ImageId': 'ami-' + suffix, 'Name': name, 'OwnerId': 'fixture-account',
+                        'State': 'available', 'Description': deploy.cpu_gate_image_description(tools),
+                        'Architecture': 'x86_64', 'VirtualizationType': 'hvm', 'RootDeviceName': root,
+                        'BlockDeviceMappings': [{'DeviceName': root, 'Ebs': {'SnapshotId': 'snap-' + suffix, 'VolumeSize': 20}}]})
+                reply = {'Images': matches}
+            elif operation == 'copy-image':
+                self.assertEqual(args[args.index('--source-image-id') + 1], 'ami-new-east')
+                reply = {'ImageId': 'ami-new-west'}
+            elif operation == 'describe-snapshots':
+                reply = {'Snapshots': [{'SnapshotId': args[args.index('--snapshot-ids') + 1], 'State': 'completed',
+                                        'StorageTier': 'standard', 'FullSnapshotSizeInBytes': 10 * 2**30}]}
+            elif operation == 'get-products':
+                priced = next(arg.rsplit('=', 1)[1] for arg in args if 'Field=regionCode' in arg)
+                reply = self.cpu_snapshot_quote(priced, '0.04')
+            else:
+                return base.execute(args, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
+
+        api = aws_target.AwsCli('build-admin', east, 1, execute=execute)
+        network = deploy.RegionalNetwork(west, 'fixture-vpc', [], 'ami-official-west')
+        with (mock.patch.object(subject, '_api', return_value=api),
+              mock.patch.object(subject, 'regional_network', return_value=network),
+              mock.patch.object(subject, '_probe_gate_gpu', return_value=True)):
+            for selected, other, label in ((new, old, 'new'), (old, new, 'old')):
+                self.set_clock(self.now + 1)
+                if selected == old:
+                    with redirect_stdout(StringIO()):
+                        self.assertTrue(subject.cpu_gate_image(result, approve_resources=True))
+                    self.assertEqual(remote.read_record(registration)['image'], 'ami-old-east')
+                stack: dict[str, object] = {'region': west, 'image': network.image, 'subnets': []}
+                with mock.patch.object(subject, 'regional_gate_stack', return_value=stack):
+                    output = self.gate_command(subject, 0)
+                self.assertEqual(output.splitlines()[-1], 'Deploy passed.')
+                self.assertIn('CPU gate images: 2 of 2 regions', output.splitlines())
+                self.assertEqual([row['cpu_image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
+                                 [f'ami-{label}-east', f'ami-{label}-west'])
+                saved = remote.read_record(records)
+                for key, original in previous.items():
+                    self.assertEqual(saved[key], original)
+                inventory = ledger.CostLedger(self.state).read_snapshot().inventories[-1]
+                costs = {row.name: row.usd_per_month for row in inventory.resources}
+                for region in (east, west):
+                    self.assertIn(f'CPU gate image: {region}: available', output.splitlines())
+                    self.assertEqual(output.count(f'{region}: {selected} in use'), 1)
+                    self.assertEqual(output.count(f'{region}: {other} stays'), 1)
+                    self.assertEqual(ledger.mapping(saved[f'{region}:ami-new-east'])['release'], new)
+                    for release in (new, old):
+                        self.assertEqual(costs[teardown.cpu_snapshot_cost_name(region, release)], Decimal('0.40'))
+                self.assertEqual(operations.count('copy-image'), 1)
+                self.assertFalse({'register-image', 'deregister-image', 'delete-snapshot'} & set(operations))
+                self.assertFalse(any('coldsnap' in args[0] for args in commands))
+
+    def test_gate_up_refuses_a_copy_of_another_cpu_image(self) -> None:
+        subject, commands = self.gate_fixture(cpu_images=True)
+        east, west = 'us-east-2', 'us-west-2'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'{east} {west}')
+        manifest = self.state / 'gate-deployment.json'
+        previous = {'regions': [{'region': west, 'cpu_image': 'ami-old'}]}
+        write_text_atomic(manifest, json.dumps(previous))
+        write_text_atomic(self.state / 'regional-images.json', json.dumps({
+            f'{west}:ami-old-source': {'region': west, 'image': 'ami-old', 'release': 'nixos-cpu-gate-old', 'cpu_gate': True},
+            f'{west}:ami-fixture-cpu': {'region': west, 'image': 'ami-new-west',
+                                        'release': 'nixos-cpu-gate-fixture', 'cpu_gate': True}}))
+        with mock.patch.object(subject, '_cpu_gate_images', return_value={east: 'ami-fixture-cpu', west: 'ami-old'}):
+            output = self.gate_command(subject, 1)
+        self.assertIn(f'Deploy failed: {west}: the region does not use the registered CPU gate image', output)
+        self.assertNotIn('Deploy passed.', output)
+        self.assertEqual(remote.read_record(manifest), previous)
+        self.assertFalse(any('create-change-set' in args for args in commands))
 
     def test_gate_up_reports_a_selected_cpu_copy_without_a_previous_manifest(self) -> None:
         east, west = 'us-east-2', 'us-west-2'
