@@ -7453,7 +7453,7 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
     return entry["sent"].get(recipient) is False or recipient in entry.get("words_unconfirmed", ())
 
 
-def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
+def feedback_waits(feedback: list_records.PageFeedback) -> bool:
     return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
                                        or feedback.state == "alerted" and feedback.retry_after_alert)
 
@@ -7478,7 +7478,7 @@ def clear_closed_alerts(ledger: Path) -> None:
             item, keeper = entry.item, entry.keeper
             source = list_records.folder(keeper) / f"{item.id}.md"
             for note in the_list.feedback_requests(item).values():
-                if not _retry_feedback(note) or the_list.notice_replaced(item, note):
+                if not feedback_waits(note) or the_list.notice_replaced(item, note):
                     continue
                 key = feedback_key(source, item, note)
                 for person in note.remaining_recipients(keeper):
@@ -7567,7 +7567,7 @@ def recover_notices(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
         if stopping():
             return
         try:
-            if not startup and not any(_retry_feedback(note) for note in the_list.feedback_requests(entry.item).values()):
+            if not startup and not any(feedback_waits(note) for note in the_list.feedback_requests(entry.item).values()):
                 continue
             with admit():
                 current = ListRecord(entry.keeper, list_records.load(entry.keeper, entry.item.id))
@@ -7604,7 +7604,7 @@ def _repeat_notices(ledger: Path, entry: ListRecord, status: change_page.Deliver
                 if not isinstance(notice, list_records.PageFeedback):
                     continue
                 feedback = notice
-            if _retry_feedback(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
+            if feedback_waits(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
                 if feedback.action_words_unconfirmed:
                     _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)
                 else:
@@ -7969,7 +7969,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_read_updates": question_read_updates,
         "replies": replies,
         "search_words": search_words_for_item(item),
-        "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
+        "feedback_recovery": any(_feedback_needs_preparation(notice) or feedback_waits(notice)
                                  for notice in notices) or bool(the_list.open_questions_back(item))
                              or bool(item.conversation and the_list.waiting_work_questions(item.conversation, item.closed)),
     }
@@ -8918,7 +8918,6 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask form:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
 .list-ask button:where(:not([name="answer"])){min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
-.list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}.list-ask [data-save-wait]{width:100%}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
@@ -8968,7 +8967,7 @@ overflow-wrap:anywhere}
  overflow:auto;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);box-shadow:0 6px 20px #0006}
 .work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
 .work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.work-item-menu [role=menuitem]:where(:enabled):is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
 .work-item-menu [data-task-choice][aria-expanded=true]{background:color-mix(in srgb,var(--accent) 16%,transparent)}
@@ -8977,7 +8976,7 @@ overflow-wrap:anywhere}
 [data-task-assignment] .page-state-box{padding:10px;margin:0}
 .work-item-menu :is(#review-new-item,[data-task-assignment]) button[type=submit]{display:block;margin:10px 0 0 auto;padding:7px 14px;border-radius:6px;font-weight:600}
 [data-task-assignment] .route-assignees:has([data-assignee-personnel]:not([hidden])){max-width:calc(100% + 32px)}
-.list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
+.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
 [data-words-retry]{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
 [data-words-retry]>div{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}

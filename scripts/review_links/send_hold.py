@@ -177,13 +177,8 @@ class PictureBatch(TypedDict):
     results: dict[str, dict[str, str]]
     page_copy_key: NotRequired[str]
     page_copy_checked: NotRequired[bool]
+    page_copy_received: NotRequired[bool]
     alert: NotRequired[StoredAlert]
-
-
-@dataclass(frozen=True)
-class PictureWait:
-    since: float
-    page_copy_key: str
 
 
 def unbound_page_copy(key: str, submission: str) -> None:
@@ -191,7 +186,7 @@ def unbound_page_copy(key: str, submission: str) -> None:
 
 
 def needs_copy_check(batch: PictureBatch) -> bool:
-    return ("page_copy_key" in batch and not batch.get("page_copy_checked")
+    return ("page_copy_key" in batch and not batch.get("page_copy_received") and not batch.get("page_copy_checked")
             and str(batch["count"]) not in batch["results"])
 
 
@@ -537,7 +532,10 @@ class Holds:
         self._applied: set[str] = set()
         self.list_stopped: bool = False
         # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
-        self._picture_waits: dict[str, PictureWait] = {}
+        self._picture_waits: dict[str, float] = {}
+        # Take this lock before any hold turn or capture lock.
+        self.page_copy_turn: threading.Lock = threading.Lock()
+        self._page_copy_keys: dict[str, str] = {}
         self.missing_copy: Callable[[str, str], None] = unbound_page_copy
         # Each applied press with its older presses, from its hold file.
         self._replaces: dict[str, ReplacedPresses] = {}
@@ -1619,7 +1617,7 @@ class Holds:
     def picture_receipt_turn(self, hold_id: str, batch: PictureBatch) -> Generator[PictureBatch]:
         """Serialize the first screenshot receipt with the alert check and the page copy."""
         if "page_copy_key" in batch:
-            with self._turn(hold_id):
+            with self.page_copy_turn, self._turn(hold_id):
                 yield self.pictures(hold_id)
         else:
             yield batch
@@ -1642,15 +1640,19 @@ class Holds:
             # The result of this save is not in its file yet.
             return
         _ = self._picture_waits.pop(hold_id, None)
+        _ = self._page_copy_keys.pop(hold_id, None)
         if isinstance(saved, NoHold) or saved["state"] not in ("released", "confirmed") or "pictures" not in saved:
             return
         batch = saved["pictures"]
         try:
+            # The outbox can retry the copy after the alert.
+            if "page_copy_key" in batch and str(batch["count"]) not in batch["results"]:
+                self._page_copy_keys[hold_id] = batch["page_copy_key"]
             if len(batch["results"]) < batch["count"] and (
                     "alert" not in batch or "sent" not in batch["alert"] or needs_copy_check(batch)):
                 applied = saved["released_at"] if saved["state"] == "released" else saved["confirmed_at"]
                 since = batch["alert"]["since"] if "alert" in batch else applied
-                self._picture_waits[hold_id] = PictureWait(since, batch.get("page_copy_key", ""))
+                self._picture_waits[hold_id] = since
         except (KeyError, TypeError, AttributeError) as error:
             print(f"review-links pictures of send hold {hold_id}: {error}", file=sys.stderr)
 
@@ -1669,12 +1671,13 @@ class Holds:
     def picture_waits(self) -> dict[str, float]:
         """Return the start of the alert time of each applied save that waits for a picture."""
         with self._lock:
-            return {key: wait.since for key, wait in self._picture_waits.items()}
+            return self._picture_waits.copy()
 
-    def record_page_copy(self, key: str) -> None:
+    def record_page_copy(self, key: str) -> tuple[str, ...]:
         """Keep the receipt after the preview expires. Only the matching holds need a disk read."""
         with self._lock:
-            matches = [hold for hold, wait in self._picture_waits.items() if wait.page_copy_key == key]
+            matches = [hold for hold, copy_key in self._page_copy_keys.items() if copy_key == key]
+        submissions: list[str] = []
         for hold in matches:
             with self._turn(hold):
                 with self._lock:
@@ -1682,11 +1685,19 @@ class Holds:
                 saved = unwritten or self._existing(hold)
                 if (not isinstance(saved, NoHold) and saved["state"] in ("released", "confirmed")
                         and "pictures" in saved and saved["pictures"].get("page_copy_key") == key):
-                    del saved["pictures"]["page_copy_key"]
+                    batch = saved["pictures"]
+                    target = batch["target"]
+                    if target["kind"] != "submission" or str(batch["count"]) in batch["results"]:
+                        continue
+                    submissions.append(target["submission"])
+                    if batch.get("page_copy_received"):
+                        continue
+                    batch["page_copy_received"] = True
                     if unwritten is None:
                         self._write(hold, saved)
                     with self._lock:
                         self._track_pictures(hold, saved)
+        return tuple(submissions)
 
     def waiting_pictures(self, hold_id: str) -> PictureBatch | None:
         """Read the hold again. Return None when no picture is due or the hold file is gone."""
@@ -1901,6 +1912,7 @@ class Holds:
                         path.unlink(missing_ok=True)
                         with self._lock:
                             _ = self._replaces.pop(path.stem, None)
+                            _ = self._page_copy_keys.pop(path.stem, None)
                 except (OSError, KeyError, TypeError) as error:
                     print(f"review-links send hold cleanup {path.name}: {error}", file=sys.stderr)
 
