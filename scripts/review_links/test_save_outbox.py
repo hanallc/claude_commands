@@ -557,7 +557,7 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         self.block_first = True
         self.open_sender()
         first = cast(dict[str, str], self.browser.command("WebDriver:GetWindowHandle"))["value"]
-        second = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
+        second = self.browser.open_window("tab")
         try:
             _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": second})
             self.navigate("/console")
@@ -576,7 +576,7 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         self.pages["/idle"] = self.pages["/console"]
         with self.browser.page(self.origin + "/idle", 1000, 760):
             idle = cast(dict[str, str], self.browser.command("WebDriver:GetWindowHandle"))["value"]
-            sending = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "window"}))["handle"]
+            sending = self.browser.open_window("window")
             _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": sending})
             self.block_first = True
             self.pages["/send"] = "<textarea></textarea><script>" + page_frame.HELD_SEND_SCRIPT + SEND + "</script>"

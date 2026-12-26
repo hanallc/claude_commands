@@ -14,6 +14,7 @@ import time
 import unittest
 from contextlib import ExitStack, nullcontext, suppress
 from http.server import BaseHTTPRequestHandler
+from itertools import count
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
@@ -251,86 +252,55 @@ class MarionettePortTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
 class FirefoxNavigationTests(unittest.TestCase):
-    def test_firefox_holds_the_profile_after_the_parent_releases_its_lock(self) -> None:
-        browser = browser_test_support.shared_firefox()
-        self.addCleanup(browser.close)
-        browser.profile_lock.close()
-        root = browser.log.parent
-        with self.assertRaises(BlockingIOError), browser_test_support.firefox_profile_lock(root):
-            self.fail("Firefox did not keep the profile lock.")
-        browser_test_support.remove_left_firefox_profiles(root.parent)
-        self.assertTrue(root.is_dir())
-        browser.process.stop(STOP_WAIT_SECONDS)
-        browser_test_support.remove_left_firefox_profiles(root.parent)
-        self.assertFalse(root.exists())
-
-    @unittest.skipUnless(os.access(DEV_SHM, os.W_OK | os.X_OK), "The test needs writable shared memory")
-    def test_shared_profile_uses_shared_memory(self) -> None:
-        browser = browser_test_support.shared_firefox()
-        _ = browser.command("Marionette:SetContext", {"value": "chrome"})
-        try:
-            profile = browser.script('return Services.dirsvc.get("ProfD", Ci.nsIFile).path;', [])
-        finally:
-            _ = browser.command("Marionette:SetContext", {"value": "content"})
-        self.assertEqual(Path(str(profile)).stat().st_dev, Path(DEV_SHM).stat().st_dev)
-        browser.close()
-        self.assertFalse(browser.log.parent.exists())
-
-    def test_each_page_clears_storage_and_visited_links(self) -> None:
+    def fixture_page(self) -> str:
         class Page(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 self.send_response(200)
-                self.send_header("Content-Type", "text/html")
+                if self.path == "/image.svg":
+                    self.send_header("Content-Type", "image/svg+xml")
+                    body = f'<svg xmlns="http://www.w3.org/2000/svg" width="{next(images)}" height="1"/>'
+                else:
+                    self.send_header("Content-Type", "text/html")
+                    body = "Page"
+                    if self.path == "/reply":
+                        body = str(next(replies))
+                self.send_header("Cache-Control", "max-age=3600")
                 self.end_headers()
-                _ = self.wfile.write(b'<a href="/visited">Link</a>')
+                _ = self.wfile.write(body.encode())
 
             @override
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
+        images = count(1)
+        replies = count(1)
         server = self.enterContext(JoiningHTTPServer(("127.0.0.1", 0), Page))
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
         self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
         self.addCleanup(server.shutdown)
-        origin = f"http://127.0.0.1:{server.server_port}"
-        visited = origin + "/visited"
+        return f"http://127.0.0.1:{server.server_port}/"
 
-        def has_visit(browser: browser_test_support.MarionetteFirefox, *, first_visit: bool) -> object:
-            _ = browser.command("Marionette:SetContext", {"value": "chrome"})
-            try:
-                return browser.script("""
-const {PlacesUtils} = ChromeUtils.importESModule("resource://gre/modules/PlacesUtils.sys.mjs");
-const [url, firstVisit] = arguments;
-if (!firstVisit) return PlacesUtils.history.hasVisits(url);
-return (async () => {
-    let notify;
-    const visit = new Promise(resolve => { notify = resolve; });
-    const listener = events => {
-        if (events.some(event => event.url === url)) notify();
-    };
-    PlacesObservers.addListener(["page-visited"], listener);
-    try {
-        if (!await PlacesUtils.history.hasVisits(url)) await visit;
-        return await PlacesUtils.history.hasVisits(url);
-    } finally {
-        PlacesObservers.removeListener(["page-visited"], listener);
-    }
-})();
-""", [visited, first_visit])
-            finally:
-                _ = browser.command("Marionette:SetContext", {"value": "content"})
-
+    def test_each_page_has_empty_storage_and_fresh_replies(self) -> None:
         read = """
 return (async () => [document.cookie, localStorage.length, sessionStorage.length,
                     (await indexedDB.databases()).length, (await caches.keys()).length])();
 """
-        firefox = browser_test_support.MarionetteFirefox
-        for open_page in (firefox.page, firefox.single_origin_page):
-            with self.subTest(method=open_page.__name__):
+        replies = """
+return (async () => {
+    const image = new Image();
+    image.src = "/image.svg";
+    await image.decode();
+    return [await (await fetch("/reply")).text(), image.naturalWidth];
+})();
+"""
+        for method in ("page", "single_origin_page"):
+            with self.subTest(method=method):
+                destination = self.fixture_page()
                 browser = browser_test_support.shared_firefox()
-                with open_page(browser, visited, 960, 480):
-                    browser.wait_for_load(visited)
+                open_page = browser.page if method == "page" else browser.single_origin_page
+                with open_page(destination, 960, 480):
+                    browser.wait_for_load(destination)
                     _ = browser.script("""
 document.cookie = "test=yes";
 localStorage.test = sessionStorage.test = "yes";
@@ -345,11 +315,87 @@ return (async () => {
 })();
 """, [])
                     self.assertEqual(browser.script(read, []), ["test=yes", 1, 1, 1, 1])
-                    self.assertTrue(has_visit(browser, first_visit=True))
-                with open_page(browser, origin + "/", 960, 480):
-                    browser.wait_for_load(origin + "/")
+                    self.assertEqual(browser.script(replies, []), ["1", 1])
+                with open_page(destination, 960, 480):
+                    browser.wait_for_load(destination)
                     self.assertEqual(browser.script(read, []), ["", 0, 0, 0, 0])
-                    self.assertFalse(has_visit(browser, first_visit=False))
+                    self.assertEqual(browser.script(replies, []), ["2", 2])
+
+    def test_file_navigation_keeps_the_initial_process(self) -> None:
+        browser = browser_test_support.shared_firefox()
+        command = browser.command
+        initial: list[int] = []
+
+        def process_id() -> int:
+            _ = command("Marionette:SetContext", {"value": "chrome"})
+            try:
+                return cast(int, browser.script("return gBrowser.selectedBrowser.browsingContext.currentWindowGlobal.osPid;", []))
+            finally:
+                _ = command("Marionette:SetContext", {"value": "content"})
+
+        def record_process(method: str, parameters: dict[str, object] | None = None) -> object:
+            if method == "WebDriver:Navigate":
+                initial.append(process_id())
+            return command(method, parameters)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(browser, "command", record_process):
+            page = Path(folder) / "page.html"
+            _ = page.write_text("<title>File</title>")
+            with browser.page(page.as_uri(), 960, 480):
+                browser.wait_for_load(page.as_uri())
+                self.assertEqual(initial, [process_id()])
+
+    def test_second_tab_and_window_share_the_page_storage(self) -> None:
+        browser = browser_test_support.shared_firefox()
+
+        def window_count() -> int:
+            _ = browser.command("Marionette:SetContext", {"value": "chrome"})
+            try:
+                return cast(int, browser.script('return Array.from(Services.wm.getEnumerator("navigator:browser")).length;', []))
+            finally:
+                _ = browser.command("Marionette:SetContext", {"value": "content"})
+
+        destination = self.fixture_page()
+        with browser.page(destination, 960, 480):
+            browser.wait_for_load(destination)
+            _ = browser.script('localStorage.test = "yes";', [])
+            first = cast(dict[str, str], browser.command("WebDriver:GetWindowHandle"))["value"]
+            for kind in ("tab", "window"):
+                with self.subTest(kind=kind):
+                    before = window_count()
+                    second = browser.open_window(kind)
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
+                    try:
+                        self.assertEqual(window_count(), before + (1 if kind == "window" else 0))
+                        _ = browser.command("WebDriver:Navigate", {"url": destination})
+                        browser.wait_for_load(destination)
+                        self.assertEqual(browser.script("return localStorage.test;", []), "yes")
+                    finally:
+                        _ = browser.command("WebDriver:CloseWindow")
+                        _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
+
+    def test_back_and_forward_work_without_stored_visits(self) -> None:
+        browser = browser_test_support.shared_firefox()
+        first = self.fixture_page()
+        second = first + "second"
+        with browser.page(first, 960, 480):
+            browser.wait_for_load(first)
+            _ = browser.command("WebDriver:Navigate", {"url": second})
+            browser.wait_for_load(second)
+            _ = browser.command("WebDriver:Back")
+            browser.wait_for_load(first)
+            _ = browser.command("WebDriver:Forward")
+            browser.wait_for_load(second)
+            _ = browser.command("Marionette:SetContext", {"value": "chrome"})
+            try:
+                visits = browser.script("""
+const {PlacesUtils} = ChromeUtils.importESModule("resource://gre/modules/PlacesUtils.sys.mjs");
+return Promise.all([Services.prefs.getBoolPref("places.history.enabled"),
+                    PlacesUtils.history.hasVisits(arguments[0]), PlacesUtils.history.hasVisits(arguments[1])]);
+""", [first, second])
+                self.assertEqual(visits, [False, False, False])
+            finally:
+                _ = browser.command("Marionette:SetContext", {"value": "content"})
 
     def test_both_sessions_report_no_page_load_wait(self) -> None:
         from scripts.review_links.review_links_test_support import ReviewPageFixture

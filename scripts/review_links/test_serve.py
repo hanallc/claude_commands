@@ -3122,7 +3122,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             with browser.single_origin_page(url, 1366, 768):
                 browser.wait_for_load(url)
                 first = cast(dict[str, str], browser.command("WebDriver:GetWindowHandle"))["value"]
-                second = cast(dict[str, str], browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
+                second = browser.open_window("tab")
                 try:
                     _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
                     _ = browser.command("WebDriver:Navigate", {"url": url})

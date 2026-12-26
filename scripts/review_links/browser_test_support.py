@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import atexit
 import base64
-import fcntl
 import json
 import os
 import re
@@ -16,10 +15,10 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, ClassVar, cast, override
+from typing import BinaryIO, Literal, cast, final, override
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
@@ -338,7 +337,7 @@ NO_DATA_FILE: dict[str, object] = {}
 FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
 # Each tab of a site-isolated Firefox starts its own content process, and a spare process starts after it.
-# All test pages come from 127.0.0.1, so one content process serves every tab of a test Firefox.
+# Tabs in one container can share a content process. Each new container starts a separate process.
 # These preferences stop updates, telemetry, Safe Browsing, add-on services and network checks.
 # Firefox keeps extensions and privileged pages in processes that already run.
 FIREFOX_TEST_PREFS = ('user_pref("marionette.port", 0);\n'
@@ -463,21 +462,22 @@ requestAnimationFrame(() => {
     return details
 
 
+@final
 class MarionetteFirefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
-    def __init__(self, root: Path, *, profile_locks: tuple[int, ...] = ()) -> None:
+    def __init__(self, root: Path) -> None:
         profile = root / "firefox"
         profile.mkdir()
         _ = (profile / "user.js").write_text(
-            FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
+            FIREFOX_TEST_PREFS + 'user_pref("places.history.enabled", false);\n'
+            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
         self.log: Path = root / "firefox.log"
         with self.log.open("wb") as log:
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()),
-                pass_fds=profile_locks)
+                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()))
         super().__init__(process)
         with self.stop_on_error():
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
@@ -492,6 +492,8 @@ class MarionetteFirefox(Browser):
             self.page_load_strategy: str = session["capabilities"]["pageLoadStrategy"]
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            # Firefox reserves the first four containers and the thumbnail container.
+            self.user_context_id: int = 5
             self.connection.settimeout(45)
 
     def read(self) -> object:
@@ -516,58 +518,57 @@ class MarionetteFirefox(Browser):
         result = cast(dict[str, object], self.command("WebDriver:ExecuteScript", {"script": source, "args": arguments}))
         return result["value"]
 
+    def open_window(self, kind: Literal["tab", "window"], *, destination: str = "about:blank") -> str:
+        """Open a tab or window that shares the current page's storage. Return its Marionette handle."""
+        _ = self.command("Marionette:SetContext", {"value": "chrome"})
+        try:
+            return cast(str, self.script("""
+const {NavigableManager} = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs");
+const {waitForInitialNavigationCompleted} = ChromeUtils.importESModule("chrome://remote/content/shared/Navigate.sys.mjs");
+async function openReadyBrowser(userContextId, kind, destination) {
+    // A process switch for a file can stop the first load check in the old process.
+    const preferredRemoteType = ChromeUtils.predictRemoteTypeForURI(destination, {window, userContextId});
+    const tab = gBrowser.addTrustedTab("about:blank", {userContextId, preferredRemoteType, skipAnimation: true});
+    let win = window;
+    if (kind === "tab") {
+        gBrowser.selectedTab = tab;
+    } else {
+        win = gBrowser.replaceTabWithWindow(tab);
+        await new Promise(resolve => win.addEventListener("load", resolve, {once: true}));
+        await win.delayedStartupPromise;
+    }
+    const browser = win.gBrowser.selectedBrowser;
+    // Match WebDriver:NewWindow so the first content command can use the new document.
+    await waitForInitialNavigationCompleted(browser.browsingContext.webProgress, {unloadTimeout: 5000});
+    return NavigableManager.getIdForBrowser(browser);
+}
+return openReadyBrowser(...arguments);
+""", [self.user_context_id, kind, destination]))
+        finally:
+            _ = self.command("Marionette:SetContext", {"value": "content"})
+
     @contextmanager
     def page(self, destination: str, width: int, height: int, *, dark: bool = False,
              reduced_motion: bool = False) -> Generator[None]:
-        with self._page(destination, width, height, dark, reduced_motion, ""):
-            yield
-
-    @contextmanager
-    def single_origin_page(self, destination: str, width: int, height: int, *, dark: bool = False,
-                           reduced_motion: bool = False) -> Generator[None]:
-        """Open a clean tab for a probe whose requests stay on one loopback origin."""
-        url = urlsplit(destination)
-        if url.scheme != "http" or url.hostname != "127.0.0.1" or url.port is None:
-            raise ValueError(f"Expected a loopback probe with a port: {destination}")
-        with self._page(destination, width, height, dark, reduced_motion, f"http://127.0.0.1:{url.port}"):
-            yield
-
-    @contextmanager
-    def _page(self, destination: str, width: int, height: int, dark: bool, reduced_motion: bool,
-              probe_origin: str) -> Generator[None]:
+        """Give each page a fresh Firefox container. A profile clear would sync the storage databases."""
         with self.stop_on_error():
+            self.user_context_id += 1
+            handle = self.open_window("tab", destination=destination)
+            _ = self.command("WebDriver:SwitchToWindow", {"handle": handle})
             _ = self.command("Marionette:SetContext", {"value": "chrome"})
-            cleared = cast(dict[str, object], self.command("WebDriver:ExecuteAsyncScript", {
-                "script": """
+            dimensions = cast(list[int], self.script("""
 Services.prefs.setIntPref("ui.systemUsesDarkTheme", arguments[0]);
 Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
 // A narrowed tab draws overlay scrollbars, as a narrow private window does, so a scrollbar takes no page width.
-if (arguments[2]) Services.prefs.setIntPref("ui.useOverlayScrollbars", 1);
+if (arguments[2] < arguments[3]) Services.prefs.setIntPref("ui.useOverlayScrollbars", 1);
 else Services.prefs.clearUserPref("ui.useOverlayScrollbars");
-const flags = Ci.nsIClearDataService;
-const data = flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY;
-const origin = arguments[3], done = arguments[4];
-if (origin) {
-    const principal = Services.scriptSecurityManager.createContentPrincipalFromOrigin(origin);
-    Services.clearData.deleteDataFromPrincipal(principal, false, data, done);
-} else {
-    Services.clearData.deleteData(data, done);
-}
-""", "args": [int(dark), int(reduced_motion), int(width < FIREFOX_MIN_SHARED_WIDTH), probe_origin],
-            }))
-            if cleared["value"] != 0:
-                raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
+gBrowser.selectedBrowser.parentElement.style.maxWidth = arguments[2] + 'px';
+// The content process can still report zero dimensions for the new tab.
+return [outerWidth - gBrowser.tabpanels.clientWidth, outerHeight - gBrowser.tabpanels.clientHeight];
+""", [int(dark), int(reduced_motion), width, FIREFOX_MIN_SHARED_WIDTH]))
             _ = self.command("Marionette:SetContext", {"value": "content"})
-            window = cast(dict[str, str], self.command("WebDriver:NewWindow", {"type": "tab", "focus": True}))
-            # If the switch fails, close the group to close the new tab.
-            _ = self.command("WebDriver:SwitchToWindow", {"handle": window["handle"]})
-            dimensions = cast(list[int], self.script("return [outerWidth - innerWidth, outerHeight - innerHeight];", []))
             _ = self.command("WebDriver:SetWindowRect", {"width": max(width, FIREFOX_MIN_SHARED_WIDTH) + dimensions[0],
                                                          "height": height + dimensions[1]})
-            # The tab's own browser stack sets the page width, also below the narrowest window.
-            _ = self.command("Marionette:SetContext", {"value": "chrome"})
-            _ = self.script("gBrowser.selectedBrowser.parentElement.style.maxWidth = arguments[0] + 'px';", [width])
-            _ = self.command("Marionette:SetContext", {"value": "content"})
             # A resize settles after the call returns; the page loads only at its final size.
             deadline = time.monotonic() + 10
             while self.script("return [innerWidth, innerHeight];", []) != [width, height]:
@@ -578,6 +579,8 @@ if (origin) {
             yield
             _ = self.command("WebDriver:CloseWindow")
             _ = self.command("WebDriver:SwitchToWindow", {"handle": self.initial})
+
+    single_origin_page = page
 
     def screenshot(self, path: Path) -> None:
         result = cast(dict[str, str], self.command("WebDriver:TakeScreenshot", {"full": False}))
@@ -600,68 +603,28 @@ if (origin) {
         return firefox_probe_failure(problem, self.send, self.log)
 
 
-FIREFOX_PROFILE_PREFIX = "shared-test-firefox-"
+class _SharedFirefox:
+    """Hold the one Firefox that the browser checks of this test process share."""
+
+    browser: MarionetteFirefox | None = None
 
 
-@contextmanager
-def firefox_profile_lock(root: Path) -> Generator[int]:
-    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield descriptor
-    finally:
-        os.close(descriptor)
+def _close_shared_firefox(browser: MarionetteFirefox, root: Path) -> None:
+    browser.close()
+    shutil.rmtree(root, ignore_errors=True)
 
 
-def remove_left_firefox_profiles(parent: Path) -> None:
-    """A new folder stays empty until its owner holds the lock."""
-    for root in parent.glob(FIREFOX_PROFILE_PREFIX + "*"):
-        with suppress(OSError):
-            if (root / "firefox").is_dir():
-                with firefox_profile_lock(root):
-                    shutil.rmtree(root)
-
-
-class SharedFirefox(MarionetteFirefox):
-    """Keep the profile until the browser stops. Firefox inherits the folder lock."""
-
-    current: ClassVar[SharedFirefox | None] = None
-
-    def __init__(self, parent: Path) -> None:
-        remove_left_firefox_profiles(parent)
-        self._profile: ExitStack = ExitStack()
-        # Remove the folder before releasing the lock.
-        self.profile_lock: ExitStack = self._profile.enter_context(ExitStack())
-        try:
-            folder = tempfile.TemporaryDirectory(dir=parent, prefix=FIREFOX_PROFILE_PREFIX)
-            root = Path(self._profile.enter_context(folder))
-            lock = self.profile_lock.enter_context(firefox_profile_lock(root))
-            super().__init__(root, profile_locks=(lock,))
-        except BaseException:
-            self._profile.close()
-            raise
-
-    @override
-    def close(self) -> None:
-        try:
-            super().close()
-        finally:
-            if self.closed:
-                self._profile.close()
-
-
-def shared_firefox() -> SharedFirefox:
+def shared_firefox() -> MarionetteFirefox:
     """Return the shared Firefox; start it on first use and again after a failure closed it."""
-    browser = SharedFirefox.current
+    browser = _SharedFirefox.browser
     if browser is not None and not browser.closed and browser.process.poll() is None:
         return browser
     if browser is not None:
         browser.close()
-    # Firefox syncs its storage databases during each clear. Keep them in memory where possible.
-    memory = Path("/dev/shm")
-    browser = SharedFirefox(memory if os.access(memory, os.W_OK | os.X_OK) else Path(tempfile.gettempdir()))
-    _ = atexit.register(browser.close)
-    SharedFirefox.current = browser
+    root = Path(tempfile.mkdtemp(prefix="review-links-firefox-"))
+    browser = MarionetteFirefox(root)
+    _ = atexit.register(_close_shared_firefox, browser, root)
+    _SharedFirefox.browser = browser
     return browser
 
 
@@ -733,7 +696,7 @@ def firefox_until_complete(destination: str, complete: threading.Event, *,
                            timeout: float = 45) -> None:
     """Show the page in a clean tab of the shared Firefox until its probe sets complete.
 
-    Each page gets cleared cookies, storage, caches and history, so a page sees no state of an earlier page.
+    Each page has its own cookies, storage and caches. Firefox stores no visits.
     """
     width, height = window_size
     browser = shared_firefox()
