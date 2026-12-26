@@ -382,6 +382,11 @@ Retirement and production cleanup use the same removal path.
 Removal of a retired staff record starts copy cleanup after the authority publishes its receipt.
 A pre-check reads the staff owner before copy creation or transfer.
 Publication holds the mirror lease, enters admission, then takes `records.lock`. Retirement holds the staff slots and tries the mirror leases without waiting.
+Active unit retirement checks the mirrors registered on the worktree host. Checkout cleanup uses that registry.
+The check contacts the host of each selected mirror. A usage error tells the user to update `copies.py` on that host.
+If a mirror check cannot reach its host, retirement reports incomplete checks before it changes the staff record.
+A caller can request a read-only mirror check on the peer.
+After staff removal, retirement exits with status 0 and keeps the cleanup journal if a live process or mirror blocks cleanup.
 Publication waits for the staff slot up to `staff.operation_lock_seconds` or the caller's remaining deadline, whichever is shorter.
 After the wait, publication reads the staff owner again even if the slot remains busy.
 Publication refuses a pending cleanup receipt or an absent owner.
@@ -400,6 +405,7 @@ Busy removal names the holder session and mirror path.
 A host connection failure marks the local mirror record for deferred removal.
 When a staff receipt authorizes cleanup, the mirror record keeps its token and the staff receipt stays pending.
 Run `agents retire ID` again to retry a mirror that has a receipt token.
+For active unit retirement, the authority receipt directs the retry to the worktree host and its cleanup journal.
 Removal tries an unreachable host only once per call.
 `register_remote` retries ordinary deferred removals after the next successful copy or remote clone on that host.
 Registration replaces the current path's record first, so reuse clears its removal mark.
