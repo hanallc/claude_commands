@@ -751,6 +751,13 @@ class Holds:
         saved = self._existing(hold_id)
         return not isinstance(saved, NoHold) and saved["state"] != "closing"
 
+    def damaged_hold(self, hold_id: str) -> bool:
+        """Only a damaged file permits recovery of a started press."""
+        try:
+            return self._existing(hold_id) is NoHold.DAMAGED
+        except StoreError:
+            return False
+
     def knows_hold(self, hold_id: str) -> bool:
         """Check if this server has the hold, also while its first write or its join still runs."""
         with self._lock:

@@ -1298,6 +1298,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertIs(admission, serve.ReviewSaveAdmission.ACCEPTED)
             self.assertEqual(attempts.start_save(attempt), key)
 
+    def test_started_save_with_an_absent_hold_does_not_submit_again(self) -> None:
+        attempts = self.server.review_attempts
+        key, attempt = send_hold.new_hold_id(), uuid4().hex
+        attempts.link_direct(attempt, key, first=False)
+        self.assertEqual(attempts.start_save(attempt), key)
+        submit = Mock()
+        self.assertEqual(attempts.hold(attempt, key, submit, self.server.send_holds.damaged_hold),
+                         {"hold": key, "seconds": 0})
+        submit.assert_not_called()
+
     def test_direct_save_sends_one_reply_when_the_handler_then_fails(self) -> None:
         keeper = self.configure_list_keeper()
         self.server.verified_tailscale_address = self.server.bound_address
