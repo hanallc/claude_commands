@@ -74,69 +74,38 @@ The section "Work read" of `docs/as-built/the-list.md` gives the full behavior.
 
 **Ruled out:** a public approval test in `plan_state.py`: `plan_state.counted` already gives the stored state for a Plan with no approval.
 
-### Phase 2 — The plan of changes of the cutover (step 29, calculation)  · status: todo
+### Phase 2 — The plan of changes of the cutover (step 29, calculation)  · status: done
 
-**Depends on:** none. Outside this plan: the first step of each workflow (step 21B of happy) on main.
+#### As-built
 
-#### Work Order
-
-**Goal:** one pure function gives the changes of the cutover, and one gives the faults of a result. No command uses them.
-
-**Spec:**
-Make `scripts/production/cutover_plan.py`. It reads no file, takes no lock and reads no clock. It imports `follow_scheduled` and `AFTER_CONDITION` from `the_list.py`, and `first_step` and `record` from `step_events.py`.
+`cutover_plan.py` calculates the changes of the cutover and the faults of a result. It reads no file, takes no lock and reads no clock.
 
 ```python
-class ChangeReason(Enum):
-    FIRST_STEP, AFTER_RUN, LINK_MARK
-
-@dataclass(frozen=True)
-class PlannedChange:
-    before: ListItem
-    after: ListItem
-    reasons: tuple[ChangeReason, ...]   # in the order of ChangeReason
-
-class FaultKind(Enum):
-    CHANGE_NOT_MADE, UNPLANNED_CHANGE, RECORD_LOST, RECORD_ADDED, OWNER_CHANGED, RUN_KEPT, STEP_MISSING
-
-@dataclass(frozen=True)
-class Fault:
-    number: int
-    kind: FaultKind
-
+# cutover_plan.py
 def plan_changes(items: Iterable[ListItem], moment: datetime) -> tuple[PlannedChange, ...]
 def faults(before: Iterable[ListItem], changes: Iterable[PlannedChange], after: Iterable[ListItem]) -> tuple[Fault, ...]
+# step_events.py
+def first_step_for_item(item: ListItem) -> WorkStep | NoStep
 ```
 
-The row LINK_MARK depends on the answer of nate about the Blocked mark (see Phase 5, point 5). It is one function, `_blocked_by_links_only`. On a no, this row goes.
+| Record in the stop | Change | Reason |
+| --- | --- | --- |
+| A Working item with a first step in its workflow and no shown step | A `StepStarted` with that step, in the present Working count | `FIRST_STEP` |
+| An item with an After run that is not a Task | Queued, `not_before` equal to the run time, and no schedule | `AFTER_RUN` |
+| A Queued item with a Blocked mark that came from After links only | The Blocked mark goes. The links stay. | `LINK_MARK` |
+| A New Question to nate | Working | `QUESTION_WORKING` |
 
-1. `plan_changes` gives one change for each record that a row matches, in the order of the item number. It gives nothing for each other record. Each row that matches applies.
-
-   | Record in the stop | Change | Reason |
-   | --- | --- | --- |
-   | A Working item, `first_step` gives a step, and `shown_step` gives none | A `StepStarted` with that step, in the present Working count of the item | FIRST_STEP |
-   | `follow_scheduled` gives a run, and the item is not a Task | Queued, `not_before` equal to the run time, and no schedule | AFTER_RUN |
-   | A Queued item with a Blocked mark that came from After links only (rule 2) | The Blocked mark goes. The links stay. | LINK_MARK |
-
-2. The mark came from After links only when both facts are true. First, `blocked_by` is not empty and each condition is `AFTER_CONDITION`. Second, no words came with the present mark. The log stores all marks when one mark changes, so find the entry that added Blocked: the marks entry before it does not have Blocked, or there is none. If that entry or a later one is an "Updated" entry that holds Blocked and also `next_step`, it names other work in words, so the mark stays (workqueue, Dec 22). A Blocked mark with no link stays. If no entry holds the mark, the first fact decides.
-3. Each change writes its log entry with `moment` and the source "the List cutover". The event ID of a step is `cutover-<item number>-<working count>`, so the function gives the same result each time.
-4. A Working Question has no step and gets no change. `is_question_type` tells what a Question is. No change names an owner, a design field, another mark or the Unit value.
-5. Use `step_events.first_step`. Do not make a second table of steps.
-6. `faults` gives each difference from cutover step 5: a planned change that is not made; a record outside the plan that is different (two schedules are the same only when `schedule_fields` gives the same value, because equal times can have different zones); a record that is lost or added; an owner that is different; a non-Task item that keeps an After run; a Working item with a first step in its workflow and no shown step.
-7. A second run on the changed records gives no change.
+- `QUESTION_WORKING` writes no log entry. Each other row writes one, with the source "the List cutover".
+- The event ID of a step is `cutover-<item number>-<working count>`. A second run on the changed records gives no change.
+- `step_events.first_step_for_item` is the one rule for a first step.
+- Two schedules are the same only when `schedule_fields` gives the same value. Equal times can have different zones.
+- `LINK_MARK` merges with the mark rule of Phase 5.
 
 **Files:**
-- `scripts/production/cutover_plan.py` — new module
-- `scripts/production/test_cutover_plan.py` — each row, each type, a Working Question, a Task with an After run, each fault and a second run. For the mark: an After link alone, a mark set with words in the next step, a link with another condition, and a mark with no link
+- `scripts/production/cutover_plan.py`, `scripts/production/test_cutover_plan.py` — the changes and the faults
+- `scripts/production/step_events.py`, `scripts/production/test_step_events.py` — the first step of an item
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/production/cutover_plan.py`
-- `test` — opens as `impl`: `scripts/production/test_cutover_plan.py`
-
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `production/test_cutover_plan.py` passes, and the affected gate of the Delegation Context passes. A search finds no import of `cutover_plan` outside its test.
+**Binds later work:** the change runs before the model switch. With the new model, the daily question migration also changes a New Question to Working, and it writes a log entry.
 
 ### Phase 3 — The work read in use (step 23A, connection)  · status: done
 
@@ -227,179 +196,102 @@ def read_since(folder: Path) -> list_records.Timestamp
 
 **Ruled out:** a repair of a record whose saved header is older than this rule: a record gets its new header at its next save. A check for a damaged `since` value.
 
-### Phase 5 — The work read on the pages (step 23A, pages)  · status: todo
+### Phase 5 — The work read on the pages (step 23A, pages)  · status: done
 
-**Depends on:** Phase 3. Outside this plan: step 22B of happy (the page of a Plan) on main.
+#### As-built
 
-**Pending decision: two pictures wait for nate.** Picture `13156b99ff33` is the column Rank. Picture `58b70436ccc2` is the Blocked mark of an item that waits only for other items. Write no page code of these looks before his answer. workqueue sends the answer.
+With the model switch on, the List page and the org chart show the rank and the reason of the work read. An After link alone sets no Blocked mark. With `Model.OLD`, each page is as before.
 
-#### Work Order
+```python
+# owner_work.py
+def read(owner: staff.StaffId, *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED) -> tuple[WorkRow[ListSummary], ...]
+def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED) -> OwnerWork
+def queued_work(items: Sequence[ListSummary], now: datetime, zone: tzinfo, *, closed_imports: Iterable[int] = ()) -> dict[str, QueuedWork]
+# work_read.py
+def prepare[T: ListItem | ListSummary](items: Iterable[T]) -> WorkList[T]
+# followers.py
+def blocked_by_links_only(item: ListItem) -> bool
+```
 
-**Goal:** the List page and the org chart show the rank and the reason of the work read, and the mark rule follows the answer of nate.
-
-**Spec:**
-1. The List page gets the column "Rank" after Owner (nate, Dec 22: "should be its own sortable column"). The proposed look is `/session/sneezy/workqueue-sneezy-phase-3/rank/after.png`, picture `13156b99ff33`.
-   - The value is `WorkRow.place`: one number, from 1, in the queue of one owner. Only a Queued item has it. It keeps it with a Paused or Blocked mark, and while it waits for another item. Each other item has an empty cell.
-   - The column sorts with the sort control of the other columns. Equal ranks are in the order of the owner names. Items with no rank come last in both directions.
-   - Small text under the state gives "Ready" or the reason. It replaces the line "Waits for items".
-   - The open, linked and Closed rows, the filters and the updates in the browser use the same column order (`list_page.py`: cells, sort values and headers are in three places).
-   - `record_table.py` reverses the whole comparison for the descending order. Keep the empty ranks last and the owner names in their order there.
-   - A Queued item with no owner is not in `work_read`. Its reason comes from `readiness`, and it has no rank.
-   - Write no page code of this look before nate approves the picture. Merge the change of happy to the same table first (workqueue, Dec 22).
-
-   Each owner can have an item of rank 1. Rank 1 is not always the next start: the owner takes the first ready item. Each time on the page has its zone; `NotBefore.text` gives it. The page calculates from `ListSummary`: add the design value and `not_before` to it, and let the calculation accept summaries. The page reads no item log.
-2. The org chart uses the work read in place of `owner_queue`, in `queues` and in `fragment`. It counts the rows that the work read returns. Today it filters three states and counts records first, so it loses Scheduled items, members of other owners and the counted state of a Plan. A Plan has no rank. When no caller of `owner_queue` and `queue_json` is left for the new model, the two old functions stay only for `Model.OLD`.
-3. `ListSummary` gets `part_of`, the design value, `not_before` and the shown step. It also gets three facts that need the log or the full record: the Plan was approved, the item was delivered before, and the item is a Question (also an old one with no recorded type). `plan_state.counted` and `work_read` accept summaries and records with one calculation. An older List projection that lacks the facts is built again. happy adds some of these facts: use them. `owner_work.read` then reads the saved List projection and not each record: a full read takes about 7 seconds of processor time today. The take keeps its guarantee: it gives `start_item` the full `ListItem` of its read as `expected`, never a summary.
-4. With `Model.OLD`, each page is as before.
-5. **Proposal, not settled:** an After link alone sets no Blocked mark. The three rules depend on a yes. The change starts in `followers.wait_marks` and in condition 3 of `followers.wait_end`. Also check each place that reads the mark as a sign of a wait: `has_wait_mark`, `finish`, `_settle_task`, `follow_start`, the link and mark edits, "Work on now", the edit that puts a Working follower at the end of the queue, and the repair of a lost end (`followers.WaitScan` and `_start_follower`).
-
-   A Blocked mark on a Queued item then means that the item also waits for work that has no item (workqueue, Dec 22). The words are in its next step. So when the last After link of a Queued item ends:
-   - A Blocked mark stays. The item is not ready, and no "ready" message goes. The owner removes the mark when the other work is done.
-   - The same is true for a Task: with this mark it does not start.
-   - A Working item that got the mark from its link loses the mark and becomes Queued.
-
-   On a no, the rule of Phase 3 stays, and the row LINK_MARK of Phase 2 goes.
+- `work_read` accepts summaries and full records with one calculation. `ListSummary` has the step, `part_of`, the design, `not_before`, `plan_approved`, the earlier delivery and `is_question`.
+- `owner_work.read` reads the saved List projection. A take still gives `start_item` the full `ListItem` of its read.
+- The List page has the sortable column Rank after Owner. Only a Queued item that is not a Plan has a rank. Empty ranks come last in both directions, and equal ranks are in the order of the owner names.
+- Text below the state of a Queued item gives "Ready" or the reasons.
+- The org chart takes its counts and its queue from `owner_work.read_many`. The part "Scheduled" is between Queued and New.
+- If an order file is not readable, the ranks of that owner are empty. The page still shows the reasons.
+- A Working item that gets an After link becomes Queued at place 1. When the last After link ends, `blocked_by_links_only` decides if the Blocked mark goes. A mark with a next step that names other work stays.
+- The cutover report names the After links of each item that loses its Blocked mark.
+- The Mac shows the pages of natedev, and each List command and stored press of the Mac runs on natedev.
 
 **Files:**
-- `scripts/production/work_read.py`, `scripts/production/test_work_read.py` — summaries
-- `scripts/production/list_records.py`, `scripts/production/the_list.py` — the facts of `ListSummary` and the List projection
-- `scripts/production/owner_work.py`, `scripts/production/test_owner_work.py` — the read from the projection
-- `scripts/production/followers.py`, `scripts/production/test_followers.py` — the mark rule
-- `scripts/review_links/list_page.py`, `scripts/review_links/test_list_page.py` — the column Rank and the reason
-- `scripts/review_links/org_chart.py`, `scripts/review_links/test_org_chart.py` — the queue rows and the counts
-- `scripts/review_links/record_table.py`, `scripts/review_links/test_record_table.py` — the sort with empty ranks last
-- `scripts/review_links/test_list_page_rows.py`, `scripts/review_links/test_list_page_firefox.py` — the rows and the sort
-- `scripts/production/plan_state.py`, `scripts/production/test_plan_state.py` — the count from summaries
-- `scripts/production/test_the_list.py`, `scripts/production/test_list_workflows.py` — the projection and the mark rule
-- `docs/as-built/the-list.md` — the page
+- `scripts/production/work_read.py`, `scripts/production/owner_work.py` — the calculation and the read
+- `scripts/production/list_records.py`, `scripts/production/the_list.py` — the facts of `ListSummary` and the projection
+- `scripts/production/followers.py` — the mark rule
+- `scripts/review_links/list_page.py`, `scripts/review_links/record_table.py` — the column Rank, the reasons and the sort
+- `scripts/review_links/org_chart.py` — the queue rows and the counts
+- `docs/as-built/the-list.md`, `docs/as-built/review-links.md` — the behavior, with the Mac part
 
-**Workers:** 2 writers — split by module. `test` opens as `impl` because the pages and the List operations are independent.
-- `impl` — `scripts/production/` files and the document; hub: `scripts/production/work_read.py`. It writes the new summary fields and row types first, and tells `test` on the board.
-- `test` — opens as `impl`: `scripts/review_links/` files
+**Binds later work:** `owner_queue` and `queue_json` stay for `Model.OLD`. The Mac part has no proof on the real Mac: the Mac was off. The first check on it follows its next start.
 
-**State:** the List projection cache.
+### Phase 6 — The mapping of an owner move (step 27A)  · status: done
 
-**Constraints from prior phases:** Phase 3 gives `owner_work.read` and `followers.py`. No page calculates readiness, place or reason itself. Phase 4 makes `plan_state.approved` and `plan_state.was_delivered` public: the new facts of `ListSummary` have the same meaning. An approved Plan is one with a `PlanApproved` entry, or with a saved state other than New or Closed. For a Task, `work_read` counts each link, with any condition. The scheduled job reads the headers itself (`followers.WAIT_FIELDS`), so a changed name of `state`, `blocked_by` or `part_of` changes that scan too.
+#### As-built
 
-**Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy with the switch on: each row of both tables for a unit, a showrunner and a producer. The page shows the approved look. The command, the List page and the org chart give the same rows for one owner, and no page reads a full record. With the switch off, the page HTML and the queue JSON are the same as before.
-
-### Phase 6 — The mapping of an owner move (step 27A)  · status: todo
-
-**Depends on:** Phase 4, Phase 5. Outside this plan: 5B, 22B, 25 and 26B on main.
-
-#### Work Order
-
-**Goal:** a command writes the mapping file of one owner. It shows each old entry with its result, and it changes no List record and no old source.
-
-**Spec:**
-1. The command reads the old sources of the owner: the unit queue, the plan files, the "-next" files, the add-on lists, and the open items whose Unit value names this owner (`owner_report.py`).
-2. Each entry has the mark of its owner, "keep" or "drop", with a reason for each drop (nate, decision 2). An entry with no mark is listed as "not reviewed".
-3. The class of each entry comes from the two tables of plan version 7, "The owner move": the queue entries of step 4 and the add-on entries of step 4. The first row that matches gives the result.
-4. A plan becomes a Plan item, or a container is converted with the operation of step 22B. A style team gets one style item, and no item for a ticket.
-5. The mapping stores the source, the order, the mark of the owner, the destination and the result of each entry, so that Phase 7 finds a changed or new entry. It tells an item that existed from an item that this entry makes. "Not reviewed" is a value of its own.
-6. Prove that each writer of a unit queue follows the work source: add, done, clear and the rename of the After links. Phase 3 of sleepy makes this read (`unit_queue_map.read`). A writer that does not follow it is a fault of `unit_queue.py`: send it to workqueue for sleepy.
+sleepy built this phase in its own plan (workqueue, Dec 23). `owner_mapping.py` reads the old sources of one owner and writes the mapping file. It changes no List record and no old source.
 
 **Files:**
-- `scripts/production/owner_mapping.py` — new module and command
-- `scripts/production/test_owner_mapping.py` — each class of both tables, a style team, and an entry with no mark
-- `docs/as-built/the-list.md` — the mapping
+- `scripts/production/owner_mapping.py`, `scripts/production/test_owner_mapping.py` — the commands `read`, `mark` and `show`
+- `docs/as-built/the-list.md` — the behavior
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/production/owner_mapping.py`, the document
-- `test` — opens as `impl`: `scripts/production/test_owner_mapping.py`
+### Phase 7 — The owner move and its recovery (step 27B)  · status: done
 
-**State:** the mapping file, outside the List.
+#### As-built
 
-**Constraints from prior phases:** `owner_move.py` on main is an older tool with a different job. Do not change it and do not use its name.
-
-**Acceptance gate:** `production/test_owner_mapping.py` passes, and the affected gate of the Delegation Context passes. On a sealed copy, the mapping of item 1103 and of one owner lists each source entry one time, and no store of the copy is different after the run.
-
-### Phase 7 — The owner move and its recovery (step 27B)  · status: todo
-
-**Depends on:** Phase 6
-
-#### Work Order
-
-**Goal:** the tool moves the work of one owner to the List in one List stop, with one way back before the release.
-
-**Spec:**
-1. Follow the six rows of the owner move table of plan version 7. The tool takes the lock of the unit queue file of the owner, then starts the List stop.
-2. In the stop, the tool reads the old sources again. If a queue entry or an add-on entry is new or changed since the review, it writes nothing and releases. The owner reviews that entry again.
-3. It makes the items, the links, the marks and the Plan items. Then it writes the first queue map with `unit_queue_map.save(owner, rows)`: one row for each queue entry, in the old order. `made` is true only when that entry made the item, because `clear` acts on it. An item that existed keeps its place, and the new Queued items follow in the old order. That file is the work source, so the setting and the map cannot disagree.
-4. It changes no old source.
-5. The report gives the result of each entry and each difference from the mapping. simone reads it and says "release" or "restore".
-6. A restore gives back the old data. After a tool that died, `list_stop.py recover` acts by the state.
-7. A late answer of a showrunner is recorded as the plan says. It makes no item and starts no work.
+sleepy built this phase in its own plan (workqueue, Dec 23). `owner_transfer.py` moves the reviewed work of one owner in one List stop. `release` ends the stop, and `restore` gives back the old data. `answer` records a late answer.
 
 **Files:**
-- `scripts/production/owner_transfer.py` — new module and command
-- `scripts/production/test_owner_transfer.py` — a failure at each row, a changed entry, a second run, a late answer and a style team
-- `scripts/list_stop/list_stop.py`, `scripts/list_stop/test_list_stop.py` — only if the stop needs a change
-- `docs/as-built/the-list.md` — the move and its recovery
+- `scripts/production/owner_transfer.py`, `scripts/production/test_owner_transfer.py` — the commands `run`, `answer`, `release` and `restore`
+- `docs/as-built/the-list.md` — the behavior
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/production/owner_transfer.py`, `scripts/list_stop/list_stop.py`, the document
-- `test` — opens as `impl`: the two test files
+### Phase 8 — The cutover tool (step 29)  · status: done
 
-**State:** List records, queue order files, the queue map, the List stop state and its backup.
+#### As-built
 
-**Constraints from prior phases:** Phase 6 gives the mapping and its classes. This phase does not calculate a class again; it applies the same function to the entries that it reads in the stop.
+One command stops the List, saves a backup, applies the plan of Phase 2, checks the records, switches the model and restarts the page server on natedev. The stop stays until `release` or `restore`.
 
-**Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy, with item 1103 and one owner: a failure at each row and then a recovery gives the old data; and each case of the table "Queue operations that wait during an owner move" ends as the table says after a release and after a restore.
+```python
+# cutover.py
+def run(revision: str, report: Path, programs: Programs) -> int
+def release() -> int
+def restore(programs: Programs) -> int
+class Programs(Protocol):  # restart(), facts(), check_pages()
+```
 
-### Phase 8 — The cutover tool (step 29)  · status: todo
-
-**Depends on:** Phase 2, Phase 7. Outside this plan: 16, 17, 24, 25, 26B and 28B on main.
-
-#### Work Order
-
-**Goal:** one command runs the cutover on a sealed copy, measures each part and can restore at each state before the release.
-
-**Spec:**
-1. The command runs rows 2 to 7 of the table "The cutover, step by step" of plan version 7: stop, backup, change, check, switch, release. It uses `list_stop` for the stop, the backup, the restore and the state file. It makes no second backup form.
-2. The change is `cutover_plan.plan_changes`. The tool writes the plan of changes to a file before it applies it. The report names each item that loses a Blocked mark (`LINK_MARK`), with its next step.
-3. The check is `cutover_plan.faults` on the stopped source and the result. simone reads it and says "release" or "restore".
-4. The switch is `list_settings.write_model(folder, Model.NEW)`, one time. It stores `since`, the limit of the repair of Phase 4. A restore puts back the whole `.model.json` from the backup of the List stop, or its absence. `config/list_stop.conf` already holds the file.
-5. The programs that run a long time restart on both machines after the switch, and again after a restore from that state. The tool prints the handover facts and the read checks of row 6. A List command that waits for the stop chooses its model before it waits (`the_list.py`, `_parser` and `main`). Make it choose after the wait.
-6. If the main checkout of a machine moved from the revision of row 1, the tool restores.
-7. The tool prints the time of each part, the total stop and the restore time. The Go request of step 30 needs these numbers.
-8. The runbook gives each command of rows 1 to 8, who runs it, and its way back.
+- `plan.json` holds each change with its reasons and its old and new values. The tool writes it before it changes a record.
+- `report.md` gives the count of each `ChangeReason`, which includes `QUESTION_WORKING`. It also gives the faults, the program facts and the time of each part.
+- A fault before the switch restores the backup. A fault after the switch also restarts the server. A different revision on natedev is such a fault, unless the two revisions differ only in `config/`: a page setting is live before its commit. The cutover does not contact a Mac.
+- `restore` always restarts the server. After a release it changes no data.
+- `Programs` is the connection to the real server. The proof gives a local server in its place.
+- A List command that waited for the stop reads the model after the wait.
+- `cutover_proof.py` runs the cutover on a sealed copy. It proves the changes, the restore with extra keys and with no model file, and the sends after a release.
+- The proof expects each Working Question to stay the same. A New Question to nate becomes Working.
 
 **Files:**
-- `scripts/production/cutover.py` — new command
-- `scripts/production/test_cutover.py` — a failure at each state, a restore after the switch, a tool that dies, and a machine that moved
+- `scripts/production/cutover.py`, `scripts/production/test_cutover.py` — the command
+- `scripts/production/cutover_proof.py` — the proof on a sealed copy
 - `scripts/production/the_list.py`, `scripts/production/test_the_list.py` — the model of a command that waited
-- `docs/plans/workqueue-cutover-runbook.md` — the runbook
+- `docs/plans/workqueue-cutover-runbook.md` — the commands, the persons and the measured times
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/production/cutover.py`, `scripts/production/the_list.py`, the runbook
-- `test` — opens as `impl`: the two test modules
-
-**State:** List records, the model switch, the List stop state and its backup, and the programs that run a long time.
-
-**Constraints from prior phases:** Phase 2 gives the changes and the faults. The switch goes on only in this command.
-
-**Acceptance gate:** the two test modules pass, and the affected gate of the Delegation Context passes. Two runs one after the other on fresh sealed copies have no fault. Each Working Question is the same after each run. The times of each part are recorded. After a restore, `.model.json` is the same as before, for a file with extra keys and for no file. After a release, an old end of a wait sends nothing, and a due "not before" time sends one message.
+**Binds later work:** `cutover.py run` needs the exact revision of main. A commit on main before the revision compare causes a restore if it changes a file outside `config/`.
 
 ### Phase 9 — The cutover (step 31)  · status: todo
 
-**Depends on:** Phase 8. Outside this plan: the report of step 30.
+**Depends on:** Phases 5 and 8. Outside this plan: the report of step 30.
 
 #### Work Order
 
-**Pending decision: the second approval of nate**
-
-Actual problem:
-The cutover changes the real List. It needs the second approval of nate after the report of step 30.
-
-What exists now:
-- The model switch is off.
-
-What should change:
-- workqueue tells this unit when the approval exists.
-
-Recommendation:
-Do not dispatch this phase before that message.
+nate gave the second approval on Dec 25 at 23:22 +07. The cutover ran on Dec 26: the List stopped at 14:01 and opened at 14:03 +07 with the new model.
+Rows 9 and 10 of the runbook complete this phase.
 
 **Goal:** the real List runs the new model.
 

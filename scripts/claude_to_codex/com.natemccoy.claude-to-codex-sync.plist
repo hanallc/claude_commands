@@ -16,8 +16,8 @@
         <string>/Users/natemccoy/.claude/commands</string>
     </array>
     <key>StandardOutPath</key>
-    <string>/tmp/claude-to-codex-sync/launchd.stdout.log</string>
+    <string>/Users/natemccoy/.local/state/claude-to-codex-sync/launchd.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/claude-to-codex-sync/launchd.stderr.log</string>
+    <string>/Users/natemccoy/.local/state/claude-to-codex-sync/launchd.stderr.log</string>
 </dict>
 </plist>

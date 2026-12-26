@@ -97,15 +97,15 @@ class ClosedImportTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_import_visibility_search_and_direct_link(self) -> None:
         item = self.save_import()
-        targets = item_links.item_link_targets([list_records.ScannedListRow(MORTY.id, item)], staff.snapshot(),
+        targets = item_links.item_link_targets([item_links.item_target(MORTY.id, item)], staff.snapshot(),
                                                folder_aliases={})
         link = targets[item.number].fragment()
         self.assertFalse(studio_shows_closed(self.root / "reviews"))
-        with self.studio_review_server() as origin:
-            # The shared fixture enables Closed. Use the default for the first two visits.
-            with patch.object(settings_page, "studio_shows_closed", studio_shows_closed):
-                self.open_studio_review_fixture(origin)
-                self.studio_review_check(r"""
+        # The shared fixture enables Closed. The first page of the server uses the default for these two visits.
+        with (patch.object(settings_page, "studio_shows_closed", studio_shows_closed),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
  const hidden=()=>!row(2) || row(2).hidden;
  check(!row(1).hidden && hidden(),'The normal List shows only current work.');
  check(!document.querySelector('#filter-show-closed'),'Closed is off by default.');
@@ -116,9 +116,9 @@ class ClosedImportTests(ListPageFixture):
  await until(()=>row(1).hidden);
  check(hidden(),'Search excludes the import when Closed is off.');
 """)
-                self.chrome().navigate("about:blank")
-                self.open_studio_review_fixture(origin, link)
-                self.studio_review_check(r"""
+            self.chrome().navigate("about:blank")
+            self.open_studio_review_fixture(origin, link)
+            self.studio_review_check(r"""
  await until(()=>row(2) && recordIsOpen(row(2)) && recordDetails(row(2))?.querySelector('.list-panel'));
  check(!row(2).hidden && row(2).textContent.includes('Archived result'),'The direct link opens the import.');
 """)

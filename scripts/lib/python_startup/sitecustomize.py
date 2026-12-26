@@ -99,6 +99,9 @@ MULTI_TEST_REFUSAL = (
 )
 _TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 _LIVE_SESSIONS_ENV = "DEVTOOLS_TEST_LIVE_SESSIONS"
+_LIVE_NOTES_ENV = "DEVTOOLS_TEST_LIVE_NOTES"
+_DIRECT_LOCK_FOLDER = "direct-test"
+_CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55\n"
 _WATCHDOG_READY = b"ready\n"
 DATACLASS_CODE_FILENAME = "<string>"
 # dataclasses.py has no __future__ import, so its exec compiles with no flags.
@@ -319,6 +322,7 @@ def start_process(arguments: list[str]) -> str:
             and not any(type(finder).__name__ == DataclassCodeFinder.__name__ for finder in sys.meta_path)):
         sys.meta_path.insert(0, DataclassCodeFinder())
     if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        _name_live_folders()
         _message_guard().install()
     _install_unittest_boundary()
     return selected
@@ -405,20 +409,46 @@ def _record_command(descriptor: int, command: str) -> None:
     os.ftruncate(descriptor, len(data))
 
 
-def _direct_lock_root() -> str:
-    return f"/var/tmp/claude-direct-tests-{os.getuid()}"
+def _direct_lock_folder() -> str:
+    """The lock folder in the folder of the calling session, else in the TMPDIR of the caller.
+
+    The cleanup of ended session folders removes the lock with the session folder.
+    """
+    caller = _calling_agent()
+    root, session = os.environ.get(_LIVE_SESSIONS_ENV, ""), caller.partition(":")[2]
+    if root and session:
+        from pathlib import Path
+
+        try:
+            from scripts.lib.session_folder import folder_for
+        except ImportError:
+            # A test fixture can hold only the startup files.
+            pass
+        else:
+            folder = folder_for(Path(root), session)
+            if folder is not None:
+                return str(folder / _DIRECT_LOCK_FOLDER)
+    name = "-".join(filter(None, (_DIRECT_LOCK_FOLDER, caller.replace(":", "-"))))
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", name)
 
 
-def _claim_direct_test() -> int:
+def _mark_lock_folder(root: str) -> None:
+    """Write the cache tag. Without it, the cleanup keeps the session folder because of the lock file."""
+    descriptor = os.open(os.path.join(root, "CACHEDIR.TAG"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        _ = os.write(descriptor, _CACHE_TAG)
+    finally:
+        os.close(descriptor)
+
+
+def _claim_direct_test(root: str) -> int:
+    """Hold the one lock of the calling session until this process ends."""
     import fcntl
-    import hashlib
 
-    root = _direct_lock_root()
     os.makedirs(root, mode=0o700, exist_ok=True)
     if not _private_directory(root, os.getuid()):
         raise ValueError(f"{root} is not a private directory")
-    caller = _calling_agent() or str(os.getuid())
-    path = os.path.join(root, hashlib.sha256(os.fsencode(caller)).hexdigest() + ".lock")
+    path = os.path.join(root, "lock")
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(descriptor)
@@ -428,6 +458,7 @@ def _claim_direct_test() -> int:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             _refuse_tests()
+        _mark_lock_folder(root)
         command = _agent_command()
         if command is not None:
             _record_command(descriptor, command)
@@ -452,6 +483,7 @@ def _unittest_boundary(module: ModuleType) -> None:
     started = False
     enforce_case_count = False
     direct_folder: str | None = None
+    lock_folder = ""
     caller_lock: int | None = None
     ran_case = False
 
@@ -471,13 +503,16 @@ def _unittest_boundary(module: ModuleType) -> None:
         os.register_at_fork(after_in_child=reset_after_fork)
 
     def begin() -> None:
-        nonlocal started, enforce_case_count, direct_folder
+        nonlocal started, enforce_case_count, direct_folder, lock_folder
         if not started:
             with lock:
                 if not started:
                     _prepare_test_process()
                     has_runtime_limit = runtime_test_proof.within_test_limit()
                     enforce_case_count = not has_runtime_limit and not _has_inherited_test_folder()
+                    if enforce_case_count:
+                        # The test run gets its own TMPDIR below.
+                        lock_folder = _direct_lock_folder()
                     if not has_runtime_limit:
                         direct_folder = _begin_direct_test()
                     _message_guard().share_report()
@@ -490,7 +525,7 @@ def _unittest_boundary(module: ModuleType) -> None:
             with lock:
                 if caller_lock is None:
                     try:
-                        caller_lock = _claim_direct_test()
+                        caller_lock = _claim_direct_test(lock_folder)
                     except (ImportError, OSError, ValueError) as error:
                         print(f"direct test: {error}", file=sys.stderr, flush=True)
                         raise SystemExit(1) from None
@@ -550,6 +585,22 @@ def _unittest_boundary(module: ModuleType) -> None:
             return result
 
         setattr(owner, method.__name__, run)
+
+    create_case = cast(Callable[..., None], TestCase.__init__)
+    guarded = False
+
+    @wraps(create_case)
+    def create(case: TestCase, /, *args: object, **kwargs: object) -> None:
+        # A script can call a test method or a fixture without a test runner.
+        # Only the first case can start the guard. A later case or subtest can have a private environment.
+        nonlocal guarded
+        if not guarded:
+            guarded = True
+            if "DEVTOOLS_TEST_MESSAGE_GUARD" not in os.environ:
+                _guard_live_files()
+        create_case(case, *args, **kwargs)
+
+    setattr(TestCase, "__init__", create)
 
     for owner, methods in (
         (BaseTestSuite, (BaseTestSuite.run, BaseTestSuite.debug)),
@@ -627,14 +678,18 @@ def _message_guard() -> _MessageGuard:
             from typing import cast
 
             return cast("_MessageGuard", cast(object, module))
-        return module
+        else:
+            return module
     finally:
         sys.dont_write_bytecode = previous
 
 
-def _name_live_sessions() -> None:
-    """Give the write guard the session root of the configuration, before a test selects a private root."""
-    if _LIVE_SESSIONS_ENV in os.environ:
+def _name_live_folders() -> None:
+    """Give the write guard the configured session root and account notes, before a test selects private folders."""
+    wanted = [(name, file, key) for name, file, key in (
+        (_LIVE_SESSIONS_ENV, "build_folders.conf", "roots.session"),
+        (_LIVE_NOTES_ENV, "accounts.conf", "notes_directory")) if not os.environ.get(name)]
+    if not wanted:
         return
     try:
         from scripts.lib import conf
@@ -646,25 +701,30 @@ def _name_live_sessions() -> None:
     from pwd import getpwuid
 
     recorder = sys.modules.get("scripts.lib.conf_reads")
-    settings = Path(__file__).resolve().parents[3] / "config/build_folders.conf"
-    if not settings.is_file():
-        return
-    try:
-        with getattr(recorder, "without_recording", nullcontext)():
-            root = conf.read(settings).text("roots.session")
-    except (OSError, conf.Unusable, ValueError) as error:
-        print(f"test write guard: {error}", file=sys.stderr, flush=True)
-        raise SystemExit(1) from None
-    if root.startswith("~/"):
-        root = os.path.join(getpwuid(os.getuid()).pw_dir, root[2:])
-    os.environ[_LIVE_SESSIONS_ENV] = os.path.realpath(root)
+    for name, file, key in wanted:
+        settings = Path(__file__).resolve().parents[3] / "config" / file
+        if not settings.is_file():
+            continue
+        try:
+            with getattr(recorder, "without_recording", nullcontext)():
+                root = conf.read(settings).text(key)
+        except (OSError, conf.Unusable, ValueError) as error:
+            print(f"test write guard: {error}", file=sys.stderr, flush=True)
+            raise SystemExit(1) from None
+        if root.startswith("~/"):
+            root = os.path.join(getpwuid(os.getuid()).pw_dir, root[2:])
+        os.environ[name] = os.path.realpath(root)
 
 
-def _prepare_test_process() -> None:
-    _name_live_sessions()
+def _guard_live_files() -> None:
+    _name_live_folders()
     _message_guard().install()
     os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
     os.environ["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
+
+
+def _prepare_test_process() -> None:
+    _guard_live_files()
     # Clear the inherited registry pin so tests can select their own configuration.
     _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True

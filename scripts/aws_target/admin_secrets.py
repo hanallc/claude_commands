@@ -149,6 +149,17 @@ def refuse_plain_admin(settings: Path) -> None:
         raise SecretsRefused('plain administrator credentials remain; run deploy.py secrets in a terminal')
 
 
+_SECRET_NAME = r'(?=[\w-]*(?:token|secret|password|passphrase|cookie|api[_-]?key))[\w-]+'
+# The text before a secret value (NAME=, "name":, a header, --name, curl -b, Bearer, Basic or the prefix of a key), then the value.
+_SECRET_VALUE = re.compile(
+    rf'(?i)((?<![\w-])(?:{_SECRET_NAME}(?:=+|[ \t]+=+[ \t]*)(?!=)|{_SECRET_NAME}[\\"\']+[ \t]*:[ \t]*|'
+    + rf'(?:x-|(?<=["\'])|(?<=-H\s)|(?<=--header[\s=])){_SECRET_NAME}:\s*+(?!["\'](?:\s|$))|--{_SECRET_NAME}\s+(?!--)|-b\s+(?=["\']?[\w.-]+=)|'
+    + r'bearer\s+(?!token[.,:]?(?:\s|$))|basic\s+(?=(?-i:[A-Za-z0-9+/]*(?:[0-9+/=]|[a-z][A-Z])))|sk-|gh[oprsu]_|github_pat_|xox[a-z]-))'
+    + r'(?!\[redacted\](?:[\s"\';,}]|$))(?:"[^"]*"|\'[^\']*\'|["\']?[^\s"\';}]+)')
+# A cookie header holds spaces, so it is hidden to the end of the line. A quoted search word, "Set-Cookie:", is no header.
+_COOKIE_HEADER = re.compile(r'(?i)(\bcookie:[ \t]*+)(?!["\'](?:\s|$))[^\n]+')
+
+
 def redact(message: str, secrets: Sequence[str] = ()) -> str:
     """Remove known credentials and AWS identifiers from diagnostic text."""
     # Keep appended reports when an earlier pass already removed the credential value.
@@ -165,9 +176,11 @@ def redact(message: str, secrets: Sequence[str] = ()) -> str:
         # Preserve line breaks so callers can select an error line without request dumps.
         return '[redacted]' + ''.join(re.findall(r'\r\n|[\r\n]', match[0]))
 
-    return re.sub(r'\barn:\s*[^\s\'"<>]+(?:[ \t]*[\r\n]+[ \t]*[^\s\'"<>]+)*|'
-                  + r'\b[0-9](?:\s*[0-9]){11}\b|\b(?:AKIA|ASIA)(?:\s*[A-Z0-9]){16}\b|'
-                  + r'\b(?:i|subnet|ami|vol|snap)-[0-9a-f]+\b', hide, message)
+    message = re.sub(r'\barn:\s*[^\s\'"<>]+(?:[ \t]*[\r\n]+[ \t]*[^\s\'"<>]+)*|'
+                     + r'\b[0-9](?:\s*[0-9]){11}\b|\b(?:AKIA|ASIA)(?:\s*[A-Z0-9]){16}\b|'
+                     + r'\b(?:i|subnet|ami|vol|snap)-[0-9a-f]+\b', hide, message)
+    # An identifier can hold a line break, so hide the identifiers first.
+    return _SECRET_VALUE.sub(r'\1[redacted]', _COOKIE_HEADER.sub(r'\1[redacted]', message))
 
 
 class AdminSecretSession:

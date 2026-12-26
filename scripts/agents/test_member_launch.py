@@ -1027,6 +1027,34 @@ class ConfiguredLaunchTests(unittest.TestCase):
                     self.assertEqual(read, models_registry.LaunchSettings(family, *(
                         ("opus", "xhigh") if family == "claude" else ("gpt-test", "high")), ""))
 
+    def test_a_delivery_holder_starts_and_resumes_only_on_the_family_of_its_duty(self) -> None:
+        cases: tuple[tuple[staff.Duty, member_launch.Family, member_launch.Family, str], ...] = (
+            (staff.Duty.CLAUDE_DELIVERY, "claude", "codex", "codex:gpt-test:high"),
+            (staff.Duty.CODEX_DELIVERY, "codex", "claude", "claude:opus:xhigh"))
+        for duty, family, other, role in cases:
+            row = replace(self.row, duties=(duty,))
+            _ = self.registry.write_text(f"[roles]\nunit={role}\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
+            saved = models_registry.LaunchSettings(family, "saved-model", "low", "")
+            text = (f"fixture delivers mail for {family.capitalize()}. Choose a {family.capitalize()} model, "
+                    + f"or move the duty first: agents duty move {duty} --to STAFF.")
+            settings = models_registry.LaunchSettings(other, "fixture-model", "high", "")
+            profile = models_registry.ResolvedProfile(
+                models_registry.role_profile(other, "fixture-model", "high"), "unit.model", "fixture-model", "revision", settings)
+            intent = member_launch.UnitLaunchIntent("intent", staff.StaffId("parent"), row.name, "", self.unit, "enrollment",
+                note_file.NumberedAccountLabel(other, 2), self.home, profile, "unit@example.invalid")
+            with (self.subTest(duty=duty), patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
+                  patch.object(role_map, "read_role_map", return_value=role_map.RoleMap(
+                      role_map.StoredGroupSelections(units="claude2"), "codex1"))):
+                for asked in ("assigned", family):
+                    launch = member_launch.configured_launch(row.id, resume_family=asked, saved_settings=saved)
+                    self.assertEqual((launch.account.tool, launch.model, launch.effort), (family, "saved-model", "low"))
+                with self.assertRaises(member_launch.LaunchConfigurationRefused) as refusal:
+                    _ = member_launch.configured_launch(row.id, resume_family=other, saved_settings=saved)
+                self.assertEqual(str(refusal.exception), f"fixture: {text}")
+                read.return_value = staff.StaffSnapshot((replace(row, parent=staff.ReportsTo(staff.StaffId("parent"))),))
+                with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "^fixture: fixture delivers mail for"):
+                    _ = member_launch.configured_launch(row.id, intent=intent)
+
     def test_a_resume_reads_the_saved_launch_of_the_session_that_it_names(self) -> None:
         _ = self.registry.write_text("[roles]\nunit=codex:gpt-test:high\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
         resumed = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
@@ -1302,6 +1330,29 @@ gpt-test=medium,high
                 self.assertEqual((argv[2:], home, key), (request, str(self.root / ".claude1"), "fixture-key"))
                 self.assertEqual(errors.getvalue(), "")
 
+    def test_a_kept_start_uses_its_saved_settings_until_that_start_ends(self) -> None:
+        saved = member_launch.ConfiguredLaunch(accounts.numbered_account_label("claude3", "claude"),
+                                               member_launch.ModelId("sonnet"), member_launch.Effort("high"))
+        # The role names a different model and account now.
+        arguments = ["--resume", self.conversation]
+        with (chdir(self.unit), patch.object(os, "execvpe") as execute, redirect_stderr(io.StringIO()),
+              patch.object(herdr, "trust_claude_launch")):
+            with member_launch.bind_kept_launch(saved) as binding:
+                environment = {"CLAUDE_CONFIG_DIR": str(self.home), **binding}
+                _ = accounts.exec_prepared_agent("claude", str(self.program), arguments, environment)
+                kept = cast(tuple[str, list[str], dict[str, str]], execute.call_args.args)
+                self.assertEqual(cast(Mock, accounts.prepare_claude_launch).call_args.args, ("claude3",))
+            _ = accounts.exec_prepared_agent("claude", str(self.program), arguments, environment)
+            later = cast(tuple[str, list[str], dict[str, str]], execute.call_args.args)
+            self.assertEqual(cast(Mock, accounts.prepare_claude_launch).call_args.args, ("claude2",))
+        for launched, model, effort in ((kept, "sonnet", "high"), (later, "opus", "xhigh")):
+            with self.subTest(model=model):
+                self.assertEqual(launched[1][launched[1].index("--model") + 1], model)
+                self.assertEqual(launched[1][launched[1].index("--effort") + 1], effort)
+                self.assertNotIn(member_launch.KEPT_LAUNCH_ENV, launched[2])
+        with member_launch.bind_kept_launch(None) as binding:
+            self.assertEqual(binding, {})
+
     def test_document_job_in_a_unit_checkout_keeps_its_launch_profile(self) -> None:
         folder = self.root / "document-job"
         folder.mkdir()
@@ -1555,7 +1606,7 @@ gpt-test=medium,high
                   patch.object(accounts, "claude_account_dir", return_value=intent.home),
                   patch.object(accounts, "check", return_value=[]),
                   patch.object(accounts, "claude_login", return_value=intent.login)):
-                accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
+                _ = accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
                 select.assert_called_once_with(routes, "claude", "units", requested="claude2", test_role=test)
 
     def test_named_producer_launch_uses_the_enrolled_kind(self) -> None:

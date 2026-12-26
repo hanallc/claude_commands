@@ -10,12 +10,13 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch or session.
+Use prove <rule> <list> <list> <list> for each rule in proof_rules().
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
 Use rebuilds --days N to report cold rebuild costs from the recorded history.
+Use first-run <kind> to show nate one kind, approve --words after nate's typed yes, and stop <kind> to switch it off.
 Use hand-check <path> before a removal by hand: exit 0 lets the path go, exit 1 prints why it stays.
 A kept target folder also lists its parts that no later build reads; hand-check each part before its removal.
 """
@@ -49,6 +50,10 @@ import uuid
 
 if __name__ == "__main__":
     sys.modules["scripts.lint.sweep"] = sys.modules[__name__]
+    if sys.argv[1:2] == ["--unused-folders"]:
+        from scripts.lib import code_pin
+
+        code_pin.record_run_start("lint sweep")
 
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
@@ -77,6 +82,7 @@ from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_approval, removal_guard, removal_proof
 from scripts.lib import build_folder_lock, folder_publication, target_leftovers
+from scripts.lib.judged_outputs import JudgedOutputs, in_turn, save_turn
 from scripts.production import duty_alert, retired_units, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
@@ -97,8 +103,10 @@ from scripts.lib.finished_output import (
     read_mac_process_table, read_target_deletes as read_target_deletes, record_sweep_removal,
     release as release, remove_checked_entry as remove_checked_entry, removed_entry_account,
     RUSTC_INFO as RUSTC_INFO, target_deletes_path as target_deletes_path, target_lock_paths, try_lock as try_lock,
+    unused_cutoff,
 )
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.target_units import profile_folders
 from scripts.lib.process_start import ProcessStart, Started, proc_table_start, process_start
 from scripts.lib.user_zone import user_zone  # noqa: E402
 if TYPE_CHECKING:
@@ -1974,9 +1982,10 @@ def reclaim(group: FloorTake, scan: Scan, remaining: dict[InodeKey, int],
 
 
 def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
-                    uses: Mapping[str, TargetUse] | None = None) -> str:
+                    uses: Mapping[str, TargetUse] | str | None = None,
+                    process_paths: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable | str | None = None) -> str:
     return finished_output.form_folder_use(
-        path, guard, uses, platform=sys.platform, check_hold=lambda target: bool(build_hold_targets([target], {})),
+        path, guard, uses, process_paths=process_paths, platform=sys.platform, check_hold=lambda target: bool(build_hold_targets([target], {})),
         read_linux_uses=process_uses, read_mac_use=mac_build_process_use,
     )
 
@@ -2021,11 +2030,6 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
         finished_output.assess_whole_folder(guard, path, plan, IDLE_REASON, check_use=form_folder_use)
 
 
-def unused_cutoff(now: float) -> float:
-    """Give the sweep cutoff: a folder unused since this time is old (build_folders.conf folders.unused_days)."""
-    return now - conf.read_or_repository("build_folders").whole("folders.unused_days") * 86400
-
-
 @dataclass
 class OutputParts:
     """What the sweep did with the target folder parts of one output. It prints one line for each output (List 2901)."""
@@ -2037,15 +2041,17 @@ class OutputParts:
     removed: int = 0
     removed_bytes: int = 0
     lock_seconds: float = 0.0
+    lock_step: str = ""
     notes: dict[str, int] = field(default_factory=dict)
-    kept: dict[str, int] = field(default_factory=dict)
+    kept: dict[tuple[str, str], int] = field(default_factory=dict)
     # The user that owns an output of another user; the sweep can not remove its parts, so it does not judge them.
     owner: str = ""
     tried: int = 0
     stopped: str = ""
 
-    def keep(self, reason: str) -> None:
-        self.kept[reason] = self.kept.get(reason, 0) + 1
+    def keep(self, reason: str, state: str = "kept") -> None:
+        """Count a part that stays, or that waits in a stage."""
+        self.kept[state, reason] = self.kept.get((state, reason), 0) + 1
 
     def record(self, row: removal_guard.ListedEntry, result: removal_guard.Removed | removal_guard.Kept) -> None:
         """Count the result of one listed row."""
@@ -2054,11 +2060,10 @@ class OutputParts:
             if result.stop:
                 self.stopped = removal_guard.single_line(result.reason)
             else:
-                self.keep(removal_guard.single_line(result.reason))
+                self.keep(removal_guard.single_line(result.reason), result.state)
             return
         self.removed += 1
         self.removed_bytes += row.size
-        self.lock_seconds = max(self.lock_seconds, result.lock_seconds)
         if result.detail and not result.lock_seconds:
             detail = removal_guard.single_line(result.detail)
             self.notes[detail] = self.notes.get(detail, 0) + 1
@@ -2070,9 +2075,9 @@ class OutputParts:
         if self.removal_ran:
             text += f", {self.removed} removed ({gib(self.removed_bytes)})"
         if self.lock_seconds:
-            text += f", longest Cargo lock hold {self.lock_seconds:.2f} s"
+            text += f", longest Cargo lock hold {self.lock_seconds:.2f} s ({self.lock_step})"
         text += "".join(f"; removed {count}: {detail}" for detail, count in sorted(self.notes.items()))
-        text += "".join(f"; kept {count}: {reason}" for reason, count in sorted(self.kept.items()))
+        text += "".join(f"; {state} {count}: {reason}" for (state, reason), count in sorted(self.kept.items()))
         if self.removal_ran and (self.stopped or self.tried < len(self.listed)):
             text += f"; stopped at row {self.tried} of {len(self.listed)}: {self.stopped or 'a stop signal'}"
         return text
@@ -2132,18 +2137,20 @@ class StepTimes:
             self.seconds[name] = self.seconds.get(name, 0.0) + time.monotonic() - began
 
     def mark(self, name: str) -> None:
-        """Give a step the time from the start of the sweep to now."""
-        self.seconds[name] = time.monotonic() - self.started
+        """Give a step the time from the start of the sweep to now, without the steps before it. The end line names it first."""
+        elapsed = time.monotonic() - self.started - sum(self.seconds.values())
+        self.seconds = {name: elapsed, **self.seconds}
 
     def line(self) -> str:
         return "sweep steps: " + ", ".join(f"{name} {seconds:.1f} s" for name, seconds in self.seconds.items())
 
 
 def sweep_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
-                         cutoff: float, *, removing: bool) -> tuple[int, int]:
+                         cutoff: float, *, removing: bool, judged: JudgedOutputs | None = None) -> tuple[int, int]:
     """Judge, list and remove the target folder parts of each output that stays whole, one output at a time.
 
     Give the count of listed parts and the removal status. Each output prints one line.
+    With judged, an output with no change since a judgment that listed nothing is skipped (List 2901).
     """
     if not outputs:
         return 0, 0
@@ -2159,18 +2166,27 @@ def sweep_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalLis
         if stop_requested():
             break
         started += 1
-        parts, result = sweep_output_parts(output, plan, cutoff, guard, removing=removing)
+        parts, result = sweep_output_parts(output, plan, cutoff, guard, removing=removing, judged=judged)
         if parts.listed or parts.kept or parts.owner:
             print(parts.line())
         listed += len(parts.listed)
         status |= result
+    if judged is not None and judged.skipped:
+        print(f"sweep parts: {judged.skipped} of {started - judged.no_cargo} outputs have no change since their last judgment"
+              + (f"; {judged.no_cargo} outputs have no Cargo folder" if judged.no_cargo else ""))
     if stop_requested():
         print(f"stopped by a signal after {started} outputs")
     return listed, status
 
 
+# A build does not lift these refusals: only a change of the repository names, the unit names or the path forms does.
+NAME_REFUSALS = frozenset({removal_guard.RefusalReason.UNAPPROVED_REPO, removal_guard.RefusalReason.UNAPPROVED_UNIT,
+                           removal_guard.RefusalReason.UNMATCHED_FORM})
+
+
 def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float,
-                       guard: removal_guard.RemovalGuard, *, removing: bool) -> tuple[OutputParts, int]:
+                       guard: removal_guard.RemovalGuard, *, removing: bool,
+                       judged: JudgedOutputs | None = None) -> tuple[OutputParts, int]:
     """Judge and list the parts of one output; with removing, remove them before the next output (List 2901).
 
     The judgment walk of each part gives its size and its fingerprint, so the list needs no second walk.
@@ -2188,10 +2204,22 @@ def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_g
         except KeyError:
             parts.owner = f"uid {owner}"
         return parts, 0
-    found = target_leftovers.leftovers(output, cutoff)
+    if copy := finished_output.lint_copy_keep(output):
+        parts.keep(copy)
+        return parts, 0
+    # The times are read before the judgment, so a build that changes the output meanwhile makes its record differ.
+    folders = target_leftovers.folder_times(output) if judged is not None else ""
+    if judged is not None:
+        if judged.skips(output, folders, cutoff):
+            return parts, 0
+        # Such an output can have no record, so it is not one that changed.
+        if not folders and not any(profile_folders(output)):
+            judged.no_cargo += 1
+    found = target_leftovers.judge(output, cutoff)
     if isinstance(found, str):
         return parts, 0
-    for part in found:
+    complete = found.complete
+    for part in found.parts:
         try:
             with guard.check_part(output, part.path) as checked:
                 stamp = (removal_guard.accept_survey(part.survey, checked) if part.survey is not None
@@ -2200,45 +2228,132 @@ def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_g
                     _ = plan.add_checked_part(checked, output, part.size, part.kind.value, stamp)
         except (OSError, removal_guard.Refused) as error:
             parts.keep(removal_guard.single_line(error))
+            complete = complete and isinstance(error, removal_guard.Refused) and error.reason in NAME_REFUSALS
             continue
         parts.listed.append(part.path)
         parts.listed_bytes += part.size
+    if judged is not None and complete and not parts.listed:
+        judged.save(output, folders, found.waiting)
     if not removing or not parts.listed or not isinstance(plan, removal_guard.RemovalList):
         return parts, 0
     listing = plan.publish()
     parts.removal_ran = True
-    return parts, removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
-                                                   frozenset(parts.listed), guard, parts.record,
-                                                   stop_requested=stop_requested)
+    with finished_output.part_stage(output) as stage:
+        status = removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
+                                                  frozenset(parts.listed), guard, parts.record,
+                                                  stop_requested=stop_requested)
+    parts.lock_seconds, parts.lock_step = stage.lock_seconds, stage.lock_step
+    return parts, status
+
+
+@dataclass
+class CargoHold:
+    """The Cargo locks of one part, and the time of each step under them. A part that stays counts too."""
+
+    group: finished_output.LeasedCargoGroup
+    locks: ExitStack
+    stage: finished_output.PartStage
+    steps: StepTimes = field(default_factory=StepTimes)
+    released: removal_guard.Removed | None = None
+
+    def __post_init__(self) -> None:
+        _ = self.locks.callback(self.release)
+
+    def release(self) -> removal_guard.Removed:
+        """Release the locks one time, and give the seconds of the hold and its longest step."""
+        if self.released is None:
+            # The locks call this method when they close, so the result is set before that.
+            self.released = removal_guard.Removed()
+            self.locks.close()
+            seconds = time.monotonic() - self.steps.started
+            name, longest = max(self.steps.seconds.items(), key=lambda step: step[1])
+            step = f"{name} {longest:.2f} s"
+            if seconds > self.stage.lock_seconds:
+                self.stage.lock_seconds, self.stage.lock_step = seconds, step
+            self.released = removal_guard.Removed(f"Cargo lock held {seconds:.2f} s ({step})", seconds)
+        return self.released
 
 
 PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
 
 
 def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
-                       ) -> removal_guard.Removed | removal_guard.Kept:
-    """Remove one listed target folder part under the lease and Cargo locks of its output. Kind 3 has its own locks."""
+                       stage: finished_output.PartStage) -> removal_guard.Removed | removal_guard.Kept:
+    """Remove one listed target folder part under the lease and Cargo locks of its output. Kind 3 has its own locks.
+
+    The rule reads the output before the locks, so a slow disk does not hold a build (List 2901).
+    """
     if row.reason not in PART_REASONS or not target_leftovers.names_part(row.path):
         return removal_guard.Kept("the row names no target folder part")
+    if copy := finished_output.lint_copy_keep(row.anchor):
+        return removal_guard.Kept(copy)
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
-        return remove_old_unit(row, guard)
-    with ExitStack() as locks:
-        checked = locks.enter_context(guard.check_part(row.anchor, row.path))
+        return remove_old_unit(row, guard, stage)
+    with guard.check_part(row.anchor, row.path) as checked, ExitStack() as locks:
         # A per-repository folder has one lease, the one its builds hold.
-        fixed = checked.form is removal_guard.Form.FIXED
-        lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=not fixed))
-        checked.recheck()
+        children = checked.form is not removal_guard.Form.FIXED
+        # An output in use gets no reads.
+        with finished_output.form_folder_locks(row.anchor, children=children) as free:
+            if isinstance(free, str):
+                return removal_guard.Kept(free)
+        times = part_times(row, checked)
+        if isinstance(times, removal_guard.Kept):
+            return times
+        stage.open()
+        lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=children))
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
-        if reason := finished_output.form_folder_use(row.anchor, guard):
+        hold = CargoHold(finished_output.LeasedCargoGroup.OUTPUT_PART, locks, stage)
+        with hold.steps.step("checks"):
+            reason = finished_output.form_folder_use(row.anchor, guard)
+        if reason:
             return removal_guard.Kept(reason)
-        # The rule runs again under the locks, so no build changes the newest unit or session meanwhile.
-        # One walk checks the row and gives the rule its newest time (List 2901).
-        walked = row.surveyed(checked)
-        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
-        if isinstance(part, str):
-            return removal_guard.Kept(part)
-        return remove_checked_part(row, checked, finished_output.LeasedCargoGroup.OUTPUT_PART)
+        return remove_unchanged_part(row, checked, times, hold)
+
+
+def part_times(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> str | removal_guard.Kept:
+    """Run the rule of one listed part without a lock and give the change times that it read, or why the part stays."""
+    times = target_leftovers.member_times(row.path)
+    # One walk checks the row and gives the rule its newest time (List 2901).
+    walked = row.surveyed(checked)
+    part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
+    return removal_guard.Kept(part) if isinstance(part, str) else times
+
+
+def remove_unchanged_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry, times: str,
+                          hold: CargoHold) -> removal_guard.Removed | removal_guard.Kept:
+    """Remove one part when nothing changed since part_times read it.
+
+    Under the Cargo locks are only the checks and the move into the stage. The delete and the build log row come after
+    them (List 6305). A part that cannot move goes under the locks.
+    """
+    with hold.steps.step("checks"):
+        changed = target_leftovers.member_times(row.path) != times
+    if changed:
+        return removal_guard.Kept("a build changed the part, a sibling or a Cargo record after the check")
+    account = delete_part(checked, hold)
+    released = hold.release()
+    result = record_part_removal(row, account, hold.stage.left)
+    return released if result == removal_guard.Removed() else result
+
+
+def delete_part(checked: removal_guard.CheckedEntry, hold: CargoHold) -> ConfirmedDeletion:
+    """Move the part into the stage, release the locks and delete it there. A part that cannot move goes under the locks."""
+    with ExitStack() as names:
+        try:
+            with hold.steps.step("names"):
+                _ = names.enter_context(hold.stage.hold_names(checked))
+            with hold.steps.step("checks"):
+                checked.recheck()
+            with hold.steps.step("rename"):
+                staged = hold.stage.take(checked)
+        except OSError as error:
+            return ConfirmedDeletion(0, 1, fault=error)
+        if staged is not None:
+            _ = hold.release()
+            return hold.stage.delete(staged)
+        with hold.steps.step("delete"):
+            return finished_output.remove_checked_entry(checked, hold.group)
 
 
 type ProfileUses = dict[Path, tmp_sweep.ProcessUsesKnown | str]
@@ -2257,12 +2372,14 @@ def profile_uses(profile: Path) -> tmp_sweep.ProcessUsesKnown | str:
 
 
 def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
-                    ) -> removal_guard.Removed | removal_guard.Kept:
+                    stage: finished_output.PartStage) -> removal_guard.Removed | removal_guard.Kept:
     """Remove one listed kind 3 part under the Cargo locks of its profile, not under the output lease.
 
     A merge copy holds its lease for most of each day. Cargo selects its units and crate folders only under the
     Cargo locks, and the part is older than folders.unused_days and is not the newest of its name.
     The process scan of the profile runs once, before the first lock, so each lock hold stays short.
+    The rule reads the part, its siblings and the Cargo records before the lock: on a slow disk these reads once held a
+    build for 40 s (List 2901). Under the lock only their change times are read again, and a change keeps the part.
     """
     if not target_leftovers.OLD_UNIT_RULE.proved():
         return removal_guard.Kept("kind 3 rows wait for the old-unit proof record")
@@ -2272,32 +2389,33 @@ def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.Removal
         return removal_guard.Kept(uses)
     if use := finished_output.path_use(uses, row.path):
         return removal_guard.Kept(use)
-    with ExitStack() as locks:
-        checked = locks.enter_context(guard.check_part(row.anchor, row.path))
+    with guard.check_part(row.anchor, row.path) as checked, ExitStack() as locks:
+        if busy := target_leftovers.busy_lock(profile):
+            return removal_guard.Kept(busy)
+        times = part_times(row, checked)
+        if isinstance(times, removal_guard.Kept):
+            return times
+        stage.open()
         cargo = finished_output.lock_trees([str(profile)])
         if isinstance(cargo, finished_output.TargetLockBusy):
             return removal_guard.Kept(f"the Cargo lock is busy: {cargo.path}")
         _ = locks.callback(finished_output.release, cargo.held)
-        held = time.monotonic()
-        checked.recheck()
-        # The rule runs again under the locks, so no build makes the part the newest of its name meanwhile.
-        # One walk checks the row and gives the rule its newest time (List 2901).
-        walked = row.surveyed(checked)
-        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
-        if isinstance(part, str):
-            return removal_guard.Kept(part)
-        result = remove_checked_part(row, checked, finished_output.LeasedCargoGroup.PROFILE_PART)
-    if isinstance(result, removal_guard.Removed) and not result.detail:
-        seconds = time.monotonic() - held
-        return removal_guard.Removed(f"Cargo lock held {seconds:.2f} s", seconds)
-    return result
+        return remove_unchanged_part(row, checked, times,
+                                     CargoHold(finished_output.LeasedCargoGroup.PROFILE_PART, locks, stage))
 
 
-def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry,
-                        locks: finished_output.LeasedCargoGroup) -> removal_guard.Removed | removal_guard.Kept:
-    """Remove one checked part while the caller holds its locks, and record the removal in the build log."""
+def record_part_removal(row: removal_guard.ListedEntry, account: ConfirmedDeletion, left: Path | None,
+                        ) -> removal_guard.Removed | removal_guard.Kept:
+    """Record the removal of one part in the build log with its path in the output, and give its result.
+
+    After a failure the entry can be in a stage. Then left is its place there, and the result names both paths.
+    """
+    def unfinished(detail: str, *, stop: bool = False) -> removal_guard.Kept:
+        if left is None:
+            return removal_guard.Kept(detail, stop=stop)
+        return removal_guard.Kept(f"the entry from {row.path} is in {left}: {detail}", stop=stop, state="in a stage")
+
     on_failure = SWEEP_NOTICES.get().record_failure
-    account = finished_output.remove_checked_entry(checked, locks)
     stop = account.fault is not None and ends_output(account.fault)
     extent: Literal["whole", "partial"] = "partial" if account.failures else "whole"
     if account.removed and not finished_output.record_sweep_removal(
@@ -2306,44 +2424,80 @@ def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.C
             return removal_guard.Removed("cannot save the removal in the build log")
         detail = "cannot save the partial removal in the build log"
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
-        return removal_guard.Kept(detail)
+        return unfinished(detail)
     if stop and account.fault is not None:
         # The cause holds for each part of the output: one notice and one line for the output (List 2901).
         detail = removal_guard.single_line(account.fault)
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
-        return removal_guard.Kept(detail, stop=True)
+        return unfinished(detail, stop=True)
     if account.failures or not account.removed:
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL))
-        return removal_guard.Kept("removal did not complete")
+        return unfinished("removal did not complete" if left is None or account.fault is None
+                          else removal_guard.single_line(account.fault))
     return removal_guard.Removed()
+
+
+def release_verify_pair(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                        removed: removal_guard.Removed) -> removal_guard.Removed:
+    """Remove the lock and lease of a removed Verify output. A later checkout at the same path makes them again."""
+    try:
+        release = build_folders.release_removed_folder(path, parent=parent)
+    except (OSError, RuntimeError, ValueError) as error:
+        fault = removal_guard.single_line(error)
+    else:
+        if release in (build_folders.FolderPairRelease.RELEASED, build_folders.FolderPairRelease.PAIR_ABSENT):
+            return removed
+        fault = release.value
+    detail = f"the lock and lease stay: {fault}"
+    return removal_guard.Removed(f"{removed.detail}. {detail}" if removed.detail else detail)
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
+    from scripts.lint import base_sweep, picture_sweep
+
     if (kind := row_kind(row)) is None:
         return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
     if kind is removal_approval.RemovalKind.RETIRED_UNIT_BUILD:
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
-    if fault := removal_approval.approval_fault(kind):
+    if row.reason == base_sweep.REASON:
+        return removal_guard.Kept("only the full base sweep can remove this folder")
+    if row.reason == picture_sweep.REASON:
+        return removal_guard.Kept("only the full picture sweep can remove this folder")
+    if fault := (berth_output_fault() if kind is removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
+                 else removal_approval.approval_fault(kind)):
         return removal_guard.Kept(fault)
     if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
         return removal_guard.Kept("old build output waits for the build-output proof record")
+    # On the Mac each row is of the kind mac, so this check reads the reason.
+    if row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON and not IDLE_WORKTREE_OUTPUT_RULE.proved():
+        return removal_guard.Kept("unused output of an open worktree waits for the idle-worktree-output proof record")
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
         if row.path != row.anchor:
             try:
-                return remove_listed_part(row, guard)
+                with finished_output.part_stage(row.anchor) as stage:
+                    return remove_listed_part(row, guard, stage)
             except OSError as error:
                 if ends_output(error):
                     return removal_guard.Kept(removal_guard.single_line(error), stop=True)
                 raise
         # The guard checks the path template before the removal opens any folder.
-        _ = guard.checked_location(row.path)
+        _, form = guard.checked_location(row.path)
+        idle_forms = {
+            finished_output.IDLE_WORKTREE_OUTPUT_REASON: (removal_guard.Form.VERIFY, removal_guard.Form.SHORT),
+            finished_output.IDLE_BERTH_REASON: (removal_guard.Form.SHORT,),
+        }.get(row.reason)
+        if form is removal_guard.Form.VERIFY if idle_forms is None else form not in idle_forms:
+            return removal_guard.Kept("the folder form does not fit the reason of the row")
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
-            return finished_output.remove_listed_output(
+            result = finished_output.remove_listed_output(
                 row, guard, parent=parent, check_use=form_folder_use, on_failure=on_failure,
                 record_delete=lambda path: record_target_deletes([path], known_targets=[path]),
             )
+            if form is removal_guard.Form.VERIFY and isinstance(result, removal_guard.Removed):
+                return release_verify_pair(row.path, parent, result)
+            return result
     except removal_guard.Refused as error:
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, str(error)))
         raise
@@ -3567,7 +3721,7 @@ def send_holder_message(session: str, message: str, *,
     """Send a session message and distinguish delivery, queuing, and failure."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    command = session_send_argv(session, lint_settings=lint_settings, urgent=False) + crossing_send_argv(repeat)
+    command = session_send_argv(session, *crossing_send_argv(repeat), lint_settings=lint_settings, urgent=False)
     return run_send(command, f"message to {session}", input=message,
                     timeout=send_budget.seconds(lint_settings.number("sweep_sender_timeout_seconds")))
 
@@ -3956,7 +4110,14 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
         if unit.name == "main":
             outputs.append(MacBuildOutput(unit, repo.name, MacOutputLocation.BUILD, build))
             continue
+        if build_folders.has_mac_mirror_mark(unit):
+            # A fixed checkout holds source. Only its target folder is build output.
+            # A checkout with no target folder still keeps its repository.
+            outputs.append(MacBuildOutput(unit / "target", repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
+            continue
         for folder in mac_child_directories(unit):
+            if copy_record.is_build_clone(folder):
+                continue
             form = build_folders.parse_resolved_form(folder, build)
             if isinstance(form, build_folders.WorktreeOutput):
                 outputs.append(MacBuildOutput(folder, repo.name, MacOutputLocation.BUILD, build))
@@ -3965,6 +4126,10 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
                 if removal_guard.is_real_directory(target) and is_cargo_target(str(target)):
                     outputs.append(MacBuildOutput(target, repo.name, MacOutputLocation.NUMBERED_COPY, build))
     return outputs
+
+
+def has_fixed_checkout(outputs: Iterable[MacBuildOutput]) -> bool:
+    return any(output.location is MacOutputLocation.FIXED_CHECKOUT for output in outputs)
 
 
 class MacOutputDirectories:
@@ -4816,10 +4981,13 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
             break
         last_use, repository = heappop(idle)
         outputs = by_repository[repository]
-        if dry_run:
+        # nate has not approved the removal of a fixed checkout's output. The floor only lists its repository.
+        waits = has_fixed_checkout(outputs)
+        if dry_run or waits:
             for output in outputs:
                 if output.location is not MacOutputLocation.NUMBERED_COPY:
-                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}")
+                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}"
+                          + (", waits for nate's approval" if waits else ""))
             continue
         try:
             result = cull_mac_repository(repository, outputs, names(repository), policy, settings,
@@ -4921,7 +5089,8 @@ def cull_mac_repository(
                 repo = build / name
                 if repo.parent == build and removal_guard.is_real_directory(repo):
                     current.extend(mac_repository_build_outputs(repo, build))
-        return current
+        # A checkout that a run made after the first scan keeps its whole repository.
+        return [] if has_fixed_checkout(current) else current
 
     recent: dict[MacBuildOutput, MacOutputObservation] = {}
     for output in removable:
@@ -5900,17 +6069,23 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
 
 
 def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
-    from scripts.lint import session_sweep, tmp_sweep
+    from scripts.lint import base_sweep, outside_sweep, picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+    return {kinds.OUTSIDE: outside_sweep.RULE,
+            kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+            kinds.IDLE_WORKTREE_OUTPUT: IDLE_WORKTREE_OUTPUT_RULE,
+            kinds.CARGO_BERTH_OUTPUT: CARGO_BERTH_OUTPUT_RULE,
+            kinds.IDLE_COPY: IDLE_COPY_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
+            kinds.LEFT_LIST_BASE: base_sweep.RULE,
+            kinds.UNUSED_PICTURE: picture_sweep.RULE,
             kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
-            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
+            **FINISHED_WORKTREE_RULES}
 
 
 def prove_main(argv: list[str]) -> int:
@@ -5932,29 +6107,60 @@ BUILD_OUTPUT_REASONS = frozenset({
 BUILD_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.BUILD_OUTPUT.value,
     f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json", BUILD_OUTPUT_REASONS)
+IDLE_WORKTREE_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value,
+    f"{removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value}-removal-proof.json",
+    frozenset({finished_output.IDLE_WORKTREE_OUTPUT_REASON}))
+BERTH_STAGE_REASON = "a removal of an output with test repositories of cargo-berth started and did not end"
+FINISHED_WORKTREE_REASON = "finished worktree"
+FINISHED_WORKTREE_EQUAL_REASON = "finished worktree, its changes are on main in other commits"
+# The sweep lists a row of these reasons with size 0 when it does not measure the row. For each other reason, 0 is a measured size.
+UNMEASURED_ZERO_REASONS = frozenset({
+    *COPY_REASONS, finished_output.RETIRED_BUILD_REASON, FINISHED_WORKTREE_REASON, FINISHED_WORKTREE_EQUAL_REASON,
+    BERTH_STAGE_REASON,
+})
+IDLE_COPY_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.IDLE_COPY.value,
+    f"{removal_approval.RemovalKind.IDLE_COPY.value}-removal-proof.json", COPY_REASONS)
+CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value,
+    f"{removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value}-removal-proof.json",
+    frozenset({*finished_output.BERTH_REASONS.values(), BERTH_STAGE_REASON}))
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
     """The removal kind of one removal list row, as nate approves it. A reason of no kind gives None and stays."""
-    from scripts.lint import session_sweep, tmp_sweep
+    from scripts.lint import base_sweep, picture_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
         return kinds.MAC
     if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.RETIRED_BUILD_REASON:
         return kinds.RETIRED_UNIT_BUILD
+    if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON:
+        return kinds.IDLE_WORKTREE_OUTPUT
+    if row.tool is removal_guard.Tool.BUILD and row.reason in CARGO_BERTH_OUTPUT_RULE.reasons:
+        return kinds.CARGO_BERTH_OUTPUT
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
+    if row.tool is removal_guard.Tool.OUTSIDE:
+        return kinds.OUTSIDE
     if row.tool is removal_guard.Tool.TEMPORARY:
         if row.reason == tmp_sweep.RETIRED_RUN_REASON:
             return kinds.RETIRED_UNIT_RUN
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
         return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
+    if row.tool is removal_guard.Tool.BUILD and row.reason == base_sweep.REASON:
+        return kinds.LEFT_LIST_BASE
+    if row.tool is removal_guard.Tool.BUILD and row.reason == picture_sweep.REASON:
+        return kinds.UNUSED_PICTURE
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
         return kinds.FINISHED_WORKTREE
+    if row.reason == FINISHED_WORKTREE_EQUAL_REASON:
+        return kinds.FINISHED_WORKTREE_EQUAL
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
         return kinds.OLD_UNIT
     # A numbered copy name is a decimal number; a worktree short name has another character.
@@ -5984,12 +6190,11 @@ def open_sweep_report(path: Path) -> Generator[BinaryIO]:
         yield stream
 
 
-def newest_temporary_report() -> Path | None:
-    """Find the newest list that the tmp sweep published."""
+def newest_tool_report(tool: removal_guard.Tool) -> Path | None:
+    """Find the newest list that a sweep with its own lists published."""
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    tool = removal_guard.Tool.TEMPORARY.value
-    name = re.compile(rf"{re.escape(tool)}-[0-9a-f]+\.jsonl")
-    lists = [path for path in folder.glob(f"{tool}-*.jsonl") if name.fullmatch(path.name)]
+    name = re.compile(rf"{re.escape(tool.value)}-[0-9a-f]+\.jsonl")
+    lists = [path for path in folder.glob(f"{tool.value}-*.jsonl") if name.fullmatch(path.name)]
     return max(lists, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
@@ -6011,26 +6216,209 @@ def newest_report() -> Path | None:
     return None
 
 
+SWEEP_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py"
+
+
+class UnknownSize(Enum):
+    NOT_MEASURED = "not measured"
+
+
+type DiskSize = int | UnknownSize
+
+
+def row_size(row: removal_guard.ListedEntry) -> DiskSize:
+    if row.size == 0 and row.reason in UNMEASURED_ZERO_REASONS:
+        return UnknownSize.NOT_MEASURED
+    return row.size
+
+
+def size_text(size: DiskSize) -> str:
+    return size.value if isinstance(size, UnknownSize) else f"{size / 2**30:.2f} GiB"
+
+
+def total_size_text(sizes: Sequence[DiskSize], contents: str = "") -> str:
+    """Add the measured sizes and count the rows without one."""
+    measured = [size for size in sizes if not isinstance(size, UnknownSize)]
+    if sizes and not measured:
+        return "size not measured"
+    unmeasured = len(sizes) - len(measured)
+    return f"{size_text(sum(measured))}{contents}" + (f", {unmeasured} rows not measured" if unmeasured else "")
+
+
+@dataclass(frozen=True)
+class BuildFolder:
+    path: Path
+    size: DiskSize
+
+
+class NoBuildFolder(Enum):
+    ABSENT = "none"
+
+
+@dataclass(frozen=True)
+class GoingWorktree:
+    """The build folder and the branch that go with the checkout of a finished worktree."""
+
+    build_folder: BuildFolder | NoBuildFolder
+    branch: str
+
+    @property
+    def line(self) -> str:
+        folder = self.build_folder
+        text = folder.value if isinstance(folder, NoBuildFolder) else f"{folder.path}\t{size_text(folder.size)}"
+        return f"\tbuild folder: {text}\n\tbranch here and on origin: {self.branch}"
+
+
+@dataclass(frozen=True)
+class StayingWorktree:
+    """A finished worktree with a reason to keep it at the time of the read."""
+
+    reason: str
+
+    @property
+    def line(self) -> str:
+        return f"\tstays: {self.reason}"
+
+
 @dataclass(frozen=True)
 class FirstRun:
-    """The rows of one kind in the full sweep list and their digest."""
+    """The rows of one kind in one removal list, with their list lines."""
 
+    kind: removal_approval.RemovalKind
     report: Path
     rows: tuple[removal_guard.ListedEntry, ...]
-    digest: str
+    lines: tuple[str, ...]
 
-    def show(self, kind: removal_approval.RemovalKind) -> None:
-        print(f"{kind.value} ({kind.words}), first-run list from {self.report}")
-        for row in self.rows:
-            size = f"{row.size / 2**30:.2f} GiB" if row.size else "not measured"
-            print(f"{row.path}\t{size}\t{row.reason}")
-        total = sum(row.size for row in self.rows)
-        print(f"total: {len(self.rows)} rows, {total / 2**30:.2f} GiB measured")
+    @property
+    def digest(self) -> str:
+        return removal_approval.list_digest(self.lines)
+
+    @cached_property
+    def sizes(self) -> tuple[DiskSize, ...]:
+        """The size of each row. The sweep does not measure an idle copy, so the first read measures each copy that exists."""
+        copies = self.kind is removal_approval.RemovalKind.IDLE_COPY
+        return tuple(build_folder_size(row.path) if copies and row.path.is_dir() else row_size(row) for row in self.rows)
+
+    @cached_property
+    def finished_worktrees(self) -> tuple[GoingWorktree | StayingWorktree, ...]:
+        """The parts or the keep reason of each row at the time of the first read. That read measures the build folders."""
+        if self.kind not in FINISHED_WORKTREE_RULES:
+            return ()
+        with redirect_stdout(io.StringIO()) as printed:
+            hung: set[Path] = set()
+            judged = tuple(judge_finished_worktree(row.path, self.kind, hung) for row in self.rows)
+        # The check of each row reads the work records again and prints the same line for a record that it cannot read.
+        for line in dict.fromkeys(printed.getvalue().splitlines()):
+            print(line)
+        return judged
+
+    @property
+    def total(self) -> str:
+        rows = f"{len(self.rows)} rows"
+        if self.kind not in FINISHED_WORKTREE_RULES:
+            return f"{rows}, {total_size_text(self.sizes)}"
+        going = [worktree for worktree in self.finished_worktrees if isinstance(worktree, GoingWorktree)]
+        sizes = [worktree.build_folder.size for worktree in going if isinstance(worktree.build_folder, BuildFolder)]
+        folders = total_size_text(sizes, " of build folders") if sizes else "no build folders to remove"
+        return f"{rows}, {len(going)} go now and {len(self.rows) - len(going)} stay, {folders}"
+
+    def show(self) -> None:
+        print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
+        if self.kind is removal_approval.RemovalKind.LEFT_LIST_BASE:
+            print(removal_approval.SweepCause.LEFT_LIST_BASE)
+        judged = self.finished_worktrees
+        for index, (row, size) in enumerate(zip(self.rows, self.sizes, strict=True)):
+            print(f"{removal_guard.single_line(str(row.path))}\t{size_text(size)}\t{row.reason}")
+            if judged:
+                print(judged[index].line)
+        print(f"total: {self.total}")
         print(f"first_run_sha256: {self.digest}")
+
+    def show_request(self) -> None:
+        """Print the lines for nate and the command that records the yes."""
+        kind = self.kind
+        if kind is removal_approval.RemovalKind.MAC:
+            print(MAC_NEEDS_SUDO)
+            return
+        print(f"after nate's yes: {SWEEP_COMMAND} approve --words \"<nate's exact words>\" "
+              + shlex.quote(f"{kind.value}={self.report}"))
+        print("Ask nate for a yes in one text, your last. It holds the next two lines, and those of each other kind:")
+        # A yes for the outside kind names one list. Its paths come from a review, so it has no later rows.
+        print("A yes covers only the paths of this list." if kind is removal_approval.RemovalKind.OUTSIDE
+              else "A yes also covers later rows of this kind.")
+        print(f"{kind.words}: {self.total} {removal_approval.list_mark(kind, self.digest)}")
+
+
+MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMAND} approve mac"
+
+
+def hung_origin(source: Path) -> str:
+    """Why a worktree stays after a read of its origin got no answer. Each more read could wait for the full limit."""
+    return f"a read of the origin of {source} reached the time limit in this sweep"
+
+
+def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind,
+                            hung: set[Path]) -> GoingWorktree | StayingWorktree:
+    """Find the parts that go with the checkout, or the reason that the worktree stays.
+
+    A repository whose origin reaches the time limit goes into hung.
+
+    A checkout that exists gets the checks that the sweep and finish run before the removal, also of the branch on
+    origin. Without the checkout, the sweep continues only an end that it started, with the kind in the marker.
+    """
+    try:
+        record = worktree_records.checkout_record(path)
+        if record is None:
+            return StayingWorktree("the worktree has no record from worktrees.py make")
+        if os.path.lexists(path):
+            row = FinishedWorktree(Path(record.repo), listed_unit_folder(path), path, kind)
+            if reason := worktrees.head_branch_change(path, record.branch) or WorktreeEndCheck(row).keep_reason():
+                return StayingWorktree(removal_guard.single_line(reason))
+            if row.source in hung:
+                return StayingWorktree(hung_origin(row.source))
+            checked = finished_worktrees.check_finish(
+                path, record, timeout=build_folders.repository_git_timeout(),
+                accept_equal_changes=kind is removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL)
+            if not isinstance(checked, finished_worktrees.CheckedFinish):
+                if isinstance(checked, worktrees.OriginTimedOut):
+                    hung.add(row.source)
+                return StayingWorktree(removal_guard.single_line(checked.reason))
+        else:
+            try:
+                started = WorktreeEnd.read(worktree_end_marker(path)).kind
+            except FileNotFoundError:
+                return StayingWorktree("the checkout is gone, and no started removal of a sweep is open")
+            if started is not kind:
+                return StayingWorktree(f"a sweep started its removal as the kind {started.value}")
+        output = worktrees.output_folder(record)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, worktree_records.Refused,
+            staff.StaffRefused) as error:
+        return StayingWorktree(removal_guard.single_line(error))
+    if output is not None and (reason := finished_output.unknown_names_keep(output)):
+        return StayingWorktree(finished_worktrees.output_next_step(reason, path))
+    folder = BuildFolder(output, build_folder_size(output)) if output is not None else NoBuildFolder.ABSENT
+    return GoingWorktree(folder, record.branch)
+
+
+def listed_unit_folder(path: Path) -> Path:
+    """Find the unit folder that lists the worktree. After a unit gets a new name, it can be a different folder."""
+    snapshot = staff.snapshot()
+    units = {row.name for row in snapshot.rows if row.kind == "unit"}
+    for folder in sorted(path.parent.parent.iterdir()):
+        if folder.name in units and finished_worktrees.belongs_to_unit(path, folder, folder.name, snapshot):
+            return folder
+    raise ValueError("no unit owns the worktree")
+
+
+def build_folder_size(path: Path) -> DiskSize:
+    """Measure the folder. A part that is gone has no size. A part that cannot be read makes the size unknown."""
+    errors: list[OSError] = []
+    size = directory_blocks(str(path), on_error=errors.append)
+    return size if all(isinstance(error, FileNotFoundError) for error in errors) else UnknownSize.NOT_MEASURED
 
 
 def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | None:
-    kinds = {kind.value: kind for kind in removal_approval.RemovalKind}
+    kinds = removal_approval.KINDS_BY_NAME
     if len(argv) != 1 or argv[0] not in kinds:
         print(f"usage: sweep.py {command} {{{','.join(kinds)}}}", file=sys.stderr)
         return None
@@ -6039,21 +6427,33 @@ def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | 
 
 def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
     """Read one kind from the newest full sweep list."""
+    if fault := unlisted_kind(kind):
+        return fault
     if kind is removal_approval.RemovalKind.OUTSIDE:
-        return "the outside sweep has no report yet"
+        report, missing = newest_tool_report(removal_guard.Tool.OUTSIDE), "no outside sweep removal list exists"
+    elif kind in TEMPORARY_KINDS:
+        report, missing = newest_tool_report(removal_guard.Tool.TEMPORARY), "no tmp sweep removal list exists"
+    else:
+        report, missing = newest_report(), "no full sweep removal list is available"
+    return missing if report is None else read_first_run(kind, report)
+
+
+def unlisted_kind(kind: removal_approval.RemovalKind) -> str:
+    """Why this machine has no removal list of the kind."""
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
-    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
-    if report is None:
-        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
+    return ""
+
+
+def read_first_run(kind: removal_approval.RemovalKind, report: Path) -> FirstRun | str:
+    """Read the rows of one kind from one removal list."""
     try:
         with open_sweep_report(report) as source:
             lines = source.read().decode("utf-8").splitlines()
         rows = [(line, row) for line in lines if line and row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
     except (OSError, ValueError) as error:
         return f"cannot read the removal list: {removal_guard.single_line(error)}"
-    digest = hashlib.sha256("".join(f"{line}\n" for line, _ in rows).encode()).hexdigest()
-    return FirstRun(report, tuple(row for _, row in rows), digest)
+    return FirstRun(kind, report, tuple(row for _, row in rows), tuple(line for line, _ in rows))
 
 
 def first_run_main(argv: list[str]) -> int:
@@ -6064,7 +6464,8 @@ def first_run_main(argv: list[str]) -> int:
         print(f"first-run: {listed}", file=sys.stderr)
         return 1
     _ = show_proof_state(kind)
-    listed.show(kind)
+    listed.show()
+    listed.show_request()
     return 0
 
 
@@ -6086,7 +6487,9 @@ def show_proof_state(kind: removal_approval.RemovalKind) -> bool:
 
 
 def approve_main(argv: list[str]) -> int:
-    """nate's approval of one kind at a natedev terminal: sudo sweep.py approve <kind>. Writes the root record."""
+    """Record nate's approval: from the typed words, or as root at a terminal (sudo sweep.py approve <kind>)."""
+    if any(argument.partition("=")[0] == "--words" for argument in argv):
+        return approve_words_main(argv)
     if (kind := parse_kind("approve", argv)) is None:
         return 2
     if os.geteuid() != 0 or not (user := os.environ.get("SUDO_USER")):
@@ -6104,7 +6507,7 @@ def approve_main(argv: list[str]) -> int:
     if not show_proof_state(kind):
         print(f"approve: {kind.value} has no valid proof record", file=sys.stderr)
         return 1
-    listed.show(kind)
+    listed.show()
     if input(f"Type yes to approve {kind.value}: ").strip() != "yes":
         print(f"{kind.value} not approved")
         return 1
@@ -6113,6 +6516,85 @@ def approve_main(argv: list[str]) -> int:
         return 1
     path = removal_approval.write_record(kind, words, listed.digest, listed.report)
     print(f"{kind.value} approved: {path}")
+    return 0
+
+
+class WordsArguments(argparse.Namespace):
+    words: str = ""
+    session: str = ""
+    lists: list[str] = []
+
+
+def approve_words_main(argv: list[str]) -> int:
+    """Record the yes that nate typed in a producer's tab for each named list. It runs as the user."""
+    from scripts.production import removal_yes
+    from scripts.review_links.public_yes import YesRefused
+
+    parser = argparse.ArgumentParser(prog="sweep.py approve", allow_abbrev=False)
+    _ = parser.add_argument("--words", required=True, help="nate's exact words")
+    _ = parser.add_argument("--session", default="", help="the session where nate typed them; the caller by default")
+    _ = parser.add_argument("lists", nargs="+", metavar="KIND=LIST", help="a kind and the list path that first-run printed")
+    arguments = parser.parse_args(argv, namespace=WordsArguments())
+    if os.geteuid() == 0:
+        print("approve: run --words without sudo", file=sys.stderr)
+        return 1
+    kinds = removal_approval.KINDS_BY_NAME
+    wanted: dict[removal_approval.RemovalKind, str] = {}
+    for item in arguments.lists:
+        name, _, listing = item.partition("=")
+        if name not in kinds or not listing or kinds[name] in wanted:
+            parser.error(f"{item!r}: give each kind one time as KIND=LIST, with KIND one of {', '.join(kinds)}")
+        wanted[kinds[name]] = listing
+    shown: list[removal_yes.ShownList] = []
+    faults: list[str] = []
+    for kind, listing in wanted.items():
+        listed = named_first_run(kind, Path(listing).expanduser())
+        if isinstance(listed, str):
+            faults.append(f"{kind.value}: {listed}")
+        elif not show_proof_state(kind):
+            faults.append(f"{kind.value} has no valid proof record")
+        else:
+            shown.append(removal_yes.ShownList(kind, str(listed.report), listed.lines))
+    if not faults:
+        try:
+            for item, path in zip(shown, removal_yes.approve(arguments.session or staff.caller_identity(),
+                                                             arguments.words, shown), strict=True):
+                print(f"{item.kind.value} approved: {path}")
+            return 0
+        except (YesRefused, staff.StaffRefused, OSError, RuntimeError, ValueError,
+                subprocess.SubprocessError) as error:
+            faults.append(removal_guard.single_line(error))
+    for fault in faults:
+        print(f"approve: {fault}", file=sys.stderr)
+    print("approve: no kind is approved", file=sys.stderr)
+    return 1
+
+
+def named_first_run(kind: removal_approval.RemovalKind, report: Path) -> FirstRun | str:
+    """Read one kind from the list that nate saw. A newer list does not replace it."""
+    if kind is removal_approval.RemovalKind.MAC:
+        return MAC_NEEDS_SUDO
+    if fault := unlisted_kind(kind):
+        return fault
+    if fault := removal_proof.list_path_fault(report):
+        return fault
+    listed = read_first_run(kind, report)
+    return listed if isinstance(listed, str) or listed.rows else f"{report} has no row of this kind"
+
+
+def stop_main(argv: list[str]) -> int:
+    """Switch off each named kind of this machine until a newer approval."""
+    kinds = removal_approval.KINDS_BY_NAME
+    if not argv or any(name not in kinds for name in argv):
+        print(f"usage: sweep.py stop {{{','.join(kinds)}}} ...", file=sys.stderr)
+        return 2
+    for name in argv:
+        # Only natedev lists the outside kind, but each machine can stop it.
+        if name != removal_approval.RemovalKind.OUTSIDE.value and (fault := unlisted_kind(kinds[name])):
+            print(f"stop: {fault}\nstop: no kind is stopped", file=sys.stderr)
+            return 1
+    for name in argv:
+        print(f"{name} stopped: {removal_approval.write_stop(kinds[name])}; {removal_approval.starts_again(kinds[name])}")
     return 0
 
 
@@ -6208,9 +6690,14 @@ RETIRED_BUILD_RULE = removal_proof.RemovalProof(
     RETIRED_BUILD_KIND.value, f"{RETIRED_BUILD_KIND.value}-removal-proof.json", frozenset({finished_output.RETIRED_BUILD_REASON}))
 
 
-FINISHED_WORKTREE_REASON = "finished worktree"
 FINISHED_WORKTREE_RULE = removal_proof.RemovalProof(
     "finished-worktree", "finished-worktree-removal-proof.json", frozenset({FINISHED_WORKTREE_REASON}))
+FINISHED_WORKTREE_EQUAL_RULE = removal_proof.RemovalProof(
+    "finished-worktree-equal", "finished-worktree-equal-removal-proof.json", frozenset({FINISHED_WORKTREE_EQUAL_REASON}))
+FINISHED_WORKTREE_RULES = {
+    removal_approval.RemovalKind.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE,
+    removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL: FINISHED_WORKTREE_EQUAL_RULE,
+}
 
 
 @dataclass(frozen=True)
@@ -6220,6 +6707,17 @@ class FinishedWorktree:
     source: Path
     unit_folder: Path
     path: Path
+    kind: removal_approval.RemovalKind = removal_approval.RemovalKind.FINISHED_WORKTREE
+
+    @property
+    def reason(self) -> str:
+        reason, = FINISHED_WORKTREE_RULES[self.kind].reasons
+        return reason
+
+
+def finished_worktree_kind(row: finished_worktrees.FinishedWorktree) -> removal_approval.RemovalKind:
+    kinds = removal_approval.RemovalKind
+    return kinds.FINISHED_WORKTREE_EQUAL if row.in_other_commits else kinds.FINISHED_WORKTREE
 
 
 def rescue_directory() -> Path:
@@ -6234,6 +6732,8 @@ class RescueNotice:
     ref: str
     commit: str
     titles: str
+    # The address that accepted the message about this commit.
+    sent_to: str = ""
 
     @property
     def branch(self) -> str:
@@ -6246,13 +6746,17 @@ class RescueNotice:
 
     def message(self) -> str:
         command = shlex.join(["git", "-C", self.repository, "branch", self.branch, self.ref])
-        return f"{self.folder} (unit {self.unit})\n{self.titles}\n{command}"
+        return "\n".join([f"{self.folder} (unit {self.unit})", self.titles,
+                          f"Saved in {self.repository} as {self.ref}. This command makes a branch:", command])
 
     def save(self) -> None:
         repo = Path(self.repository)
-        if not worktrees.ref_exists(repo, self.ref):
+        if not self.record.exists():
             write_text_atomic(self.record, json.dumps(asdict(self)), new_file_mode=0o600)
         worktrees.save_discard_tips(repo, self.branch, (self.commit,), "")
+
+    def mark_sent(self, address: str) -> None:
+        write_text_atomic(self.record, json.dumps(asdict(replace(self, sent_to=address))), new_file_mode=0o600)
 
 
 def pending_rescues() -> list[RescueNotice]:
@@ -6308,10 +6812,15 @@ class SweepNotices:
                     info = path.lstat()
                 except FileNotFoundError:
                     pending = build_folders.numbered_copy_record(path)
-                    if not isinstance(pending, build_folders.NumberedCopyRemovalPending):
+                    if isinstance(pending, build_folders.NumberedCopyRemovalPending):
+                        identity = pending.copy.checkout_identity
+                    elif worktree_end_marker(path).exists():
+                        # The checkout is removed. The marker of the unfinished end identifies the notice.
+                        info = worktree_end_marker(path).stat()
+                        identity = build_folders.CopyDirectoryIdentity(info.st_dev, info.st_ino)
+                    else:
                         marker.unlink(missing_ok=True)
                         continue
-                    identity = pending.copy.checkout_identity
                 else:
                     if not stat.S_ISDIR(info.st_mode):
                         marker.unlink(missing_ok=True)
@@ -6340,17 +6849,13 @@ class SweepNotices:
                 digest.update(json.dumps([str(path), stamp, reason]).encode("ascii"))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"lint sweep: notice failed for {path}: {removal_guard.single_line(error)}", file=sys.stderr)
-        rescues = pending_rescues()
-        if not rows and not rescues:
+        if not rows:
             return
-        for notice in rescues:
-            digest.update(json.dumps(asdict(notice)).encode("ascii"))
         key = "sweep-folders:" + digest.hexdigest()
         try:
-            accepted = send_sweep_keep(tuple(rows), key, rescues) if rescues else send_sweep_keep(tuple(rows), key)
+            accepted = send_sweep_keep(tuple(rows), key)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"lint sweep: notice failed for {len(rows) + len(rescues)} folders: {removal_guard.single_line(error)}",
-                  file=sys.stderr)
+            print(f"lint sweep: notice failed for {len(rows)} folders: {removal_guard.single_line(error)}", file=sys.stderr)
             return
         if accepted:
             for marker, state in told.items():
@@ -6358,11 +6863,6 @@ class SweepNotices:
                     write_text_atomic(marker, state, new_file_mode=0o600)
                 except OSError as error:
                     print(f"lint sweep: cannot mark {marker}: {error}", file=sys.stderr)
-            for notice in rescues:
-                try:
-                    notice.record.unlink()
-                except OSError as error:
-                    print(f"lint sweep: cannot clear {notice.record}: {error}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -6374,21 +6874,48 @@ class NoSweepNotices:
 SWEEP_NOTICES: ContextVar[SweepNotices | NoSweepNotices] = ContextVar("SWEEP_NOTICES", default=NoSweepNotices())
 
 
-def send_sweep_keep(rows: tuple[tuple[Path, str], ...], key: str, rescues: Sequence[RescueNotice] = ()) -> bool:
+def send_sweep_keep(rows: tuple[tuple[Path, str], ...], key: str) -> bool:
     recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
     count = len(rows)
     title = "1 build folder needs" if count == 1 else f"{count} build folders need"
     lines = [f"{removal_guard.single_line(str(path))}: {removal_guard.single_line(reason)}" for path, reason in rows]
-    if rescues:
-        copies = "1 hidden copy" if len(rescues) == 1 else f"{len(rescues)} hidden copies"
-        folders = "1 kept folder" if count == 1 else f"{count} kept folders"
-        header = recipient.message(f"{folders} and {copies}.")
-        for index, rescue in enumerate(rescues):
-            lead = "These commits are not on main. Ask the producer whether to use or drop each copy.\n" if not index else ""
-            lines.append(lead + rescue.message())
-        count += len(rescues)
-    else:
-        header = recipient.message(f"{title} a person before removal:")
+    result = send_sweep_notice(recipient, f"{title} a person before removal:", lines, key)
+    if result.returncode not in (0, 1):
+        print(f"lint sweep: notice failed for {count} folders: {failure_detail(result)}", file=sys.stderr)
+        return False
+    return True
+
+
+def saved_commit_recipient(unit: str) -> duty_alert.Recipient:
+    """Find the live producer of a retired unit, or the holder of the kept-branches duty."""
+    from scripts.production import producer_map
+
+    return producer_map.kept_branch_recipient(retired_units.parent_of(unit), staff.snapshot())
+
+
+def send_saved_commits(recipient: duty_alert.Recipient, notices: Sequence[RescueNotice]) -> None:
+    """Send one message about all saved commits of one producer. Raise if the sender does not accept it."""
+    count = len({notice.folder for notice in notices})
+    folders = "1 build folder has" if count == 1 else f"{count} build folders have"
+    header = (f"{folders} commits that are not on main. The sweep saved the commits in Git before it removes each folder. "
+              + "Use or drop each saved copy.")
+    digest = hashlib.sha256(json.dumps([asdict(notice) for notice in notices]).encode("ascii")).hexdigest()
+    try:
+        result = send_sweep_notice(recipient, header, [notice.message() for notice in notices], "sweep-saved:" + digest)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"the sender did not end in {error.timeout:g} seconds") from error
+    # The sender delivers a queued message later. A Python error also gives exit 1, so the output must confirm the queue.
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    queued = isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
+    if result.returncode and not queued:
+        raise ValueError(failure_detail(result))
+
+
+def send_sweep_notice(recipient: duty_alert.Recipient, text: str, lines: Sequence[str],
+                      key: str) -> subprocess.CompletedProcess[str]:
+    """Send one notice. Save the full list in a file if the notice is too long for one argument."""
+    header = recipient.message(text)
+    count = len(lines)
     message = "\n".join([header, *lines])
     # Linux limits one argument, including the final null byte, to 32 pages.
     limit = 32 * os.sysconf("SC_PAGE_SIZE") - 1 if sys.platform == "linux" else 131071
@@ -6402,25 +6929,27 @@ def send_sweep_keep(rows: tuple[tuple[Path, str], ...], key: str, rescues: Seque
             if used + 1 + len(os.fsencode(tail)) > limit:
                 message = "\n".join([header, *lines[:index], tail])
                 break
-    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", message,
-                                                  "--key", key, "--once-per-key", urgent=False),
-                            capture_output=True, text=True, check=False, timeout=send_budget.seconds())
-    if result.returncode not in (0, 1):
-        print(f"lint sweep: notice failed for {count} folders: {failure_detail(result)}", file=sys.stderr)
-        return False
-    return True
+    return subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", message,
+                                                "--key", key, "--once-per-key", urgent=False),
+                          capture_output=True, text=True, check=False, timeout=send_budget.seconds())
+
+
+def merged_worktrees(scope: finished_output.MergedWorktreeSweep) -> tuple[Path, ...]:
+    """Give the linked worktrees of the merged branches. A branch without one gets a line and no judgment."""
+    trees = [tree for tree in worktrees.linked_trees(scope.checkout) if tree.branch in scope.branches]
+    for branch in sorted(scope.branches.difference(tree.branch for tree in trees)):
+        print(f"lint sweep: no worktree has the merged branch {branch!r}; the timer sweep covers all folders")
+    return tuple(tree.path for tree in trees)
 
 
 def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
                            scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[FinishedWorktree]:
-    """List the finished worktrees of each unit under the worktree root."""
+    """List the finished worktrees of each unit under the worktree root. Each worktree that gets no judgment has a line."""
     root = copy_record.worktree_root()
     if not removal_guard.is_real_directory(root):
         return []
     try:
         snapshot = staff.snapshot()
-    except staff.StaffAbsent:
-        return []
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"kept every finished worktree: {removal_guard.single_line(error)}")
         return []
@@ -6428,6 +6957,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
     unfinished = finished_worktrees.open_work(snapshot)
     rows: list[FinishedWorktree] = []
     notices = SWEEP_NOTICES.get()
+    paths = merged_worktrees(scope) if isinstance(scope, finished_output.MergedWorktreeSweep) else None
     if isinstance(scope, finished_output.AllSweepFolders):
         repositories = sorted(root.iterdir())
     else:
@@ -6438,21 +6968,36 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
         if isinstance(scope, finished_output.AllSweepFolders):
             try:
                 source = worktree_records.main_checkout_for_word(repository.name)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
+                print(f"kept {str(repository)!r}: {removal_guard.single_line(error)}")
                 continue
         else:
             source = scope.checkout
         for unit_folder in sorted(repository.iterdir()):
-            if unit_folder.name not in units or not removal_guard.is_real_directory(unit_folder):
+            if not removal_guard.is_real_directory(unit_folder):
+                continue
+            if unit_folder.name not in units:
+                # A sweep after a merge judges only the worktrees of the merged branches.
+                if paths is None or any(path.is_relative_to(unit_folder) for path in paths):
+                    try:
+                        reason = ("no staff unit has this name, so only a worktree that a different unit claims gets a check"
+                                  if any(unit_folder.iterdir()) else "")
+                    except OSError as error:
+                        reason = removal_guard.single_line(error)
+                    if reason:
+                        print(f"kept {str(unit_folder)!r}: {reason}")
                 continue
             try:
                 assessed = finished_worktrees.assess_unit_worktrees(
-                    source, unit_folder, unit_folder.name, snapshot, keep_unfinished_work=unfinished)
+                    source, unit_folder, unit_folder.name, snapshot, paths=paths, keep_unfinished_work=unfinished)
             except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
             for assessment in assessed:
                 path = assessment.path
+                if isinstance(assessment, finished_worktrees.SkippedWorktree):
+                    print(f"kept {str(path)!r}: {assessment.reason}")
+                    continue
                 if isinstance(notices, SweepNotices):
                     notices.observed.add(path)
                     if (isinstance(assessment, finished_worktrees.KeptWorktree)
@@ -6461,77 +7006,267 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 if isinstance(assessment, finished_worktrees.KeptWorktree):
                     print(f"kept {path}: {assessment.reason.value}")
                     continue
-                rows.append(FinishedWorktree(source, unit_folder, path))
-                print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
+                if copy := finished_worktrees.worktree_lint_copy_keep(path):
+                    print(f"kept {path}: {copy}")
+                    continue
+                row = FinishedWorktree(source, unit_folder, path, finished_worktree_kind(assessment))
+                rows.append(row)
+                print(f"kept for a manual removal list: {path} (sweep, {row.reason})")
                 if isinstance(plan, removal_guard.RemovalList):
-                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
+                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, row.reason)
     return rows
 
 
-def remove_finished_worktree(row: FinishedWorktree) -> int:
-    """Exclude staff publication through the final check and Git removal."""
-    if not FINISHED_WORKTREE_RULE.proved():
-        print(f"kept {str(row.path)!r}: finished worktrees wait for the finished-worktree proof record")
-        return 0
+def worktree_end_marker(path: Path) -> Path:
+    """The file that shows a started end of a finished worktree. It holds the path of the checkout and the removal kind."""
+    return cargo_output.sweep_state_dir() / "worktree-ends" / worktree_records.record_file(path).name
+
+
+@dataclass(frozen=True)
+class WorktreeEnd:
+    """A started end of a finished worktree, as its marker names it."""
+
+    path: Path
+    kind_name: str
+
+    @classmethod
+    def read(cls, marker: Path) -> WorktreeEnd:
+        name, _, kind_name = marker.read_text(encoding="utf-8").partition("\n")
+        return cls(Path(name), kind_name or removal_approval.RemovalKind.FINISHED_WORKTREE.value)
+
+    @property
+    def kind(self) -> removal_approval.RemovalKind:
+        kind = removal_approval.RemovalKind(self.kind_name)
+        if kind not in FINISHED_WORKTREE_RULES:
+            raise ValueError(f"unexpected removal kind {kind.value}")
+        return kind
+
+
+def registered_worktree(source: Path, path: Path) -> bool:
+    """Tell if the path is a checkout that the repository registers. The rest of a broken removal is not.
+
+    A failed read raises OSError, because it does not prove a broken removal. An absent repository is such a read.
+    """
     try:
-        names = build_folders.publication_names((row.path,))
-        if not names:
+        common = git_files.at(source).common_dir
+        try:
+            if git_files.at(path).common_dir != common:
+                return False
+        except (git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
+            return False
+        return any(tree.path == path for tree in worktrees.linked_trees(source))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, worktree_records.Refused) as error:
+        raise OSError(f"cannot tell if Git registers the checkout: {removal_guard.single_line(error)}") from error
+
+
+def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+                             scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[FinishedWorktree]:
+    """List each worktree whose checkout a sweep removed and whose build folder or branches are still there."""
+    rows: list[FinishedWorktree] = []
+    listing = isinstance(plan, removal_guard.RemovalList)
+    notices = SWEEP_NOTICES.get()
+
+    def failed(path: Path, reason: str) -> None:
+        notices.record_failure(path, finished_output.SweepFailure(
+            finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, reason))
+
+    for marker in sorted((cargo_output.sweep_state_dir() / "worktree-ends").glob("*.json")):
+        path = None
+        try:
+            end = WorktreeEnd.read(marker)
+            path = end.path
+            kind = end.kind
+            record = worktree_records.read_record(worktree_records.record_file(path))
+        except FileNotFoundError:
+            # The end deletes the record last, so no part is left.
+            if listing:
+                marker.unlink(missing_ok=True)
+            continue
+        except (OSError, ValueError, KeyError, TypeError, worktree_records.Refused) as error:
+            reason = f"cannot read the worktree end of {marker}: {removal_guard.single_line(error)}"
+            print(reason)
+            if path is not None:
+                failed(path, reason)
+            continue
+        source = Path(record.repo)
+        if isinstance(scope, finished_output.RepositorySweep) and source.resolve() != scope.checkout:
+            continue
+        if os.path.lexists(path):
+            reason = "Git removed only a part of the checkout; remove the rest by hand"
+            try:
+                registered = registered_worktree(source, path)
+            except OSError as error:
+                registered, reason = False, str(error)
+            if registered:
+                # The end did not remove this checkout. A later removal by hand must not end its branches.
+                if listing:
+                    marker.unlink(missing_ok=True)
+            else:
+                print(f"kept {path}: {reason}")
+                failed(path, reason)
+            continue
+        row = FinishedWorktree(source, path.parent, path, kind)
+        rows.append(row)
+        print(f"kept for a manual removal list: {path} (sweep, {row.reason}, the checkout is removed)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, row.reason)
+    return rows
+
+
+@dataclass
+class WorktreeEndCheck:
+    """The sweep steps that finish runs inside its locks. The size is measured only when the removal is near."""
+
+    row: FinishedWorktree
+    size: int = 0
+    unrecorded: bool = False
+
+    def before_lock(self) -> str:
+        """Measure the checkout, then check it. The measurement can take long, so it comes first."""
+        self.size = directory_blocks(str(self.row.path))
+        return self.keep_reason()
+
+    def keep_reason(self) -> str:
+        """Check that the worktree is still finished and of the same removal kind, with a complete staff record."""
+        row = self.row
+        if not build_folders.publication_names((row.path,)):
             raise ValueError("the worktree is outside the publication roots")
-        with build_folders.hold_publication_names(names):
-            if reason := build_folders.publication_removal_use(names):
-                raise ValueError(reason)
-            snapshot = staff.authority_snapshot()
-            if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
-                raise ValueError("the staff authority snapshot is incomplete")
-            return _remove_checked_finished_worktree(row, snapshot)
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffUnreadable,
-            staff.StaffRefused) as error:
-        print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
-        return 1
+        snapshot = staff.authority_snapshot()
+        if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
+            raise ValueError("the staff authority snapshot is incomplete")
+        work = finished_worktrees.open_work(snapshot)
+        assessed = finished_worktrees.assess_unit_worktrees(
+            row.source, row.unit_folder, row.unit_folder.name, snapshot, paths=(row.path,),
+            keep_unfinished_work=work)
+        still = next((found for found in assessed if isinstance(found, finished_worktrees.FinishedWorktree)
+                      and found.path == row.path), None)
+        if still is None:
+            reason = finished_worktrees.open_work_keep_reason(row.path, row.unit_folder.name, work)
+            detail = f" ({reason.value})" if reason is not None else ""
+            return f"it is no longer a finished worktree{detail}"
+        if (kind := finished_worktree_kind(still)) is not row.kind:
+            return f"it is now of the kind {kind.value}"
+        return ""
+
+    def under_lock(self) -> staff.StaffSnapshot | str:
+        """Check the open work, the lint copies and HEAD again, then save the start of the end."""
+        current = staff.authority_snapshot()
+        reason = finished_worktrees.open_work_keep_reason(
+            self.row.path, self.row.unit_folder.name, finished_worktrees.open_work(current))
+        if reason is not None:
+            return reason.value
+        if copy := finished_worktrees.worktree_lint_copy_keep(self.row.path):
+            return copy
+        record = worktree_records.read_record(worktree_records.record_file(self.row.path))
+        if change := worktrees.head_branch_change(self.row.path, record.branch):
+            return change
+        write_text_atomic(worktree_end_marker(self.row.path), f"{self.row.path}\n{self.row.kind.value}",
+                          new_file_mode=0o600)
+        return current
+
+    def removed(self) -> None:
+        """Write the build-log row at once, so a stop after the removal does not lose it."""
+        path = str(self.row.path)
+        print(f"removed worktree {path!r}")
+        self.unrecorded = not record_sweep_removal(path, "finished worktree", self.size, "whole", time.time())
 
 
-def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.StaffSnapshot) -> int:
-    from scripts.direct import phase_reservation
+def remove_finished_worktree(row: FinishedWorktree, hung: set[Path] | None = None) -> int:
+    """End a finished worktree: its checkout, its build folder, its local branch and its branch on origin.
 
-    work = finished_worktrees.open_work(snapshot)
-    still = finished_worktrees.finished_unit_worktrees(
-        row.source, row.unit_folder, row.unit_folder.name, snapshot,
-        keep_unfinished_work=work)
-    if row.path not in still:
-        reason = finished_worktrees.open_work_keep_reason(row.path, work)
-        detail = f" ({reason.value})" if reason is not None else ""
-        print(f"kept {str(row.path)!r}: it is no longer a finished worktree{detail}")
+    A repository whose origin reaches the time limit goes into hung.
+    """
+    if not FINISHED_WORKTREE_RULES[row.kind].proved():
+        print(f"kept {str(row.path)!r}: finished worktrees wait for the {row.kind.value} proof record")
         return 0
-    size = directory_blocks(str(row.path))
+    present = os.path.lexists(row.path)
+    check = WorktreeEndCheck(row)
+    status = 0
     try:
-        # A process that takes the checkout lock after the check above makes this removal stop.
-        with finished_worktrees.hold_checkout_lock(row.path):
-            current = staff.authority_snapshot()
-            reason = finished_worktrees.open_work_keep_reason(row.path, finished_worktrees.open_work(current))
-            if reason is not None:
-                print(f"kept {str(row.path)!r}: {reason.value}")
-                return 0
-            _ = phase_reservation.release_before_removal(row.path, row.source, current)
-            result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
-    except phase_reservation.StateRefused as error:
-        print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
-        return 0
-    except BlockingIOError:
-        print(f"kept {str(row.path)!r}: {finished_worktrees.WorktreeKeepReason.LOCK_HELD.value}")
-        return 0
-    except (OSError, subprocess.SubprocessError) as error:
-        detail = removal_guard.single_line(error)
-    else:
-        if not result.returncode:
-            print(f"removed worktree {str(row.path)!r}")
-            return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
-        detail = removal_guard.single_line(result.stderr or result.stdout or f"exit {result.returncode}")
-    detail = f"git worktree remove: {detail}"
-    print(f"kept {str(row.path)!r}: {detail}")
-    if not worktree_locked(row.path):
-        SWEEP_NOTICES.get().record_failure(row.path, finished_output.SweepFailure(
-            finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
-    return 1
+        # finish reads origin before it takes a lock. A worktree in use again stops here, without that read.
+        reason = check.keep_reason() if present else ""
+        result = (worktrees.Kept(row.path, reason) if reason
+                  else finished_worktrees.finish(
+                      row.path, recheck=check,
+                      accept_equal_changes=row.kind is removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL))
+    except worktrees.WorktreeMoveLockHeld as error:
+        result = worktrees.Kept(row.path, removal_guard.single_line(error))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, worktree_records.Refused,
+            staff.StaffUnreadable, staff.StaffRefused) as error:
+        result = worktrees.Kept(row.path, removal_guard.single_line(error))
+        status = 1
+    gone = not os.path.lexists(row.path)
+    if check.unrecorded:
+        status = 1
+    notices = SWEEP_NOTICES.get()
+    if isinstance(notices, SweepNotices):
+        notices.observed.add(row.path)
+    if isinstance(result, worktrees.Ended):
+        worktree_end_marker(row.path).unlink(missing_ok=True)
+        print(f"removed branch {result.branch!r} here and on origin")
+        return status
+    if isinstance(result, finished_worktrees.RemovedOutput):
+        return status
+    print(f"kept {str(result.path)!r}: {removal_guard.single_line(result.reason)}")
+    if hung is not None and isinstance(result, worktrees.OriginTimedOut):
+        hung.add(row.source)
+    try:
+        registered = not gone and registered_worktree(row.source, row.path)
+    except OSError as error:
+        registered = False
+        print(f"kept {str(row.path)!r}: {error}")
+        notices.record_failure(row.path, finished_output.SweepFailure(
+            finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, str(error)))
+    if registered:
+        worktree_end_marker(row.path).unlink(missing_ok=True)
+    failed = isinstance(result, finished_worktrees.CheckoutRemovalFailed)
+    if (gone or isinstance(result, (worktrees.NotOnMain, worktrees.CleanupTipsUnread))
+            or failed and not worktree_locked(row.path)):
+        notices.record_failure(row.path, finished_output.SweepFailure(
+            finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, result.reason))
+    return 1 if gone or failed else status
+
+
+def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListMode, scope: finished_output.SweepScope,
+                           steps: StepTimes, *, removing: bool) -> int:
+    """List the finished worktrees and end each one, with the approval of its kind.
+
+    A sweep after a merge leaves an end that an earlier sweep did not complete to the timer sweep.
+    """
+    status = 0
+    with steps.step("worktrees"):
+        unfinished = ([] if isinstance(scope, finished_output.MergedWorktreeSweep)
+                      else unfinished_worktree_ends(plan, scope=scope))
+        rows = [*unfinished, *finished_worktree_rows(plan, scope=scope)]
+        if not rows or not removing or not isinstance(plan, removal_guard.RemovalList):
+            return status
+        approved: list[FinishedWorktree] = []
+        for kind in FINISHED_WORKTREE_RULES:
+            listed = [row for row in rows if row.kind is kind]
+            if listed and (fault := removal_approval.approval_fault(kind)):
+                print(f"finished worktree sweep: report only. {fault}.")
+                continue
+            approved.extend(listed)
+        if not approved:
+            return status
+        _ = plan.publish()
+        hung: set[Path] = set()
+        stopped: set[removal_approval.RemovalKind] = set()
+        for row in approved:
+            if stop_requested():
+                break
+            if row.kind in stopped:
+                continue
+            # A stop can end the approval of one kind while the sweep runs. The rows of the other kind continue.
+            if fault := removal_approval.approval_fault(row.kind):
+                print(f"finished worktree sweep: report only. {fault}.")
+                stopped.add(row.kind)
+                continue
+            if row.source in hung:
+                print(f"kept {str(row.path)!r}: {hung_origin(row.source)}")
+                continue
+            status |= remove_finished_worktree(row, hung)
+    return status
 
 
 def remove_session_rows(rows: session_sweep.SessionRows, cutoff: float) -> int:
@@ -6540,12 +7275,23 @@ def remove_session_rows(rows: session_sweep.SessionRows, cutoff: float) -> int:
 
     status = 0
     for folder in rows.folders:
+        if session_removal_stops():
+            return status
         status |= _record_session_removal(folder, "ended session folder",
                                           lambda: session_sweep.remove_ended_folder(folder, cutoff))
     for row in rows.targets:
+        if session_removal_stops():
+            return status
         status |= _record_session_removal(row.path, "session clone target",
                                           lambda: session_sweep.remove_old_target(row, cutoff))
     return status
+
+
+def session_removal_stops() -> bool:
+    """Read the approval before each row, because a person can stop the kind during the sweep."""
+    if fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
+        print(f"session sweep: report only. {fault}.")
+    return bool(fault)
 
 
 def _record_session_removal(path: Path, cause: Literal["ended session folder", "session clone target"],
@@ -6593,10 +7339,10 @@ def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.Sweep
                             lint_settings: conf.ConfigRead) -> bool:
     """Take the unused-folder sweep lock, and say whether this sweep holds it.
 
-    A land to main starts a sweep of one repository. That sweep can hold the lock when the timer
-    starts the whole-disk sweep. The whole-disk sweep waits for the lock, so that the other
-    repositories keep their slot. The wait must leave the timer run inside its 20-minute limit.
-    A sweep of one repository does not wait: a running whole-disk sweep covers its folders.
+    A merge to main starts a sweep of the merged worktrees. A retirement starts a sweep of one repository.
+    Such a sweep can hold the lock when the timer starts the whole-disk sweep. The whole-disk sweep
+    waits for the lock, so that the other repositories keep their slot. The wait must leave the timer
+    run inside its 20-minute limit. The other sweeps do not wait: the next whole-disk sweep covers their folders.
     """
     def try_lock() -> bool:
         try:
@@ -6622,14 +7368,36 @@ def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.Sweep
     return False
 
 
+def build_hold_stops_sweep() -> bool:
+    """Say in one line that a build hold is in force, and that this sweep does not start.
+
+    Save no request for the sweep. The timer starts a sweep of all managed repositories each two hours,
+    so the first timer sweep after the hold covers each sweep that did not start.
+    """
+    from scripts.build_hold import build_hold
+
+    state = build_hold.read_holders(build_hold.holder_directory())
+    if isinstance(state, build_hold.NoHolders):
+        return False
+    names = ", ".join(holder.name for holder in state.holders)
+    print(f"lint sweep: a build hold is in force ({names}); this sweep does not start, "
+          + "and the next timer sweep covers all repositories")
+    return True
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
-                         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> int:
+                         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS,
+                         judge_all: bool = False) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
 
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
+    With judge_all, judge the parts of each output, also of one with no change since its last judgment.
+    A sweep after a merge ends only the finished worktrees of the merged branches. It judges no build folder.
+    A sweep does not start in a build hold. A hold that starts after the first folder read does not stop it.
     """
     from scripts.lint import tmp_sweep
+    from scripts.production import removal_yes
 
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
@@ -6640,12 +7408,19 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
         dry_run = True
     with ExitStack() as held:
         if not dry_run:
+            if build_hold_stops_sweep():
+                return 0
             lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock = held.enter_context(lock_path.open("a"))
             if not take_unused_folder_lock(lock, scope, lint_settings):
                 # Two sweeps never judge the same folders at one time; the second stops before its first check.
-                print("lint sweep: another unused-folder sweep runs; this sweep stops")
+                later = ("; the next timer sweep ends the merged worktrees"
+                         if isinstance(scope, finished_output.MergedWorktreeSweep) else "")
+                print(f"lint sweep: another unused-folder sweep runs; this sweep stops{later}")
+                return 0
+            # A hold can start while this sweep waits for the lock.
+            if build_hold_stops_sweep():
                 return 0
         notices = SweepNotices()
         token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
@@ -6654,9 +7429,10 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             sys.stdout.reconfigure(line_buffering=True)
         try:
             with stop_on_signal():
-                status = assess_unused_folders(dry_run, now, scope, notices)
+                status = assess_unused_folders(dry_run, now, scope, notices, judge_all=judge_all)
                 if not dry_run:
                     notices.publish()
+                    removal_yes.report_broken()
             return status
         finally:
             SWEEP_NOTICES.reset(token)
@@ -6712,8 +7488,11 @@ def check_retired_metadata(path: Path) -> None:
         raise ValueError("the lease owner is active")
 
 
-def retired_output_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
-    if reason := form_folder_use(path, guard):
+def retired_output_use(path: Path, guard: removal_guard.RemovalGuard,
+                       facts: finished_output.RetiredOutputFacts | None = None) -> str:
+    """Give the reason that a retired output stays. The listing gives its facts; the removal reads each one now."""
+    if reason := (form_folder_use(path, guard) if facts is None
+                  else form_folder_use(path, guard, facts.runner_uses, facts.process_paths)):
         return reason
     if scratch.build_folder_has_borrowers(path):
         return "a borrower uses the output or the borrower check failed"
@@ -6750,6 +7529,8 @@ class RetiredBuildSweep:
     names: frozenset[str]
     notices: SweepNotices
     previews: dict[Path, str] = field(default_factory=dict)
+    heads: dict[Path, checkout_safety.CheckedRetiredHead] = field(default_factory=dict)
+    told: list[RescueNotice] = field(default_factory=list)
     rows: dict[Path, RetiredBuildStep] = field(default_factory=dict)
     outputs: removal_guard.RemovalList = field(default_factory=lambda: removal_guard.RemovalList(removal_guard.Tool.BUILD))
     approved: bool = False
@@ -6765,6 +7546,7 @@ class RetiredBuildSweep:
         except removal_guard.Refused as error:
             print(f"retired unit sweep: report only. {error}")
             return
+        units: dict[Path, list[Path]] = {}
         repos = [self.root / scope.word] if isinstance(scope, finished_output.RepositorySweep) else sorted(self.root.iterdir())
         for repo in repos:
             if (build_folders.excluded_build_root_child(repo.name) or not removal_guard.is_real_directory(repo)
@@ -6775,11 +7557,16 @@ class RetiredBuildSweep:
                     if unit.name.casefold() not in self.names:
                         continue
                     try:
-                        self.assess_unit(unit, guard)
+                        units[unit] = self.unit_entries(unit, guard)
                     except (OSError, ValueError, removal_guard.Refused) as error:
                         self.keep(unit, error)
             except OSError as error:
                 print(f"kept {str(repo)!r}: {removal_guard.single_line(error)}")
+        if units:
+            folders = [entry for entries in units.values() for entry in entries]
+            facts = finished_output.RetiredOutputFacts.read(self.root, folders, process_uses)
+            for unit, entries in units.items():
+                self.assess_unit(unit, entries, guard, facts)
         for path in tuple(self.rows):
             if isinstance(plan, removal_guard.RemovalList) and path in plan.rows:
                 print(f"kept {str(path)!r}: another rule listed the folder")
@@ -6810,16 +7597,19 @@ class RetiredBuildSweep:
             self.notices.record_failure(path, finished_output.SweepFailure(
                 finished_output.SweepFailureKind.GUARD_REFUSAL, reason))
 
-    def assess_unit(self, unit: Path, guard: removal_guard.RemovalGuard) -> None:
+    def unit_entries(self, unit: Path, guard: removal_guard.RemovalGuard) -> list[Path]:
         if (unit.name.casefold() in guard.names.fixed_machines or build_folders.is_temporary_build_folder(unit)
                 or guard.match_planned_path(unit) is not removal_guard.Form.EMPTY_UNIT):
             raise ValueError("the folder is not a unit build folder")
-        entries = sorted(unit.iterdir())
+        return sorted(unit.iterdir())
+
+    def assess_unit(self, unit: Path, entries: list[Path], guard: removal_guard.RemovalGuard,
+                    facts: finished_output.RetiredOutputFacts) -> None:
         complete = True
         for entry in entries:
             try:
                 if removal_guard.is_real_directory(entry):
-                    self.assess_folder(entry, guard)
+                    self.assess_folder(entry, guard, facts)
                     continue
                 if not entry.is_file(follow_symlinks=False) or not entry.name.endswith((".lock", ".lease.json")):
                     raise ValueError("unknown entry in the unit folder")
@@ -6843,29 +7633,33 @@ class RetiredBuildSweep:
         if complete:
             self.rows[unit] = RetiredBuildStep.UNIT
 
-    def assess_folder(self, path: Path, guard: removal_guard.RemovalGuard) -> None:
+    def assess_folder(self, path: Path, guard: removal_guard.RemovalGuard,
+                      facts: finished_output.RetiredOutputFacts) -> None:
         from scripts.lib import build_copies
 
         self.notices.observed.add(path)
         check_retired_metadata(path)
         form = build_folders.parse_resolved_form(path, self.root)
-        if reason := finished_output.staff_home_output_use(path, self.root):
+        if reason := facts.staff_use(path):
             raise ValueError(reason)
         if isinstance(form, build_folders.BuildCopy):
             with guard.check(path):
-                if reason := form_folder_use(path, guard):
+                if reason := form_folder_use(path, guard, facts.runner_uses, facts.process_paths):
                     raise ValueError(reason)
                 build_copies.review_numbered_copy(path, self.root)
                 head = finished_output.check_numbered_checkout(
-                    path, path, self.notices.kept_checkouts.__setitem__, delete_started=False, retired=True)
+                    path, path, self.notices.kept_checkouts.__setitem__, delete_started=False,
+                    read_directories=facts.read_directories, retired=True)
                 if head is not None and head.outside_main:
                     self.rescue(path, head, preview=True)
+                    self.heads[path] = head
             self.rows[path] = RetiredBuildStep.COPY
         elif isinstance(form, build_folders.WorktreeOutput):
             if not build_folders.worktree_removed(form, copy_record.worktree_root()):
                 raise ValueError("the worktree is present or its repository is unavailable")
-            result = finished_output.check_whole_folder(guard, path, self.outputs, finished_output.RETIRED_BUILD_REASON,
-                                                        check_use=retired_output_use)
+            result = finished_output.check_whole_folder(
+                guard, path, self.outputs, finished_output.RETIRED_BUILD_REASON,
+                check_use=lambda path, guard: retired_output_use(path, guard, facts))
             if isinstance(result, removal_guard.Kept):
                 raise ValueError(result.reason)
             self.rows[path] = RetiredBuildStep.OUTPUT
@@ -6879,7 +7673,7 @@ class RetiredBuildSweep:
         try:
             worktrees.require_complete_store(repo)
             _ = worktrees.rescue_git(repo, "check-ref-format", ref)
-            titles = worktrees.rescue_git(repo, "log", "--format=%h %s",
+            titles = worktrees.rescue_git(repo, "log", "--format=%H %s",
                                           f"refs/remotes/origin/main..{head.commit}", "--").stdout.rstrip()
             notice = RescueNotice(str(path), path.parent.name, str(repo), ref, head.commit, titles)
             if preview:
@@ -6894,15 +7688,86 @@ class RetiredBuildSweep:
             self.notices.details[path] = detail
             raise finished_output.CopyCheckoutKept(detail) from error
 
+    def announce(self) -> None:
+        """Save each commit that is not on main and tell its producer. A folder stays if the save or the message fails."""
+        for path, head in self.heads.items():
+            if stop_requested():
+                return
+            if path in self.rows:
+                try:
+                    self.rescue(path, head, preview=False)
+                except finished_output.CopyCheckoutKept as error:
+                    self.keep(path, error)
+                    del self.rows[path]
+        recipients: dict[str, duty_alert.Recipient] = {}
+        groups: dict[str, list[RescueNotice]] = {}
+        for notice in pending_rescues():
+            if notice.sent_to:
+                self.told.append(notice)
+                continue
+            try:
+                recipient = saved_commit_recipient(notice.unit)
+            except (OSError, ValueError, staff.StaffRefused) as error:
+                self.keep_untold(notice, error)
+                continue
+            groups.setdefault(recipient.address, []).append(notice)
+            if recipient.missing_duty is not None or recipient.address not in recipients:
+                recipients[recipient.address] = recipient
+        for address, notices in groups.items():
+            if stop_requested():
+                return
+            try:
+                send_saved_commits(recipients[address], notices)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                for notice in notices:
+                    self.keep_untold(notice, error)
+                continue
+            self.told.extend(notices)
+            for notice in notices:
+                try:
+                    notice.mark_sent(address)
+                except OSError as error:
+                    print(f"lint sweep: cannot mark {notice.record}: {error}", file=sys.stderr)
+
+    def keep_untold(self, notice: RescueNotice, error: Exception) -> None:
+        path = Path(notice.folder)
+        self.keep(path, ValueError(f"the message about its commit {notice.commit} failed: {error}"))
+        _ = self.rows.pop(path, None)
+
+    def require_told(self, path: Path, head: checkout_safety.CheckedRetiredHead) -> None:
+        """Keep a folder if its commit is not the commit that the message named."""
+        named = (str(path), str(head.repository), head.commit)
+        if not any((notice.folder, notice.repository, notice.commit) == named for notice in self.told):
+            saved = self.heads.get(path)
+            unchanged = saved is not None and (saved.repository, saved.commit) == (head.repository, head.commit)
+            reasons = checkout_safety.WorktreeKeepReason
+            reason = reasons.COMMIT_UNTOLD if unchanged else reasons.HEAD_CHANGED
+            self.notices.kept_checkouts[path] = reason
+            raise finished_output.CopyCheckoutKept(reason.value)
+
+    def clear_rescues(self) -> None:
+        """Remove the record of each message whose folder is gone."""
+        for notice in self.told:
+            if not os.path.lexists(notice.folder):
+                try:
+                    notice.record.unlink(missing_ok=True)
+                except OSError as error:
+                    print(f"lint sweep: cannot clear {notice.record}: {error}", file=sys.stderr)
+
     def remove(self, scope: finished_output.SweepScope) -> int:
+        self.announce()
         status = 0
         for path, step in self.rows.items():
             if stop_requested():
+                return status
+            if fault := removal_approval.approval_fault(RETIRED_BUILD_KIND):
+                print(f"{RETIRED_BUILD_KIND.words}: report only. {fault}.")
                 return status
             try:
                 status |= self.remove_one(path, step, self.guard())
             except (OSError, RuntimeError, ValueError, removal_guard.Refused, staff.StaffRefused) as error:
                 self.keep(path, error)
+        self.clear_rescues()
         if isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
             prune_retirement_records(self.root, self.names)
         return status
@@ -6941,7 +7806,7 @@ class RetiredBuildSweep:
             return finished_output.remove_finished_numbered_copy(
                 finished_output.FinishedNumberedCopy(path), cutoff="any age", on_kept=self.notices.kept_checkouts.__setitem__,
                 on_failure=self.notices.record_failure, require_retirement=check_retirement,
-                save_retired=lambda head: self.rescue(path, head, preview=False))
+                require_saved=lambda head: self.require_told(path, head))
         if step is RetiredBuildStep.UNIT:
             build_folders.prune_build_unit(build_folders.BuildUnitParent(path, path.name), record_prune=check_empty)
         else:
@@ -6959,6 +7824,15 @@ class RetiredBuildSweep:
 
 
 UNFINISHED_REASON = "a removal of this folder started and did not end"
+GIT_STAGE_REASON = "a stopped removal of this folder holds Git data"
+UNPROVED_STAGE_REASON = "a stopped removal of this folder has content and no valid record"
+
+
+def berth_output_fault() -> str:
+    """Give the reason that the kind cargo-berth-output may not remove, or an empty string."""
+    return (removal_approval.approval_fault(removal_approval.RemovalKind.CARGO_BERTH_OUTPUT)
+            or ("" if CARGO_BERTH_OUTPUT_RULE.proved() else
+                "output with test repositories of cargo-berth waits for the cargo-berth-output proof record"))
 
 
 @dataclass
@@ -6971,15 +7845,21 @@ class UnfinishedRemovals:
             if isinstance(result, build_folders.StageKept):
                 print(f"kept {str(path)!r}: {result.reason}")
                 self.kept += 1
+                if (isinstance(result, (build_folders.StageNeedsPerson, build_folders.StageUnproved))
+                        and isinstance(plan, removal_guard.RemovalList)):
+                    _ = plan.add_manual(
+                        removal_guard.Tool.BUILD, path, path, 0,
+                        GIT_STAGE_REASON if isinstance(result, build_folders.StageNeedsPerson) else UNPROVED_STAGE_REASON)
                 continue
+            reason = BERTH_STAGE_REASON if result.test_repositories else UNFINISHED_REASON
             if isinstance(plan, removal_guard.RemovalList):
                 if path in plan.rows:
                     print(f"kept {str(path)!r}: another sweep row names this stage")
                     self.kept += 1
                     continue
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, UNFINISHED_REASON)
+                _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, reason)
             else:
-                print(f"would remove {str(path)!r}: {UNFINISHED_REASON}")
+                print(f"would remove {str(path)!r}: {reason}")
             self.ready.append(result)
 
     def finish(self) -> int:
@@ -6988,6 +7868,9 @@ class UnfinishedRemovals:
             path = stage.path
             if stop_requested():
                 print(f"kept {str(path)!r}: the sweep stopped")
+                continue
+            if stage.test_repositories and (fault := berth_output_fault()):
+                print(f"kept {str(path)!r}: {fault}")
                 continue
             try:
                 size = build_folders.stage_bytes(path)
@@ -6999,7 +7882,7 @@ class UnfinishedRemovals:
                 print(f"kept {str(path)!r}: {result.reason}")
                 continue
             removed += 1
-            print(f"removed {str(path)!r}: {UNFINISHED_REASON}")
+            print(f"removed {str(path)!r}: {BERTH_STAGE_REASON if stage.test_repositories else UNFINISHED_REASON}")
             if isinstance(result, build_folders.StageMetadataKept):
                 print(f"metadata stays for {str(path)!r}: {result.reason}", file=sys.stderr)
                 status = 1
@@ -7009,16 +7892,105 @@ class UnfinishedRemovals:
         return status
 
 
+def save_judged_outputs(judged: JudgedOutputs, outputs: Collection[Path] | None) -> None:
+    """Save the records of a sweep. Without them, the next sweep only judges more, so a failed write changes no status."""
+    try:
+        judged.publish(outputs)
+    except OSError as error:
+        print(f"sweep parts: cannot save the judged outputs: {removal_guard.single_line(error)}")
+
+
+def save_last_unused_output(path: Path) -> None:
+    """Save the turn of the unused outputs. Without it, the next sweep starts at the first path, so a failed write changes no status."""
+    try:
+        save_turn(path)
+    except OSError as error:
+        print(f"unused outputs: cannot save the last assessed output: {removal_guard.single_line(error)}")
+
+
+def sweep_idle_outputs(finished: finished_output.FinishedBuildFolders,
+                       plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float, notices: SweepNotices, *,
+                       removing: bool, keep_turn: bool = False) -> int:
+    """Judge and list the unused outputs of open worktrees and of Verify; with removing, remove each one before the next one.
+
+    The sweep starts after the last output that an earlier sweep assessed, so each output gets its turn.
+    With keep_turn, it saves its own last output for the next sweep.
+    """
+    waiting = deque(in_turn(finished.idle_worktree_outputs))
+    if not waiting:
+        return 0
+    try:
+        guard = removal_guard.read()
+    except removal_guard.Refused as error:
+        detail = removal_guard.single_line(error)
+        print(f"kept {len(waiting)} unused outputs: {detail}")
+        for path in waiting:
+            notices.record_failure(path, finished_output.SweepFailure(
+                finished_output.SweepFailureKind.GUARD_REFUSAL, detail))
+        return 0
+    assessment = finished_output.UnusedOutputAssessment.read(
+        build_folders.build_root(), guard, cutoff, finished.runner_uses)
+    status = 0
+    last: Path | None = None
+    try:
+        while waiting and not stop_requested():
+            path = waiting[0]
+            # The first output loses its turn also when a stop ends its walk. Else a slow one could use the time of each sweep.
+            last = last or path
+            assessment.assess(path, plan, notices.record_failure)
+            listed = isinstance(plan, removal_guard.RemovalList) and path in plan.rows
+            if stop_requested() and not listed:
+                break
+            last = waiting.popleft()
+            if removing and isinstance(plan, removal_guard.RemovalList) and listed and plan.rows[path].fingerprint:
+                listing = plan.publish()
+                status |= removal_guard.remove_listed_rows(
+                    listing, hashlib.sha256(listing.read_bytes()).hexdigest(), frozenset((path,)), guard,
+                    removal_guard.print_row, stop_requested=stop_requested)
+    finally:
+        if keep_turn and last is not None:
+            save_last_unused_output(last)
+    if waiting:
+        print(f"unused outputs: the sweep stopped, {len(waiting)} of "
+              + f"{len(finished.idle_worktree_outputs)} not assessed")
+    return status
+
+
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
-                          notices: SweepNotices) -> int:
+                          notices: SweepNotices, *, judge_all: bool = False) -> int:
+    from scripts.lint import base_sweep, picture_sweep
+
     steps = StepTimes()
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
     cutoff = unused_cutoff(now)
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    remove_copies = (not dry_run and settings.text("removal.mode") == "remove"
+    removing = not dry_run and settings.text("removal.mode") == "remove"
+    remove_copies = (removing and IDLE_COPY_RULE.proved()
                      and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
+    # A finished worktree can cause the first publication.
+    bases: list[removal_guard.ListedEntry] = []
+    pictures: list[removal_guard.ListedEntry] = []
+    if sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
+        pictures = picture_sweep.picture_rows(plan, stop_requested, steps.step("pictures"))
+        if not stop_requested():
+            bases = base_sweep.base_rows(plan, stop_requested)
+    # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
+    # Their build folders go with them, so the judgment below does not list these folders.
+    status = end_finished_worktrees(plan, scope, steps, removing=removing)
+    if stop_requested() or isinstance(scope, finished_output.MergedWorktreeSweep):
+        if isinstance(plan, removal_guard.RemovalList):
+            print(f"removal list: {plan.publish()}")
+        print(steps.line())
+        return status
     has_root = removal_guard.is_real_directory(root)
+    full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
+    if removing and full_linux:
+        from scripts.lint import first_marks
+
+        # The marks come before the judgment: a later change in a folder would make its removal row stale.
+        with steps.step("first marks"):
+            first_marks.give_first_marks(root, stop_requested)
     retired = retired_units.free_names() if sys.platform != "darwin" else retired_units.CleanupNames(frozenset(), ())
     for problem in retired.problems:
         print(f"retired unit sweep: {problem}")
@@ -7031,55 +8003,50 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # A clone can have the same layout as a repository with a worktree named target/debug.
     if isinstance(plan, removal_guard.RemovalList):
         for path in tuple(plan.rows):
-            if copy_record.in_build_clone(path):
+            if plan.rows[path].reason not in (picture_sweep.REASON, base_sweep.REASON) and copy_record.in_build_clone(path):
                 del plan.rows[path]
     finished = replace(finished,
                        worktree_outputs=tuple(path for path in finished.worktree_outputs if not copy_record.in_build_clone(path)),
+                       idle_worktree_outputs=tuple(path for path in finished.idle_worktree_outputs
+                                                   if not copy_record.in_build_clone(path)),
                        numbered_copies=tuple(item for item in finished.numbered_copies if not copy_record.in_build_clone(item.path)))
-    worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
-                     else finished_worktree_rows(plan, scope=scope))
-    from scripts.lint import session_sweep
-
-    session_rows = (session_sweep.session_rows(plan, cutoff)
-                    if isinstance(scope, finished_output.AllSweepFolders) else session_sweep.SessionRows())
     fixed = finished_output.fixed_build_folders(root) if has_root else ()
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
     outputs = tuple(path for path in dict.fromkeys((*finished.kept_outputs, *fixed)) if not copy_record.in_build_clone(path))
-    removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
     retirement = RetiredBuildSweep(root, retired.names, notices)
     if has_root and retired.names:
         retirement.assess(scope, plan, removing)
     stages = UnfinishedRemovals()
-    full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
     if full_linux:
         stages.review(root, plan)
         if not removing:
             print(f"unfinished removals: {len(stages.ready)} ready, {stages.kept} stay")
     steps.mark("judge")
-    status = 0
     # Each kind removes only with its own approval record (List 2828); a kind without one stays in report mode.
     # The published list is the record of each removal, and it exists before the first removal.
-    # Whole outputs go first, then finished worktrees, sessions and copies. The parts go last, because their
+    # Whole outputs go first, then sessions and copies. The parts go after them, because their
     # backlog has no fixed end: each kept output is judged, listed and cleared before the next one (List 2901).
+    # The unused outputs of open worktrees and of Verify use only the time left after the other kinds (List 6356).
     scans = PROFILE_USES.set({})
     walks = target_leftovers.WALKS.set({})
     try:
         if not isinstance(plan, removal_guard.RemovalList):
+            _ = judge_sessions(plan, scope, cutoff, steps)
             _ = sweep_leftover_parts(outputs, plan, cutoff, removing=False)
-            return 0
+            return sweep_idle_outputs(finished, plan, cutoff, notices, removing=False)
         listing = plan.publish()
         print(f"removal list: {listing}")
-        if isinstance(scope, finished_output.AllSweepFolders):
-            write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
-                               mode=0o600)
         if removing:
             with steps.step("outputs"):
                 if finished.worktree_outputs:
                     digest = hashlib.sha256(listing.read_bytes()).hexdigest()
-                    status = removal_guard.remove_list(
+                    status |= removal_guard.remove_list(
                         listing, digest,
-                        select=lambda row: row.reason not in (finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON),
+                        select=lambda row: row.reason not in (
+                            finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON, FINISHED_WORKTREE_REASON,
+                            FINISHED_WORKTREE_EQUAL_REASON, BERTH_STAGE_REASON, GIT_STAGE_REASON,
+                            UNPROVED_STAGE_REASON, picture_sweep.REASON, base_sweep.REASON),
                         stop_requested=stop_requested)
             if retirement.approved:
                 with steps.step("retired units"):
@@ -7087,11 +8054,35 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             if full_linux:
                 with steps.step("stages"):
                     status |= stages.finish()
-            status |= remove_finished_kinds(finished, worktree_rows, session_rows, cutoff, notices, steps,
+        # The search for Git borrowers has a time limit of use. The removals of the sessions and of the copies follow
+        # this judgment directly, so one search can serve all three (List 6305).
+        session_rows = judge_sessions(plan, scope, cutoff, steps)
+        # The published list names each session folder before its removal.
+        _ = plan.publish()
+        if isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
+            # The first-run review reads this list, so the list has the session rows before it becomes the newest one.
+            write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
+                               mode=0o600)
+        if removing:
+            status |= remove_finished_kinds(finished, session_rows, cutoff, notices, steps,
                                             remove_copies=remove_copies)
+            if pictures and not stop_requested():
+                with steps.step("pictures"):
+                    status |= picture_sweep.remove_picture_rows(pictures, stop_requested)
+            if bases and not stop_requested():
+                with steps.step("bases"):
+                    status |= base_sweep.remove_base_rows(bases, stop_requested)
+        judged = JudgedOutputs() if judge_all else JudgedOutputs.read()
         with steps.step("parts"):
-            _, removed = sweep_leftover_parts(outputs, plan, cutoff, removing=removing)
+            try:
+                _, removed = sweep_leftover_parts(outputs, plan, cutoff, removing=removing, judged=judged)
+            finally:
+                save_judged_outputs(judged, outputs if isinstance(scope, finished_output.AllSweepFolders) else None)
         status |= removed
+        if finished.idle_worktree_outputs:
+            with steps.step("unused outputs"):
+                status |= sweep_idle_outputs(finished, plan, cutoff, notices, removing=removing,
+                                             keep_turn=isinstance(scope, finished_output.AllSweepFolders))
     finally:
         target_leftovers.WALKS.reset(walks)
         PROFILE_USES.reset(scans)
@@ -7106,29 +8097,28 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     return status if removing else 0
 
 
-def remove_finished_kinds(finished: finished_output.FinishedBuildFolders, worktree_rows: Sequence[FinishedWorktree],
+def judge_sessions(plan: removal_guard.RemovalList | removal_guard.ListMode, scope: finished_output.SweepScope,
+                   cutoff: float, steps: StepTimes) -> session_sweep.SessionRows:
+    """List the ended sessions in a sweep of all managed repositories. A stopped sweep judges none."""
+    from scripts.lint import session_sweep
+
+    if not isinstance(scope, finished_output.AllSweepFolders) or stop_requested():
+        return session_sweep.SessionRows()
+    with steps.step("sessions"):
+        return session_sweep.session_rows(plan, cutoff)
+
+
+def remove_finished_kinds(finished: finished_output.FinishedBuildFolders,
                           session_rows: session_sweep.SessionRows, cutoff: float, notices: SweepNotices,
                           steps: StepTimes, *, remove_copies: bool) -> int:
-    """Remove finished worktrees, ended sessions and idle copies, each kind with its own approval."""
+    """Remove ended sessions and idle copies, each kind with its own approval."""
     from scripts.lint import session_sweep
 
     status = 0
-    # A removed worktree makes its build output finished; the next sweep removes that output.
-    with steps.step("worktrees"):
-        if worktree_rows and (fault := removal_approval.approval_fault(
-                removal_approval.RemovalKind.FINISHED_WORKTREE)):
-            print(f"finished worktree sweep: report only. {fault}.")
-        else:
-            for row in worktree_rows:
-                if stop_requested():
-                    return status
-                status |= remove_finished_worktree(row)
     with steps.step("sessions"):
         if (session_rows.folders or session_rows.targets) and not stop_requested():
             if not session_sweep.SESSION_RULE.proved():
                 print("session sweep: report only. The session proof record is missing or invalid.")
-            elif fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
-                print(f"session sweep: report only. {fault}.")
             else:
                 status |= remove_session_rows(session_rows, cutoff)
     if not remove_copies:
@@ -7136,6 +8126,9 @@ def remove_finished_kinds(finished: finished_output.FinishedBuildFolders, worktr
     with steps.step("copies"):
         for copy in finished.numbered_copies:
             if stop_requested():
+                return status
+            if fault := removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY):
+                print(f"idle copy sweep: report only. {fault}.")
                 return status
             status |= finished_output.remove_finished_numbered_copy(
                 copy, cutoff=cutoff, on_failure=notices.record_failure, on_kept=notices.kept_checkouts.__setitem__)
@@ -7159,7 +8152,7 @@ def switch_removal_list() -> int:
 def sweep_unused_folders_all_machines() -> int:
     """Sweep unused build folders on natedev."""
     try:
-        if main(["--unused-folders"]):
+        if main(["--unused-folders", "--judge-all"]):
             raise RuntimeError("the build folder sweep failed")
     except (Exception, KeyboardInterrupt) as error:
         reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
@@ -7204,7 +8197,9 @@ def sweep_scratch_folders() -> int:
 class UnusedFolderArguments(argparse.Namespace):
     all_machines: bool = False
     dry_run: bool = False
+    judge_all: bool = False
     repo: Path | None = None
+    branch: list[str] = []
 
 
 def unused_folders_main(argv: list[str]) -> int:
@@ -7212,8 +8207,14 @@ def unused_folders_main(argv: list[str]) -> int:
     _ = parser.add_argument("--all-machines", action="store_true",
                             help="run the nightly build and scratch sweeps on natedev")
     _ = parser.add_argument("--dry-run", action="store_true")
+    _ = parser.add_argument("--judge-all", action="store_true",
+                            help="judge each output, also one with no change since its last judgment")
     _ = parser.add_argument("--repo", type=Path)
+    _ = parser.add_argument("--branch", action="append", default=[],
+                            help="end only the finished worktree of this merged branch of --repo; can occur more than one time")
     args = parser.parse_args(argv, namespace=UnusedFolderArguments())
+    if args.branch and args.repo is None:
+        parser.error("--branch requires --repo")
     if args.all_machines:
         if args.dry_run or args.repo is not None:
             parser.error("--all-machines cannot be used with --dry-run or --repo")
@@ -7222,8 +8223,11 @@ def unused_folders_main(argv: list[str]) -> int:
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:
-            scope = finished_output.RepositorySweep(args.repo.expanduser().resolve())
-        return sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope)
+            checkout = args.repo.expanduser().resolve()
+            scope = (finished_output.MergedWorktreeSweep(checkout, frozenset(args.branch)) if args.branch
+                     else finished_output.RepositorySweep(checkout))
+        return sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope,
+                                    judge_all=args.judge_all)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffRefused) as error:
         print(f"lint sweep: {removal_guard.single_line(error)}", file=sys.stderr)
         return 1
@@ -7238,9 +8242,12 @@ SWEEP_USAGE = f"""usage: sweep.py [options] or sweep.py <command>
   rebuilds --days N                 Report cold rebuild costs.
   hand-check PATH                   Check one absolute path for manual removal.
   prove RULE LIST LIST LIST         Record proof for a sweep rule.
-  approve KIND                      Record approval for a removal kind.
+  approve --words WORDS KIND=LIST [KIND=LIST ...]  Record the yes that nate typed for the lists of first-run.
+  approve KIND                      Record approval for a removal kind at a terminal, with sudo.
   first-run KIND                    Show one removal kind from the newest full sweep list.
-  --unused-folders [--all-machines | [--dry-run] [--repo PATH]]  Sweep unused folders.
+  stop KIND [KIND ...]              Switch off removal kinds until a newer approval.
+  --unused-folders [--all-machines | [--dry-run] [--judge-all] [--repo PATH [--branch NAME]...]]
+                                    Sweep unused folders.
   --switch-removal-list             List legacy build folders for the switch."""
 
 
@@ -7303,6 +8310,8 @@ def main(argv: list[str]) -> int:
         return approve_main(argv[1:])
     if argv[:1] == ["first-run"]:
         return first_run_main(argv[1:])
+    if argv[:1] == ["stop"]:
+        return stop_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:
         return unused_folders_main(argv[1:])
     worker = argv[:1] == [MAC_FLOOR_WORKER_FLAG]
@@ -7361,6 +8370,28 @@ def assess_and_report(args: SweepArguments) -> int:
         BUILD_LIST.reset(token)
 
 
+def this_mac_deletes_build_output(mac_settings: conf.ConfigRead) -> bool:
+    """Read the delete_build_output switch of this Mac. A Mac with an unknown name obeys the switch of every Mac."""
+    from scripts.build_targets import target_config
+    from scripts.buildlog.store import host_name
+    from scripts.mac_test import eligibility
+
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    hosts = floor_claims.mac_target_hosts(registry)
+    values = registry.values()
+    for name in floor_claims.own_mac_targets(hosts, host_name()) or tuple(hosts):
+        file = values.get(f"settings.{name}")
+        if name == target_config.MAC_TARGET:
+            settings = mac_settings
+        elif file:
+            settings = conf.read(Path(file).stem)
+        else:
+            continue
+        if not eligibility.deletes_build_output(settings.values()):
+            return False
+    return True
+
+
 def assess(args: SweepArguments) -> int:
     from scripts.lint import tmp_sweep
 
@@ -7374,6 +8405,9 @@ def assess(args: SweepArguments) -> int:
                 mac_floor, mac_roots = mac_floor_settings(mac_settings, mirror_root=mirror_root)
                 lint_settings = conf.read("lint")
                 timeout = mac_settings.number("probe_timeout_s")
+                if not dry_run and not this_mac_deletes_build_output(mac_settings):
+                    print("lint sweep: delete_build_output is off for this Mac. The floor only lists.")
+                    dry_run = True
             with ExitStack() as resources:
                 floor_lock = (resources.enter_context(wait_for_mac_floor_lock(floor_record_path().with_suffix(".lock")))
                               if not dry_run and isinstance(MAC_FLOOR_SESSION.get(), MacFloorSession)

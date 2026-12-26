@@ -350,7 +350,9 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
-        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
+        form = form.replace(
+            '<textarea ', f'<textarea {pasted_image.ATTRIBUTE}="change-{html.escape(change.key)}" ', 1).replace(
+            '</textarea>', '</textarea>' + page_frame.SAVE_WAIT, 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -449,14 +451,15 @@ def choice_list(choices: list[str]) -> str:
 
 def followup_sections(item: update_registration.OutstandingItem) -> str:
     """Show each follow-up the user sent and the asker's reply."""
-    return "".join('<h2>Follow-up</h2>' + change_page.review_text_html(each["followup"], inline=True)
+    return "".join('<h2>Follow-up</h2>' + pasted_image.render_joined_words(
+                       each["followup"], lambda words: change_page.review_text_html(words, inline=True))
                    + '<h2>Reply</h2>' + answer_html(each["reply"])
                    for each in item.get("followups", []))
 
 
 def answer_html(text: str) -> str:
     """Show a showrunner reply or answer with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    return question_paragraphs(text)
 
 
 def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
@@ -481,8 +484,8 @@ def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
 
 
 def question_paragraphs(text: str) -> str:
-    """Show question paragraphs with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    """Show question paragraphs with pasted pictures and copy buttons for code blocks."""
+    return pasted_image.render_words(text, lambda words: page_frame.render_code_blocks(words, paragraph_text_html))
 
 
 def paragraph_text_html(text: str) -> str:
@@ -554,7 +557,7 @@ def _refusal_command(context: str) -> tuple[str, str]:
 
 
 def question_parts(item: update_registration.OutstandingItem, *,
-                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                   targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
                    location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> tuple[str, str]:
     """Return the question body and its choice buttons; a question stored as one text shows in sections."""
     if "parts" not in item:
@@ -575,10 +578,7 @@ def question_parts(item: update_registration.OutstandingItem, *,
             body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
         choices = choice_list(parts["choices"])
     body += followup_sections(item)
-    if targets:
-        body = item_links.link_html(body, targets.get, location)
-        choices = item_links.link_html(choices, targets.get, location)
-    return body, choices
+    return item_links.link_html(body, targets, location), item_links.link_html(choices, targets, location)
 
 
 ANSWER_HELP = "A choice fills this. Edit it or write your own. Nothing sends until you press Answer."
@@ -619,7 +619,7 @@ def question_section(question: WaitingQuestion, browser: ReviewBrowser, feedback
 <input type="hidden" name="question_revision" value="{revision}">{choices}
 <label for="answer-{key}">Your answer</label>
 <p class="answer-help" id="answer-help-{key}">{ANSWER_HELP}</p>
-<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>
+<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>{page_frame.SAVE_WAIT}
 <div class="question-actions">{answer}
 {followup}
 {skip}</div></form>'''
@@ -785,10 +785,10 @@ section+section{border:0;margin:0;padding:0}
 .question-choices label{display:flex;gap:10px;align-items:flex-start;line-height:1.5;padding:10px 12px;border:1px solid #8886;border-radius:6px;cursor:pointer}
 .question-choices label:has(:checked){border-color:Highlight;outline:1px solid Highlight}
 .question-choices input{font:inherit;width:1em;height:1em;margin:.25em 0 0;flex:none}.question-choices label:has(:disabled){cursor:default}
-.answer-help{margin:4px 0 8px;font-size:14px;opacity:.8}
+""" + page_frame.ANSWER_HELP_STYLE + """
 [data-type="questions"] textarea{width:100%;box-sizing:border-box;font:inherit}
 .question-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.question-actions button{margin:0}
-.question-actions button:disabled{opacity:.45;cursor:default}
+:is(.question-actions,.answer-actions) button:disabled{opacity:.45;cursor:default}
 .navigation{padding:12px 0;background:Canvas}.navigation:empty{display:none}button{min-height:44px}
 </style>"""
 
@@ -1016,7 +1016,7 @@ def save_question_record(production: update_registration.QuestionScope, question
             assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
             item['followup'] = update_registration.PendingFollowup(
-                text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
+                text=words.strip(), sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
             item['waiting_why'] = reason
         else:
             raise change_page.AnswerRefused('choose an action on this card')
@@ -1328,9 +1328,13 @@ function advance(row){
  const ordered=viewRows(), at=ordered.indexOf(row), candidates=waiting();
  const following=candidates.find(r=>ordered.indexOf(r)>at) || candidates[0];
  go(following?.dataset.key || ''); }
+// While an answer waits for its reply, its words cannot change and no second press is possible.
 function updateActions(form){
+ const waiting=form.dataset.saving==='true';
+ form.elements.feedback.readOnly=waiting;
+ for(const choice of form.querySelectorAll('input[name=choice]')) choice.disabled=waiting;
  for(const button of form.querySelectorAll('button[name=outcome]'))
-  button.disabled=form.dataset.saving==='true' || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
+  button.disabled=waiting || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
 }
 async function save(row,form,outcome){
  if(form.dataset.saving==='true') return;
@@ -1346,10 +1350,14 @@ async function save(row,form,outcome){
  if(skip) data.set('feedback','');
  form.querySelectorAll('button[name=outcome]').forEach(b=>b.setAttribute('aria-pressed',String(b.value===outcome)));
  showActionFailure(state);
- row.dataset.pending='false';
- if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
- else show();
- motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ let left=false;
+ function leave(){
+  left=true;
+  row.dataset.pending='false';
+  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
+  else show();
+  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ }
  function restore(undone,reason){
   showActionFailure(state,reason);
   row.dataset.pending='true';form.hidden=false;
@@ -1375,6 +1383,7 @@ async function save(row,form,outcome){
  let restored=false,skipPosition=position+1;
  function onUndo(){
   restored=true;
+  showActionFailure(form.querySelector('[data-save-wait]'));
   restore(true,new SendUndone().message);
   return message=>{
    restored=false;
@@ -1389,16 +1398,18 @@ async function save(row,form,outcome){
   };
  }
  try{
-  const options={onUndo,itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+  // Without a browser copy, the words stay in view until the server has them.
+  const options={onUndo,onStored:stored=>{if(stored) leave();},closedStatus:form.querySelector('[data-save-wait]'),itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
    method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();
   if(!response.ok){
    changedReceiver=reply.reason==='This item changed. Check it again before saving.';
-   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
+   throw new Error(reply.reason || 'The answer could not be saved.');
   }
   if(reply.applied===false){restore(false,'');return;}
   saved=true;
+  if(!left) leave();
   showMovedItem(reply);
   if(skip){
    const stillNext=navigation===skipPosition;
@@ -1410,7 +1421,7 @@ async function save(row,form,outcome){
   }
  }catch(error){
   const undone=error instanceof SendUndone;
-  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
+  const reason=error instanceof SyntaxError ? 'The answer could not be saved.' : error.message;
   if(!undone || !restored) restore(undone,reason);
  }finally{
   if(changedReceiver) await refreshReceivers(row,form).catch(()=>{});
@@ -1428,8 +1439,9 @@ function detailKey(detail){
 function holdsText(){
  return [...content.querySelectorAll('textarea,input[type=text]')].some(field=>field.value!=='' && !field.closest('form')?.hidden);
 }
+// The end of a save can apply a waiting page without the pause of the refresh.
 function applyHeldPage(){
- if(!heldPage || activeSaves || holdsText()) return;
+ if(!heldPage || activeSaves || document.feedbackPane || holdsText()) return;
  const fresh=heldPage;heldPage=null;
  if(fresh.outerHTML===shownPage) return;
  const opened=new Set([...content.querySelectorAll('details[open]')].map(detailKey));

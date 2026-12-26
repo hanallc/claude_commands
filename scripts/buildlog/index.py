@@ -54,8 +54,16 @@ COST_INDEXES = (
     "CREATE INDEX IF NOT EXISTS steps_build_group_history ON steps"
     + " (host, build_history_group, build_base, started_at_us) WHERE finished_s IS NOT NULL",
 )
-# Install these indexes on the current file without changing its schema hash.
-GATE_HISTORY_INDEXES = (
+# Each step field that the cost queries read. The time comes first, because the queries select a time window.
+COST_STEP_COLUMNS = (
+    "started_at", "id", "target", "host", "step", "duration_s", "mem_wait_s", "status", "crates_compiled", "session",
+    "worktree", "repo", "build_base", "tree_key", "started_at_us", "call_id", "caller", "repo_identity", "peak_mem_bytes",
+)
+# SQLite uses a partial index only when the query condition implies the index condition. A bound value does not prove that.
+FAILED_TESTS = "status IN ('failed','timed_out')"
+CLOUD_GATE_RUNS = f"source = '{store.CLOUD_GATE_SOURCE}'"
+# An update installs these indexes on the current file. They are not in the schema hash, so the file is not built again.
+UNHASHED_INDEXES = (
     # Include the filter columns so SQLite can use a covering search.
     "CREATE INDEX IF NOT EXISTS gate_modules_passing_history ON gate_modules"
     + " (suite, module, started_at DESC, run_id DESC, attempt DESC, wall_s, status, restart)"
@@ -63,6 +71,13 @@ GATE_HISTORY_INDEXES = (
     "CREATE INDEX IF NOT EXISTS gate_runs_passing_history ON gate_runs"
     + " (vcpus, max_jobs, started_at DESC, id DESC, wall_s)"
     + " WHERE status = 0 AND aborted = 0 AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0",
+    # The full step row holds the observed test names, which are large. A covering search does not read them.
+    f"CREATE INDEX IF NOT EXISTS steps_cost_window ON steps ({', '.join(COST_STEP_COLUMNS)})",
+    f"CREATE INDEX IF NOT EXISTS tests_failed ON tests (step_id, status, test) WHERE {FAILED_TESTS}",
+    f"CREATE INDEX IF NOT EXISTS gate_runs_cloud_files ON gate_runs (src) WHERE {CLOUD_GATE_RUNS}",
+    # The first event of a monthly log is one index entry.
+    "CREATE INDEX IF NOT EXISTS steps_first_event ON steps (src, unixepoch(started_at,'subsec'))",
+    "CREATE INDEX IF NOT EXISTS calls_first_event ON calls (src, unixepoch(started_at,'subsec'))",
 )
 # Step and call fields under a former name, read as the current name.
 FORMER_FIELDS = (("seat", "worker"), ("delegate_session", "unit_session"))
@@ -515,7 +530,7 @@ SSH_ATTEMPT_COLUMNS: list[Column] = [
     ("repo_identity", "TEXT", "normalized origin identity"),
     ("queued_at", "REAL", "original queue timestamp"),
     ("departed_at", "REAL", "SSH departure timestamp"),
-    ("slot", "INTEGER", "reserved repository slot"),
+    ("slot", "INTEGER", "reserved repository slot; older rows only"),
     ("outcome", "TEXT", "passed, failed, lost, or declined"),
     ("completion", "TEXT", "confirmed or missing completion evidence"),
     ("cleanup", "TEXT", "confirmed or unconfirmed cleanup evidence"),
@@ -870,7 +885,7 @@ def open_for_update(path: Path, *, staging: bool = False) -> sqlite3.Connection:
         _ = connection.execute("BEGIN IMMEDIATE")
         create_schema(connection)
         _ = connection.execute("COMMIT")
-    _restore_indexes(connection, (*schema_statements(), *GATE_HISTORY_INDEXES))
+    _restore_indexes(connection, (*schema_statements(), *UNHASHED_INDEXES))
     spill_pages = conf.read("buildlog").whole("index_spill_pages")
     connection.execute(f"PRAGMA cache_spill = {spill_pages}").close()
     # SQLite reads the flag through 8 bits; ON enables spill and keeps the threshold.
@@ -1734,9 +1749,9 @@ def _update_present_in(root: Path, requested: int) -> int:
     current = index_path_in(root)
     counts = read_counts_in(root)
     if counts.name == current.name and counts.done > requested:
-        # An older updater can complete the refresh without installing the gate history indexes.
+        # An older updater can complete the refresh without installing these indexes.
         with closing(sqlite3.connect(current, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)) as connection:
-            _restore_indexes(connection, GATE_HISTORY_INDEXES)
+            _restore_indexes(connection, UNHASHED_INDEXES)
         return 0
     started = counts.started + 1
     # This count is written before the first file read. A request that read a lower count can skip after it completes.

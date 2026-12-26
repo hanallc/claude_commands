@@ -53,17 +53,27 @@ def setUpModule() -> None:
 
 class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
     def test_codex_showrunner_saves_its_pane_before_identity_is_available(self) -> None:
-        prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
-        cases = {
-            "same-foreground": ("pilot-terminal", False),
-            "stopped-after-opening": ("pilot-terminal", False),
-            "replacement-foreground": ("", True),
-        }
         from scripts.production.staff_test_support import use_test_tree
+
+        prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
 
         parent = staff.by_path("top")
         assert parent is not None
         _ = staff.rename(use_test_tree(parent).id, prefix + "-parent")
+        self.check_pending_codex_showrunner(prefix)
+
+    def test_live_codex_showrunner_continues_its_first_start(self) -> None:
+        self.check_pending_codex_showrunner("live-showrunner")
+
+    def test_live_codex_showrunner_drops_an_empty_start_and_uses_the_current_role(self) -> None:
+        self.check_pending_codex_showrunner("live-dropped", {"empty-start": ("pilot-terminal", False)})
+
+    def check_pending_codex_showrunner(self, prefix: str, cases: dict[str, tuple[str, bool]] | None = None) -> None:
+        cases = cases or {
+            "same-foreground": ("pilot-terminal", False),
+            "stopped-after-opening": ("pilot-terminal", False),
+            "replacement-foreground": ("", True),
+        }
         home, _, _ = write_pilot_account(self.env)
 
         def pilot_login(directory: Path | None = None) -> str | None:
@@ -72,20 +82,20 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
         _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
         self.env.update(config_environment(self.root / "config"))
-        registry = write_registry(self.root / "pilot-models.conf", {
-            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
-        })
+        registry = self.root / "pilot-models.conf"
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
-                                                     "supported_reasoning_levels": [{"effort": "xhigh"}]}]}) + "\n")
+                                                     "supported_reasoning_levels": [{"effort": "xhigh"}, {"effort": "high"}]}]}) + "\n")
         self.env.update(MODELS_CONFIG_FILE=str(registry), MODELS_LAUNCH_CONFIGURATION="", MODELS_CONFIG_TIER_ONLY="1")
         self.env["CODEX_MODELS_CACHE_FILE"] = str(cache)
         for case, (saved_terminal, replacement_foreground) in cases.items():
             with self.subTest(case=case):
-                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground)
+                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground, registry)
 
     def assert_pending_codex_recovery(self, name: str, home: Path, saved_terminal: str,
-                                      replacement_foreground: bool) -> None:
+                                      replacement_foreground: bool, registry: Path) -> None:
+        role = f"showrunner.{name}"
+        _ = write_registry(registry, {"roles": {role: PILOT_PROFILE}})
         identity, pane, pid = fixture_runtime_id(name), "w1:p1", 199101
         doc = self.doc(name)
         environment: dict[str, str] = {}
@@ -99,8 +109,10 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
                    kind: str, agent: str, agent_arguments: list[str], opening: object,
-                   timeout_ms: int, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+                   timeout_ms: int, unset_environment: frozenset[str],
+                   configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
             del agent, timeout_ms
+            self.assertIn("MODELS_CONFIG_FILE", unset_environment)
             self.assertEqual((space, title, Path(cwd), kind), (name, name, doc.parent, "codex"))
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             self.assertNotIn("--remote-control", agent_arguments)
@@ -148,7 +160,10 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as started,
               patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
               patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
-              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": pane, "terminal_id": "pilot-terminal"}]),
+              patch.object(herdr, "codex_processes_for_launch", return_value=()),
+              patch.object(herdr, "close_agent") as closed,
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))) as activity,
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr.Herdr, "native_session", return_value=identity),
               patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)) as locate,
@@ -169,12 +184,46 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             submitted.assert_not_called()
             claim_before = claim.read_bytes()
             staff_before = self.staff.staff_file.read_bytes()
+            if name.endswith("-empty-start"):
+                activity.return_value = herdr.PaneAtShell()
+                current = PILOT_PROFILE.replace(":xhigh", ":high")
+                _ = write_registry(registry, {"roles": {role: current}})
+                again = self.run_command(name)
+                self.assertIn(add_unit.dropped_start(name), again.stdout, again.stderr)
+                self.assertIn("identity is unavailable", again.stderr)
+                closed.assert_called_once_with("agents", pane)
+                self.assertEqual(started.call_count, 2)
+                fields = add_unit.read_opening(claim)
+                self.assertEqual(fields["profile"], current)
+                # The pane at the shell also proves the end of a start without a process mark.
+                del fields["launch_marker"]
+                _ = claim.write_text(json.dumps(fields))
+                self.assertIn(add_unit.dropped_start(name), self.run_command(name).stdout)
+                self.assertEqual((started.call_count, closed.call_count), (3, 2))
+                # A pane ID alone does not prove the pane of this start.
+                fields = add_unit.read_opening(claim)
+                fields["terminal"] = ""
+                _ = claim.write_text(json.dumps(fields))
+                self.assertIn(f"{name}: pane {pane} stays open.", self.run_command(name).stdout)
+                self.assertEqual((started.call_count, closed.call_count), (4, 2))
+                return
             starting = False
             if replacement_foreground:
                 foreground_identity = fixture_runtime_id(name + "-replacement")
                 foreground_pid = pid + 1
                 foreground_started = "replacement-start"
-            retry = self.run_command(name)
+            # The role can change to Claude while the Codex process runs. A live start also keeps its account.
+            live = name.startswith("live-")
+            changed = "claude:opus:high" if live else f"claude:opus:high, {PILOT_PROFILE}"
+            _ = write_registry(registry, {"roles": {role: changed}})
+            if live:
+                checked = self.run_command(name, "--check")
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertEqual(claim.read_bytes(), claim_before)
+            with patch.object(accounts, "select_unit_codex_account", side_effect=accounts.AccountsError("the account changed")
+                              ) if live else nullcontext():
+                retry = self.run_command(name)
+            _ = write_registry(registry, {"roles": {role: PILOT_PROFILE}})
             started.assert_called_once()
             if replacement_foreground:
                 self.assertEqual(retry.returncode, 2, retry.stdout + retry.stderr)
@@ -223,6 +272,8 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         owner = staff.by_path(name)
         assert owner is not None
         self.assertEqual((owner.current_session, owner.home), (identity, staff.SessionHome(home)))
+        self.assertEqual(owner.kind, "showrunner" if name.startswith("live-") else "test_showrunner")
+        self.assertEqual(owner.ownership, staff.RecordedOwnership(1, "codex", "natedev"))
 
 
 class AddUnitRerunTests(AddUnitTestCase):
@@ -304,6 +355,105 @@ class AddUnitRerunTests(AddUnitTestCase):
         launch.assert_called_once()
         self.assertFalse(pending.exists(), "execution retained the dead pending opening")
 
+    def test_live_claude_unit_continues_its_conversation_with_the_saved_settings(self) -> None:
+        with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
+            stopped = self.cli("alpha", "docs/plans/given.md")
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        pending = self.checkout / ".git/add-unit-openings/alpha.json"
+        opening = add_unit.read_opening(pending)
+        self.assertEqual((opening["model"], opening["effort"]), ("opus", "xhigh"))
+        home = Path(opening["config_dir"])
+        self.assertEqual(home.name, ".claude2")
+        # The conversation is in the folder of another account.
+        transcript = home.with_name(".claude3") / "projects/fixture" / f"{opening['session_id']}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        # The Claude fixture made an empty transcript in the folder of the first account.
+        (home / "projects/fixture" / transcript.name).unlink()
+        saved = pending.read_bytes()
+        # The role changes to Codex before the repeat. Code Mode has no saved value.
+        self.write_agent_config(family="codex", claude_set=False)
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        for conversation, code_mode in ((True, False), (True, True), (False, False)):
+            _ = transcript.write_text('{"type":"user"}\n' + json.dumps({"type": "repl-mode", "replMode": code_mode}) + "\n")
+            with (self.subTest(conversation=conversation, code_mode=code_mode),
+                  patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+                  patch.object(unit_lookup, "labeled_session", return_value=None),
+                  patch.object(accounts, "select_unit_codex_account", side_effect=accounts.AccountsError("Codex start")),
+                  patch.object(herdr, "launch_agent", side_effect=RuntimeError("stopped at launch")) as launch):
+                _ = pending.write_bytes(saved)
+                if not conversation:
+                    transcript.unlink()
+                again = self.cli("alpha", "docs/plans/given.md")
+                if conversation:
+                    self.assertIn("stopped at launch", again.stderr)
+                    self.assertNotIn("dropped", again.stdout)
+                    self.assertTrue(pending.exists())
+                    arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
+                    self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+                    self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
+                    self.assertEqual(arguments[arguments.index("--resume") + 1], opening["session_id"])
+                    environment = cast(dict[str, str], launch.call_args.args[4])
+                    self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(home))
+                    self.assertEqual(environment.get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"), "1" if code_mode else None)
+                    self.assertIn(member_launch.KEPT_LAUNCH_ENV, environment)
+                    self.assertFalse(Path(environment[member_launch.KEPT_LAUNCH_ENV]).exists())
+                else:
+                    launch.assert_not_called()
+                    self.assertIn(add_unit.dropped_start("alpha"), again.stdout, again.stderr)
+                    self.assertIn("Codex start", again.stderr)
+                    self.assertFalse(pending.exists())
+
+    def test_a_new_start_takes_the_row_of_a_claude_start_without_a_conversation(self) -> None:
+        first = self.prepare_restored_worktree("alpha", self.unit_tree("alpha"))
+        self.assertNotEqual(first.current_session, self.env.get("FAKE_CLAUDE_SESSION_ID"))
+        transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{first.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        _ = transcript.write_text('{"type":"user"}\n')
+        with patch.object(add_unit, "launch_session", side_effect=RuntimeError("a session opened")) as launch:
+            kept = self.cli("alpha", "docs/plans/given.md")
+        launch.assert_not_called()
+        self.assertEqual((kept.returncode, kept.stderr), (
+            2, "add_unit: alpha is stopped and keeps its conversation. Run agents resume alpha.\n"))
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(unit_membership(self.production_name, "alpha"), first)
+        transcript.unlink()
+        with patch.object(sessions, "session_liveness", wraps=sessions.session_liveness) as liveness:
+            finished = self.successful("alpha", "docs/plans/given.md")
+        self.assertIn("alpha started:", finished.stdout)
+        self.assertIn(first.current_session, [call.args[0] for call in liveness.call_args_list])
+        with patch.dict(os.environ, self.env):
+            row = unit_membership(self.production_name, "alpha")
+        self.assertEqual((row.id, row.current_session), (first.id, self.env["FAKE_CLAUDE_SESSION_ID"]))
+
+    def test_the_plan_of_a_stopped_brief_unit_gives_its_row_to_the_new_session(self) -> None:
+        started = self.successful("alpha", "Write the plan first.")
+        self.assertIn("alpha started:", started.stdout)
+        brief = self.prepare_restored_worktree("alpha", self.unit_tree("alpha"),
+                                               plan=f"docs/plans/{self.production_name}-alpha.md")
+        self.assertNotEqual(brief.current_session, self.env["FAKE_CLAUDE_SESSION_ID"])
+        transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{brief.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        _ = transcript.write_text('{"type":"user"}\n')
+        document = self.doc.read_bytes()
+        with patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(1234)):
+            running = self.cli("alpha", "docs/plans/given.md")
+        self.assertEqual((running.returncode, running.stderr), (
+            2, "add_unit: alpha still runs its brief. Run agents stop alpha, then repeat this start.\n"))
+        self.assertEqual(self.doc.read_bytes(), document)
+        with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped before the launch")):
+            stopped = self.cli("alpha", "docs/plans/given.md")
+        self.assertIn("stopped before the launch", stopped.stderr)
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(unit_membership(self.production_name, "alpha").current_session, brief.current_session)
+        # The switch to the plan is saved. The retry still replaces the brief conversation.
+        _ = self.successful("alpha", "docs/plans/given.md")
+        with patch.dict(os.environ, self.env):
+            row = unit_membership(self.production_name, "alpha")
+        self.assertEqual((row.id, row.current_session), (brief.id, self.env["FAKE_CLAUDE_SESSION_ID"]))
+        self.assertTrue(transcript.exists())
+        self.assertEqual(list((self.checkout / ".git/add-unit-replaced-briefs").iterdir()), [])
+
     def test_main_brief_publishes_only_the_stub_before_launch(self) -> None:
         _ = self.git("switch", "-c", "main")
         _ = self.doc.write_text(self.production_doc("main"))
@@ -313,7 +463,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         head = self.git("rev-parse", "main")
         words = "Keep the committed brief in the unit worktree."
         with (saved_fixture(self.root) as restore, saved_fixture(self.staff.root) as restore_staff,
-              patch.object(output_sweep_request, "submit_unused_folder_sweep")):
+              patch.object(output_sweep_request, "submit_merged_worktree_sweep")):
             for case in ("current", "behind", "settings", "push failure", "lost reply",
                          "interrupted", "plan transition", "attach"):
                 with self.subTest(case=case):

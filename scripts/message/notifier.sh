@@ -229,7 +229,7 @@ cmd_state() {
 instance_tick() {
   local name=$1 forced=$2 show_next=$3 dir lock_fd fired result rc socket prompt sender
   local target marker line scheduled_route='' notice_id='' previous_notice='' owner
-  local check_pid watchdog_pid timeout_marker
+  local check_pid watchdog_pid timeout_marker run_log stale
   local -a check_words run_words send_args
   typeset -A conf state
   dir=$(instance_dir "$name")
@@ -250,7 +250,13 @@ instance_tick() {
   if [[ -n ${conf[RUN]:-} ]]; then
     run_words=(${(Q)${(z)conf[RUN]}})
     timeout_marker="$dir/.run-timeout.$$.$RANDOM"
-    "${run_words[@]}" > "$dir/run.log" 2>&1 &
+    # Two runs can overlap, so each run writes its own file. A stopped notifier leaves its file:
+    # the next run removes each file whose process is gone.
+    for stale in "$dir"/.run-log.*(N); do
+      kill -0 "${${stale:t:r}:e}" 2>/dev/null || rm -f -- "$stale"
+    done
+    run_log="$dir/.run-log.$$.$RANDOM"
+    "${run_words[@]}" > "$run_log" 2>&1 &
     check_pid=$!
     (
       zselect -t "$(( conf[TIMEOUT] * 100 ))" >/dev/null 2>&1
@@ -269,10 +275,11 @@ instance_tick() {
       rm -f -- "$timeout_marker"
       result=timeout
     fi
-    # run.log holds the latest run only. A line that the job marks stays in fire.log.
-    for line in ${(M)${(f)"$(<"$dir/run.log")"}:#fire-log: *}; do
+    # A line that the job marks stays in fire.log. run.log holds the output of the last run that ended.
+    for line in ${(M)${(f)"$(<"$run_log")"}:#fire-log: *}; do
       print -r -- "$fired | ${line#fire-log: }" >> "$dir/fire.log"
     done
+    mv -f -- "$run_log" "$dir/run.log" || rm -f -- "$run_log"
     print -r -- "$fired | run result $result" >> "$dir/fire.log"
     return 0
   fi
@@ -602,6 +609,30 @@ ensure_refused_actions() {
   cmd_new "$name" --every 1 --run "${(q)PY} -m scripts.production.refused_actions scan" >/dev/null
 }
 
+courier_check_due() {
+  local state=${XDG_STATE_HOME:-$HOME/.local/state}
+  local record=$state/message/courier-unread.told
+  local -a told=() pending missing
+  if [[ -s $record ]]; then
+    told=( "${(@f)$(<"$record")}" )
+    pending=( "$state/cargo-courier/mailboxes"/*/pending/*.json(N.:t:r) )
+    missing=( ${told:|pending} )
+    (( ${#missing} )) && return 0
+  fi
+
+  # Use the same 15 minutes as courier_unread.py. Read only files with new IDs.
+  local mail content
+  for mail in "$state/cargo-courier/mailboxes"/staff-*/pending/*.json(N.mm+14); do
+    (( ${told[(Ie)$mail:t:r]} )) && continue
+    content=$(<"$mail") || continue
+    if [[ $content =~ '"reason"[[:space:]]*:[[:space:]]*"service_notice"' &&
+          $content =~ '"priority"[[:space:]]*:[[:space:]]*"urgent"' ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 cmd_tick() {
   local tick_fd dir name fired
   local -a deferred_runs
@@ -636,9 +667,17 @@ cmd_tick() {
     run_due "$name"
   done
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
+    local console_host
+    if console_host=$(source "${SCRIPT:h:h}/lib/conf.sh" && conf_value console for_you.host) &&
+       [[ -n $console_host && $(hostname -s) == "$console_host" ]]; then
+      launch_job "console-watch" "$PY" "${SCRIPT:h:h}/review_links/console_watch.py"
+    fi
     local -a queues=("${XDG_STATE_HOME:-$HOME/.local/state}/message/queue"/*.jsonl(N))
     if (( ${#queues} )) && grep -Fq -e '"result_context"' -e 'Detached run result.' -e 'kept-handoff:kept' -- "${queues[@]}" >/dev/null; then
       launch_job "message-reply-timers" "$PY" "$SEND" check-reply-timers --results-only || log_error "message timer check failed"
+    fi
+    if courier_check_due; then
+      launch_job "courier-unread" "$PY" "${SEND:h}/courier_unread.py" || log_error "courier alert check failed"
     fi
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi

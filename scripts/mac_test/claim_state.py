@@ -401,7 +401,6 @@ class RemoteJobClaim(ClaimOwnerRecord):
     cleanup_previous_pid: NotRequired[int]
     cleanup_previous_proc_start: NotRequired[str]
     instance_generation: NotRequired[str]
-    slot: NotRequired[Literal[1]]  # The Hana adapter still writes this field.
     gpu_region: NotRequired[str]  # An empty string reserves a GPU claim before region selection.
     gpu_region_pin: NotRequired[str]  # An empty string marks a run without a region pin.
     replaced_reservation: NotRequired[ReplacedMacReservation]
@@ -986,9 +985,6 @@ def decode_run(values: dict[str, object], path: Path, *, moved_from_claim: bool 
         if not generation:
             raise StateReadError(f'{path} has an invalid instance_generation')
         remote['instance_generation'] = generation
-        slot = values.get('slot')
-        if type(slot) is int and slot == 1:
-            remote['slot'] = 1
     if "gpu_region" in values:
         remote["gpu_region"] = required_string(values, "gpu_region", path)
     if "gpu_region_pin" in values:
@@ -1259,10 +1255,10 @@ def _read_wait_location(paths: StatePaths, location: Path) -> WaitReservationLoc
                                    owner.proc_start, required_string(values, "submitting_session", location))
 
 
-def _wait_slot_has_claim(paths: StatePaths, location: Path, live_paths: set[Path]) -> bool:
+def _wait_location_has_claim(paths: StatePaths, location: Path, live_paths: set[Path]) -> bool:
     if not live_paths:
         return False
-    # Keep the removal record while an unknown slot can still hold a claim.
+    # Keep the removal record while an unknown saved path can still hold a claim.
     try:
         saved = _read_wait_location(paths, location)
     except StateReadError:
@@ -1285,7 +1281,7 @@ def sweep_wait_locations(paths: StatePaths, live_paths: set[Path]) -> None:
                 owner = read_wait_removal(path)
             except StateReadError as error:
                 location = path.with_suffix("")
-                if _wait_slot_has_claim(paths, location, live_paths):
+                if _wait_location_has_claim(paths, location, live_paths):
                     retained_locations.add(location)
                 else:
                     path.unlink(missing_ok=True)
@@ -1293,7 +1289,7 @@ def sweep_wait_locations(paths: StatePaths, live_paths: set[Path]) -> None:
                 continue
             if isinstance(owner, StateFileReadFailed):
                 failed_reads.add(path)
-                # Keep the saved slot path until the sweep can read the removal record.
+                # Keep the saved path until the sweep can read the removal record.
                 retained_locations.add(path.with_suffix(""))
                 if path not in reported_reads:
                     print(owner.diagnostic, file=sys.stderr)
@@ -1368,12 +1364,6 @@ def mark_wait_released(path: Path, values: dict[str, object]) -> None:
     write_text_atomic(path, json.dumps({**values, "wait_released": True}) + "\n")
 
 
-def legacy_linux_claim_name(path: Path) -> tuple[str, int]:
-    """Use the saved file name to find the old Linux mirror."""
-    match = re.fullmatch(r"(.+)\.slot-([1-9][0-9]*)", path.stem)
-    return (match[1], int(match[2])) if match else (path.stem, 1)
-
-
 def read_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
     """Read saved claim scopes from oldest to newest."""
     held: list[HeldClaim] = []
@@ -1391,7 +1381,7 @@ def read_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
         elif "repo_name" in record:
             scope = RepositoryScope(record["repo_name"], key)
         else:
-            scope = WHOLE_MAC if path == paths.run else RepositoryScope(unquote(legacy_linux_claim_name(path)[0]))
+            scope = WHOLE_MAC if path == paths.run else RepositoryScope(unquote(path.stem))
         held.append(HeldClaim(scope, path, record))
     return tuple(sorted(held, key=lambda claim: datetime.fromisoformat(claim.record["since"])))
 

@@ -34,6 +34,8 @@ class JudgmentCellsTests(LedgerTestCase):
         with self.ledger() as ledger:
             _ = self.coverage(ledger)
             database = ledger.database
+        with closing(sqlite3.connect(database)) as connection, connection:
+            _ = connection.execute("UPDATE refill_cells SET tip_reads='[\"saved\"]'")
         for has_column in (False, True):
             with self.subTest(has_column=has_column):
                 copy = self.root / f"refill-migration-{has_column}.sqlite"
@@ -114,14 +116,16 @@ class JudgmentCellsTests(LedgerTestCase):
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
             before = cast(list[tuple[int]], connection.execute(rows).fetchall())
             identities = self.stored_cells(connection)
+            judged = self.judged_cells(connection)
         self.assertTrue(identities)
+        self.assertTrue(judged)
         self.write("crates/alpha/src/unrelated.rs", "pub fn unrelated() {}\n")
         self.set_tip(self.commit("An unrelated file"))
         self.assert_full_recomputation()
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
             after = cast(list[tuple[int]], connection.execute(rows).fetchall())
             changed = self.stored_cells(connection)
-        self.assertEqual({key: changed[key] for key in identities}, identities)
+        self.assert_cells_kept(identities, changed, judged)
         self.assertEqual(len(changed), len(identities) + 1)
         self.assertLessEqual(set(before), set(after))
 
@@ -130,7 +134,19 @@ class JudgmentCellsTests(LedgerTestCase):
             "SELECT consumer_key,rowid,input_identity FROM refill_cells").fetchall())
         return {key: (rowid, identity) for key, rowid, identity in rows}
 
-    def test_an_unrelated_commit_writes_no_cell_rows(self) -> None:
+    def judged_cells(self, connection: sqlite3.Connection) -> set[str]:
+        """The cells with a judgment. Their history is proved at one synced tip, so a new tip gives a new identity."""
+        rows = cast(list[tuple[str]], connection.execute(
+            "SELECT DISTINCT consumer_key FROM refill_dependencies "
+            + "WHERE consumer_table='refill_cells' AND source_kind='judgments'").fetchall())
+        return {key for (key,) in rows}
+
+    def assert_cells_kept(self, before: dict[str, tuple[int, str]], after: dict[str, tuple[int, str]],
+                          judged: set[str]) -> None:
+        self.assertEqual({key: after[key][0] for key in before}, {key: row for key, (row, _) in before.items()})
+        self.assertEqual({key for key in before if after[key] != before[key]}, judged)
+
+    def test_an_unrelated_commit_writes_only_the_judged_cell_rows(self) -> None:
         rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
         lint = self.rule("lint", "tier: A\nmechanism: clippy\n")
         self.write("notes.txt", "Before\n")
@@ -140,18 +156,21 @@ class JudgmentCellsTests(LedgerTestCase):
         self.assert_full_recomputation()
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection, connection:
             before = self.stored_cells(connection)
+            judged = self.judged_cells(connection)
             _ = connection.execute("CREATE TABLE cell_writes (operation TEXT)")
             for operation in ("INSERT", "UPDATE", "DELETE"):
                 _ = connection.execute(f"CREATE TRIGGER log_cell_{operation} AFTER {operation} ON refill_cells "
                                        + f"BEGIN INSERT INTO cell_writes VALUES ('{operation}'); END")
-        self.assertTrue(before)
+        self.assertTrue(judged)
+        self.assertLess(judged, before.keys())
         self.write("notes.txt", "After\n")
         tip = self.commit("Edit notes")
         self.set_tip(tip)
         self.assert_full_recomputation()
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
-            self.assertEqual(self.stored_cells(connection), before)
-            self.assertEqual(connection.execute("SELECT operation FROM cell_writes").fetchall(), [])
+            self.assert_cells_kept(before, self.stored_cells(connection), judged)
+            self.assertEqual(connection.execute("SELECT operation FROM cell_writes").fetchall(),
+                             [("UPDATE",)] * len(judged))
         self.assertEqual(self.states(rule)[self.sources[0]], "current")
         self.assertEqual(self.states(lint)[self.sources[0]], "open")
 
@@ -170,6 +189,9 @@ class JudgmentCellsTests(LedgerTestCase):
     def test_unchanged_reopen_reads_no_historical_judgment_source(self) -> None:
         rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
         self.write("rustfmt.toml", "ignore = []\n")
+        # The template objects are in one pack. This commit gives the test object files that it can hide.
+        self.write("Cargo.toml", (self.repo / "Cargo.toml").read_text() + "\n# The historical manifest.\n")
+        self.write(self.sources[0], "// A historical comment.\npub fn value() -> u32 { 1 }\n")
         base = self.commit("Add historical configuration")
         self.set_tip(base)
         self.record(rule, self.sources[0], base)
@@ -180,11 +202,11 @@ class JudgmentCellsTests(LedgerTestCase):
         self.set_tip(tip)
         with self.ledger() as cold:
             expected = self.coverage(cold)
-        code = cast(Callable[[bytes], object], vars(style_ledger)["_rust_code"])
+        code = cast(Callable[[bytes], object], vars(style_ledger)["_read_rust_code"])
         with self.ledger() as warm, self.tip_builds() as tips:
             judgments = cast(Callable[..., object], getattr(warm, "_judgments"))
             with mock.patch.object(warm, "_judgments", wraps=judgments) as histories:
-                with mock.patch.object(style_ledger, "_rust_code", wraps=code) as sources:
+                with mock.patch.object(style_ledger, "_read_rust_code", wraps=code) as sources:
                     self.assertEqual(self.coverage(warm), expected)
                     histories.assert_not_called()
                     sources.assert_not_called()
@@ -199,10 +221,9 @@ class JudgmentCellsTests(LedgerTestCase):
                 _ = object_path.rename(hidden)
                 try:
                     for maintained in (False, True):
-                        self.forget_tips()
                         with self.subTest(maintained=maintained), self.ledger() as ledger:
                             with mock.patch.object(ledger, "_maintain_judgments", maintained):
-                                with self.assertRaises(style_ledger.GitReadFailed):
+                                with self.assertRaises(style_ledger.CheckCouldNotRun):
                                     _ = self.coverage(ledger)
                 finally:
                     _ = hidden.rename(object_path)

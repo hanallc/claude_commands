@@ -22,7 +22,7 @@ which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) 
 It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
 The published list goes into nate's approval of each kind (List 2858). sweep.row_kind gives
 retired runs the kind `retired-unit-run` and folders of ended work the kind `ended-work-folder`.
-Dataclass code uses `dataclass-code`. Only a whole scratch folder of an ended session uses `scratch`.
+Dataclass code uses `dataclass-code`. Only the scratch folder of an ended session that holds no file uses `scratch`.
 Other rows have no removal kind.
 The sweep sends no notice and asks nobody. Nobody removes a listed entry by hand.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
@@ -53,14 +53,14 @@ In a temp folder a folder's ctime is no change, since
 systemd-tmpfiles-clean moves it each day when it sets the folder's times back. In a temp folder (/tmp, $TMPDIR
 and the Mac's per-user temp folder) only a tempfile folder is an entry, the
 name a tempfile maker gives (TEMPFILE_NAME: Rust's tempfile crate, mktemp and
-Python's tempfile), which test runs leave behind, and a lint/invoke.sh log
-file (INVOKE_TEMP_NAME). A direct/verify.sh run folder (verify_temp_name()) is an entry
+Python's tempfile), which test runs leave behind, and a log file of an older
+lint/invoke.sh (INVOKE_TEMP_NAME). A direct/verify.sh run folder (verify_temp_name()) is an entry
 too. The sweep checks it for vetted manual removal after its named run ends. In /tmp alone (the
 wide root) every other empty folder this user owns, also one that holds only folders, is an entry
 too, whatever its name, and uses the configured folder removal age instead. A folder a system tool owns (SYSTEM_TEMP_NAMES,
 SYSTEM_TEMP_PREFIXES; an empty EMPTY_PREFIXES one aside), another root and a
-folder that holds one stay. A folder in /tmp that holds something is
-folder_audit.py's, which checks it for unsaved git work first. Roots are real paths on both machines.
+folder that holds one stay. A folder in /tmp that holds something stays,
+because it can hold work. Roots are real paths on both machines.
 The sweep lists an entry for vetted manual removal only if both conditions apply:
 
   * nothing in it changed for IDLE_SECONDS. A change is the newer of mtime and
@@ -90,8 +90,11 @@ The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in it
 A live session keeps smaller entries there. Reads do not change mtime.
 Use three clean tmp sweep lists for `sweep.py prove scratch`.
 A whole session scratch folder must have a full session id and stay idle for `tmp_sweep.task_idle_seconds`.
-A running session or any staff row with that current session keeps the folder.
-A worker, process, KEEP file, unsaved Git work or separate bare repository also keeps it.
+A folder that holds a file, a link or a socket at any depth gets no row of the kind `scratch` (List 748).
+A running session keeps the folder. A staff row with that id or that current session keeps it too.
+A worker or a process also keeps it.
+A path into the folder in an issue, a note or a List record keeps it too (scratch_references.py, List 6245).
+If the sweep cannot read these files, it keeps every session folder.
 The sweep checks again under the removal locks and records each removal as `ended session scratch`.
 Idle entries in a live scratchpad keep their session id and tier B or clone label. The sweep only lists them.
 The sweep keeps entries when it cannot read the session record or the entry.
@@ -99,7 +102,9 @@ A change review verdict ends the scratch task and keeps its folder for vetted ma
 The sweep does not follow links.
 If neither /proc nor lsof can show which processes use an entry, the sweep keeps it.
 
-Each timed run prints the entries for review and a summary.
+Each run saves its summary in LOG_NAME in the lint sweep state folder: the start and end time, the rows for each reason,
+the total size and each error in full. A run that stopped early shows NOT_ENDED. A summary stays LOG_KEEP_SECONDS.
+A run prints counts and errors; the removal list holds the paths. A dry run prints each path and saves no summary.
 This sweep replaced the 24-hour session scratch step (2026-10-21) and covers the same folders.
 """
 
@@ -120,8 +125,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
@@ -132,10 +138,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
-from scripts.lib import build_folders, checkout_safety, conf, copy_record, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
+from scripts.lib import build_folders, checkout_safety, conf, copy_record, file_lock, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
-from scripts.lib.scratch import delete_sweep_tree
 from scripts.lib.python_startup.sitecustomize import dataclass_code_root, dataclass_code_usable  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.message import sessions  # noqa: E402
@@ -146,9 +151,8 @@ from scripts.lint import ended_work
 from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
+    from scripts.lint import scratch_references
     from scripts.production import staff
-
-delete_tree = delete_sweep_tree
 
 GIB = 1 << 30
 HOUR_SECONDS = 3600
@@ -161,15 +165,9 @@ SYSTEM_TEMP_ROOT = "/tmp"
 MEMORY_ROOT = "/dev/shm"
 # Names that system libraries keep in memory: LTTng wait files and POSIX semaphores.
 MEMORY_SYSTEM_PREFIXES = ("lttng-ust-wait-", "sem.")
-# The hook can use the former session root. A run and a session use the RUN_TEMP_NAME folder of their run folder.
-class SessionTemporaryRoot(Protocol):
-    ROOT: str
-
-    def temp_parent(self) -> Path: ...
-
-
-_session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
-SESSION_TEMP_ROOT = _session_temp.ROOT
+# Older sessions left their temporary folders in the former session root.
+SESSION_TEMP_ROOT = str(session_folder.FORMER_ROOT)
+# A run and a session use this folder of their run folder.
 RUN_TEMP_NAME = session_folder.TEMP
 # Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
@@ -202,8 +200,8 @@ WRITES_FILE = "holds a file open for writing in it"
 SYSTEM_TEMP_NAMES = frozenset({"claude", ".X11-unix", ".ICE-unix", ".XIM-unix", ".font-unix", ".Test-unix"})
 SYSTEM_TEMP_PREFIXES = ("systemd-private-", "tmux-", "nix-", "ssh-", "claude-", "com.apple.", "powerlog")
 EMPTY_PREFIXES = ("nix-",)
-# lint/invoke.sh's own logs in $TMPDIR or /tmp; a killed run leaves them (1,308 lint_invoke and
-# 1,438 buildlog files in natedev /tmp on 2026-10-27).
+# The logs of older copies of lint/invoke.sh. The current script keeps its logs in the folder of
+# the run (build_folders.py tool).
 INVOKE_TEMP_NAME = re.compile(r"lint_invoke\.\d+\.\d+\.log|buildlog\.\d+\.\d+\.(?:log|peak|peak\.cgroup)")
 TEMPFILE_NAME = re.compile(r"\.tmp[A-Za-z0-9]{6}|tmp\.[A-Za-z0-9]{8,10}|tmp" + build_folders.MKDTEMP_SUFFIX_PATTERN)
 # direct/verify.sh's run folder (its copy folders sit inside it), named with the run's pid. Its EXIT
@@ -228,7 +226,9 @@ EMPTY_TREE_FOLDERS = 1000
 DARWIN_TEMP_NAME = "CS_DARWIN_USER_TEMP_DIR"
 DELETED_SUFFIX = " (deleted)"
 STATE_ENV = SWEEP_STATE_ENV
-LOG_NAME = "tmp-sweep.jsonl"
+# The old tmp-sweep.jsonl holds the only record of the removals until 2026-11-19. No run writes it.
+LOG_NAME = "tmp-sweep-summary.jsonl"
+NOT_ENDED = "not ended"
 STAMP_NAME = "tmp-sweep.stamp"
 TARGET_DELETES_NAME = "target-deletes.json"
 DRY_RUN_FLAG = "--dry-run"
@@ -252,8 +252,10 @@ LIST_COPY = "no record proves that the run of this List copy ended"
 UNREADABLE = "it cannot be read"
 PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
+HOLDS_WORK = "a work folder in it stays"
 WORKER_USES = "a live worker uses it"
 UNSAVED_WORK = "it holds unsaved git work"
+NOT_EMPTY = "the folder holds a file or too many folders"
 GIT_TIMEOUT_SECONDS = 10
 NO_PROC = "no /proc or lsof to show which processes use it"
 PROCESS_SCAN_INCOMPLETE = "process use scan is incomplete"
@@ -278,13 +280,23 @@ class FailedEntry(TypedDict):
 
 
 class RunRecord(TypedDict):
-    at: str
-    dry_run: bool
-    review_gib: float
-    review: list[ReviewEntry]
+    """The summary of one run. `ended` is NOT_ENDED until the run ends. `faults` names what the run could not judge and kept."""
+    started: str
+    ended: str
+    pid: int
+    removal_list: str
+    rows: int
+    rows_by_reason: dict[str, int]
+    total_bytes: int
+    total_gib: float
     failed: list[FailedEntry]
+    faults: list[str]
     kept: dict[str, int]
     kept_paths: dict[str, list[str]]
+
+
+# The report_fault lines of the current run.
+_faults: list[str] = []
 
 
 @dataclass(frozen=True)
@@ -297,7 +309,7 @@ class Limit:
 
 
 def report_unreadable_copy_folder(path: Path, error: OSError) -> None:
-    print(f"tmp sweep: cannot read {path}: {error}", file=sys.stderr)
+    report_fault(f"cannot read {path}: {error}")
 
 
 @dataclass(frozen=True)
@@ -460,8 +472,8 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
     temp_real = tuple(os.path.realpath(root) for root in temp)
     wide = (SYSTEM_TEMP_ROOT,) if wide_roots is None else wide_roots
     if session_temp_roots is None:
-        session_parent = str(_session_temp.temp_parent()) if SESSION_TEMP_ROOT == _session_temp.ROOT else SESSION_TEMP_ROOT
-        session_temp_roots = (session_parent,)
+        former = str(session_folder.former_root()) if SESSION_TEMP_ROOT == str(session_folder.FORMER_ROOT) else SESSION_TEMP_ROOT
+        session_temp_roots = (former,)
     copies = (copy_record.copies_root(), copy_record.FORMER_COPIES_ROOT) if live else (Path(tmp_root) / "copies",)
     memory = ((MEMORY_ROOT,) if live else ()) if memory_roots is None else memory_roots
     return Roots((os.path.realpath(tmp_root),), tuple(os.path.realpath(root) for root in runs), projects,
@@ -475,8 +487,11 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
 
 
 def judged_memory(entry: os.DirEntry[str]) -> bool:
-    """An entry of a memory root that this user owns, that is no link and that no system library owns."""
-    if entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
+    """An entry of a memory root that this user owns and that is no link.
+
+    The names of system libraries and the parent of the test run folders do not count.
+    """
+    if entry.name == build_folders.TEST_RUNS_NAME or entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
         return False
     try:
         return not entry.is_symlink() and entry.stat(follow_symlinks=False).st_uid == os.getuid()
@@ -1188,18 +1203,17 @@ def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_
                          classify_fd_access=False, read_runner_uses=read_runner_uses)
 
 
-def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...], *,
-                           ignored_self_fds: frozenset[int] = NO_IGNORED_FDS) -> ProcessUsesKnown | ProcessUsesUnavailable:
+def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
     """Read this user's processes. Use lsof only when the proc table is absent.
 
     The proc table hides the paths of system processes, so a scan of all users is never complete.
     A process that ends during the scan can refuse a read, so an incomplete scan repeats once.
     """
-    uses = process_paths(proc, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds)
+    uses = process_paths(proc, prefix, user_processes_only=True)
     if isinstance(uses, ProcessUsesKnown) and process_scan_failure(uses):
-        uses = process_paths(proc, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds)
+        uses = process_paths(proc, prefix, user_processes_only=True)
     if type(uses) is ProcessUsesUnavailable:
-        return lsof_paths(prefix, require_complete=True, ignored_self_fds=ignored_self_fds)
+        return lsof_paths(prefix, require_complete=True)
     return uses
 
 
@@ -1402,7 +1416,7 @@ def pane_run_use() -> PaneRunUse:
                     identities.add(worker.row.current_session)
                 if isinstance(worker, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                     state = "unknown" if isinstance(worker, worker_panes.ProcessUnknownWorker) else "incomplete"
-                    print(f"tmp sweep: {worker.row.name}: {state}: {worker.reason}", file=sys.stderr)
+                    report_fault(f"{worker.row.name}: {state}: {worker.reason}")
             threads[parent] = frozenset(identities)
     return PaneRunUse(record, frozenset(row.id for row in parents), frozenset(active), threads, frozenset(ended))
 
@@ -1471,7 +1485,7 @@ def run_folder_guards(roots: Roots, live: frozenset[str] | None,
                 if not isinstance(event, dict):
                     raise ValueError("run history unreadable")
         except (staff.StaffUnreadable, OSError, UnicodeError, ValueError) as error:
-            print(f"tmp sweep: {folder}: {error}", file=sys.stderr)
+            report_fault(f"{folder}: {error}")
             kept[folder] = RunKeepReason.UNREADABLE_RECORD
     return kept, retired
 
@@ -1498,7 +1512,7 @@ def worker_use(guarded: dict[str, RunKeepReason], use: PaneRunUse) -> WorkerUse:
             if isinstance(owner, staff.StaffRow):
                 threads.update(use.threads.get(owner.id, ()))
         except (staff.StaffUnreadable, OSError, UnicodeError, ValueError) as error:
-            print(f"tmp sweep: {state_path}: {error}", file=sys.stderr)
+            report_fault(f"{state_path}: {error}")
             unreadable.append(str(state_path))
         runs_path = Path(folder) / "detached_runs"
         try:
@@ -1795,6 +1809,7 @@ class RunData(RemovableEntry):
 
 @dataclass(frozen=True, kw_only=True)
 class EndedScratch(RunData):
+    """The scratch folder of an ended session. It holds only folders."""
     session: str
 
 
@@ -1927,6 +1942,9 @@ def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.W
             return KeptEntry(name, "the work folder is not a real directory")
         if kept := work_use(work, use) or work_keep_marker(path):
             return KeptEntry(name, kept)
+        if any(isinstance(ended_work_folder(inner, items, kept_for, use, now, paths), KeptEntry)
+               for inner in ended_work.inner_work_folders(work)):
+            return KeptEntry(name, HOLDS_WORK)
     except (OSError, ValueError, recorder_state.OldRecorderState):
         return KeptEntry(name, UNREADABLE)
     idle = idle_run_data(path, now, paths)
@@ -1938,7 +1956,7 @@ def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.W
 def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
                paths: ProcessUsesKnown) -> Iterator[KeptEntry | RunData]:
     """Judge each work folder. A retired run goes as one folder, so its work folders get no row."""
-    records = (work_record.read(work.path) for work in works)
+    records = (work_record.read(folder.path) for work in works for folder in (work, *ended_work.inner_work_folders(work)))
     items = ended_work.item_ends(record.item for record in records
                                  if isinstance(record, work_record.WorkRecord) and record.item)
     kept_for = ended_work.keep_seconds()
@@ -1948,39 +1966,31 @@ def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
             continue
         entry = ended_work_folder(work, items, kept_for, use, now, paths)
         if isinstance(entry, KeptEntry) and entry.reason in faults:
-            print(f"tmp sweep: {entry.path}: {entry.reason}", file=sys.stderr)
+            report_fault(f"{entry.path}: {entry.reason}")
         yield entry
 
 
-# These modules use the process and Git checks in this module.
-class SocketAudit(Protocol):
-    LIVE_SOCKET: str
-
-    def bound_sockets(self) -> frozenset[str] | None: ...
-    def live_socket(self, path: Path, bound: frozenset[str] | None) -> bool: ...
-
-
-class SessionGitCheck(Protocol):
-    def ended_folder_contents(self, folder: Path, held: ExitStack, *, bare_only: bool) -> str | int: ...
-
-
+# finished_output uses the process and Git checks in this module.
 class ScratchRemovalLog(Protocol):
     def record_sweep_removal(self, target: str, cause: Literal["ended session scratch"], bytes_freed: int,
                              extent: Literal["whole"], at: float) -> bool: ...
 
 
 def scratch_staff_guard(session: str, record: staff.StaffSnapshot) -> str:
+    """Why the staff record keeps the folder, or an empty string. A member keeps its staff id in a new conversation."""
     from scripts.production import staff
 
     if record.completeness is not staff.StaffCompleteness.COMPLETE:
         return "incomplete staff record"
     if any(row.current_session == session for row in record.all_rows):
         return "a staff row names this session"
+    if any(row.id == session for row in record.all_rows):
+        return "a staff row has this id"
     return ""
 
 
 def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | PaneRunsUnreadable,
-                  workers: WorkerUse) -> KeptEntry | EndedScratch:
+                  workers: WorkerUse, references: Callable[[], scratch_references.References]) -> KeptEntry | EndedScratch:
     """Check an idle session folder after the shared ownership and process checks."""
     if isinstance(panes, PaneRunsUnreadable) or workers.unreadable_records:
         return KeptEntry(str(path), UNREADABLE)
@@ -1990,22 +2000,24 @@ def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | Pane
         identity = path.lstat()
         if not stat.S_ISDIR(identity.st_mode) or path.resolve(strict=True) != path:
             return KeptEntry(str(path), UNREADABLE)
-        if reason := keep_marker(path, "KEEP"):
-            return KeptEntry(str(path), reason)
-        audit = cast(SocketAudit, cast(object, import_module("scripts.lint.folder_audit")))
-        if audit.live_socket(path, audit.bound_sockets()):
-            return KeptEntry(str(path), audit.LIVE_SOCKET)
-    except (OSError, ValueError):
+    except OSError:
         return KeptEntry(str(path), UNREADABLE)
-    git = git_work(path)
-    if git is not GitWork.SAVED:
-        return KeptEntry(str(path), git.value)
-    session_sweep = cast(SessionGitCheck, cast(object, import_module("scripts.lint.session_sweep")))
-    bare = session_sweep.ended_folder_contents(path, ExitStack(), bare_only=True)
-    if isinstance(bare, str):
-        return KeptEntry(str(path), bare)
+    if not holds_no_file(str(path)):
+        return KeptEntry(str(path), NOT_EMPTY)
+    if reason := references().keep_reason(path.name):
+        return KeptEntry(str(path), reason)
     return EndedScratch(str(path), str(path.parent), newest, size, ENDED_SCRATCH_REASON,
                         identity=identity, session=path.name)
+
+
+def read_references() -> scratch_references.References:
+    """Read which session folders the notes and the List name."""
+    from scripts.lint import scratch_references
+
+    found = scratch_references.read()
+    if found.fault:
+        report_fault(f"{found.fault}; keeping the folders of ended sessions")
+    return found
 
 
 class SweepScope(Enum):
@@ -2014,7 +2026,6 @@ class SweepScope(Enum):
 
 def judge_entries(roots: Roots, now: float, proc: str, *,
     scope: SweepScope | EndedScratch = SweepScope.ALL,
-    ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     pane_use: PaneRunUse | PaneRunsUnreadable | ReadPaneRuns = ReadPaneRuns.CURRENT,
@@ -2032,7 +2043,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         return
     # The scan keeps only paths under the roots' common folder (/tmp), which entry_uses then sorts.
     prefix = os.path.join(os.path.commonpath((*roots.all(), *(os.path.dirname(unit) for unit in roots.units))), "")
-    paths = process_uses_with_lsof(proc, prefix, ignored_self_fds=ignored_self_fds)
+    paths = process_uses_with_lsof(proc, prefix)
     if failure := process_scan_failure(paths):
         for root in roots.all():
             for entry in roots.entries(root, unreadable_copies=unreadable_copies):
@@ -2046,14 +2057,14 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         pane_use = read_pane_runs() if isinstance(pane_use, ReadPaneRuns) else pane_use
         use = read_run_use(roots, live, pane_use)
     except (staff.StaffUnreadable, OSError, UnicodeError, ValueError) as error:
-        print(f"tmp sweep: {error}", file=sys.stderr)
+        report_fault(str(error))
         pane_use = PaneRunsUnreadable(str(error))
         folders = [entry.path for root in roots.runs for entry in listing(root)]
         use = RunUse(dict.fromkeys((*folders, *roots.units), RunKeepReason.UNREADABLE_RECORD), {},
                      WorkerUse(frozenset(), frozenset(), (str(staff.record_path()),)))
     guarded, retired, workers = use.guarded, use.retired, use.workers
     for path in workers.unreadable_records:
-        print(f"tmp sweep: {path}: {UNREADABLE}; keeping scratch and top-level /tmp/claude entries", file=sys.stderr)
+        report_fault(f"{path}: {UNREADABLE}; keeping scratch and top-level /tmp/claude entries")
     # The work record decides for the whole folder, so no other rule judges a folder that has one.
     recorded: set[str] = set()
     candidates = () if isinstance(scope, EndedScratch) else tuple(work_folders(roots))
@@ -2083,6 +2094,8 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     uses = entry_uses(paths.paths, judged + pairs)
     # A temporary folder holds the Claude scratch tree whose project folders are roots.
     scratch_trees = frozenset(map(os.path.dirname, roots.projects))
+    # Only the first candidate starts the read. The check before each removal reads the changed files again.
+    references = cache(read_references)
     for root in judged:
         if isinstance(scope, EndedScratch) and root != scope.root:
             continue
@@ -2154,7 +2167,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
             if (root in roots.projects + roots.sessions and SESSION_ID.fullmatch(entry.name)
                     and entry.is_dir(follow_symlinks=False)
                     and newest <= now - lint_settings.whole("tmp_sweep.task_idle_seconds")):
-                yield ended_scratch(path, newest, size, pane_use, workers)
+                yield ended_scratch(path, newest, size, pane_use, workers, references)
                 continue
             if landed_remote_check:
                 with scratch.judgment_lock(path) as idle:
@@ -2301,13 +2314,12 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
 
     current_size = entry.size
 
-    def recheck(tree: build_folders.CheckedRemovalTree) -> None:
+    def recheck(_tree: build_folders.CheckedRemovalTree) -> None:
         nonlocal current_size
         if reason := scratch.borrower_reason(path):
             raise ValueError(reason)
         if isinstance(entry, EndedScratch):
-            entries = judge_entries(default_roots(), now, proc, scope=entry,
-                                    ignored_self_fds=frozenset(tree.child_lease_fds))
+            entries = judge_entries(default_roots(), now, proc, scope=entry)
             current = next(entries, KeptEntry(entry.path, UNREADABLE))
             if not isinstance(current, (KeptEntry, EndedScratch)):
                 raise ValueError("the session folder no longer qualifies")
@@ -2346,7 +2358,10 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
         live = running_session_ids()
         if live is None or entry.session in live:
             raise ValueError(NO_SESSIONS if live is None else SESSION_RUNS)
-        tree.remove(repair_access=False)
+        if not holds_no_file(str(tree.path)):
+            raise ValueError(NOT_EMPTY)
+        # A file that comes after the check stops the removal and stays.
+        tree.remove(removable=build_folders.RemovableEntries.FOLDERS_ONLY)
         removed_stage = tree.path.name
 
     try:
@@ -2659,71 +2674,93 @@ def state_dir() -> Path:
     return sweep_state_dir()
 
 
-def record(result: Sweep, dry_run: bool, now: float, *,
+def report_fault(text: str) -> None:
+    """Print a fault that keeps entries in place. The summary of the current run holds the same text."""
+    print(f"tmp sweep: {text}", file=sys.stderr)
+    _faults.append(text)
+
+
+def log_path() -> Path:
+    return state_dir() / LOG_NAME
+
+
+def log_time(moment: float) -> str:
+    return datetime.fromtimestamp(moment, user_zone()).isoformat(timespec="seconds")
+
+
+def record(result: Sweep, started: float, ended: str, rows: Collection[removal_guard.ListedEntry] = (),
+           removal_list: str = "", *,
            lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> RunRecord:
-    """Record each keep count and up to tmp_sweep.log_sample paths for each listed reason."""
+    """Record the listed rows and the kept entries by reason, each error, and tmp_sweep.log_sample paths for each keep reason."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     sample = lint_settings.whole("tmp_sweep.log_sample")
+    total = sum(row.size for row in rows)
     return RunRecord(
-        at=datetime.fromtimestamp(now, user_zone()).isoformat(timespec="seconds"),
-        dry_run=dry_run,
-        review_gib=round(result.review_bytes / GIB, 3),
-        review=result.review,
+        started=log_time(started),
+        ended=ended,
+        pid=os.getpid(),
+        removal_list=removal_list,
+        rows=len(rows),
+        rows_by_reason=dict(sorted(Counter(row.reason for row in rows).items())),
+        total_bytes=total,
+        total_gib=round(total / GIB, 3),
         failed=result.failed,
+        faults=list(_faults),
         kept={reason: len(paths) for reason, paths in sorted(result.kept.items())},
         kept_paths={reason: sorted(paths)[:sample] for reason, paths in sorted(result.kept.items())
                     if reason not in UNLISTED_REASONS},
     )
 
 
-def append_log(path: Path, entry: RunRecord, now: float, *,
-               lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
-    """Add an entry to the log. Drop expired lines, then the oldest lines beyond tmp_sweep.log_max_mib."""
+def save_record(path: Path, entry: RunRecord, now: float, *,
+                lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
+    """Save the record of a run in place of its earlier record. Drop expired lines, then the oldest lines beyond tmp_sweep.log_max_mib."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     limit = lint_settings.whole("tmp_sweep.log_max_mib") << 20
     added = (json.dumps(entry, sort_keys=True) + "\n").encode()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # The first pass measures the lines that stay by age; the second writes the newest that fit.
-    sizes: list[int] = []
-    try:
-        with path.open("rb") as source:
-            sizes = [len(line.rstrip(b"\n")) + 1 if logged_at(line.decode(errors="replace")) >= now - LOG_KEEP_SECONDS else 0
-                     for line in source]
-    except FileNotFoundError:
-        pass
-    total, first = len(added), len(sizes)
-    while first > 0 and total + sizes[first - 1] <= limit:
-        first -= 1
-        total += sizes[first]
-    staged = path.with_name(f".{path.name}.{os.getpid()}")
-    try:
-        with staged.open("wb") as output:
-            if first < len(sizes):
-                with path.open("rb") as source:
-                    for number, line in enumerate(source):
-                        if number >= first and sizes[number]:
-                            _ = output.write(line.rstrip(b"\n") + b"\n")
-            _ = output.write(added)
-        _ = staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
+    with file_lock.exclusive(path.with_name(f"{path.name}.lock")):
+        # The first pass measures the lines that stay by age; the second writes the newest that fit.
+        sizes: list[int] = []
+        try:
+            with path.open("rb") as source:
+                sizes = [len(line.rstrip(b"\n")) + 1 if line_stays(line, entry, now - LOG_KEEP_SECONDS) else 0
+                         for line in source]
+        except FileNotFoundError:
+            pass
+        total, first = len(added), len(sizes)
+        while first > 0 and total + sizes[first - 1] <= limit:
+            first -= 1
+            total += sizes[first]
+        staged = path.with_name(f".{path.name}.{os.getpid()}")
+        try:
+            with staged.open("wb") as output:
+                if first < len(sizes):
+                    with path.open("rb") as source:
+                        for number, line in enumerate(source):
+                            if number >= first and sizes[number]:
+                                _ = output.write(line.rstrip(b"\n") + b"\n")
+                _ = output.write(added)
+            _ = staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
-def logged_at(line: str) -> float:
-    """A log line's time, or 0 for a line that is not a run record."""
+def line_stays(line: bytes, entry: RunRecord, cutoff: float) -> bool:
+    """Tell if a log line is the record of another run that started at or after the cutoff."""
     try:
         parsed = cast(object, json.loads(line))
-    except json.JSONDecodeError:
-        return 0.0
-    if not isinstance(parsed, dict):
-        return 0.0
-    at = cast(dict[str, object], parsed).get("at")
-    try:
-        return datetime.fromisoformat(at).timestamp() if isinstance(at, str) else 0.0
+        if not isinstance(parsed, dict):
+            return False
+        saved = cast(dict[str, object], parsed)
+        started = saved.get("started")
+        if not isinstance(started, str) or datetime.fromisoformat(started).timestamp() < cutoff:
+            return False
     except ValueError:
-        return 0.0
+        return False
+    return (started, saved.get("pid")) != (entry["started"], entry["pid"])
 
 
 def summary(result: Sweep) -> str:
@@ -2811,28 +2848,70 @@ def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, pro
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     moment = time.time() if now is None else now
+    if dry_run:
+        result = assess(True, moment, roots, proc, removal_guard.ListMode.PRINT_ONLY,
+                        lint_settings=lint_settings, scratch_settings=scratch_settings)
+        for entry in result.review:
+            print(f"tmp sweep: review {entry['path']} ({entry['gib']:.1f} GiB), last changed {entry['last_change']}")
+        return print_result(result)
+    _faults.clear()
+    plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+    removal_list = ""
+    unsaved = save_summary(Sweep(), moment, NOT_ENDED, lint_settings=lint_settings)
+    try:
+        result = assess(False, moment, roots, proc, plan, lint_settings=lint_settings, scratch_settings=scratch_settings)
+        result.failed.extend(unsaved)
+        try:
+            removal_list = str(plan.publish())
+            print(f"removal list: {removal_list}")
+        except OSError as error:
+            result.failed.append(FailedEntry(path="removal list", error=str(error)))
+    except BaseException as error:
+        stopped = Sweep(failed=[FailedEntry(path="temporary sweep", error=f"{type(error).__name__}: {error}")])
+        _ = save_summary(stopped, moment, NOT_ENDED, plan.rows.values(), lint_settings=lint_settings)
+        raise
+    result.failed.extend(save_summary(result, moment, log_time(time.time()), plan.rows.values(), removal_list,
+                                      lint_settings=lint_settings))
+    # The journal drops lines when a run prints each listed path. The removal list holds the paths.
+    for reason, count in sorted(Counter(row.reason for row in plan.rows.values()).items()):
+        print(f"tmp sweep: listed {count}: {reason}")
+    print(f"tmp sweep: summary file {log_path()}")
+    return print_result(result)
+
+
+def assess(dry_run: bool, now: float, roots: Roots | None, proc: str,
+           plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+           lint_settings: conf.ConfigRead, scratch_settings: conf.ConfigRead | UseConfiguredValue) -> Sweep:
+    """Assess each root and add the entries for review to the plan."""
     roots = roots or default_roots()
-    plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
     result = Sweep()
     try:
-        result = sweep(dry_run, roots, moment, proc, lint_settings=lint_settings,
+        result = sweep(dry_run, roots, now, proc, lint_settings=lint_settings,
                        scratch_settings=scratch_settings, plan=plan)
         for root in roots.dataclass_code:
-            count = prune_dataclass_code(root, moment, lint_settings.whole("dataclass_code_days"), result, plan=plan)
+            count = prune_dataclass_code(root, now, lint_settings.whole("dataclass_code_days"), result, plan=plan)
             if count:
                 print(f"tmp sweep: {count} expired dataclass code entries")
         if sys.platform == "darwin":
-            remove_expired_nextest_logs(Path.home() / nextest_log.DIRECTORY, moment, dry_run, result, plan=plan)
+            remove_expired_nextest_logs(Path.home() / nextest_log.DIRECTORY, now, dry_run, result, plan=plan)
     except (OSError, conf.Unusable, removal_guard.Refused) as error:
         result.failed.append(FailedEntry(path="temporary sweep", error=str(error)))
-    if isinstance(plan, removal_guard.RemovalList):
-        try:
-            listing = plan.publish()
-            print(f"removal list: {listing}")
-        except OSError as error:
-            result.failed.append(FailedEntry(path="removal list", error=str(error)))
-    for entry in result.review:
-        print(f"tmp sweep: review {entry['path']} ({entry['gib']:.1f} GiB), last changed {entry['last_change']}")
+    return result
+
+
+def save_summary(result: Sweep, started: float, ended: str, rows: Collection[removal_guard.ListedEntry] = (),
+                 removal_list: str = "", *, lint_settings: conf.ConfigRead) -> list[FailedEntry]:
+    """Save the summary of a run, and return the failure when the file takes no record."""
+    try:
+        save_record(log_path(), record(result, started, ended, rows, removal_list, lint_settings=lint_settings),
+                    started, lint_settings=lint_settings)
+    except (OSError, conf.Unusable) as error:
+        return [FailedEntry(path=str(log_path()), error=str(error))]
+    return []
+
+
+def print_result(result: Sweep) -> int:
+    """Print each failure and the summary, and return the exit status."""
     for failure in result.failed:
         print(f"tmp sweep: could not assess {failure['path']}: {failure['error']}", file=sys.stderr)
     print(summary(result))

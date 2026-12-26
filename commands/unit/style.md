@@ -28,6 +28,7 @@ Read the source at that step.
 | --- | --- |
 | <LongLivedWorkers/>, <DispatchContract/>, <WorkerRuns/>, <ToolingContract/> | `commands/unit/direct.md` |
 | <RestartTakeover/> | `docs/direct/restart_takeover.md` |
+| <TurnTraffic/>, before each message you send | `commands/message.md` |
 | <ThreeGods/>, <DecisionEconomy/> | `~/.claude/docs/decision_criteria.md` |
 | <AuthorizationContract/> | `docs/direct/authorization.md` |
 | <StandingPlanRefill/>, <StyleTicketGate/>, <StyleCheckpoint/>, <StyleNoChangeTicket/>, <StyleTicketEnd/>, <StyleStandingLifetime/> | `docs/direct/style_unit.md` |

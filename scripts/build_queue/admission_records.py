@@ -38,10 +38,11 @@ from scripts.lib import conf, copy_record
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.run_number import NO_RUN_NUMBER, NoRunNumber, RunNumber
 from scripts.lib.process_stat import PROC_ROOT, process_fields
 from scripts.agents.staff_record import StaffId
 from scripts.production import hold_words
-from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
+from scripts.lib.test_phase import (TEST_STEPS, CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
 
 if TYPE_CHECKING:
@@ -309,6 +310,17 @@ class UnknownRepository(_FieldlessTag):
 
 Repository = RepositoryIdentity | UnknownRepository
 
+
+def is_hana(repository: str) -> bool:
+    """The repository name of a step names the Hana repository."""
+    return repository == "hana"
+
+
+def can_compile_hana_tests(repository: str, step: str, *, fresh: bool) -> bool:
+    """A Hana test step can compile the full test build, unless it is proved fresh."""
+    return not fresh and is_hana(repository) and step in TEST_STEPS
+
+
 LegacyNeedSource = Literal["measured", "buildlog", "pooled", "fallback"]
 
 NeedSource = str
@@ -515,6 +527,8 @@ class Reservation(TypedDict):
     package: NotRequired[str]
     filters: NotRequired[list[str]]
     shape: NotRequired[str]
+    # The Cargo build profile of a test step.
+    cargo_profile: NotRequired[str]
     reservation_id: NotRequired[str]
     scoped: NotRequired[bool]
     finalization: NotRequired[FinalizationIntent]
@@ -799,6 +813,30 @@ NO_JOB_START = NoJobStart()
 CiJobStart = JobStart | NoJobStart
 
 
+@dataclass(frozen=True)
+class GitHubRun:
+    """The GitHub Actions run of a CI step: the repository, such as "hanallc/hana", the run id and the run attempt."""
+    repository: str
+    run_id: int
+    attempt: int
+
+
+class GitHubRunNotRecorded(_FieldlessTag):
+    """The step has no GitHub run, or its record has no usable run identity."""
+
+
+GITHUB_RUN_NOT_RECORDED = GitHubRunNotRecorded()
+CiGitHubRun = GitHubRun | GitHubRunNotRecorded
+
+
+def parse_github_run(repository: str, run_id: str, attempt: str) -> CiGitHubRun:
+    """Read GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT. One missing or malformed value gives no identity."""
+    if (re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repository) is None
+            or any(re.fullmatch(r"[1-9][0-9]*", number) is None for number in (run_id, attempt))):
+        return GITHUB_RUN_NOT_RECORDED
+    return GitHubRun(repository, int(run_id), int(attempt))
+
+
 class Waiter(TypedDict):
     pid: int
     start_time: str
@@ -813,6 +851,7 @@ class Waiter(TypedDict):
     unit: NotRequired[str]
     ci_runner: NotRequired[str]
     ci_job_start: NotRequired[JobStart]
+    github_run: NotRequired[GitHubRun]
     step: NotRequired[str]
     folder: NotRequired[str]
     token_left_at: NotRequired[float]
@@ -1260,6 +1299,10 @@ WaitReason = (StartSpacingWait | PressureUnavailable | EstimateExpired | NeedsMe
               | HomeHeld | BuildSpaceHold | placement.CargoFolderWait)
 
 
+# These causes end after some seconds and name no kind of wait. Another cause or a grant follows.
+PASSING_CAUSES = (StartSpacingWait, ReadyForAdmission)
+
+
 class MachineChoiceWait(_FieldlessTag):
     """The step waits for placement to choose a machine for it, such as a Mac Linux guest."""
 
@@ -1417,7 +1460,7 @@ USAGE_COUNT_FORMAT = "{used} of {limit}"
 
 
 def aws_gate_state_text(state: AwsGateRefusal) -> str:
-    """Use the Build limits labels for the AWS gate state."""
+    """Tell why the AWS gate refuses new boxes."""
     if isinstance(state, AwsGateOff):
         return f"{AWS_LABEL}: {OFF_LABEL}"
     if isinstance(state, AwsGateLimitReached):
@@ -1446,6 +1489,7 @@ class WaitingStep:
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
     ci_job_start: CiJobStart = field(default=NO_JOB_START, kw_only=True)
+    github_run: CiGitHubRun = field(default=GITHUB_RUN_NOT_RECORDED, kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     placement_targets: tuple[str, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
@@ -1602,6 +1646,7 @@ class RunningStep:
     assignment_target: str = field(default="", kw_only=True)
     # Older snapshots have no episode and attempt key.
     assignment_key: str = field(default="", kw_only=True)
+    trace_id: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     confirmed_guest: ConfirmedGuest | None = field(default=None, kw_only=True)
@@ -1613,6 +1658,7 @@ class RunningStep:
     verify: VerifyStep = field(default=NotVerifyCall(), kw_only=True)
     job: StepJob | GateJobNotRecorded = field(default=GATE_JOB_NOT_RECORDED, kw_only=True)
     ci_runner: str = field(default="", kw_only=True)
+    github_run: CiGitHubRun = field(default=GITHUB_RUN_NOT_RECORDED, kw_only=True)
     what: str = field(default="", kw_only=True)
     remote_claim: placement.ProviderClaimReference | placement.NoProviderClaim = field(
         default_factory=placement.NoProviderClaim, kw_only=True)
@@ -1627,6 +1673,26 @@ def execution_host(step: RunningStep, local_host: str) -> str:
         identity = evidence.identity
         return identity.host if isinstance(identity, execution_identity.ProcessExecution) else identity.target
     return step.assignment_host or local_host
+
+
+def running_has_reservation(step: RunningStep) -> bool:
+    """Identify running rows that consume one reservation in the same order."""
+    return not isinstance(step.measured, (CompilerServiceMemory, UnownedSliceMemory, RemoteMemoryUnavailable))
+
+
+def can_take(step: WaitingStep, machine: str) -> bool:
+    """Use the queue's candidates for the step, else its route. A machine that is only full or busy can take the step."""
+    if step.placement_candidates:
+        return machine in placement.candidate_runs_on(tuple(
+            candidate for candidate in step.placement_candidates if not placement.closed_by_settings(candidate.eligibility)))
+    if isinstance(step.route, target_config.PinnedTarget):
+        return step.route.target == machine
+    return not isinstance(step.route, target_config.MacOnly)
+
+
+def step_run(step: RunningStep | WaitingStep) -> str:
+    """Name the run of a step. A step without a recorded run is its own run."""
+    return run_owner(step.run.pid, step.run.start_time) if isinstance(step.run, LiveBuildRun) else f"pid {step.pid}"
 
 
 def execution_group(step: RunningStep, fallback: str) -> str:
@@ -1849,6 +1915,7 @@ class QueueInputs:
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
 # A pre-merge test is a test run: its mark changes the label, not the place.
 TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "pre-merge-test", "verify-test"})
+GATE_CHART_JOBS = (TEST_JOB_FAMILY - {"verify-test"}) | {"test-nightly", "integrate"}
 
 
 def run_job_name(job: StepJob | GateJobNotRecorded, verify: VerifyStep) -> str:
@@ -1894,6 +1961,8 @@ class HeldPlace:
     # The caller of the failed run: the same lookups that find a waiting step find its kept place.
     session_id: str = field(default="", kw_only=True)
     folder: str = field(default="", kw_only=True)
+    # withdraw names the place by the number of the failed run.
+    number: RunNumber | NoRunNumber = field(default=NO_RUN_NUMBER, kw_only=True)
 
 
 def kept_id(place: HeldPlace) -> str:
@@ -2330,6 +2399,11 @@ def waiter_route(row: Waiter) -> StepRoute:
 def waiter_job_start(row: Waiter) -> CiJobStart:
     """Return the CI job start of a queue row. A row without one has NO_JOB_START."""
     return row.get("ci_job_start", NO_JOB_START)
+
+
+def waiter_github_run(row: Waiter) -> CiGitHubRun:
+    """Return the GitHub run of a queue row. A row without one has GITHUB_RUN_NOT_RECORDED."""
+    return row.get("github_run", GITHUB_RUN_NOT_RECORDED)
 
 
 def job_order_since(since: float, job_start: CiJobStart) -> float:

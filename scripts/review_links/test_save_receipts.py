@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -13,6 +14,7 @@ from datetime import UTC, datetime
 from functools import cached_property
 from http.client import HTTPConnection
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from typing import cast
 from unittest import TestCase
@@ -29,7 +31,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import change_move, change_review, list_exchange, list_records, list_settings, queue_order, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_move, change_review, list_exchange, list_records, list_settings, queue_order, repeat_rule, staff, the_list, unrouted_alert, update_registration
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, private_publication_peer
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -113,7 +115,7 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
         before = len(recipients) + questions.call_count
         test.assertEqual(before, messages)
         test.assertEqual(len(set(recipients)), len(recipients), recipients)
-        if kept_button:
+        if kept_button or path == go_ledger.GO_PATH:
             headers[send_hold.REQUEST_HEADER] = send_hold.new_hold_id()
         again = post(refusal)
         if kept_button:
@@ -129,7 +131,7 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
             test.assertEqual(notice.recipient, current.producer)
             producer = staff.snapshot().by_id(current.producer)
             assert producer is not None
-            test.assertEqual(recipients[-1], f"session:{producer.current_session}")
+            test.assertEqual(recipients[-1], f"staff:{producer.id}")
         else:
             test.assertEqual(len(recipients) + questions.call_count, messages)
         test.assertEqual(record(), first)
@@ -420,7 +422,7 @@ class ReceiptTests(ListPageFixture):
                 if interrupted:
                     _ = list_page.save_go_no(self.server.root, body)
                 _ = repeat(self, self.server, path, body, saved, messages=2 if go else 1,
-                           kept_button="" if words else ("Go" if go else "No"), pending=True,
+                           kept_button="" if go else "No", pending=True,
                            prior=Partly("owner-message") if interrupted else BEFORE_SAVE)
                 other = go_ledger.GO_NO_PATH if go else go_ledger.GO_PATH
                 self.assertEqual(save_receipts.check(other, {}, body.encode(), ""), NotDone())
@@ -430,9 +432,9 @@ class ReceiptTests(ListPageFixture):
                     with self.assertRaises(ValueError):
                         _ = list_page.save_go(self.server.root, self.server.root, body + "More", "localhost",
                                               go_id=send_hold.action_id(key))
-                    for mode in ("status", "retry"):
-                        _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
-                                   prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
+                for mode in ("status", "retry") if go else ("status",):
+                    _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
+                               prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
 
     def test_kept_receipt_checks_the_message(self) -> None:
         for mismatch in ("action", "words", "recipient"):
@@ -468,8 +470,18 @@ class ReceiptTests(ListPageFixture):
         go_id, _ = list_page.save_go(root, root, body, "localhost", go_id=send_hold.action_id(key))
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), key), Partly("owner-message"))
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), send_hold.new_hold_id()), NotDone())
-        with self.assertRaises(ValueError):
-            _ = list_page.save_go(root, root, body, "localhost", go_id=uuid4().hex)
+        self.assertEqual(list_page.save_go(root, root, body, "localhost", go_id=uuid4().hex)[0], go_id)
+        with self.assertRaisesRegex(the_list.ActionChanged, "Retry with the words saved"):
+            _ = list_page.save_go(root, root, body + "&words=Wait+for+the+tests", "localhost", go_id=uuid4().hex)
+        with self.assertRaisesRegex(the_list.ActionChanged, "no longer open"):
+            _ = list_page.save_go_no(root, body)
+        old = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push",
+                               why="The push needs Go.", config=False, requester=MORTY.id, source="morty")
+        the_list.withdraw_ask(MORTY.id, item.id, old.ask_id, "Done elsewhere.", caller=MORTY)
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(old.ask_id))
+        with self.assertRaisesRegex(the_list.ActionChanged, "no longer open"):
+            _ = list_page.save_go(root, root, urlencode(dict(id=item.id, keeper=str(MORTY.id), ask=old.ask_id, token=token,
+                                                             page=list_page.PAGE_PATH)), "localhost", go_id=uuid4().hex)
         with (patch.object(change_page, "send_message") as send,
               patch.object(the_list, "give_go", wraps=the_list.give_go) as answer):
             again, _ = list_page.save_go(root, root, body, "localhost", go_id=go_id)
@@ -611,6 +623,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                                                "test, worker", "test", "worker")
         actions = kill_action.KillActions(root, lambda _: {run.reference: target})
         with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideProcessSurvived(17))):
             offers, _ = actions.options(15)
@@ -640,6 +654,40 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 self.assertEqual(save_receipts.check(path, {}, body, key), Done({"answer": ""}))
                 direct.result = send_hold.HeldResponse(200, "application/json", b'{"answer":""}')
 
+    def test_a_change_press_runs_one_time_after_damage_to_its_file(self) -> None:
+        for outcome in ("validate", "question", "feedback"):
+            # The server can stop after the action and before the line of its result.
+            for logged in (False, True):
+                with self.subTest(outcome=outcome, logged=logged):
+                    self.check_a_damaged_change_press(outcome, logged=logged)
+
+    def check_a_damaged_change_press(self, outcome: str, *, logged: bool) -> None:
+        case = self.review_fixture(changes=1)
+        path = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        body = case.body("page-owner/C1", outcome, "Check the layout.").encode()
+        runs: list[bytes] = []
+
+        def apply(_path: str, _headers: object, form: bytes) -> send_hold.HeldResponse:
+            runs.append(form)
+            if len(runs) == 1:
+                _ = review_page.submit(case.root, form.decode(), case.status)
+            return send_hold.HeldResponse(200, "application/json", b'{"answer": ""}')
+
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(case.root)), redirect_stderr(StringIO()):
+            holds = serve.StudioSendHolds(case.root / send_hold.HOLD_FOLDER, apply)
+            self.addCleanup(holds.stop_if_idle)
+            key = send_hold.new_hold_id()
+            for _ in range(2):
+                _ = holds.hold(path, {}, body, 0, request_id=key, immediate=True)
+                result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse)
+                self.assertEqual((result.status, cast(object, json.loads(result.body))), (200, {"answer": ""}))
+                self.assertEqual(runs, [body])
+                _ = (case.root / send_hold.HOLD_FOLDER / f"{key}.json").write_text("not json")
+                if not logged:
+                    log = case.root / save_log.FILE
+                    _ = log.write_text(log.read_text().splitlines(keepends=True)[0])
+
     def test_zero_undo_stores_the_request_before_the_action(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         keeper = self.configure_list_keeper()
@@ -658,6 +706,331 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         self.assertEqual(status, 200, reply)
         self.assertIn(list_records.Tag("work"), list_records.load(keeper.id, item.id).tags)
         self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{key}")[::2], (status, reply))
+
+    def press_fixture(self) -> list_records.ListItem:
+        """Add an item that a press can save at once. Its messages go to no agent."""
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        _ = self.enterContext(patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)))
+        _ = self.enterContext(patch.object(review_link, "review_root", return_value=self.root))
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        return self.pressed_item()
+
+    def pressed_item(self) -> list_records.ListItem:
+        return the_list.add(self.configure_list_keeper().id, "Fix the view", owner=list_records.UnassignedOwner.NATE,
+                            source="nate", changes={})
+
+    def owned_item(self, changes: the_list.ItemChanges) -> list_records.ListItem:
+        keeper = self.configure_list_keeper()
+        return the_list.add(keeper.id, "Fix the view", owner=keeper.id, source="nate", changes=changes)
+
+    def work_item(self) -> list_records.ListItem:
+        """Add a New item that Top, Work on now and the queue buttons can start."""
+        list_settings.write_model(list_records.folder(self.configure_list_keeper().id), list_settings.Model.NEW)
+        return self.owned_item({"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW})
+
+    def press(self, item: list_records.ListItem, action: str, words: str = "", until: str = "", **schedule: str) -> bytes:
+        """Return the form of one press."""
+        producer = staff.authority_snapshot().by_id(item.producer)
+        assert producer is not None
+        shown = producer.top_item.revision if isinstance(producer.top_item, staff.TopItem) else list_page.NoSignedPriority.ABSENT
+        request, token = list_page.signed_item_request(list_page.ListRecord(item.producer, item),
+                                                       list_page.form_secret(self.root), priority=shown)
+        return urlencode(dict(keeper=item.producer, id=item.id, request=request, action=action, words=words,
+                              until=until or ("2099-12-02" if action == "park" else ""), token=token, **schedule)).encode()
+
+    def send_press(self, key: str, body: bytes, *older: str, undo: bool = False) -> tuple[int, dict[str, object]]:
+        headers = {send_hold.REQUEST_HEADER: key, "X-Save-Older": " ".join(older),
+                   "Content-Type": "application/x-www-form-urlencoded", **({send_hold.HOLD_HEADER: "1"} if undo else {})}
+        status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
+        return status, reply
+
+    def shown_state(self, item: list_records.ListItem) -> tuple[object, ...]:
+        saved = list_records.load(item.producer, item.id)
+        producer = staff.authority_snapshot().by_id(item.producer)
+        assert producer is not None
+        return saved.state, saved.parked_until, saved.schedule, saved.tags, producer.top_item
+
+    def apply_press(self, body: bytes, *older: str) -> str:
+        key = send_hold.new_hold_id()
+        status, reply = self.send_press(key, body, *older)
+        self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+        return key
+
+    def check_replaced(self, item: list_records.ListItem, older: bytes, newer: bytes, note: str | None) -> None:
+        """Send the older press after the newer press applied. `note` has the words of its note. None means no note."""
+        late = send_hold.new_hold_id()
+        _ = self.apply_press(newer, late)
+        state = self.shown_state(item)
+        notices = list(the_list.feedback_requests(list_records.load(item.producer, item.id)))
+        status, reply = self.send_press(late, older)
+        self.assertEqual((status, reply.get("kept"), reply.get("applied")), (200, True, False), reply)
+        self.assertEqual(self.send_press(late, older), (status, reply))
+        self.assertEqual(self.shown_state(item), state)
+        saved = unapplied_saves.find(self.root, late)
+        if note is None:
+            self.assertIs(saved, unapplied_saves.NoNote.ABSENT)
+            self.assertNotIn("reason", reply)
+            self.assertEqual(list(the_list.feedback_requests(list_records.load(item.producer, item.id))), notices)
+        else:
+            assert isinstance(saved, unapplied_saves.Note)
+            self.assertEqual(saved.words, note)
+
+    def restart_holds(self) -> None:
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        recovered = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
+                                          send_hold.replay_to(self.server.bound_address, self.port))
+        self.server.send_holds = recovered
+        self.addCleanup(recovered.stop_if_idle)
+        recovered.recover()
+
+    def test_late_older_press_does_not_replace_a_newer_press(self) -> None:
+        _ = self.press_fixture()
+        presses = (("park", "park", "unpark", ""), ("park", "unpark", "park", ""), ("", "park", "remove", ""),
+                   ("", "add-tag", "remove-tag", "work"), ("top", "top", "clear-top", ""), ("top", "clear-top", "top", ""))
+        for (first, older, newer, tag), words in product(presses, ("", "Keep these words.")):
+            with self.subTest(older=older, newer=newer, words=words):
+                item = self.pressed_item()
+                if first:
+                    _ = self.apply_press(self.press(item, first))
+                self.check_replaced(item, self.press(item, older, tag or words), self.press(item, newer, tag),
+                                    words if words and not tag else None)
+
+    def test_late_work_and_close_presses(self) -> None:
+        _ = self.press_fixture()
+        for first, older, newer, note in (
+                ("", "work-on-now", "add-to-queue", None), ("", "add-to-queue", "work-on-now", None),
+                ("add-to-queue", "queue-start", "queue-top", None), ("add-to-queue", "queue-top", "work-on-now", None),
+                ("add-to-queue", "queue-move", "queue-top", None), ("", "work-on-now", "top", None),
+                ("", "park", "remove", None), ("park", "unpark", "remove", None), ("", "work-on-now", "remove", None),
+                ("", "add-to-queue", "remove", None), ("add-to-queue", "queue-start", "remove", None),
+                ("add-to-queue", "queue-top", "remove", None), ("", "remove", "remove", None),
+                ("", "remove", "park", ""), ("park", "remove", "unpark", ""), ("", "remove", "work-on-now", ""),
+                ("", "remove", "add-to-queue", ""), ("add-to-queue", "remove", "queue-start", ""),
+                ("add-to-queue", "remove", "queue-top", ""), ("", "remove", "top", ""), ("", "top", "add-to-queue", ""),
+                ("work-on-now", "remove", "top", ""), ("work-on-now", "top", "remove", "")):
+            with self.subTest(older=older, newer=newer):
+                item = self.work_item()
+                if first:
+                    _ = self.apply_press(self.press(item, first))
+                # The words of queue-move name the next item of the queue. The user did not type them.
+                self.check_replaced(item, self.press(item, older, "L1" if older == "queue-move" else ""),
+                                    self.press(item, newer), note)
+
+    def test_late_schedule_presses(self) -> None:
+        _ = self.press_fixture()
+
+        def press(item: list_records.ListItem, action: str, words: str) -> bytes:
+            if action != "schedule":
+                return self.press(item, action)
+            return self.press(item, action, until="2099-12-02T09:00:00+00:00", schedule_words=words)
+
+        for first, older, newer, note in (
+                ("", "schedule", "park", "Older."), ("schedule", "schedule", "unschedule", "Older."),
+                ("schedule", "unschedule", "schedule", None), ("schedule", "unschedule", "park", None),
+                ("", "park", "schedule", None), ("schedule", "park", "start-now", None),
+                ("schedule", "unschedule", "remove", None)):
+            with self.subTest(older=older, newer=newer):
+                item = self.owned_item({"state": list_records.ItemState.WORKING})
+                if first:
+                    _ = self.apply_press(press(item, first, "First."))
+                self.check_replaced(item, press(item, older, "Older."), press(item, newer, "Newer."), note)
+        for first, older, newer, note, state in (
+                ("", "schedule", "work-on-now", "Older.", list_records.ItemState.WORKING),
+                ("", "schedule", "add-to-queue", "Older.", list_records.ItemState.QUEUED),
+                ("", "work-on-now", "schedule", None, list_records.ItemState.SCHEDULED),
+                ("", "add-to-queue", "schedule", None, list_records.ItemState.SCHEDULED),
+                ("schedule", "queue-top", "unschedule", "", list_records.ItemState.WORKING)):
+            with self.subTest(older=older, newer=newer):
+                item = self.work_item()
+                if first:
+                    _ = self.apply_press(press(item, first, "First."))
+                self.check_replaced(item, press(item, older, "Older."), press(item, newer, "Newer."), note)
+                self.assertIs(list_records.load(item.producer, item.id).state, state)
+
+    def test_late_presses_of_a_repeated_item_compare_the_runs(self) -> None:
+        _ = self.press_fixture()
+        for (older, newer, note), action in product((("all", "this", ""), ("this", "all", None)), ("unschedule", "remove")):
+            with self.subTest(action=action, older=older, newer=newer):
+                item = self.owned_item({"state": list_records.ItemState.SCHEDULED, "schedule": list_records.ScheduledSeries(
+                    list_records.ScheduledRun(datetime(2099, 12, 2, 9, tzinfo=UTC), "Check the page."),
+                    repeat_rule.parse("FREQ=DAILY;COUNT=5"), list_records.series_run_limit())})
+                revision = list_records.schedule_revision(list_records.load(item.producer, item.id).schedule)
+                presses = [self.press(item, action, scope=scope, run="1", schedule_revision=revision)
+                           for scope in (older, newer)]
+                self.check_replaced(item, presses[0], presses[1], note)
+
+    def test_late_top_priority_of_another_item_gets_no_note(self) -> None:
+        first, second = self.press_fixture(), self.pressed_item()
+        self.check_replaced(first, self.press(first, "top"), self.press(second, "top"), None)
+        _ = self.apply_press(self.press(first, "top"))
+        self.check_replaced(first, self.press(first, "clear-top"), self.press(second, "top"), None)
+
+    def test_replaced_top_priority_that_starts_work_gets_a_note(self) -> None:
+        _ = self.press_fixture()
+        for newer in ("top", "clear-top"):
+            with self.subTest(newer=newer):
+                item = self.work_item()
+                # This call sets the top priority and starts no work.
+                _ = the_list.make_top_priority(item.producer, item.id)
+                other = self.work_item() if newer == "top" else item
+                self.check_replaced(item, self.press(item, "top"), self.press(other, newer), "")
+                self.assertIs(list_records.load(item.producer, item.id).state, list_records.ItemState.NEW)
+
+    def test_late_top_priority_applies_after_a_clear_of_another_item(self) -> None:
+        first, second, late = self.press_fixture(), self.pressed_item(), send_hold.new_hold_id()
+        _ = self.apply_press(self.press(second, "top"))
+        body = self.press(first, "top")
+        _ = self.apply_press(self.press(second, "clear-top"), late)
+        status, reply = self.send_press(late, body)
+        self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+        producer = staff.authority_snapshot().by_id(first.producer)
+        assert producer is not None and isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, first.number)
+
+    def test_late_work_on_now_applies_after_an_unpark(self) -> None:
+        _ = self.press_fixture()
+        item, late = self.work_item(), send_hold.new_hold_id()
+        _ = self.apply_press(self.press(item, "park"))
+        body = self.press(item, "work-on-now")
+        _ = self.apply_press(self.press(item, "unpark"), late)
+        status, reply = self.send_press(late, body)
+        self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+        saved = list_records.load(item.producer, item.id)
+        self.assertEqual((saved.state, saved.parked_until), (list_records.ItemState.WORKING, list_records.NoTimestamp.UNSET))
+
+        def message() -> list_records.PageFeedback:
+            requests = the_list.feedback_requests(list_records.load(item.producer, item.id)).values()
+            notice, = (request for request in requests if request.action == "action-words")
+            return notice
+
+        self.assertEqual(message().recipient, item.owner)
+        # The server sends the message after its reply.
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while message().state == "pending":
+            self.assertLess(time.monotonic(), deadline, "The server did not send the message.")
+            time.sleep(0.02)
+        self.assertEqual(message().state, "sent")
+
+    def test_press_time_does_not_block_a_later_press(self) -> None:
+        item, older = self.press_fixture(), list[str]()
+        for action, pressed in (("park", "4102444800000"), ("unpark", "1000"), ("park", "2000")):
+            with self.subTest(action=action, pressed=pressed):
+                key = self.apply_press(self.press(item, action), *older)
+                older.append(key)
+                _ = self.held_result(f"{send_hold.HOLD_PATH}/{key}")
+                self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm", headers={
+                    send_hold.REQUEST_HEADER: key, "X-Save-Pressed-Ms": pressed, "X-Save-Delay-Ms": "0"})[0], 200)
+                parked = list_records.load(item.producer, item.id).parked_until
+                self.assertEqual(parked is not list_records.NoTimestamp.UNSET, action == "park")
+
+    def test_late_older_press_of_a_different_value_applies(self) -> None:
+        _ = self.press_fixture()
+        for older, newer, tag, other in (("park", "add-tag", "", "work"), ("add-tag", "add-tag", "view", "work"),
+                                         ("top", "park", "", ""), ("park", "top", "", ""), ("tell", "park", "Check it.", ""),
+                                         ("park", "tell", "", "Check it."), ("remove", "add-tag", "", "work"),
+                                         ("remove", "clear-top", "", "")):
+            with self.subTest(older=older, newer=newer):
+                item, late = self.pressed_item(), send_hold.new_hold_id()
+                if newer == "clear-top":
+                    _ = self.apply_press(self.press(item, "top"))
+                body = self.press(item, older, tag)
+                status, reply = self.send_press(send_hold.new_hold_id(), self.press(item, newer, other), late)
+                self.assertEqual(status, 200, reply)
+                state = self.shown_state(item)
+                status, reply = self.send_press(late, body)
+                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+                if older == "tell":
+                    requests = the_list.feedback_requests(list_records.load(item.producer, item.id)).values()
+                    self.assertIn("Check it.", [request.words for request in requests])
+                else:
+                    self.assertNotEqual(self.shown_state(item), state)
+
+    def test_late_older_press_applies_after_a_refused_or_undone_press(self) -> None:
+        _ = self.press_fixture()
+        for undone in (False, True):
+            with self.subTest(undone=undone):
+                item, late, key = self.pressed_item(), send_hold.new_hold_id(), send_hold.new_hold_id()
+                body = self.press(item, "park")
+                if undone:
+                    _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+                    self.assertEqual(self.send_press(key, self.press(item, "park"), late, undo=True)[0], 202)
+                    self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/undo")[0], 200)
+                else:
+                    self.assertEqual(self.send_press(key, self.press(item, "park", until="wrong"), late)[0], 400)
+                self.assertIs(list_records.load(item.producer, item.id).parked_until, list_records.NoTimestamp.UNSET)
+                status, reply = self.send_press(late, body)
+                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+                self.assertIsNot(list_records.load(item.producer, item.id).parked_until, list_records.NoTimestamp.UNSET)
+
+    def test_repeat_of_a_refused_older_press_changes_nothing(self) -> None:
+        item, late = self.press_fixture(), send_hold.new_hold_id()
+        _ = self.apply_press(self.press(item, "remove"))
+        body = self.press(item, "top", "Start here.")
+        refused = self.send_press(late, body)
+        self.assertEqual(refused[0], 409, refused)
+        _ = self.apply_press(self.press(self.pressed_item(), "top"), late)
+        state = self.shown_state(item)
+        with patch.object(list_page, "save_action", side_effect=AssertionError("The press repeated.")):
+            self.assertEqual(self.send_press(late, body), refused)
+        self.assertEqual(self.shown_state(item), state)
+
+    def test_repeat_of_an_applied_older_press_does_not_apply_again(self) -> None:
+        item, late, key = self.press_fixture(), send_hold.new_hold_id(), send_hold.new_hold_id()
+        body, newer = self.press(item, "park"), self.press(item, "unpark")
+        applied = self.send_press(late, body)
+        self.assertEqual(applied[0], 200)
+        # The reply arrives before the server writes the hold file.
+        _ = self.held_result(f"{send_hold.HOLD_PATH}/{late}")
+        with patch.object(list_page, "save_action", wraps=list_page.save_action) as save:
+            for _ in range(2):
+                with patch.object(self.server.send_holds, "_write", side_effect=OSError("Full disk")):
+                    self.assertEqual(self.send_press(key, newer, late)[0], 503)
+                self.assertEqual(self.send_press(late, body), applied)
+            save.assert_not_called()
+            self.assertEqual(self.send_press(key, newer, late)[0], 200)
+            save.assert_called_once()
+            self.assertEqual(self.send_press(late, body), applied)
+            save.assert_called_once()
+        self.assertIs(list_records.load(item.producer, item.id).parked_until, list_records.NoTimestamp.UNSET)
+
+    def test_restart_keeps_the_replaced_presses(self) -> None:
+        _ = self.press_fixture()
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                item, late, key = self.pressed_item(), send_hold.new_hold_id(), send_hold.new_hold_id()
+                body = self.press(item, "park")
+                self.assertEqual(self.send_press(key, self.press(item, "unpark"), late)[0], 200)
+                if confirmed:
+                    _ = self.held_result(f"{send_hold.HOLD_PATH}/{key}")
+                    self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm",
+                                                    headers={send_hold.REQUEST_HEADER: key})[0], 200)
+                self.restart_holds()
+                status, reply = self.send_press(late, body)
+                self.assertEqual((status, reply.get("applied")), (200, False), reply)
+                self.assertIs(list_records.load(item.producer, item.id).parked_until, list_records.NoTimestamp.UNSET)
+
+    def test_damaged_list_of_older_presses_does_not_stop_saves(self) -> None:
+        _ = self.press_fixture()
+        press = {"action": "unpark", "item": "", "scope": "", "producer": "", "tag": "", "starts_work": False}
+        cases: tuple[object, ...] = ("text", {"requests": []}, {"press": {"action": "unpark"}, "requests": []},
+                                     {"press": press, "requests": 5})
+        for damaged in cases:
+            with self.subTest(damaged=damaged):
+                item, late = self.pressed_item(), send_hold.new_hold_id()
+                body = self.press(item, "park")
+                key = self.apply_press(self.press(item, "unpark"), late)
+                # The reply arrives before the server writes the hold file.
+                _ = self.held_result(f"{send_hold.HOLD_PATH}/{key}")
+                path = self.root / send_hold.HOLD_FOLDER / f"{key}.json"
+                saved = cast(dict[str, object], json.loads(path.read_text()))
+                self.assertIn("replaces", saved)
+                _ = path.write_text(json.dumps({**saved, "replaces": damaged}))
+                with redirect_stderr(StringIO()) as errors:
+                    self.restart_holds()
+                self.assertIn(f"older presses of send hold {key}", errors.getvalue())
+                status, reply = self.send_press(late, body)
+                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+                self.assertIsNot(list_records.load(item.producer, item.id).parked_until, list_records.NoTimestamp.UNSET)
 
     def test_setting_confirmation_records_one_browser_delay_and_ends_for_missing_holds(self) -> None:
         self.server.verified_tailscale_address = self.server.bound_address
@@ -695,6 +1068,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 client.request(method, url, payload, {**headers, "Origin": f"http://127.0.0.1:{self.port}"})
                 with client.getresponse() as response:
                     self.assertEqual((response.status, response.getheader("X-Send-Hold-Outcome")), (expected, "confirmed"))
+                    self.assertEqual(json.loads(response.read()), {"hold_state": "confirmed", "reply": {
+                        "answer": "", "delivery_pending": False, "detail_unavailable": True}})
         self.assertEqual(settings_page.theme(self.root), settings_page.Theme.LIGHT)
         refused = send_hold.new_hold_id()
         request = {**headers, send_hold.REQUEST_HEADER: refused}
@@ -706,6 +1081,26 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         rows = [cast(dict[str, object], json.loads(line)) for line in log.splitlines()]
         self.assertEqual([(row["request_id"], row["pressed_ms"], row["delay_seconds"]) for row in rows
                           if row["state"] == "confirmed"], [(key, 1780000000000, 1.54)])
+
+    def test_a_confirmed_review_reply_reads_the_record_of_its_save(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        folder = self.server.store_folder / send_hold.HOLD_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = {"answer": "", "delivery_pending": False, "state": "Done", "words_saved": True}
+        failure = serve.ReviewDeliveryFailure("The owner is offline.", "a" * 32)
+        cases: tuple[tuple[str, serve.SavedReviewAttempt | serve.ReviewSaveAttemptState, dict[str, object] | None], ...] = (
+            ("saved", serve.SavedReviewAttempt(True), {**saved}),
+            ("failed send", serve.SavedReviewAttempt(True, delivery_outcome=failure), {**saved, "send_failure": failure.message}),
+            ("no save", serve.ReviewSaveAttemptState.MISSING, None))
+        for name, outcome, reply in cases:
+            with self.subTest(name=name):
+                key = send_hold.new_hold_id()
+                confirmed: send_hold.ConfirmedFile = {"state": "confirmed", "digest": "", "confirmed_at": time.time(),
+                                                      "reply": {"review_save_record": True, "state": "Done"}}
+                _ = (folder / f"{key}.json").write_text(json.dumps(confirmed))
+                self.server.review_attempts.finish(key, outcome)
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2],
+                                 (404, {"hold_state": "confirmed", **({} if reply is None else {"reply": reply})}))
 
     def test_response_repeats_only_the_missing_message(self) -> None:
         _ = self.enterContext(patch.object(review_link, "review_root", return_value=self.server.review_attempts.folder.parent))
@@ -1090,6 +1485,24 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
         self.assertEqual((notice.request, notice.state), (request, "sent"))
 
+    def test_expiry_ignores_a_temporary_receipt_that_goes_away_during_the_check(self) -> None:
+        attempts = serve.ReviewSaveAttempts(self.root / "expiry-attempts")
+        old = attempts.folder / "ab" / "old.tmp"
+        gone = attempts.folder / "ab" / "gone.tmp"
+        gone.parent.mkdir(parents=True)
+        for path in (old, gone):
+            _ = path.write_text("part")
+        status = Path.stat
+
+        def remove_then_stat(file: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return status(file, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, "stat", remove_then_stat):
+            attempts.expire(time.time() + 60, self.root / "expiry-holds")
+        self.assertEqual(list(attempts.folder.glob("??/*")), [])
+
     def test_review_validate(self) -> None:
         for outcome in ("validate", "feedback", "works", "not works"):
             with self.subTest(outcome=outcome):
@@ -1210,7 +1623,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         accounts = directory / "accounts.conf"
         targets = directory / "build_targets.conf"
         _ = accounts.write_text("github_unlock_days=2\n")
-        _ = targets.write_text("# one of: on, off\nenabled.mac-linux=on\nlanes.mac-linux.hana=1\n")
+        _ = targets.write_text("# whole: 0..\nlanes.mac-linux.hana=1\n")
 
         def publish(document: str, key: str, value: str, **_options: str) -> console_tune.Saved:
             _ = conf.path(document).write_text(f"{key}={value}\n")
@@ -1221,13 +1634,13 @@ class ServerReceiptTests(ReviewLinksServerFixture):
               patch.object(console_tune, "publish_build_limit", publish_fixture_limit),
               patch.object(console_tune, "publish_setting", publish)):
             for page, key, value, source in (("settings", "github_unlock_days", "7", accounts),
-                                             ("builds", "enabled.mac-linux", "off", targets)):
+                                             ("machines", "lanes.mac-linux.hana", "2", targets)):
                 with self.subTest(page=page):
                     fields = dict(page=page, key=key, value=value, token=self.server.new_item_token)
-                    if page == "builds":
-                        fields["shown_value"] = "on"
+                    if page == "machines":
+                        fields["shown_value"] = "1"
                     result = repeat(self, self.server, console_tune.PAGE_PATH, urlencode(fields), source.read_bytes,
-                                    refusal=409 if page == "builds" else 200)
+                                    refusal=409 if page == "machines" else 200)
                     self.assertEqual(result, Done({"state": "saved", "live_value": value}))
 
     def test_delete_picture_from_item(self) -> None:

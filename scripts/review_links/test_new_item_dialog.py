@@ -920,13 +920,14 @@ RESTORED_SEND_PROBE = r"""
  const selectedKind = dialog.querySelector('[name="kind"][value="' + kind + '"]');
  const recipient = id => dialog.querySelector('[name="recipient_id"][value="' + id + '"]');
  const cancel = dialog.querySelector('[data-cancel]');
- const sendsAgain = () => dialog.open && send.disabled && send.textContent === 'Sending…' && !cancel.disabled;
+ const sendsAgain = () => dialog.open && send.disabled && send.textContent === 'Sending…' && cancel.disabled &&
+   !dialog.querySelector('[data-close]').disabled;
  let original = JSON.parse(sessionStorage.getItem('test-restored-send') || 'null');
  const http = window.fetch;
  let posted, expired = false;
  const captureChoice = ['renew', 'omit'].includes(scenario);
  const warning = scenario === 'missing-attachment';
- const deferred = warning || ['reopen', 'open', 'unconfirmed'].includes(scenario);
+ const deferred = warning || ['open', 'unconfirmed'].includes(scenario);
  window.fetch = async (path, options) => {
   if (path.startsWith('/console/review/new-item?capture_key=')) {
    return new Response(Uint8Array.from(atob('__PNG__'), c => c.charCodeAt(0)), {headers:{'Content-Type':'image/png'}});
@@ -1018,15 +1019,6 @@ RESTORED_SEND_PROBE = r"""
     check(Boolean(posted.defer_capture), 'The uncertain Bug Send includes a deferred screenshot.');
     original = posted;
     check(dialog.querySelector('[data-later-draft]').hidden, 'A failed send hides separate editing.');
-    if (scenario === 'reopen') {
-     cancel.click();
-     button.click();
-     await ready(() => !!recipient('cargo-liner') && send.textContent === 'Send');
-     check(!words.value, 'Cancel opens a fresh draft.');
-     await http('/results', {method:'POST', body:JSON.stringify(failures)});
-     parent.postMessage('finished', location.origin);
-     return;
-    }
    } else if (!failures.length) {
     if (kind === 'scheduled') {
      const key = 'console.new-item.submitted';
@@ -1165,8 +1157,8 @@ ROW_EVIDENCE_PROBE = r"""
   const selected = () => dialog.querySelector('[name="recipient_id"]:checked')?.value;
   const reason = () => field('[data-owner-reason]');
   const hasProducer = __HAS_PRODUCER__;
-  async function openRow(trigger, data) {
-   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data});
+  async function openRow(trigger, data, laterEvidence) {
+   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data, laterEvidence});
    await until(() => loading().hidden);
   }
   async function save(id, trigger) {
@@ -1180,7 +1172,35 @@ ROW_EVIDENCE_PROBE = r"""
    words().dispatchEvent(new InputEvent('input', {bubbles: true}));
   }
   check(window.reviewNewItem.evidenceLimits.tipEntries === 64, 'The launcher API exposes the evidence limits.');
-  await openRow(first, capture);
+  // A read that ends after the opening gives its values to the same open dialog only.
+  const laterValues = data => {
+   let give;
+   const evidence = new Promise(resolve => { give = resolve; });
+   const chart = {kind: 'field', label: 'Compile · Now', value: '4.0 GiB'};
+   return {evidence, async come(value = {evidence: {...data, tip: [...data.tip, chart]}}) { give(value); await evidence; }};
+  };
+  const hasLaterValues = () => evidence().textContent.includes('Compile · Now');
+  const closedRow = laterValues(capture), failedRead = laterValues(other), firstRow = laterValues(capture);
+  await openRow(first, capture, closedRow.evidence);
+  check(dialog.open && !evidence().hidden && !hasLaterValues(), 'The dialog opens before the later values come.');
+  dialog.querySelector('[data-cancel]').click();
+  await openRow(second, other, failedRead.evidence);
+  await closedRow.come();
+  check(dialog.open && evidence().querySelector('h4').textContent === 'cargo test' && !hasLaterValues(),
+        'Late values of a closed dialog do not change another dialog.');
+  await failedRead.come(null);
+  check(dialog.open && evidence().querySelector('h4').textContent === 'cargo test' && !hasLaterValues(),
+        'A failed read changes nothing.');
+  dialog.querySelector('[data-cancel]').click();
+  const lateRow = laterValues(capture);
+  await openRow(first, capture, lateRow.evidence);
+  dialog.querySelector('[data-cancel]').click();
+  await lateRow.come();
+  check(!document.querySelector('dialog[open]'), 'Late values open no dialog.');
+  await openRow(first, capture, firstRow.evidence);
+  await firstRow.come();
+  check(hasLaterValues() && evidence().querySelector('h4').textContent === 'hana nextest',
+        'The later values come into the evidence of the same open dialog.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'question', 'A row opens a Question.');
   check(selected() === (hasProducer ? 'bob-staff' : undefined), 'The row selects the page owner’s producer when present.');
   check(hasProducer
@@ -1204,7 +1224,9 @@ ROW_EVIDENCE_PROBE = r"""
   check(!words().value && evidence().querySelector('h4').textContent === 'cargo test',
         'Another row opens with its own evidence and an empty draft.');
   dialog.querySelector('[data-cancel]').click();
-  await openRow(first, {...capture, title: 'A newer reading'});
+  const newerRow = laterValues({...capture, title: 'A newer reading'});
+  await openRow(first, {...capture, title: 'A newer reading'}, newerRow.evidence);
+  await newerRow.come();
   check(words().value === 'Why does this step wait?' && evidence().querySelector('h4').textContent === 'hana nextest',
         'Reopen keeps the row draft and its evidence.');
   dialog.querySelector('[name="kind"][value="investigation"]').click();
@@ -1214,10 +1236,14 @@ ROW_EVIDENCE_PROBE = r"""
   check(!dialog.open && send().disabled, 'The outbox retries the saved words with the dialog closed.');
   check(error().hidden && words().value, 'A failed Send keeps the draft and goes again.');
   await saved;
-  await openRow(second, other);
+  const sentRow = laterValues(other);
+  await openRow(second, other, sentRow.evidence);
   if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
-  await save('Q1', second);
+  const sent = save('Q1', second);
+  await sentRow.come();
+  check(!hasLaterValues(), 'Later values do not change a sent item.');
+  await sent;
   document.querySelector('[data-owner-new]').click();
   dialog = document.querySelector('dialog[open]');
   await until(() => loading().hidden);
@@ -1318,9 +1344,9 @@ const whenVisible = element => {
 };
 // The window shows again after a reply without an item ID. The next Send of the same draft waits for finishResend.
 const sendWithoutAnswer = () => new Promise(resolve => {
- const submit = dialog.querySelector('[type="submit"]'), cancel = dialog.querySelector('[data-cancel]');
+ const submit = dialog.querySelector('[type="submit"]'), close = dialog.querySelector('[data-close]');
  const observer = new MutationObserver(() => {
-  if (!dialog.open || !submit.disabled || submit.textContent !== 'Sending…' || cancel.disabled) return;
+  if (!dialog.open || !submit.disabled || submit.textContent !== 'Sending…' || close.disabled) return;
   observer.disconnect();
   check(dialog.querySelector('.new-item-error').hidden, 'A reply without an item ID shows no error.');
   resolve();
@@ -2225,7 +2251,7 @@ async function open() {
  await waitFor(() => loading.hidden);
  if (include.checked) include.click();
 }
-const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled;
+const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-close]').disabled;
 function checkEmpty() {
  check(!selected() && send.disabled && !status.hidden &&
        status.textContent === 'The recipient you chose is not available. Choose a recipient.',
@@ -2423,7 +2449,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
 
         def do_POST(self) -> None:
             if self.path.startswith("/send-hold/") and self.path.endswith("/confirm"):
-                self.response(204, "text/plain", b"")
+                self.send_json(200, {})
                 return
             if self.path == "/restart":
                 self.fixture().token = RESTARTED_TOKEN
@@ -2653,7 +2679,7 @@ class NewItemDialogTests(unittest.TestCase):
         self.check_assignee_choice("retry")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_unfiled_submitted_draft_goes_again_until_cancel(self) -> None:
+    def test_cancel_is_off_until_a_repeated_send_has_its_answer(self) -> None:
         probe = r"""
 const actualFetch = window.fetch;
 const dialog = document.querySelector('#review-new-item');
@@ -2664,8 +2690,9 @@ const button = dialog.querySelector('[type="submit"]');
 const words = dialog.querySelector('textarea');
 const loading = dialog.querySelector('[data-recipients-loading]');
 const failures = [];
-let lookups = 0, posts = 0;
+let lookups = 0, posts = 0, answer = false;
 window.fetch = (url, options) => {
+ if (url.startsWith('/console/save-picture?')) return Promise.resolve(Response.json({result:'stored'}));
  if (url.endsWith('/confirm')) return Promise.resolve(Response.json({}));
  if (url.startsWith('/send-hold/')) return Promise.resolve(Response.json({code:'draft_pending'},
   {status:409,headers:{'X-Send-Hold-Outcome':'result'}}));
@@ -2679,7 +2706,7 @@ window.fetch = (url, options) => {
    const hold = new Headers(options.headers).get('X-Undo-Request');
    return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
   }
-  return Promise.resolve(Response.json({}, {status:503}));
+  return Promise.resolve(answer ? Response.json({id:'Q1'}) : Response.json({}, {status:503}));
  }
  if (url.startsWith('/console/review/new-item')) return Promise.resolve(Response.json({
   token:'fixture', recipients:[{id:'morty',name:'morty',proposal:true}], page_owner:'morty'
@@ -2717,19 +2744,26 @@ async function open() {
       !words.readOnly || words.value !== 'Keep these words.')
    throw new Error('The unfiled draft must go again by itself with the submitted words.');
   if (!dialog.querySelector('.new-item-error').hidden || !dialog.querySelector('[data-later-draft]').hidden ||
-      cancel.disabled || !cancel.getClientRects().length)
-   throw new Error('The window must offer Cancel and show no error.');
+      !cancel.disabled || !cancel.getClientRects().length)
+   throw new Error('Cancel must be off, and the window must show no error.');
   if (await (await stored())?.file.text() !== 'picture') throw new Error('A held refusal lost the picture.');
   cancel.click();
+  if (!dialog.open || sessionStorage.getItem(draftKey) === null) throw new Error('Cancel must do nothing during a Send.');
+  dialog.querySelector('[data-close]').click();
   const sent = posts;
-  await new Promise(resolve => setTimeout(resolve, 2500));
-  if (await stored()) throw new Error('Cancel kept the submitted picture.');
-  if (posts !== sent) throw new Error('Cancel must end the repeated sends.');
-  if (dialog.open || sessionStorage.getItem(draftKey) !== null || sessionStorage.getItem(pointer) !== null)
-   throw new Error('Cancel must clear both saved draft entries.');
+  if (dialog.open) throw new Error('Close must hide the window.');
+  answer = true;
+  const cleared = () => sessionStorage.getItem(draftKey) === null && sessionStorage.getItem(pointer) === null;
+  const last = performance.now()+8000;
+  while (!cleared() && performance.now()<last) await new Promise(resolve => setTimeout(resolve, 20));
+  if (posts <= sent || !cleared()) throw new Error('The hidden window must send until the answer comes.');
+  // The picture goes to the server after the answer.
+  while (await stored() && performance.now()<last) await new Promise(resolve => setTimeout(resolve, 20));
+  if (await stored()) throw new Error('The saved picture stayed in the browser.');
+  const total = posts;
   await open();
-  if (button.textContent !== 'Send' || words.value || lookups !== 1 || posts !== sent)
-   throw new Error('Reopening after Cancel must show a fresh draft without sending.');
+  if (button.textContent !== 'Send' || words.value || cancel.disabled || lookups !== 1 || posts !== total)
+   throw new Error('The next window must show a fresh draft with Cancel on.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -3164,7 +3198,7 @@ const chooseChip = id => {
   check(!send.disabled, 'Send must be available.');
   send.click();
   if (scenario === 'retry') {
-   await observe(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled,
+   await observe(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-close]').disabled,
                  'The Send without an item ID did not wait to go again.');
    const stored = JSON.parse(sessionStorage.getItem(draftKey));
    check(stored.payload.assignee_id === null && posts[0].assignee_id === null,
@@ -3565,7 +3599,7 @@ window.fetch = (path, options) => {
     def test_draft_end_paths_release_the_live_page_capture(self) -> None:
         self._check_capture_lifecycle(
             "cancel-preparation", "cancel-post", "cancel-poll", "undo-send", "undo-cancel",
-            "no-item-id", "already-filed", "list-row", "list-no-row", "cancel-reopen", "error-close",
+            "no-item-id", "already-filed", "list-row", "list-no-row", "cancel-reopen",
             "continuation-compression", "continuation-token",
         )
 
@@ -3682,7 +3716,7 @@ window.fetch = async (path, options = {}) => {
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
-  if (['no-item-id','error-close'].includes(outcome)) return Response.json({});
+  if (outcome === 'no-item-id') return Response.json({});
   if (continuesFiledDraft) {
    heading.textContent = 'Fresh page evidence';
    if (outcome === 'continuation-token') serverToken = 'after-restart';
@@ -3703,7 +3737,8 @@ async function sendWords() {
  await until(() => sends.length > count, 'Send did not reach the server.');
  await until(() => send.form.getAttribute('aria-busy') === 'false' || sendsAgain(), 'Send did not settle.');
 }
-const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && !close.disabled;
+const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && close.disabled &&
+ !dialog.querySelector('[data-close]').disabled;
 async function finishResend(count) {
  await until(() => sends.length === count && send.form.getAttribute('aria-busy') === 'false',
              'The Send did not go again by itself.');
@@ -3838,21 +3873,9 @@ async function checkOtherPage() {
    checkReleased();
    return;
   }
-  if (['no-item-id','error-close'].includes(outcome)) {
+  if (outcome === 'no-item-id') {
    check(dialog.open && notice.hidden && words.readOnly && !upload.signal?.aborted,
          'A reply without an item ID locks the words, shows no error and keeps the capture.');
-   if (outcome === 'error-close') {
-    close.click();
-    check(upload.aborted, 'Cancel after a failed Send aborts the capture.');
-    checkReleased();
-    launch.click();
-    await until(() => dialog.querySelector('[data-recipients-loading]').hidden, 'The new dialog did not load.');
-    check(dialog.open && send.textContent === 'Send' && send.disabled && !words.value,
-          'Reopen shows a fresh draft after Cancel.');
-    check(sends.length === 1, 'Reopen does not send the canceled draft.');
-    close.click();
-    return;
-   }
    await finishResend(2);
    check(JSON.stringify(sends[1].payload) === JSON.stringify(first), 'The repeated Send uses the original request.');
   }
@@ -3982,7 +4005,6 @@ window.fetch = (path, options = {}) => {
         for width, kind, page, scenario in ((1280, "scheduled", "builds", "reload"),
                                            (412, "scheduled", "list", "reload"),
                                            (1152, "bug", "builds", "reload"),
-                                           (1120, "bug", "builds", "reopen"),
                                            (1100, "bug", "builds", "open"),
                                            (1090, "bug", "builds", "unconfirmed"),
                                            (1080, "bug", "builds", "renew"),
@@ -4084,6 +4106,62 @@ window.fetch = async (path, options = {}) => {
         self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_a_send_that_the_browser_cannot_store_says_why_the_dialog_is_closed(self) -> None:
+        probe = r"""
+const failures = [], nativeFetch = window.fetch, store = Storage.prototype.setItem;
+const dialog = document.querySelector('#review-new-item'), words = dialog.querySelector('textarea');
+const send = dialog.querySelector('[type="submit"]'), error = dialog.querySelector('.new-item-error');
+const state = dialog.querySelector('[data-saved-confirmation]');
+const check = (ok, message) => { if (!ok) failures.push(message); };
+const until = async (test, message) => {
+ const end = performance.now() + 8000;
+ while (!test()) {
+  if (performance.now() > end) throw new Error(message);
+  await new Promise(resolve => setTimeout(resolve, 10));
+ }
+};
+let reply;
+window.fetch = async (path, options = {}) => {
+ if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
+ if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc'}]});
+ const item = JSON.parse(options.body);
+ if (!item.request_id || item.page_capture) return Response.json({}, {status:503});
+ return new Promise(resolve => { reply = resolve; });
+};
+Storage.prototype.setItem = function(key, value) {
+ if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+ store.call(this, key, value);
+};
+(async () => {
+ try {
+  document.querySelector('[data-owner-new]').click();
+  await until(() => dialog.querySelector('[name="recipient_id"]:checked'), 'The recipient did not load.');
+  dialog.querySelector('[name="kind"][value="investigation"]').click();
+  dialog.querySelector('[name="include_page"]').click();
+  words.value = 'Keep these words until the server confirms.';
+  words.dispatchEvent(new Event('input', {bubbles:true}));
+  send.click();
+  await until(() => reply, 'The Send did not start.');
+  check(dialog.open && words.disabled, 'The dialog stays closed for changes in view.');
+  check(error.hidden && !state.hidden && state.textContent === 'Sending your words. Keep this page open.',
+        'The closed dialog says why.');
+  reply(Response.json({error:'The server refused this Send.'}, {status:409}));
+  await until(() => !words.disabled, 'The refusal did not open the dialog.');
+  check(state.hidden && !state.textContent && !error.hidden && error.textContent.startsWith('The server refused this Send.'), 'The refusal replaces the reason.');
+  reply = undefined;
+  send.click();
+  await until(() => reply, 'The second Send did not start.');
+  check(!state.hidden && state.textContent === 'Sending your words. Keep this page open.', 'The second wait shows the line.');
+  reply(Response.json({id:'I1',key:'investigation/owner/I1'}));
+  await until(() => !dialog.open, 'The accepted Send did not close the dialog.');
+  check(state.hidden && !state.textContent, 'The line goes away after the accepted Send.');
+ } catch (error) { failures.push(String(error)); }
+ await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_recovers_two_unresolved_drafts_after_reload(self) -> None:
         page = bug_fixture_page(script=TWO_LIST_DRAFTS_PROBE).replace(
             b'data-page-owner="review"', b'data-page-owner="list"')
@@ -4160,12 +4238,14 @@ window.fetch = async (path, options = {}) => {
                          (review_submissions.SubmissionKind.QUESTION, producer_id, ""))
         self.assertNotEqual(other.request_id, request.request_id)
         assert isinstance(other.evidence, new_item_dialog.BuildStepEvidence)
-        self.assertEqual(other.evidence.step_id, "other-step")
+        # The item was sent before its later values came.
+        self.assertEqual((other.evidence.step_id, other.evidence.tip), ("other-step", ()))
         for wire in fixture.wire_posts:
             self.assertNotIn("page", wire)
             self.assertNotIn("capture_key", wire)
         assert isinstance(request.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual((request.evidence.step_id, request.evidence.memory.free_text), ("build-step-50", "17.9 GiB"))
+        self.assertEqual(request.evidence.tip[-1], new_item_dialog.TipField("Compile · Now", "4.0 GiB"))
         with patch.dict(os.environ, fixture.environment()):
             saved, = investigation.records(producer_id)
         assert isinstance(saved.submission, new_item_dialog.ReviewSubmission)

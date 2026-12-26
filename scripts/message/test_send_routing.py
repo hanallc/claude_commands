@@ -40,7 +40,7 @@ from scripts.lib.socket_test_support import short_socket_directory
 from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed, real_exit_codes
 from scripts.message import review_hold, send, send_later
 from scripts.message import failed_lookup
-from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
+from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT, HandoffWait
 from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
 from scripts.lib import conf, operation_deadline, process_start, models_registry, peer_reach
@@ -1413,6 +1413,31 @@ class SendTests(SendFixture):
                 self.release_producer_batch(at + timedelta(seconds=120))
                 self.assertEqual(self.relayed, delivered)
                 self.relayed.clear()
+
+    def test_urgent_send_reaches_a_producer_at_once_while_nate_types(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+        before = "Report before nate types."
+        after = "Report while nate types."
+        self.assertEqual(self.send_producer(before).outcome, "kept")
+        original, = FakeProducerTimers(self.root).active_callbacks()
+        review_hold.record_user_prompt(key, at.timestamp() + 57)
+        self.run_producer_callback(at + timedelta(seconds=60), original)
+        self.assertEqual(self.relayed, [])
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=62)):
+            self.assertEqual(self.send_producer(after).outcome, "kept")
+            self.assertEqual(self.relayed, [])
+            result = self.send_producer("Check the build.", "--urgent")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        urgent, = self.relayed
+        self.assertTrue(send.agent_text(urgent, via_relay=True).startswith("URGENT:"))
+        self.assertEqual(urgent.text.count("Check the build."), 1)
+        batch = self.batch_text(urgent)
+        self.assertEqual(batch.count(before), 1)
+        self.assertEqual(batch.count(after), 1)
+        self.release_producer_batch(at + timedelta(seconds=120))
+        self.assertEqual(self.relayed, [urgent])
 
     def test_a_producer_group_costs_one_transport_call_and_keeps_sent_order(self) -> None:
         at = self.producer_batch()
@@ -4746,6 +4771,338 @@ class PaneWorkerMessageTests(unittest.TestCase):
         gone, = (row for row in rows if row.get("kept_event") == "removed")
         self.assertIn("accepted", str(gone["text"]))
         self.assertIn("worker left the staff", str(gone["detail"]))
+
+    def result_without_readers(
+        self, holder: staff.StaffRow, *, text: str = "Detached run: no-reader\nResult: PASS", result_details: str = "",
+        result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS,
+    ) -> tuple[staff.StaffRow, Path, mock.Mock]:
+        """Queue a result. Then the staff has only the holder of the notices. Read each other row before this call."""
+        worker, _, _ = self.live_codex_worker()
+        send.queue_run_result(worker.id, "no-reader", text, result_details=result_details, result_pass=result_pass)
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=holder))
+        _ = self.enterContext(redirect_stderr(io.StringIO()))
+        authority = self.enterContext(mock.patch.object(staff, "authority_snapshot"))
+        authority.return_value = staff.StaffSnapshot((holder,))
+        return worker, send.queue_path(send.staff_queue_key(worker.id)), authority
+
+    def take_result_notice(self) -> None:
+        """Deliver the only notice to its holder."""
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(self.row_id)))
+        self.assertIn("Result: PASS", notice["text"])
+        self.assertTrue(send.once_accepted(notice["key"] or ""), "the queue marks the key before the delivery")
+        with mock.patch.object(send, "send_kept", return_value=send.Result("sent", "OK")) as deliver:
+            self.assertEqual(send.deliver_kept(self.row_id), 0)
+        deliver.assert_called_once()
+
+    def check_result_stays_with_stopped_tries(self, queue: Path) -> None:
+        for _ in range(2):
+            send.check_result_timers()
+        entry, = send.read_queue(queue)
+        self.assertIn("Result: PASS", entry["text"])
+        self.assertTrue(entry.get("tries_stopped"))
+        self.assertFalse(send.needs_release(entry))
+
+    def check_result_ends_after_its_notice(self, worker: staff.StaffRow, queue: Path) -> None:
+        with mock.patch.object(send, "queue_reader_notice", wraps=send.queue_reader_notice) as request:
+            for _ in range(3):
+                send.check_result_timers()
+                _ = send.deliver_kept(worker.id)
+            send.check_result_timers()
+        request.assert_called_once()
+        self.check_result_stays_with_stopped_tries(queue)
+        self.take_result_notice()
+        send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+        rows = [cast(dict[str, object], json.loads(line)) for line in (send.STATE / "log.jsonl").read_text().splitlines()]
+        removed, = (row for row in rows if row.get("kept_event") == "removed")
+        self.assertIn("Result: PASS", str(removed["text"]))
+        self.assertIn("The worker and the director left the staff.", str(removed["detail"]))
+
+    def test_a_result_with_a_pass_ends_after_the_notice_holder_has_it(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row, result_pass=send.LinkedResultPass("fixture-pass"))
+        entry, = send.read_queue(queue)
+        self.assertEqual(entry.get("result_pass"), "fixture-pass")
+        self.check_result_ends_after_its_notice(worker, queue)
+
+    def test_a_result_without_a_pass_ends_after_the_notice_holder_has_it(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        entry, = send.read_queue(queue)
+        self.assertNotIn("result_pass", entry)
+        self.assertTrue(send.active_kept(entry))
+        self.check_result_ends_after_its_notice(worker, queue)
+
+    def test_a_result_that_the_worker_read_ends_after_the_notice_holder_has_it(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        with send.locked():
+            row, = send.result_rows_locked(queue)
+            assert isinstance(row, send.ReadableQueueRow)
+            row.message["worker_delivery"] = "consumed"
+            _ = row.message.pop("kept_after_busy", None)
+            send._rewrite_queue(queue, [send._new_queue_row(row.message)])  # pyright: ignore[reportPrivateUsage]
+        entry, = send.read_queue(queue)
+        self.assertNotIn("duty_due", entry)
+        self.assertEqual(entry.get("director_delivery"), "pending")
+        self.check_result_ends_after_its_notice(worker, queue)
+
+    def test_a_delivered_notice_ends_a_result_only_when_no_reader_can_return(self) -> None:
+        holder, director = self.row, self.fixture.parent
+        worker, queue, authority = self.result_without_readers(holder)
+        gone = staff.StaffSnapshot((holder,))
+        _ = send.deliver_kept(worker.id)
+        self.take_result_notice()
+        saved = queue.read_bytes()
+        kept = {
+            "the director is on the staff": staff.StaffSnapshot((holder, director)),
+            "the worker is on the staff": staff.StaffSnapshot((holder, worker)),
+            "the staff record is incomplete": replace(gone, completeness=staff.StaffCompleteness.INCOMPLETE),
+            "the retirement of the director is open": replace(gone, pending_retire=(director.id,)),
+            "the retirement of the worker is open": replace(gone, pending_retire=(worker.id,)),
+        }
+        for case, membership in kept.items():
+            with self.subTest(case):
+                authority.return_value = membership
+                send.check_result_timers()
+                self.assertEqual(queue.read_bytes(), saved)
+        authority.return_value = gone
+        authority.side_effect = staff.StaffUnreadable("The staff record is unreadable.")
+        send.check_result_timers()
+        self.assertEqual(queue.read_bytes(), saved, "the staff record is unreadable")
+        authority.side_effect = None
+        entry, = send.read_queue(queue)
+        address = send.staff_queue_key(director.id)
+        copy = send.Message(address, "send.py", "Run result", entry["text"], send.RESULT_HANDOFF + entry.get("kept_id", ""),
+                            once_per_key=True, result_context=send.handoff_context(entry))
+        send.enqueue(copy, "The director is busy.", send.now(), recipient=send.StableRecipient(address), membership=gone,
+                     kept_after_busy=True)
+        send.check_result_timers()
+        self.assertEqual(queue.read_bytes(), saved, "a copy waits for the director")
+        send.queue_path(address).unlink()
+        with mock.patch.object(send, "read_key_states", side_effect=ValueError("The message keys are damaged.")):
+            send.remove_results_without_readers({queue})
+        entry, = send.read_queue(queue)
+        self.assertTrue(entry.get("tries_stopped"), "no delivery is known if the message keys are unreadable")
+        send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+
+    def test_stopped_tries_start_again_when_a_reader_returns(self) -> None:
+        holder, director = self.row, self.fixture.parent
+        worker, queue, authority = self.result_without_readers(holder)
+        gone = staff.StaffSnapshot((holder,))
+        _ = send.deliver_kept(worker.id)
+        for reader in ("director", "worker"):
+            with self.subTest(reader=reader):
+                authority.return_value = gone
+                send.check_result_timers()
+                entry, = send.read_queue(queue)
+                self.assertTrue(entry.get("tries_stopped"))
+                self.assertFalse(send.needs_release(entry))
+                if reader == "director":
+                    authority.return_value = staff.StaffSnapshot((holder, director))
+                    send.check_result_timers()
+                else:
+                    send.resume_run_results(worker.id)
+                entry, = send.read_queue(queue)
+                self.assertNotIn("tries_stopped", entry)
+                self.assertTrue(send.needs_release(entry))
+                self.assertEqual(send.active_kept(entry), reader == "worker")
+
+    def test_a_result_notice_has_the_exit_status_and_the_log_path(self) -> None:
+        worker, _, _ = self.result_without_readers(
+            self.row, text="The report is ready.", result_details="Exit status: 1\nLog: /fixture/no-reader.log")
+        _ = send.deliver_kept(worker.id)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(self.row_id)))
+        for line in ("The report is ready.", "Exit status: 1", "Log: /fixture/no-reader.log"):
+            self.assertEqual(notice["text"].count(line), 1, line)
+
+    def test_a_manual_retire_of_the_notice_keeps_the_result_and_sends_no_new_notice(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        address = send.staff_queue_key(self.row_id)
+        notice, = send.read_queue(send.queue_path(address))
+        self.assertEqual(send.retire(address, "send.py", notice["key"] or ""), 1)
+        for _ in range(3):
+            send.check_result_timers()
+            _ = send.deliver_kept(worker.id)
+        self.assertFalse(send.read_queue(send.queue_path(address)))
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def check_pause_file_keeps_the_result(self, queue: Path, hold: review_hold.DirectorPauseHold) -> None:
+        """The pause file has the only copy of the notice."""
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(hold.identity))))
+        self.assertIn("Result: PASS", hold.path.read_text(encoding="utf-8"))
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_a_notice_in_the_pause_file_of_its_holder_keeps_the_result(self) -> None:
+        holder = fixture_member("producer", name="notice-holder")
+        worker, queue, authority = self.result_without_readers(holder)
+        _ = send.deliver_kept(worker.id)
+        pause = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
+        authority.return_value = staff.StaffSnapshot((replace(holder, paused=pause),))
+        self.assertEqual(send.pending(send.staff_queue_key(holder.id)), "")
+        self.check_pause_file_keeps_the_result(queue, review_hold.DirectorPauseHold(
+            holder.id, pause.resume_key(holder.id), review_hold.PausedDirector()))
+
+    def test_a_pause_during_the_notice_delivery_keeps_the_result(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        hold = review_hold.DirectorPauseHold(self.row_id, f"agents-resume:{self.row_id}:first", review_hold.PausedDirector())
+
+        def pause(entry: send.QueuedMessage, receipt: str) -> send.Result:
+            message = send.Message(entry["to"], entry["from"], entry["summary"], entry["text"], receipt, once_per_key=True)
+            held = review_hold.ReviewMessage(message.sender, send.now().timestamp(), message.text, key=receipt, once_per_key=True)
+            hold.keep((review_hold.PauseHeldMessage.incoming(held),), held.sent)
+            send.record_acceptance(message, send.now(), wait=HandoffWait.RESUME, resume_key=hold.continuation_key)
+            return send.PauseHandoff("kept", f"held in {hold.path}")
+
+        with mock.patch.object(send, "send_kept", side_effect=pause):
+            self.assertEqual(send.deliver_kept(self.row_id), 0)
+        self.check_pause_file_keeps_the_result(queue, hold)
+
+    def test_a_result_ends_after_the_holder_reads_the_notice_from_the_queue(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        self.assertIn("Result: PASS", send.pending(send.staff_queue_key(self.row_id)))
+        send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+
+    def test_a_notice_that_the_queue_read_cannot_print_keeps_the_result(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        address = send.staff_queue_key(self.row_id)
+        with (redirect_stdout(io.StringIO()) as printed,
+              mock.patch.object(printed, "write", side_effect=OSError("fixture print failure")),
+              self.assertRaisesRegex(OSError, "fixture print failure")):
+            _ = send.pending(address, emit=True)
+        notice, = send.read_queue(send.queue_path(address))
+        self.assertIn("Result: PASS", notice["text"])
+        self.assertNotIn("notice_delivered", send.read_key_states()[notice["key"] or ""])
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_a_result_that_the_worker_reads_stays_if_the_timer_stops_the_tries_during_the_print(self) -> None:
+        holder = self.row
+        worker, queue, authority = self.result_without_readers(holder)
+        _ = send.deliver_kept(worker.id)
+
+        def stop_tries(text: str) -> int:
+            # The timer read the staff before the worker returned.
+            authority.return_value = staff.StaffSnapshot((holder,))
+            send.check_result_timers()
+            entry, = send.read_queue(queue)
+            self.assertTrue(entry.get("tries_stopped"))
+            return len(text)
+
+        authority.return_value = staff.StaffSnapshot((holder, worker))
+        reader = send.CodexQueueOwner(str(worker.current_session))
+        with redirect_stdout(io.StringIO()) as printed, mock.patch.object(printed, "write", side_effect=stop_tries):
+            self.assertIn("Result: PASS", send.pending(reader, emit=True))
+        entry, = send.read_queue(queue)
+        self.assertEqual(entry.get("worker_delivery"), "consumed")
+        authority.return_value = staff.StaffSnapshot((holder, worker))
+        send.check_result_timers()
+        entry, = send.read_queue(queue)
+        self.assertTrue(send.needs_release(entry), "the tries start again for the worker that returned")
+
+    def test_a_result_stays_if_the_timer_stops_the_tries_during_the_arrival_warning(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        entry, = send.read_queue(queue)
+        with send.key_states() as states:
+            # An earlier try sent the message and stopped before it saved the warning.
+            states[entry.get("kept_receipt", "")] = {"last": {}, "arrival": codex_daemon.encode_arrival(
+                codex_daemon.UnknownClient("scan timeout", "codex-impl"))}
+
+        def stop_tries(*_arguments: object, **_options: object) -> bool:
+            send.check_result_timers()
+            return True
+
+        with mock.patch.object(send, "save_arrival_warnings", side_effect=stop_tries) as warn:
+            _ = send.deliver_kept(worker.id)
+        warn.assert_called_once()
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_a_result_ends_after_the_alternate_reader_has_the_notice(self) -> None:
+        holder, alternate = self.row, fixture_member("producer", name="alternate-reader")
+        worker, queue, authority = self.result_without_readers(holder)
+        authority.return_value = staff.StaffSnapshot((holder, alternate))
+
+        def duty_holder(_membership: staff.StaffSnapshot, duty: staff.Duty) -> staff.StaffRow:
+            return {staff.Duty.MESSAGE_OWNER_NOTICES: holder, staff.Duty.UNROUTED_ALERTS: alternate}[duty]
+
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", side_effect=duty_holder))
+        _ = send.deliver_kept(worker.id)
+        with mock.patch.object(send, "send_kept", return_value=send.Result("refused", "The holder refused the notice.")):
+            for _ in range(send.delivery_copy_limit()):
+                _ = send.deliver_kept(holder.id)
+        self.check_result_stays_with_stopped_tries(queue)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(alternate.id)))
+        self.assertTrue((notice["key"] or "").startswith("missing-recipient:alternate:"))
+        with mock.patch.object(send, "send_kept", return_value=send.Result("sent", "OK")):
+            self.assertEqual(send.deliver_kept(alternate.id), 0)
+        send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+
+    def test_a_result_stays_while_no_member_holds_the_notices(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        with mock.patch.object(staff, "require_duty_holder", side_effect=staff.StaffRefused("No staff row holds the duty.")):
+            _ = send.deliver_kept(worker.id)
+            self.check_result_stays_with_stopped_tries(queue)
+
+    def test_a_result_ends_after_a_receipt_proves_an_earlier_notice_delivery(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        with mock.patch.object(send, "recover_relay_body", return_value=True):
+            self.assertEqual(send.deliver_kept(self.row_id), 0)
+        send.check_result_timers()
+        self.assertFalse(send.read_queue(queue))
+
+    def test_a_skipped_notice_without_proof_of_delivery_keeps_the_result(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        with mock.patch.object(send, "send_kept", return_value=send.Result("skipped", send.ONCE_ACCEPTED)):
+            self.assertEqual(send.deliver_kept(self.row_id), 0)
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(self.row_id))))
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_an_uncertain_notice_delivery_keeps_the_result(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        uncertain = send.UncertainRelayDelivery("failed", "The relay has no receipt.")
+        with mock.patch.object(send, "send_kept", return_value=uncertain) as deliver:
+            for _ in range(send.delivery_copy_limit()):
+                _ = send.deliver_kept(self.row_id)
+        self.assertEqual(deliver.call_count, send.delivery_copy_limit())
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_a_notice_with_an_unsure_arrival_keeps_the_result(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        unsure = send.Result("sent", "OK", arrival=codex_daemon.UnknownClient("scan timeout", "notice-holder"))
+        with mock.patch.object(send, "send_kept", return_value=unsure) as deliver:
+            self.assertEqual(send.deliver_kept(self.row_id), 0)
+        deliver.assert_called_once()
+        self.check_result_stays_with_stopped_tries(queue)
+
+    def test_an_old_notice_without_a_delivery_mark_stops_the_tries_and_keeps_the_result(self) -> None:
+        worker, queue, _ = self.result_without_readers(self.row)
+        _ = send.deliver_kept(worker.id)
+        address = send.staff_queue_key(self.row_id)
+        notice, = send.read_queue(send.queue_path(address))
+        send.queue_path(address).unlink()
+        self.assertTrue(send.once_accepted(notice["key"] or ""))
+        with send.locked():
+            row, = send.result_rows_locked(queue)
+            assert isinstance(row, send.ReadableQueueRow)
+            for field in ("kept_after_busy", "duty_due"):
+                _ = row.message.pop(field, None)
+            send._rewrite_queue(queue, [send._new_queue_row(row.message)])  # pyright: ignore[reportPrivateUsage]
+        entry, = send.read_queue(queue)
+        self.assertEqual(entry.get("director_delivery"), "pending")
+        for _ in range(3):
+            send.check_result_timers()
+            _ = send.deliver_kept(worker.id)
+        self.assertFalse(send.read_queue(send.queue_path(address)), "no second notice")
+        self.check_result_stays_with_stopped_tries(queue)
 
     def test_expired_run_result_logs_director_handoff_without_worker_delivery(self) -> None:
         worker, pane, observed = self.live_codex_worker()

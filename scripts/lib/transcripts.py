@@ -1,8 +1,9 @@
 """Find transcript folders and open plain and compressed transcripts."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import S_ISDIR
@@ -11,9 +12,10 @@ import os
 import pwd
 import re
 import subprocess
+import sys
 import tempfile
 import time
-from typing import BinaryIO, TypedDict, cast
+from typing import IO, BinaryIO, TypedDict, cast
 
 
 class ContentBlock(TypedDict, total=False):
@@ -229,6 +231,16 @@ def in_account_projects(source: Path) -> bool:
     return projects.name == "projects" and account.name.startswith(".claude") and account.parent == home
 
 
+def in_codex_account_sessions(source: Path, thread: str) -> bool:
+    """Whether a resolved path is the rollout of the thread in a Codex account in the password-file home."""
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    if not source.is_relative_to(home):
+        return False
+    folders = source.relative_to(home).parts[:-1]
+    return (len(folders) == 5 and folders[0].startswith(".codex") and folders[1] == "sessions"
+            and bool(thread) and source.name.startswith("rollout-") and source.name.endswith(f"-{thread}.jsonl"))
+
+
 def transcript_source(path: Path) -> Path:
     if path.suffix == ".zst":
         return path
@@ -316,8 +328,28 @@ def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Gener
         yield stream
 
 
-def compressed_transcript_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
-    """Read compressed transcript lines in order through a pipe."""
+@dataclass(frozen=True)
+class ByteRange:
+    """A part of the plain text of a transcript, from the start of one line to the end of a line."""
+
+    start: int = 0
+    end: int = sys.maxsize
+
+
+WHOLE_FILE = ByteRange()
+
+
+def _lines_before(stream: IO[bytes], offset: int, end: int) -> Iterator[bytes]:
+    """Yield each line that ends at or before the end. The stream is at the offset."""
+    for line in stream:
+        offset += len(line)
+        if offset > end:
+            return
+        yield line
+
+
+def compressed_transcript_lines(path: Path, *, offset: int = 0, end: int = sys.maxsize) -> Generator[bytes]:
+    """Read compressed transcript lines in order through a pipe. An early end stops the decoder."""
     command = ["zstd", "-q", "-d", "-c"]
     with path.open("rb") as source, subprocess.Popen(
         command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -328,27 +360,48 @@ def compressed_transcript_lines(path: Path, *, offset: int = 0) -> Generator[byt
                 from scripts.lib import operation_deadline
 
                 # Blocks skip the prefix at the speed of the decoder.
-                while offset and (block := decoder.stdout.read(min(offset, 1 << 20))):
+                output: IO[bytes] = decoder.stdout
+                left = offset
+                while left and (block := output.read(min(left, 1 << 20))):
                     operation_deadline.check()
-                    offset -= len(block)
+                    left -= len(block)
+            if end < sys.maxsize:
+                yield from _lines_before(decoder.stdout, offset, end)
+                return
             yield from decoder.stdout
         if status := decoder.wait():
             raise subprocess.CalledProcessError(status, command)
 
 
-def transcript_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
+def transcript_lines(path: Path, *, offset: int = 0, end: int = sys.maxsize) -> Generator[bytes]:
     """Yield plain or compressed transcript lines without writing a file."""
     source = transcript_source(path)
     if source.suffix == ".zst":
         try:
-            yield from compressed_transcript_lines(source, offset=offset)
+            yield from compressed_transcript_lines(source, offset=offset, end=end)
         except subprocess.CalledProcessError as error:
             raise OSError(f"Cannot decompress transcript {source}: {error}") from error
         return
     with source.open("rb") as stream:
         if offset:
             _ = stream.seek(offset)
-        yield from stream
+        yield from stream if end == sys.maxsize else _lines_before(stream, offset, end)
+
+
+def transcript_lines_from_end(path: Path) -> Iterator[bytes]:
+    """Read newest entries first without loading the whole conversation."""
+    with open_transcript(path) as stream:
+        offset = stream.seek(0, os.SEEK_END)
+        pending = b""
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            _ = stream.seek(offset)
+            lines = (stream.read(size) + pending).split(b"\n")
+            pending = lines[0]
+            yield from reversed(lines[1:])
+        if pending:
+            yield pending
 
 
 def compress_transcript(path: Path, output: BinaryIO) -> int:

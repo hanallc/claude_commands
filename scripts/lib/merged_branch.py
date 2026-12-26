@@ -1,7 +1,7 @@
 """Read branch tips and check their Git ancestry."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
 import os
@@ -75,9 +75,13 @@ class AdvertisedHeads:
     """The heads that each origin URL advertises, read once for a scan of many branches.
 
     A later push can make a read tip old. An origin deletion still checks its tip with a lease.
+    A timeout is the limit in seconds of each Git command that reads or checks the tips.
+    timed_out tells if a read of origin reached that limit.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, timeout: float | None = None) -> None:
+        self.timeout: float | None = timeout
+        self.timed_out: bool = False
         self._heads: dict[str, dict[str, str]] = {}
 
     def tip(self, run: git_merge_tree.GitRunner, ref: str, origin: str) -> str:
@@ -216,7 +220,14 @@ def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str, heads: Adverti
 
 
 class NotReached(ValueError):
-    """A branch tip that the target branch does not contain."""
+    """The branch tips that the target commit does not contain, each one with the name of its place."""
+
+    def __init__(self, label: str, tips: Sequence[tuple[str, str]], target: str) -> None:
+        sides = ", ".join(side for side, _ in tips)
+        super().__init__(f"work has not reached {label} ({sides}): {', '.join(dict.fromkeys(tip for _, tip in tips))}")
+        self.label: str = label
+        self.tips: Sequence[tuple[str, str]] = tips
+        self.target: str = target
 
 
 def main_proof_git(run: git_merge_tree.GitRunner) -> git_merge_tree.GitRunner:
@@ -270,9 +281,7 @@ def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: 
     targets = RetirementTargets(run, "" if on_main else tips.fetch_url)
     unmerged = [(source, tip) for source, tip in tips.commits() if not is_merged(run, tip, targets.with_main((target,)))]
     if unmerged:
-        sides = ", ".join(source for source, _ in unmerged)
-        commits = ", ".join(dict.fromkeys(tip for _, tip in unmerged))
-        raise NotReached(f"work has not reached {label} ({sides}): {commits}")
+        raise NotReached(label, unmerged, target)
 
 
 def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "",

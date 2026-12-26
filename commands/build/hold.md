@@ -53,15 +53,20 @@ Other CI requests stay queued until release.
 2. Add `--keep <pid>` for an additional run that must continue.
 3. Use `YYYY-MM-DDTHH:MM` instead of `HH:MM` for a later date.
 
-On natedev, the command keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
+A drain that starts a hold discovers the runs to keep.
+On natedev, it keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
 A gate holds work when it has a cargo child, an admission reservation, a live Mac or AWS claim, or a remote waiter.
-On an SSH target, the command keeps runs that started a step there.
+On an SSH target, it keeps runs that started a step there.
 On the Mac and its Linux guest, a saved launch permission identifies a started run even between steps.
 A direct claim keeps its owner's run.
 Every `verify.sh` call and step of a kept run finishes. A step with no recorded run keeps its outermost gate or its runner.
-The command publishes the hold and repeats discovery before it starts the enforcer.
-The second discovery adds only processes whose boot-relative start ticks do not exceed the publication bound.
-A concurrent release ends the command without restoring the hold.
+The first drain publishes the hold and repeats discovery before it starts the enforcer.
+The second discovery adds only processes that started before the publication bound.
+A release during the second discovery ends the command without restoring the hold.
+If the first drain stops before it prints its `is draining` line, release the hold and drain again.
+A drain by a holder that already has a hold on the target, also a clear hold, is a renewal.
+A renewal does no discovery. It keeps the runs that the hold already keeps and each `--keep`.
+A run that started during the hold waits for the release, unless `--keep` names it.
 Kept runs finish.
 A gate that only waits in the queue is not kept: it waits for the release like new work.
 New work for the named target waits until release.
@@ -95,6 +100,7 @@ At that time, the hold ends by itself and the enforcer sends the holder one mess
 To end the hold earlier, release it.
 To renew without a gap, repeat the same command before the hold ends.
 Give a new end time at most 2 hours from the renewal.
+"Drain existing work" gives the runs that a drain renewal keeps.
 `quiet` waits up to ten minutes for every user's cargo and compiler processes to end.
 Load alone does not delay it.
 Exit 1 names remaining builds by user.
@@ -106,7 +112,7 @@ Another holder keeps the target held.
 The enforcer exits after the last holder file disappears.
 Release skips a recipient when it confirms that both the staff row and the session are absent.
 Release lists a missing session with a staff row under `Not reached`.
-The sender skips closed Codex workers with no route. Their next assignment resumes them.
+The sender skips closed Codex workers with no route. Their next assignment starts them.
 On `No hold cycle: broadcast this release to every session.`, use `/notify_top_level --here`.
 On `Not reached, tell them yourself: ...`, tell each named session.
 `release --resume` completes pending notices only when no holder file remains.

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from scripts.style import style_reader
+from scripts.style.style_reader_test_support import candidates, latest_held, listed_sites, repeated
+from scripts.style.ledger_migrations_test_support import MIGRATIONS
 from scripts.berth import work_name
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import ticket_owner_id
@@ -21,17 +24,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
-from functools import lru_cache
 from typing import IO, cast, final
 from unittest import mock
-from scripts.style import rules, candidate_generators
-from scripts.style import style_config, style_footprint, style_ledger
-from scripts.style.refill_facts import RefillFacts
-from scripts.style.refill_inputs import RefillInputs
+from scripts.style import rules
+from scripts.style import style_ledger
 from scripts.style.approved_renames import AppliedInCode
 
 
-from scripts.style.ledger_test_support import (remove_generation_schema, LedgerTestCase, LedgerStatus, PARENT_FILE, style_unit_id)
+from scripts.style.ledger_test_support import (LEDGER_GUARDS, remove_generation_schema, remove_ledger_guards, LedgerTestCase,
+                                               LedgerStatus, PARENT_FILE, style_unit_id)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct import phase_reservation, recorder_state
 from scripts.lib import berth_board, unit_runs
@@ -43,22 +44,6 @@ from scripts.style.style_plan_test_support import StylePlanFixture
 
 @final
 class StyleLedgerRecordsTests(LedgerTestCase):
-    def test_path_attributes_classify_meta_roles_and_nested_cfg_attr_payloads(self) -> None:
-        from scripts.style.style_ledger import _path_attributes  # pyright: ignore[reportPrivateUsage]
-        data = ('#[cfg(path = "predicate.rs")] fn f() {} '
-                '#[cfg_attr(path = "predicate.rs", allow(dead_code))] fn g() {} '
-                '#[custom(path = "argument.rs")] fn h() {} '
-                '#[path::metadata(path = "argument.rs")] fn j() {}')
-        self.assertEqual(_path_attributes("src/lib.rs", data.encode()), ())
-        source = ('#[cfg_attr(path = "predicate.rs", '
-                  'cfg_attr(all(), path = "child.rs"))] mod child; '
-                  '#[path="direct.rs"] mod direct; '
-                  '#[r#path="raw.rs"] mod raw;')
-        mounts = _path_attributes("src/lib.rs", source.encode())
-        self.assertEqual(mounts, (style_ledger.MountedFile("src/lib.rs", ("src/child.rs",)),
-                                 style_ledger.MountedFile("src/lib.rs", ("src/direct.rs",)),
-                                 style_ledger.MountedFile("src/lib.rs", ("src/raw.rs",))))
-
     def test_private_rule_scope_nests_and_restores_after_interruption(self) -> None:
         rule_id = self.rule("private-rules")
         private, nested = self.root / "private", self.root / "nested"
@@ -124,48 +109,16 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                 if name == "ambiguous":
                     self.assertIn("is ambiguous", refused.exception.stderr)
 
-        samples = ("", "one", "one\n", "one\r\ntwo\rthree\n", "first\u2028second\n", "one")
-        paths = tuple(f"line-count-{index}.txt" for index in range(len(samples)))
-        for path, text in zip(paths, samples):
-            self.write(path, text)
-        counted_tip = self.commit("Line counts")
-        with self.ledger() as ledger:
-            _ = ledger._tip(counted_tip)  # pyright: ignore[reportPrivateUsage]
-            with mock.patch.object(style_ledger, "blob_contents", wraps=style_ledger.blob_contents) as batch:
-                counts = ledger.line_counts(counted_tip, paths)
-                self.assertEqual(counts, {path: len(text.splitlines()) for path, text in zip(paths, samples)})
-                batch.assert_called_once()
-            with mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected Git process")):
-                self.assertEqual(ledger.line_counts(counted_tip, paths), counts)
-            with closing(sqlite3.connect(ledger.database)) as connection:
-                stored = cast(tuple[int], connection.execute("SELECT COUNT(*) FROM refill_objects").fetchone())[0]
-                self.assertEqual(stored, len(set(samples)))
-        # Stored lengths survive a new ledger handle.
-        with self.ledger() as ledger:
-            self.assertEqual(ledger.line_counts(counted_tip, paths), counts)
-        self.write("invalid-lines.txt", "")
-        _ = (self.repo / "invalid-lines.txt").write_bytes(b"\xff")
-        invalid_tip = self.commit("Invalid source encoding")
-        with self.ledger() as ledger, self.assertRaises(UnicodeDecodeError):
-            _ = ledger.line_counts(invalid_tip, ("invalid-lines.txt",))
-
-        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
-            facts = RefillFacts(connection, str(self.repo / ".git"), "inventory")
-            inputs = RefillInputs(self.repo, tree, facts)
-            self.assertEqual(inputs.entries, inventory)
-            connection.commit()
-            with mock.patch.object(RefillInputs, "read_trees", side_effect=AssertionError("unchanged subtree")):
-                self.assertEqual(RefillInputs(self.repo, tree, facts).entries, inventory)
-            object_path = self.git("rev-parse", "--git-path", f"objects/{tree[:2]}/{tree[2:]}")
-            tree_file = self.repo / object_path
-            content = tree_file.read_bytes()
-            tree_file.unlink()
-            try:
-                with self.assertRaises(style_ledger.GitReadFailed):
-                    _ = RefillInputs(self.repo, tree, facts)
-            finally:
-                _ = tree_file.write_bytes(content)
-            self.assertEqual(RefillInputs(self.repo, tree, facts).entries, inventory)
+        object_path = self.git("rev-parse", "--git-path", f"objects/{tree[:2]}/{tree[2:]}")
+        tree_file = self.repo / object_path
+        content = tree_file.read_bytes()
+        tree_file.unlink()
+        try:
+            with self.assertRaisesRegex(style_ledger.CheckCouldNotRun, tree):
+                _ = style_ledger.tree_entries(self.repo, tree)
+        finally:
+            _ = tree_file.write_bytes(content)
+        self.assertEqual(style_ledger.tree_entries(self.repo, tree), inventory)
 
     def test_metadata_only_rule_edit_accepts_pin_and_keeps_cell_current_but_body_edit_does_not(self) -> None:
         rule_id = self.rule("metadata")
@@ -410,7 +363,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         ledger.ticket_checkpoint("9", self.initial_tip)
         schema = {"bulk_workspace_tickets", "bulk_workspace_batch", "ticket_predecessors", "ticket_counter"}
         with closing(sqlite3.connect(ledger.database)) as fresh:
-            self.assertEqual(fresh.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(fresh.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             names = cast(list[tuple[str]], fresh.execute("SELECT name FROM sqlite_master").fetchall())
             self.assertTrue(schema.issubset({row[0] for row in names}))
             self.assertNotIn("tickets_one_assigned", {row[0] for row in names})
@@ -438,7 +391,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                     with style_ledger.Ledger(self.repo, database):
                         pass
                 with closing(sqlite3.connect(database)) as copy:
-                    self.assertEqual(copy.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+                    self.assertEqual(copy.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
                     names = cast(list[tuple[str]], copy.execute("SELECT name FROM sqlite_master").fetchall())
                     self.assertTrue(schema.issubset({row[0] for row in names}))
                     self.assertNotIn("tickets_one_assigned", {row[0] for row in names})
@@ -447,7 +400,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                     self.assertEqual(copy.execute("SELECT * FROM bulk_workspace_tickets").fetchall(),
                                      [("9", "existing-batch")] if version == 26 else [])
                     for _ in range(2):
-                        _ = copy.executescript(style_ledger.MIGRATIONS[27])
+                        _ = copy.executescript(MIGRATIONS[27])
                     self.assertEqual(copy.execute("SELECT name FROM sqlite_master WHERE name='tickets_one_open'").fetchall(), [])
                 with style_ledger.Ledger(self.repo, database) as upgraded:
                     upgraded.ticket_add("10", ticket_owner_id("names"), "read", "names", "crates/beta", [self.sources[2]], [rule])
@@ -461,7 +414,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             with self.subTest(candidate_migration=route, source_version=source_version):
                 database = self.root / f"phase-one-{source_version}-{route}.sqlite"
                 with closing(sqlite3.connect(database)) as connection:
-                    for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+                    for number, migration in sorted(MIGRATIONS.items()):
                         if number <= source_version:
                             _ = connection.executescript(migration)
                     _ = connection.execute(
@@ -477,14 +430,14 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                     _ = connection.execute("INSERT INTO schema_version VALUES (?)", (source_version,))
                     connection.commit()
                     if route == "sql":
-                        for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+                        for number, migration in sorted(MIGRATIONS.items()):
                             if number > source_version:
                                 _ = connection.executescript(migration)
                 if route == "ledger":
                     with style_ledger.Ledger(self.repo, database):
                         pass
                 with closing(sqlite3.connect(database)) as connection, closing(sqlite3.connect(":memory:")) as fresh:
-                    for _, migration in sorted(style_ledger.MIGRATIONS.items()):
+                    for _, migration in sorted(MIGRATIONS.items()):
                         _ = fresh.executescript(migration)
                     query = "SELECT name,sql FROM sqlite_master WHERE name LIKE 'refill_%' ORDER BY name"
                     schema_rows = cast(list[tuple[str, str]], connection.execute(query).fetchall())
@@ -569,7 +522,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         database = self.root / "version-24.sqlite"
         rule = self.rule("backfill")
         with closing(sqlite3.connect(database)) as connection, connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 24:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -591,7 +544,8 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                      state, "", "created", "2026-10-21T09:00:00+00:00", ticket),
                 )
             legacy_times = dict(cast(list[tuple[str, str]], connection.execute(
-                f"SELECT h.finding_id,{style_ledger.legacy_built_at_sql('h')} FROM held_findings h WHERE h.state='built'",
+                "SELECT h.finding_id,COALESCE((SELECT updated_at FROM tickets WHERE id=h.build_ticket AND state='merged'), "
+                + "h.updated_at) FROM held_findings h WHERE h.state='built'",
             ).fetchall()))
         with style_ledger.Ledger(self.repo, database):
             pass
@@ -655,24 +609,14 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         old = (self.repo / path).read_text()
         self.write(path, "pub fn changed() -> u64 { 2 }\n")
         current = self.commit("Change one source")
-        read = style_ledger._git  # pyright: ignore[reportPrivateUsage]
-        trees: list[tuple[str, ...]] = []
-
-        def git(repo: Path, *arguments: str) -> str:
-            if arguments[0] == "ls-tree":
-                trees.append(arguments)
-            return read(repo, *arguments)
-
-        with mock.patch.object(style_ledger, "_git", side_effect=git):
+        with mock.patch.object(style_reader, "read_trees", wraps=style_reader.read_trees) as trees:
             cache = style_ledger.GitReadCache(self.repo)
             for _ in range(2):
                 self.assertEqual(cache.text(self.initial_tip, path), old)
                 self.assertEqual(cache.text(current, path), "pub fn changed() -> u64 { 2 }\n")
+                self.assertTrue(cache.blob(current, self.sources[1]))
                 self.assertEqual(cache.blob(current, self.sources[1]), cache.blob(self.initial_tip, self.sources[1]))
-        self.assertEqual(len(trees), 2)
-        self.assertEqual({arguments[-1] for arguments in trees}, {self.initial_tip, current})
-        self.assertTrue(all(any(option.startswith("-") and "r" in option for option in arguments[1:-1])
-                            for arguments in trees))
+        self.assertEqual(trees.call_args_list, [mock.call(self.repo, (self.initial_tip,)), mock.call(self.repo, (current,))])
 
     def test_git_read_cache_and_ledgers_resolve_a_branch_again_after_it_moves(self) -> None:
         cache = style_ledger.GitReadCache(self.repo)
@@ -703,7 +647,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             self.assertEqual(cache.file(tip, PARENT_FILE), ("// header\n" + source).encode())
             # The direct site read and the declaration step's batched preparation share those bytes.
             with style_ledger.Ledger(self.repo, ledger.database, git_cache=cache) as cached_ledger:
-                self.assertIsInstance(self.strict_site(cached_ledger, finding, tip), style_ledger.UnchangedSite)
+                self.assertIsInstance(cached_ledger.finding_site(finding, tip), style_ledger.UnchangedSite)
             with style_ledger.Ledger(self.repo, ledger.database, git_cache=cache) as cached_ledger:
                 self.assertIsInstance(cached_ledger.finding_site(finding, tip), style_ledger.UnchangedSite)
         requested = [blob for call in reads.call_args_list for blob in cast(dict[str, str], call.args[1]).values()]
@@ -837,7 +781,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         rule = self.rule("read")
         database = self.root / "version-ten.sqlite"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 10:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -855,7 +799,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             self.assertIsInstance(finding.build_ticket, style_ledger.NoBuildTicket)
             self.assertEqual(ledger.ticket_open(ticket_owner_id("read"))[0]["files"], list(self.sources[:2]))
             ledger.record_candidate("1001", self.sources[0], 2, "Check this idea")
-            self.assertEqual(ledger.rule_candidates()[0].idea, "Check this idea")
+            self.assertEqual(candidates(ledger)[0].idea, "Check this idea")
 
     def test_file_scope_verdict_crate_clean_tracks_only_its_file_and_rule(self) -> None:
         rule = self.rule("read", "tier: C\nfamily: types\ninput_scope: crate\n")
@@ -917,7 +861,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         ledger = self.ledger()
         refusal = "say --input-scope file \\(the verdict rests on this file alone; .*--input-scope rule \\("
         for rule, path in ((read, self.sources[0]), (structure, module_path)):
-            for verdict in style_ledger.SCOPED_VERDICTS:
+            for verdict in ("clean", "exception", "held"):
                 with self.subTest(rule=rule, verdict=verdict), self.assertRaisesRegex(style_ledger.LedgerError, refusal):
                     ledger.record(rule, path, base, self.blob(rule), verdict)
         result = self.cli("record", "--rule", read, "--path", self.sources[0], "--commit", base,
@@ -936,7 +880,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         recorded: list[tuple[str, str, str, str]] = []
         for rule, path in ((read, self.sources[0]), (structure, module_path)):
             _ = ledger.hold(rule, path, 1, "Required change", "restructure", "before", "after", self.blob(rule), "outside")
-            for verdict in style_ledger.SCOPED_VERDICTS:
+            for verdict in ("clean", "exception", "held"):
                 for scope in style_ledger.DeclaredInputScope:
                     ledger.record(rule, path, base, self.blob(rule), verdict, ticket=f"{verdict}-{scope}",
                                   input_scope=scope)
@@ -1085,7 +1029,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.write("crates/alpha/src/theme/added.rs", "pub fn added() {}\n")
         self.set_tip(self.commit("Change unrelated crate and module files"))
         for rule, path in ((crate_rule, self.sources[0]), (module_rule, module_path)):
-            for verdict in style_ledger.SCOPED_VERDICTS:
+            for verdict in ("clean", "exception", "held"):
                 with self.subTest(rule=rule, verdict=verdict):
                     self.record_reads(rule, path, base, (self.sources[1],), verdict=verdict, ticket=verdict)
                     self.assertEqual(self.states(rule)[path], "current")
@@ -1146,13 +1090,8 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         cell = next(cell for cell in self.cells(rule) if cell.path == self.sources[0])
         self.assertEqual(cell.state, "stale")
         ledger = self.ledger()
-        self.assertEqual(ledger.judged_at_base((cell,), base), (cell,))
-        self.assertEqual(ledger.judged_at_base((cell,), changed), ())
-        # A later refill reads the stored comparisons and compares no inputs again.
-        with mock.patch.object(style_ledger.Ledger, "_compare_judgment_inputs") as compared:
-            self.assertEqual(self.ledger().judged_at_base((cell,), base), (cell,))
-            self.assertEqual(self.ledger().judged_at_base((cell,), changed), ())
-        compared.assert_not_called()
+        self.assertEqual(repeated(ledger, (cell,), base), (cell,))
+        self.assertEqual(repeated(ledger, (cell,), changed), ())
 
     def test_rule_reads_checkpoint_keeps_named_files_for_later_comparisons(self) -> None:
         rule = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
@@ -1283,7 +1222,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         rule = self.rule("read", "tier: C\nfamily: types\ninput_scope: crate\n")
         database = self.root / "version-seventeen.sqlite"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 17:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -1296,7 +1235,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             connection.commit()
         with style_ledger.Ledger(self.repo, database) as ledger:
             with closing(sqlite3.connect(database)) as connection:
-                self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+                self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             ledger.set_tip(self.initial_tip)
             self.assertEqual({cell.path: cell.state for cell in ledger.cells(rule=rule)}[self.sources[0]], "current")
             self.write(self.sources[1], "pub fn changed() {}\n")
@@ -1307,7 +1246,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         rule = self.rule("read", "tier: C\nfamily: types\ninput_scope: crate\n")
         database = self.root / "version-nine.sqlite3"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 9:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -1324,7 +1263,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                 rows = cast(list[tuple[str, str, str]], connection.execute(
                     "SELECT path,declared_scope,verdict_detail FROM judgments ORDER BY id").fetchall())
                 version = cast(tuple[int], connection.execute("SELECT version FROM schema_version").fetchone())
-            self.assertEqual(version, (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(version, (max(MIGRATIONS),))
             self.assertEqual(rows, [(path, "rule", "original detail") for path in self.sources[:2]])
             self.write(self.sources[1], "pub fn sibling_changed() {}\n")
             ledger.set_tip(self.commit("Change sibling after migration"))
@@ -1401,14 +1340,14 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         tip = self.commit("Change the held file")
         self.record(rule, self.sources[0], tip, "held")
         ledger = self.ledger()
-        self.assertEqual(ledger.latest_held_judgments(), {
+        self.assertEqual(latest_held(ledger), {
             (rule, self.sources[0]): tip,
             (rule, self.sources[1]): self.initial_tip,
             (other_rule, self.sources[0]): self.initial_tip,
         })
 
         self.record(rule, self.sources[0], tip, "clean", ticket="later-clean")
-        self.assertEqual(ledger.latest_held_judgments(), {
+        self.assertEqual(latest_held(ledger), {
             (rule, self.sources[1]): self.initial_tip,
             (other_rule, self.sources[0]): self.initial_tip,
         })
@@ -1434,7 +1373,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.assertEqual(scopes, [("module",)])
 
     def test_a_modules_cell_stays_current_after_a_comment_only_change_at_each_scope(self) -> None:
-        from scripts.style.style_ledger import _only_comments_changed, _rust_code  # pyright: ignore[reportPrivateUsage]
+        from scripts.style.style_ledger import _read_rust_code  # pyright: ignore[reportPrivateUsage]
         source = "mod first {\n//! Inner doc.\nfn value() { work(); }\n}\nmod second {}\n"
         changes = (
             ("equal code", source, True),
@@ -1442,25 +1381,26 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             ("moved inner doc", source.replace("//! Inner doc.\n", "").replace("mod second {}", "mod second {\n//! Inner doc.\n}"), False),
             ("code", source.replace("work()", "other()"), False),
         )
+        def code_for(content: str) -> style_ledger.RustCode | style_ledger.NotTokenized:
+            blob = subprocess.run(["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"],
+                                  input=content, text=True, capture_output=True, check=True).stdout.strip()
+            return _read_rust_code(self.repo, blob)
+
         for label, changed, expected in changes:
             with self.subTest(comparison=label):
-                old_code, new_code = _rust_code(source.encode()), _rust_code(changed.encode())
+                old_code, new_code = code_for(source), code_for(changed)
                 self.assertIsInstance(old_code, style_ledger.RustCode)
                 assert isinstance(old_code, style_ledger.RustCode)
                 self.assertEqual(len(old_code.digest), 32)
-                code = {"old": old_code, "new": new_code}
-                before = {"file.rs": style_ledger.TreeEntry("100644", "blob", "old")}
-                after = {"file.rs": style_ledger.TreeEntry("100644", "blob", "new")}
-                self.assertEqual(_only_comments_changed(before, after, code.__getitem__), expected)
-        reads = mock.Mock(wraps=style_footprint.tokenized_text.__wrapped__)
-        with mock.patch.object(style_footprint, "tokenized_text", lru_cache(maxsize=128)(reads)):
-            _ = _rust_code(source.encode())
-        # One token read gives both the code fingerprint and the comment gaps.
+                self.assertEqual(old_code == new_code, expected)
+        with mock.patch.object(style_reader, "read_code_identity", wraps=style_reader.read_code_identity) as reads:
+            _ = code_for(source)
         self.assertEqual(reads.call_count, 1)
         file_rule, module_rule, crate_rule, _, path = self.comment_scope_rules()
         for relative in (self.sources[0], self.sources[1], path, "crates/alpha/src/theme/mod.rs", "crates/alpha/src/theme.rs"):
             self.comment_only_change(relative)
-        self.set_tip(self.commit("Change comments only"))
+        tip = self.commit("Change comments only")
+        self.set_tip(tip)
         with self.ledger() as ledger, self.tip_builds() as builds:
             for _ in range(2):
                 for rule, judged in ((file_rule, self.sources[0]), (module_rule, path), (crate_rule, self.sources[0])):
@@ -1469,8 +1409,8 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                         self.assertEqual(states[judged], "current")
             _ = ledger.declaration_reading((), lambda _: False)
         commits = [cast(tuple[Path, str], call.args)[1] for call in builds.call_args_list]
-        self.assertGreaterEqual(len(commits), 2)
-        self.assertEqual(len(commits), len(set(commits)))
+        # Rust reads the judged commits. Python builds only the synced tip, once.
+        self.assertEqual(commits, [tip])
 
     def test_a_names_cell_goes_stale_after_a_comment_only_change(self) -> None:
         _, _, _, names_rule, _ = self.comment_scope_rules()
@@ -1662,6 +1602,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         database = ledger.database
         ledger.close()
         with closing(sqlite3.connect(database)) as connection:
+            _ = remove_ledger_guards(connection, *LEDGER_GUARDS)
             _ = connection.execute("ALTER TABLE tickets DROP COLUMN cells")
             _ = connection.execute("ALTER TABLE judgments DROP COLUMN declared_scope")
             _ = connection.execute("ALTER TABLE judgments DROP COLUMN read_files")
@@ -1780,9 +1721,9 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.record(read, self.sources[2], pending_tip, "held")
         ledger = self.ledger()
 
-        with mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage:
+        with mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage:
             repository_counts = ledger.rule_counts(style_ledger.WholeRepository())
-            coverage.assert_called_once_with(None, None)
+            coverage.assert_called_once_with(None, None, cells=False)
         by_rule = {row.rule_id: row for row in repository_counts}
         self.assertEqual(by_rule, {
             read: style_ledger.RuleCounts(read, "C", 1, 1, 1, 1, 1, "file"),
@@ -1811,15 +1752,16 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             }),
         ):
             with self.subTest(crate=crate):
-                with mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage:
+                with mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage:
                     scoped = ledger.rule_counts(style_ledger.CrateCoverage(crate))
-                    coverage.assert_called_once_with(None, crate)
+                    coverage.assert_called_once_with(None, crate, cells=False)
                 self.assertEqual({row.rule_id: row for row in scoped}, expected)
 
         finding = self.hold_finding(read, 1)
         ledger.file_held(finding, self.root / "proposal.md")
         ledger.handoff_add(pending_tip)
-        with mock.patch.object(ledger, "_coverage", side_effect=AssertionError("summary_of rescanned cells")):
+        with (mock.patch.object(ledger, "_coverage", side_effect=AssertionError("summary_of rescanned cells")),
+              mock.patch.object(ledger, "_coverage_report", side_effect=AssertionError("summary_of rescanned cells"))):
             summary = ledger.summary_of(repository_counts)
         self.assertEqual(summary, ledger.summary())
         self.assertEqual((summary.rules_done, summary.rules_total, summary.stale, summary.proposals), (0, 2, 2, 1))
@@ -1899,7 +1841,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.set_tip(self.initial_tip)
         ledger = self.ledger()
 
-        self.assertEqual(ledger.listed_sites(rule_id), ())
+        self.assertEqual(listed_sites(ledger, rule_id), ())
         self.assertEqual(self.states(uncovered), dict.fromkeys(self.sources, "open"))
         self.assertEqual({cell.rule for cell in ledger.cells()}, {uncovered})
         self.assertEqual({cell.tier for cell in ledger.cells()}, {"C"})
@@ -1950,7 +1892,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.set_tip(self.initial_tip)
         ledger = self.ledger()
 
-        self.assertEqual({site.path for site in ledger.listed_sites(rule_id)}, set(self.sources))
+        self.assertEqual({site.path for site in listed_sites(ledger, rule_id)}, set(self.sources))
         self.assertEqual({(cell.rule, cell.path, cell.tier) for cell in ledger.cells()}, {
             (rule_id, path, "D") for path in self.sources
         })
@@ -1968,7 +1910,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         ledger = self.ledger()
 
         self.assertEqual([(site.rule, site.path, site.crate, site.line, site.text)
-                          for site in ledger.listed_sites(rule_id)], [
+                          for site in listed_sites(ledger, rule_id)], [
             (rule_id, self.sources[0], "crates/alpha", 1, "// banned name"),
             (rule_id, self.sources[0], "crates/alpha", 2, "pub fn banned() {}"),
         ])
@@ -1990,7 +1932,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.set_tip(tip)
         ledger = self.ledger()
 
-        self.assertEqual([(site.path, site.crate, site.line) for site in ledger.listed_sites(rule_id)], [
+        self.assertEqual([(site.path, site.crate, site.line) for site in listed_sites(ledger, rule_id)], [
             (script, "crates/alpha", 2), (script, "crates/alpha", 3),
         ])
         self.assertEqual(self.states(rule_id), {script: "open"})
@@ -2020,7 +1962,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.write("untracked.sh", "cargo test\n")
         self.set_tip(tip)
 
-        self.assertEqual([(site.path, site.line, site.text) for site in self.ledger().listed_sites(rule_id)],
+        self.assertEqual([(site.path, site.line, site.text) for site in listed_sites(self.ledger(), rule_id)],
                          [("check.sh", 1, "cargo test")])
         self.assertEqual(self.states(rule_id), {"check.sh": "open"})
 
@@ -2046,7 +1988,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         ledger = self.ledger()
         for rule_id in (listed, words):
             with self.subTest(rule=rule_id):
-                self.assertEqual([(site.path, site.line, site.text) for site in ledger.listed_sites(rule_id)], [
+                self.assertEqual([(site.path, site.line, site.text) for site in listed_sites(ledger, rule_id)], [
                     (ignored, 1, ignored_text), (substituted, 1, substituted_text),
                 ])
 
@@ -2061,11 +2003,11 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.set_tip(self.initial_tip)
         ledger = self.ledger()
 
-        self.assertEqual({site.path for site in ledger.listed_sites(rule_id)}, set(self.sources[:2]))
+        self.assertEqual({site.path for site in listed_sites(ledger, rule_id)}, set(self.sources[:2]))
         self.assertEqual({(cell.rule, cell.path) for cell in ledger.cells()}, {
             (component, path) for component in (rule_id, rule_id + "#uncovered") for path in self.sources[:2]
         })
-        self.assertEqual(ledger.listed_sites(rule_id, crate="crates/beta"), ())
+        self.assertEqual(listed_sites(ledger, rule_id, crate="crates/beta"), ())
         for component in (rule_id, rule_id + "#uncovered"):
             with self.subTest(component=component):
                 refusal = self.cli(
@@ -2123,9 +2065,9 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.assertNotIn(legacy, progress)
         counted = [row for row in progress.values() if row.tier in ("A", "B", "C", "D")]
 
-        with mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage:
+        with mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage:
             summary = ledger.summary()
-            coverage.assert_called_once_with(None, None)
+            coverage.assert_called_once_with(None, None, cells=False)
 
         self.assertEqual(summary.rules_done, sum(row.complete for row in counted))
         self.assertEqual(summary.rules_total, len(counted))
@@ -2188,7 +2130,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         state_file.parent.mkdir(parents=True)
         with closing(sqlite3.connect(state_file)) as connection:
             for version in (1, 2, 3):
-                _ = connection.executescript(style_ledger.MIGRATIONS[version])
+                _ = connection.executescript(MIGRATIONS[version])
             _ = connection.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
             _ = connection.execute("INSERT INTO schema_version VALUES (3)")
             _ = connection.execute("INSERT INTO sync VALUES (1,?,?)", (self.initial_tip, "refs/heads/style/main"))
@@ -2208,7 +2150,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         ledger = self.ledger()
 
         self.assertEqual(self.states(read_rule)[self.sources[0]], "current")
-        self.assertEqual([(site.path, site.line, site.text) for site in ledger.listed_sites(listed)], [
+        self.assertEqual([(site.path, site.line, site.text) for site in listed_sites(ledger, listed)], [
             (self.sources[0], 1, "pub fn value() -> u32 { 1 }"),
         ])
         self.assertLessEqual(before.replace(microsecond=0), ledger.synced_at())
@@ -2217,18 +2159,18 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         with closing(sqlite3.connect(state_file)) as connection:
             versions = cast(list[tuple[int]], connection.execute("SELECT version FROM schema_version").fetchall())
             sync = cast(list[tuple[str, str]], connection.execute("SELECT tip,style_branch FROM sync").fetchall())
-        self.assertEqual(versions, [(max(style_ledger.MIGRATIONS),)])
+        self.assertEqual(versions, [(max(MIGRATIONS),)])
         self.assertEqual(sync, [(self.initial_tip, "refs/heads/style/main")])
 
         self.write("README.md", "Advance the migrated listed view\n")
         changed_tip = self.commit("Advance listed inputs")
         with self.ledger() as refreshed:
             refreshed.set_tip(changed_tip)
-            self.assertEqual({site.path for site in refreshed.listed_sites(listed)}, set(self.sources))
+            self.assertEqual({site.path for site in listed_sites(refreshed, listed)}, set(self.sources))
         with self.ledger() as refreshed, mock.patch.object(
-            candidate_generators, "enumerate_candidates", side_effect=AssertionError("unchanged generator")
+            style_reader, "read_listed_rules", side_effect=AssertionError("unchanged generator")
         ):
-            self.assertEqual({site.path for site in refreshed.listed_sites(listed)}, set(self.sources))
+            self.assertEqual({site.path for site in listed_sites(refreshed, listed)}, set(self.sources))
 
     def test_rust_files_exposes_the_synced_universe_even_with_only_crate_rules(self) -> None:
         _ = self.rule("structure", "tier: D\nfamily: modules\n")
@@ -2254,7 +2196,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         now = "2026-10-16T10:00:00+00:00"
         with closing(sqlite3.connect(database)) as connection:
             for version in (1, 2, 3, 4):
-                _ = connection.executescript(style_ledger.MIGRATIONS[version])
+                _ = connection.executescript(MIGRATIONS[version])
             _ = connection.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
             _ = connection.execute("INSERT INTO schema_version VALUES (4)")
             _ = connection.execute("INSERT INTO sync VALUES (1,?,?,?)", (self.initial_tip, "refs/heads/main", now))
@@ -2285,7 +2227,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.assertEqual(ledger.pinned_rule_texts("1001"), ledger.pinned_rule_texts("1002"))
         with closing(sqlite3.connect(database)) as connection:
             versions = cast(list[tuple[int]], connection.execute("SELECT version FROM schema_version").fetchall())
-        self.assertEqual(versions, [(max(style_ledger.MIGRATIONS),)])
+        self.assertEqual(versions, [(max(MIGRATIONS),)])
 
 
     def test_workspace_checkpoint_shares_only_recorded_matching_ticket_proofs_across_reopen(self) -> None:
@@ -2653,7 +2595,7 @@ else:
         with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
             _ = connection.execute("CREATE TRIGGER interrupt_release BEFORE UPDATE OF released ON ticket_berth_claims "
                                    + "BEGIN SELECT RAISE(ABORT,'interrupted'); END")
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted"):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "^interrupted$"):
                 ledger.ticket_drop("1583")
             self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
             _ = connection.execute("DROP TRIGGER interrupt_release")
@@ -3362,8 +3304,7 @@ with patch.object(progress_history, "_finished_phase", side_effect=SystemExit("i
                     queries.clear()
                     errors = "\n".join(ledger.retry_merged_berth_releases())
                     self.assertIn(f"saved ticket claim: invalid Berth claim ID {value!r}", errors)
-                    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
-                    self.assertEqual(any("decide-claim-exact" in sql for sql in queries), rust)
+                    self.assertTrue(any("decide-claim-exact" in sql for sql in queries))
                     self.assertEqual(self.released(calls), [])
             db.set_trace_callback(None)
             self.assertEqual(ledger.ticket_get("1583")["state"], "assigned")

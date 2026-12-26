@@ -878,6 +878,26 @@ class AnswerSourceTests(unittest.TestCase):
               self.assertRaises(AssertionError)):
             _ = check()
 
+    def test_question_item_shows_the_picture_that_arrives_after_a_followup(self) -> None:
+        record = self.cut_native_question("late-picture", answered=True)
+        answer_sources.file_saved_question(record, MEMBERS)
+        item, = the_list.records(KEEPER.id)
+        _ = list_question_delivery.ask_question(KEEPER.id, item.id, list_records.PageRequest("late", "question", "Image:"),
+                                                change_page.DeliveryStatus(self.review))
+        asked = list_records.load(KEEPER.id, item.id)
+        label = the_list.question_picture_label(item.id, the_list.latest_question_id(asked, "Image:"))
+        _ = the_list.save_feedback(KEEPER.id, item.id, list_records.PageFeedback(
+            "picture", f"{label}\nPicture 1 (gate.png) /old/pasted/{'0' * 20}.png", action="action-words", recipient=OWNER.id))
+        saved = list_records.load(KEEPER.id, item.id)
+        self.assertIn("Image:", [question.words for question in saved.questions])
+        names = staff_names.StaffNames(MEMBERS)
+        links = list_page.AnswerLinks(KEEPER.id, list_page.ListLinks.loaded(KEEPER.id), item.number)
+        cards = "".join(card.markup for card in list_page.filed_exchange_cards(saved, START, names, frozenset(), answer_links=links))
+        cards += list_page.pending_followup_cards(saved, START, frozenset(), links)
+        self.assertIn("Picture not found", cards)
+        self.assertNotIn("Image:", cards)
+        self.assertNotIn("/pasted/", cards)
+
     def test_original_command_replies_to_an_imported_followup(self) -> None:
         record = self.cut_native_question("source-only")
         answer_sources.file_saved_question(record, MEMBERS)
@@ -2315,6 +2335,28 @@ class AnswerSourceTests(unittest.TestCase):
         _, earlier, prompt, reply = current.conversation.messages
         self.assertNotIn(earlier.id, current.conversation.replies())
         self.assertEqual((reply.reply_to, reply.words), (prompt.id, "Two minutes."))
+
+    def test_the_list_answer_command_replies_to_a_question_on_a_staff_question(self) -> None:
+        """List 5816: nate asks about a question of staff. The List command answers him with the ID in the order."""
+        saved = self.registered_staff_question()
+        asked = review_actions.list_question_action(saved, "question", "What is the cost?",
+            change_page.DeliveryStatus(self.review), OWNER.id, request="review-ask", verify_revision=lambda: None)
+        assert asked is not None
+        send = asked[0]
+        if isinstance(send, change_page.PageQuestionSend) and isinstance(send.job, change_page.QuestionJob):
+            send.job.release()
+        item, = the_list.records(KEEPER.id)
+        question, = item.questions
+        self.assertEqual(the_list.waiting_native_questions(item), ())
+        with (patch.object(staff, "caller_identity", return_value=OWNER.current_session), accepting_console_text(),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id,
+                                            "--text", "It costs nothing."]), 0, errors.getvalue())
+        current = list_records.load(KEEPER.id, item.id)
+        assert current.conversation is not None
+        _, prompt, reply = current.conversation.messages
+        self.assertEqual((prompt.words, reply.reply_to, reply.words), ("What is the cost?", prompt.id, "It costs nothing."))
+        self.assertEqual(the_list.open_question_ids(current), set())
 
     def test_keyed_staff_ask_retry_files_the_existing_question(self) -> None:
         request = reply_proofs.StaffQuestionRequestKey("the-same-request")

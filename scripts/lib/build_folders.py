@@ -507,7 +507,7 @@ def _parent(parent: BuildFolderParent) -> Path:
     return parent.path
 
 
-BuildFolderKind = Literal["temporary", "gate", "standing", "editable", "main", "mirror", "target",
+BuildFolderKind = Literal["temporary", "gate", "standing", "editable", "main", "target",
                           "scratch", "legacy-unique", "legacy-stable", "tool", "copy", "fixed-repository"]
 
 
@@ -749,9 +749,9 @@ def checkout_publication_names(checkout: Path, *outputs: Path,
 
 @contextmanager
 def hold_checkout_publication(*checkouts: Path) -> Generator[None]:
-    """Hold each checkout and its assigned output before changing either."""
+    """Hold each checkout and its assigned output before changing either. Wait for a held name with the lock limit."""
     names = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
-    with hold_publication_names(names):
+    with hold_publication_names(names, wait=True):
         current = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
         if current != names:
             raise ValueError("a checkout's output changed during publication lock acquisition")
@@ -1122,7 +1122,10 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
                            borrow: bool = True, extend: bool = False,
                            shared: Collection[PublicationName] = (), check_only: bool = False
                            ) -> Generator[PublicationHold]:
-    """Hold changed names exclusively. Check mode creates no locks or records."""
+    """Hold changed names exclusively. Check mode creates no locks or records.
+
+    A shared request waits up to the probe limit also without wait.
+    """
     if not check_only:
         with folder_publication.hold_publication_names(names, wait=wait, borrow=borrow, extend=extend,
                                                        shared=shared) as hold:
@@ -1141,16 +1144,31 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
     exclusive = frozenset(verified[name].key for name in names)
     _probe_publication_roots(state, verified.values())
     prefixes = {prefix for key in keys for prefix in _publication_ancestors(key)}
-    timing = folder_publication.probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
     with ExitStack() as held:
         for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
-            mode = fcntl.LOCK_EX if key in exclusive else fcntl.LOCK_SH
-            lock = folder_publication.publication_lock_path(state, key)
-            _ = held.enter_context(build_folder_lock.hold_named_lock(
-                lock, state, mode=mode, create=False, timing=timing, busy=PublicationNameHeld(key),
-                changed=ValueError("a staff publication lock changed")))
-        folder_publication.recheck_publication_names(verified)
+            _hold_present_publication_lock(held, state, folder_publication.publication_lock_path(state, key),
+                                           exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key))
+        folder_publication.refuse_changed_names(verified)
         yield EmptyPublicationHold()
+
+
+class _PublicationLockChanged(Exception):
+    """A release removed the lock file between the open and the lock."""
+
+
+def _hold_present_publication_lock(held: ExitStack, state: Path, path: Path, *, exclusive: bool, wait: bool,
+                                   busy: BlockingIOError) -> None:
+    """Hold a lock file that exists. A name with no lock file has no holder."""
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    limit = folder_publication.PublicationLockWait(exclusive=exclusive, wait=wait)
+    while True:
+        # Try again with the current file under the same limit as publication_lock.
+        with suppress(_PublicationLockChanged):
+            _ = held.enter_context(build_folder_lock.hold_named_lock(
+                path, state, mode=mode, create=False, timing=limit.timing, busy=busy, changed=_PublicationLockChanged()))
+            return
+        if limit.ended():
+            raise busy
 
 
 type _PublicationRootRecord = list[int | str]
@@ -1172,10 +1190,10 @@ def _probe_publication_roots(state: Path, names: Collection[VerifiedPublicationN
     """Check root identities and overlaps without changing the root record."""
     roots = {name.key.root: [name.root_device, name.root_inode] for name in names}
     path = state / "roots.json"
-    with build_folder_lock.hold_named_lock(
-            state / "roots", state, mode=fcntl.LOCK_EX, create=False,
-            busy=BlockingIOError("the staff publication root record is held"),
-            changed=ValueError("a staff publication lock changed")):
+    with ExitStack() as held:
+        # Each normal hold takes this lock for a moment, so wait as check_publication_roots does.
+        _hold_present_publication_lock(held, state, state / "roots", exclusive=True, wait=True,
+                                       busy=BlockingIOError("the staff publication root record is held"))
         try:
             fields = cast(dict[str, _PublicationRootRecord], json.loads(path.read_text(encoding="utf-8")))
         except FileNotFoundError:
@@ -1495,6 +1513,15 @@ def pending_publication(purpose: str, names: Collection[PublicationName], *,
         for folder, directory in directories:
             _require_current_pending_directory(folder, directory)
         return pending
+
+
+def held_publications() -> tuple[PublicationReservation, ...]:
+    """Find the journals of other requests when the caller holds each of their names."""
+    hold = folder_publication.publication_hold.get()
+    if not isinstance(hold, LockedPublicationHold):
+        raise ValueError("reading the held staff publications requires a hold")
+    return tuple(pending for pending in _publication_index(hold.state).entries
+                 if pending.operation not in _parent_publication.get() and all(map(hold.covers, pending.names)))
 
 
 def publication_removal_use(names: Collection[PublicationName]) -> str:
@@ -1958,6 +1985,10 @@ def _rust_checkouts(rust: Path) -> list[Path]:
     return [entry for entry in entries if not entry.is_symlink() and (entry / ".git").is_dir()]
 
 
+TOOLS_REPOSITORY = "claude"
+"""The repo word of the checkout that holds these tools."""
+
+
 def verified_main_checkouts() -> dict[str, Path]:
     """Read the repo words and registered main checkouts on this host."""
     prefix = "main_checkout."
@@ -1975,7 +2006,7 @@ def verified_main_checkouts() -> dict[str, Path]:
     # A repo word with no key for this host has its main checkout at ~/rust/<word>.
     rust = Path.home() / "rust"
     sources = {entry.name: str(entry) for entry in _rust_checkouts(rust)}
-    sources["claude"] = str(Path.home() / ".claude")
+    sources[TOOLS_REPOSITORY] = str(Path.home() / ".claude")
     sources.update((key.removeprefix(prefix), value)
                    for key, value in configured.items() if value)
     verified: dict[str, Path] = {}
@@ -2269,7 +2300,10 @@ def _refuse_numbered_copy_removal(path: Path) -> None:
 
 
 def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
-    """Check that the output's worktree is gone and its repository folder exists."""
+    """Check that the output's worktree is gone and its repository folder exists.
+
+    A task clone has the same path form. Its task record decides when it ends, so it is never such an output.
+    """
     from scripts.lib import removal_guard
 
     repository = workspace / form.repo
@@ -2278,10 +2312,31 @@ def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
     try:
         _ = (repository / form.unit / form.short_name).lstat()
     except (FileNotFoundError, NotADirectoryError):
-        return True
+        # An unreadable record also keeps the folder.
+        return not os.path.lexists(output_path(form.repo, form.unit, form.short_name) / _copy_records().RECORD)
     except OSError:
         return False
     return False
+
+
+class NoUnusedOutputForm(Enum):
+    REFUSED = "the unused output rule does not accept this form"
+
+
+def unused_output_worktrees(form: ParsedFolder) -> tuple[Path, ...] | NoUnusedOutputForm:
+    """Give the worktrees that must be open for an unused output of this form, as paths below the worktree root.
+
+    Only this function accepts a form for the unused output rule (List 6356). The selection, the assessment, the
+    removal and the completion of a stopped removal use it. A form that needs no worktree gives an empty tuple.
+    A Verify output records no checkout, so it needs no worktree.
+    The completion knows only the folder of the output, so it asks with an empty short name.
+    """
+    if not isinstance(form, WorktreeOutput):
+        return NoUnusedOutputForm.REFUSED
+    names = (form.repo, form.unit, form.short_name)
+    if form.unit == build_folder_lock.VERIFY_UNIT and (not form.short_name or build_folder_lock.names_verify_output(names)):
+        return ()
+    return NoUnusedOutputForm.REFUSED if form.unit.startswith(".") else (Path(*names),)
 
 
 class TestRunPlacement(Enum):
@@ -2452,8 +2507,6 @@ def build_folder_path(spec: BuildFolderSpec) -> Path:
         pattern = "{showrunner}-{unit}/{work}-{purpose}"
     elif spec.kind == "editable":
         pattern = settings.text("patterns.editable")
-    elif spec.kind == "mirror":
-        pattern = "{repository}/{owner}-s{number}"
     else:
         pattern = settings.text(f"patterns.{spec.kind}")
     for field, value in (("repository", spec.repository), ("owner", spec.owner), ("purpose", spec.purpose)):
@@ -2950,6 +3003,11 @@ def may_remove_folder_tree(*paths: Path) -> bool:
         return True
     except (OSError, ValueError, RuntimeError):
         return False
+
+
+def in_source_checkout(output: Path) -> bool:
+    """Tell whether the folder or its parent is a Git checkout. A lock or a mark there would change the checkout."""
+    return os.path.lexists(output / ".git") or os.path.lexists(output.parent / ".git")
 
 
 def mark_folder_use(path: Path) -> None:
@@ -3913,15 +3971,16 @@ def numbered_copy_use_lease(path: Path) -> Generator[NumberedCopyUseLease | Numb
             directory = stack.enter_context(build_folder_lock.folder_parent(path, build_root(), create=False))
             inherited = next((str(fd) for fd, held in _locks.items() if held == path),
                              os.environ.get(NUMBERED_COPY_LOCK_ENV, ""))
-            descriptor = build_folder_lock.open_lock(path, directory, create=False)
-            _ = stack.callback(os.close, descriptor)
-            has_inherited_lock = False
+            descriptor = None
             if inherited.isdecimal():
                 with suppress(OSError, OverflowError):
                     if build_folder_lock.lock_current(path, directory, int(inherited)):
                         descriptor = os.dup(int(inherited))
-                        _ = stack.callback(os.close, descriptor)
-                        has_inherited_lock = True
+            has_inherited_lock = descriptor is not None
+            if descriptor is None:
+                # Open the lock last. A new descriptor can reuse a closed inherited number.
+                descriptor = build_folder_lock.open_lock(path, directory, create=False)
+            _ = stack.callback(os.close, descriptor)
             if not _take_lock(descriptor, fcntl.LOCK_EX, wait=False) or not build_folder_lock.lock_current(path, directory, descriptor):
                 raise BlockingIOError(f"{path}: numbered copy is busy")
             record = _numbered_copy_record(path, form, directory)
@@ -4478,7 +4537,7 @@ def _request_spec(request: _AllocationRequest) -> BuildFolderSpec:
 
 
 def _stable_folder(spec: BuildFolderSpec) -> bool:
-    return spec.kind in ("standing", "editable", "main", "mirror", "target", "legacy-stable", "copy",
+    return spec.kind in ("standing", "editable", "main", "target", "legacy-stable", "copy",
                          "fixed-repository")
 
 
@@ -5066,15 +5125,20 @@ def _shared_gate_mount(path: Path) -> Path | None:
     return root
 
 
-class _CopyRecordRoot(Protocol):
+class _CopyRecords(Protocol):
+    RECORD: str
+
     def root(self) -> Path: ...
 
 
-def _is_configured_scratch_root(path: Path) -> bool:
+def _copy_records() -> _CopyRecords:
     # Load the reader here because copy_record imports build_folders.
-    copy_record = cast(_CopyRecordRoot, cast(object, import_module("scripts.lib.copy_record")))
+    return cast(_CopyRecords, cast(object, import_module("scripts.lib.copy_record")))
+
+
+def _is_configured_scratch_root(path: Path) -> bool:
     try:
-        return path == copy_record.root().absolute()
+        return path == _copy_records().root().absolute()
     except (OSError, Unusable, RuntimeError):
         return False
 
@@ -5317,8 +5381,16 @@ def _check_preparation_mounts(path: Path, parent: AuthorizedRemovalParent, *, re
     inspect(path, parent.directory)
 
 
+class RemovableEntries(Enum):
+    """The entries that a tree removal can delete."""
+
+    ALL = "folders, files and links"
+    FOLDERS_ONLY = "folders; another entry stops the removal"
+
+
 def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result, *,
-                           repair_access: bool, mounts: RemovalMountSnapshot, metadata_last: Collection[str] = ()) -> None:
+                           repair_access: bool, mounts: RemovalMountSnapshot, metadata_last: Collection[str] = (),
+                           removable: RemovableEntries = RemovableEntries.ALL) -> None:
     """Delete contents through the checked directory descriptor."""
     with ExitStack() as opened:
         descriptor = _open_removal_directory(path, directory, expected, opened, repair_access=repair_access, mounts=mounts)
@@ -5337,7 +5409,10 @@ def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result,
             except FileNotFoundError:
                 continue
             if stat.S_ISDIR(child.st_mode):
-                _delete_renamed_folder(path / name, descriptor, child, repair_access=repair_access, mounts=mounts)
+                _delete_renamed_folder(path / name, descriptor, child, repair_access=repair_access, mounts=mounts,
+                                       removable=removable)
+            elif removable is RemovableEntries.FOLDERS_ONLY:
+                raise RemovalTreeChanged(f"{path / name}: the entry is not a folder")
             else:
                 with suppress(FileNotFoundError):
                     os.unlink(name, dir_fd=descriptor)
@@ -5447,10 +5522,27 @@ class CheckedRemovalTree:
 
         write_checked_removal_text(self.authority, name, json.dumps(record) + "\n")
 
-    def remove(self, *, repair_access: bool = False, metadata_last: Collection[str] = ()) -> None:
+    def remove(self, *, repair_access: bool = False, metadata_last: Collection[str] = (),
+               removable: RemovableEntries = RemovableEntries.ALL) -> None:
         check_fixed_removal(self.path, self.authority, source=self.source, repair_access=repair_access)
         _delete_renamed_folder(self.path, self.parent, self.info,
-                               repair_access=repair_access, mounts=self.authority.mounts, metadata_last=metadata_last)
+                               repair_access=repair_access, mounts=self.authority.mounts, metadata_last=metadata_last,
+                               removable=removable)
+
+
+@contextmanager
+def remove_at_end(remove: Callable[[], None]) -> Generator[None]:
+    """Remove a folder when the body ends. An error of the body stays the first error."""
+    try:
+        yield
+    except BaseException as error:
+        try:
+            remove()
+        except Exception as removal_error:
+            error.add_note(f"The removal failed too: {removal_error}")
+            print(f"removal failed: {removal_error}", file=sys.stderr)
+        raise
+    remove()
 
 
 def write_checked_removal_text(parent: AuthorizedRemovalParent, name: str, text: str, *,
@@ -5619,6 +5711,54 @@ def removal_stage_path(path: Path) -> Path:
     return path.with_name(f".removing-{os.getpid()}-{secrets.token_hex(8)}")
 
 
+@dataclass(frozen=True)
+class RemovalStage:
+    """A held stage. Its lease tells the full sweep that a check approved all content of the stage."""
+
+    folder: AuthorizedRemovalParent
+    unit: int
+
+    def approve(self) -> None:
+        _publish_lease(self.folder.path, self.unit, _staging_identity(os.fstat(self.folder.directory)))
+
+    def withdraw(self) -> None:
+        with suppress(FileNotFoundError):
+            os.unlink(self.folder.path.name + ".lease.json", dir_fd=self.unit)
+
+
+@contextmanager
+def removal_stage(output: Path) -> Generator[RemovalStage | None]:
+    """Hold a new stage beside an output, or None where the full sweep does not look for a stage.
+
+    The stage has no lease, so the full sweep completes it only while it is empty.
+    """
+    path = removal_stage_path(output)
+    if sys.platform != "linux" or not _can_hold_stages(path.parent, build_root()):
+        yield None
+        return
+    with ExitStack() as opened:
+        parent = opened.enter_context(authorized_removal_parent(path)).for_target(path)
+        with hold_removal_names(path, parent):
+            _check_removal_sidecars(path, parent)
+            lease = _hold_free_lease(path, parent.directory, opened, create=True, check_parent=False, mark=True,
+                                     authorized=parent)
+            if not isinstance(lease, HeldFolderRemovalLease):
+                raise RemovalTreeChanged(f"{path}: the lock of the new stage is not free")
+            _ = opened.callback(_end_removal_stage, path, parent, lease)
+            os.mkdir(path.name, 0o700, dir_fd=parent.directory)
+            stage = opened.enter_context(parent.open_child(path.name, parent.check_entry(path.name)))
+        yield RemovalStage(stage, parent.directory)
+
+
+def _end_removal_stage(path: Path, parent: AuthorizedRemovalParent, lease: HeldFolderRemovalLease) -> None:
+    """Remove the empty stage. A stage with content stays with its lock, and the next full sweep reviews it."""
+    try:
+        with hold_removal_names(path, parent):
+            _retire_empty_stage(path, parent, lease, lease.removal_metadata(parent))
+    except (OSError, ValueError) as error:
+        print(f"{path} stays, and the next full sweep reviews it: {error}", file=sys.stderr)
+
+
 def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.stat_result, *,
                    wait: bool = True, repair_access: bool = False,
                    child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
@@ -5650,7 +5790,8 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
             return _removal_lease_refusal(refusal)
         if not os.path.samestat(current, allocated):
             return FolderRemovalResult.CLEANUP_KEPT
-        stage = _hold_free_lease(hidden, directory, leases, wait=False, create=True, check_parent=False, mark=True,
+        # A probe can hold the new lock for a moment. A refusal then keeps the folder and leaves an empty stage lock.
+        stage = _hold_free_lease(hidden, directory, leases, wait=True, create=True, check_parent=False, mark=True,
                                  authorized=parent)
         if not isinstance(stage, HeldFolderRemovalLease):
             return _removal_lease_refusal(stage)
@@ -5997,7 +6138,13 @@ def _hold_free_lease(path: Path, directory: int, stack: ExitStack, *, wait: bool
             timing = layout.rules.lock_timing if wait else build_folder_lock.NO_WAIT
             acquired = build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing)
         if acquired and (mark or created):
-            build_folder_lock.mark_lock(descriptor)
+            try:
+                build_folder_lock.mark_lock(descriptor)
+            except OSError:
+                # An empty lock is no record. The held lock permits its removal.
+                if os.fstat(descriptor).st_size == 0:
+                    _unlink_transient_lock(HeldFolderRemovalLease(path, directory, descriptor))
+                raise
         if create and check_parent:
             parent_check = allocation_parent_current if mark else build_folder_lock.parent_current
             if not parent_check(path, directory):
@@ -7550,6 +7697,18 @@ class StageKept:
         return cls(f"{check}: {type(error).__name__}: {detail}")
 
 
+@final
+@dataclass(frozen=True)
+class StageNeedsPerson(StageKept):
+    """The stage holds Git data, so only a person can remove it."""
+
+
+@final
+@dataclass(frozen=True)
+class StageUnproved(StageKept):
+    """The stage has content that its lock and lease do not prove, so only a person can remove it."""
+
+
 @dataclass(frozen=True)
 class StageMetadataKept:
     """The sweep removed the folder but could not retire its metadata."""
@@ -7565,16 +7724,99 @@ class _StageAction(Enum):
 @dataclass(frozen=True)
 class ReadyStage:
     path: Path
-    identity: tuple[int, int]
+    # The recorded folder. A stage without content needs no record, so it gives None.
+    identity: tuple[int, int] | None
     has_folder: bool
+    # The stage holds removal_guard.TEST_REPOSITORIES and no other Git data. A stopped removal can delete the Git data first.
+    test_repositories: bool = False
+
+
+class StageClosed(PermissionError):
+    """The sweep user cannot open the stage folder, so only a person can review it."""
+
+
+def _stage_is_empty(path: Path, parent: AuthorizedRemovalParent) -> bool:
+    """Tell whether the stage folder is absent or has no entry."""
+    try:
+        info = parent.check_entry(path.name)
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISDIR(info.st_mode) or parent.protects(info):
+        return False
+    try:
+        with parent.open_child(path.name, info) as folder:
+            return not os.listdir(folder.directory)
+    except PermissionError as error:
+        raise StageClosed(str(error)) from error
+
+
+def _bad_lock_file(path: Path, directory: int) -> bool:
+    """Tell whether the lock file of a stage is a link, has a second link or belongs to another user."""
+    lock = os.stat(path.name + ".lock", dir_fd=directory, follow_symlinks=False)
+    return not stat.S_ISREG(lock.st_mode) or lock.st_nlink > 1 or lock.st_uid != os.geteuid()
+
+
+def _bad_proof(path: Path, parent: AuthorizedRemovalParent, reason: str) -> StageKept:
+    """Keep a stage with a bad lock or lease. Only a stage with content needs a person."""
+    return StageKept(reason) if _stage_is_empty(path, parent) else StageUnproved(reason)
+
+
+def _retire_empty_stage(path: Path, parent: AuthorizedRemovalParent, stage: HeldFolderRemovalLease,
+                        expected: dict[str, SidecarIdentity]) -> None:
+    """Remove the folder without content, the lease files and then the lock. The system refuses a folder with an entry."""
+    if _folder_exists(copy_keep_file(path), parent.directory):
+        raise RemovalTreeChanged(f"{path}: the stage has a keep file")
+    with suppress(FileNotFoundError):
+        os.rmdir(path.name, dir_fd=parent.directory)
+    stage.retire_removal_metadata(parent, expected)
+
+
+def _finish_empty_stage(path: Path, parent: AuthorizedRemovalParent, stage: HeldFolderRemovalLease,
+                        action: _StageAction | ReadyStage) -> StageRemoved | StageKept | ReadyStage:
+    """Review or remove the files of a stage without content (List 6305).
+
+    The caller holds the stage lock, so no program works in the stage. A program that waits for the lock finds it deleted.
+    The removal service of a stage that is gone has nothing to do.
+    """
+    # The delete refuses a file that changed after this read.
+    expected = stage.removal_metadata(parent)
+    lock = os.fstat(stage.descriptor)
+    if lock.st_size and not build_folder_lock.is_marked_lock(path.name + ".lock", parent.directory, lock):
+        return StageKept("the lock file of the stage has other text")
+    if not isinstance(action, ReadyStage):
+        return ReadyStage(path, None, False)
+    if action.has_folder:
+        return StageKept("the presence of the stage folder changed after review")
+    try:
+        _retire_empty_stage(path, parent, stage, expected)
+    except (OSError, ValueError) as error:
+        return StageKept.error("cannot remove the stage metadata", error)
+    return StageRemoved()
 
 
 def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None = None, *, wait: bool,
                            action: _StageAction | ReadyStage = _StageAction.RECOVER,
                            staged: StagedRemoval | None = None, delete: RemovalTreeAction | None = None,
-                           check_absent: Callable[[], None] | None = None,
+                           check_absent: Callable[[], None] | None = None, refuse_git: bool = False,
                            ) -> StageRemoved | StageMetadataKept | StageKept | ReadyStage:
     """A sweep supplies the stage itself. A recorded removal supplies the source and the stage identity."""
+    from scripts.lib import removal_guard
+
+    git: list[Path] = []
+    test_repositories = False
+
+    def find_git(folder: Path, folders: set[str], files: set[str]) -> None:
+        nonlocal test_repositories
+        # A Verify output never allows test repositories, so Git data there needs a person.
+        if (path.parent.name != build_folder_lock.VERIFY_UNIT
+                and folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES)):
+            test_repositories = True
+            return
+        names = folders | files
+        git.extend(folder / name for name in names if name.casefold() == ".git")
+        if removal_guard.BARE_REPOSITORY_NAMES <= names:
+            git.append(folder)
+
     review = action is _StageAction.REVIEW
     strict = action is not _StageAction.RECOVER
     path = target
@@ -7606,9 +7848,14 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             _check_removal_sidecars(path, parent)
             if strict and _folder_exists(copy_keep_file(path), directory):
                 return StageKept("the stage has a keep file")
-            stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
+            try:
+                stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
+            except (OSError, ValueError) as error:
+                if strict and _bad_lock_file(path, directory):
+                    return _bad_proof(path, parent, StageKept.error("cannot verify the stage", error).reason)
+                raise
             if strict and isinstance(stage, UnreservedRemovalFolder):
-                return StageKept("the stage has no lock file")
+                return _bad_proof(path, parent, "the stage has no lock file")
             if isinstance(stage, UnreservedRemovalFolder):
                 if _folder_exists(path, directory):
                     return StageKept("the stage has no lock file")
@@ -7626,34 +7873,44 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             lock_name = path.name + ".lock"
             lock = os.fstat(stage.descriptor)
             if lock.st_uid != os.geteuid():
-                return StageKept("another user owns the lock file of the stage")
+                reason = "another user owns the lock file of the stage"
+                return _bad_proof(path, parent, reason) if strict else StageKept(reason)
+            if strict and _stage_is_empty(path, parent):
+                return _finish_empty_stage(path, parent, stage, action)
             if not build_folder_lock.is_marked_lock(lock_name, directory, lock):
-                return StageKept("the lock file of the stage changed or has no lock mark")
-            expected = stage.removal_metadata(parent) if strict else {}
+                return StageUnproved("the lock file of the stage changed or has no lock mark")
+            try:
+                expected = stage.removal_metadata(parent) if strict else {}
+            except RemovalTreeChanged as error:
+                return StageUnproved.error("cannot verify the stage", error)
             try:
                 recorded = _read_folder_lease(path, directory, allow_empty=True, authorized=parent)
             except FileNotFoundError:
                 if strict:
-                    return StageKept("the stage has no lease")
+                    return StageUnproved("the stage has no lease")
                 recorded = {}
+            except ValueError as error:
+                if strict:
+                    return StageUnproved.error("cannot read the stage lease", error)
+                raise
             if strict:
                 if not recorded:
-                    return StageKept("the stage has an empty lease")
+                    return StageUnproved("the stage has an empty lease")
                 device, inode = recorded.get("device"), recorded.get("inode")
                 if (len(recorded) != 2 or type(device) is not int or device < 0
                         or type(inode) is not int or inode <= 0):
-                    return StageKept("the stage lease has an invalid device or inode")
+                    return StageUnproved("the stage lease has an invalid device or inode")
                 identity = (device, inode)
                 if isinstance(action, ReadyStage) and action.identity != identity:
                     return StageKept("the recorded stage changed after review")
             if _folder_exists(path, directory):
                 original = parent.check_entry(path.name)
                 if not stat.S_ISDIR(original.st_mode):
-                    return StageKept("the stage is not a folder")
+                    return StageUnproved("the stage is not a folder")
                 if parent.protects(original):
                     return StageKept("the parent protects this folder")
                 if identity is not None and identity != (original.st_dev, original.st_ino):
-                    return StageKept("the folder is not the recorded folder (device or inode)")
+                    return StageUnproved("the folder is not the recorded folder (device or inode)")
                 _check_preparation_mounts(path, parent, repair_access=not strict)
                 if not recorded and identity is None:
                     _publish_lease(path, directory, _staging_identity(original))
@@ -7666,9 +7923,14 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             if original is not None:
                 layout = FixedFolderRemovalLayout.checked(source or path, parent)
                 refusal = hold_child_leases_at(path, directory, leases, layout, wait=wait, repair_access=not strict,
-                                               legacy_stage=source is None, probe_fds=child_lease_fds)
+                                               legacy_stage=source is None, probe_fds=child_lease_fds,
+                                               inspect=find_git if refuse_git else None)
                 if isinstance(refusal, RefusedRemovalLease):
                     return StageKept("cannot obtain the removal lease of a child folder")
+                if git:
+                    return StageNeedsPerson(f"the stage contains Git data: {git[0]}")
+                if test_repositories and isinstance(action, ReadyStage) and not action.test_repositories:
+                    return StageKept("the stage got test repositories of cargo-berth after review")
             if (original is not None or strict) and stage.removal_metadata(parent) != expected:
                 return StageKept("the stage metadata changed during the check of child folders")
             if strict:
@@ -7676,9 +7938,11 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                 if _folder_exists(copy_keep_file(path), directory):
                     return StageKept("the stage has a keep file")
                 if review:
-                    return ReadyStage(path, identity, original is not None)
+                    return ReadyStage(path, identity, original is not None, test_repositories)
                 if action.has_folder != (original is not None):
                     return StageKept("the presence of the stage folder changed after review")
+        except StageClosed as error:
+            return StageUnproved.error("cannot open the stage folder", error)
         except (OSError, ValueError) as error:
             return StageKept.error("cannot verify the stage", error)
         if original is not None:
@@ -7714,8 +7978,33 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             return metadata_failure(StageKept.error("cannot remove the stage metadata", error).reason)
 
 
+# The runs of these tools keep their source folders here, so a stage here is one of these folders.
+_TOOLS_MAIN_OUTPUT = (TOOLS_REPOSITORY, "main")
+
+
+def _can_hold_stages(folder: Path, root: Path) -> bool:
+    """Tell whether the sweep completes removals in this folder.
+
+    Such a folder is the build root, a repository folder, a unit folder or the main output of these tools.
+    A unit folder counts only when the unused output rule accepts its outputs.
+    """
+    if not folder.is_relative_to(root):
+        return False
+    names = folder.relative_to(root).parts
+    if len(names) > 2 or any(_HIDDEN_REMOVAL.fullmatch(name) for name in names):
+        return False
+    if len(names) < 2 or names == _TOOLS_MAIN_OUTPUT:
+        return True
+    repo, unit = names
+    return (unit not in ("ci", "main") and not any(_TEMPORARY_BUILD_NAME.fullmatch(name) for name in names)
+            and isinstance(unused_output_worktrees(WorktreeOutput(repo, unit, "")), tuple))
+
+
 def _stage_paths(root: Path) -> Iterator[Path]:
-    """Inspect the build root and one level of real folders. Never enter a removal stage."""
+    """Inspect each folder that _can_hold_stages accepts. Never enter a removal stage."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+
     def scan(parent: Path, directory: int) -> Iterator[Path]:
         stages: set[str] = set()
         for name in os.listdir(directory):
@@ -7725,35 +8014,66 @@ def _stage_paths(root: Path) -> Iterator[Path]:
                 stages.add(stem)
         for name in sorted(stages):
             yield parent / name
-
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
-    with ExitStack() as opened:
-        directory = os.open(root, flags)
-        _ = opened.callback(os.close, directory)
-        yield from scan(root, directory)
         with os.scandir(directory) as entries:
             children = sorted(entry.name for entry in entries
-                              if not _HIDDEN_REMOVAL.fullmatch(entry.name) and not excluded(entry.name)
-                              and entry.is_dir(follow_symlinks=False))
+                              if _can_hold_stages(parent / entry.name, root)
+                              and not (parent == root and excluded(entry.name)) and entry.is_dir(follow_symlinks=False))
         for name in children:
             try:
                 child = os.open(name, flags, dir_fd=directory)
                 try:
-                    yield from scan(root / name, child)
+                    yield from scan(parent / name, child)
                 finally:
                     os.close(child)
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as error:
-                print(f"cannot list stages in {root / name}: {error}", file=sys.stderr)
+                print(f"cannot list stages in {parent / name}: {error}", file=sys.stderr)
+
+    with ExitStack() as opened:
+        directory = os.open(root, flags)
+        _ = opened.callback(os.close, directory)
+        yield from scan(root, directory)
+
+
+def _copy_stage_keep(stage: Path) -> str:
+    """Give the reason that a numbered copy keeps a stage in its unit folder. Only the copy removal completes it."""
+    numbers = copy_numbers(stage.parent)
+    for number in sorted(numbers):
+        copy = stage.with_name(str(number))
+        if not numbers[number] and removed_copy_pair(copy):
+            continue
+        record = numbered_copy_record(copy)
+        if isinstance(record, UnreadableNumberedCopySource):
+            return f"cannot read the record of the numbered copy {copy}: {record.reason}"
+        if (isinstance(record, NumberedCopyRemovalPending) and record.checkout_stage is not None
+                and record.checkout_stage.path_for(copy) == stage):
+            return f"the removal of the numbered copy {copy} owns this stage"
+    return ""
+
+
+def _sweep_stage(stage: Path, root: Path, action: _StageAction | ReadyStage,
+                 ) -> StageRemoved | StageMetadataKept | StageKept | ReadyStage:
+    """Review or complete one stage of the sweep.
+
+    A stage in a unit folder is worktree output. Its removal refused Git data before the rename, so Git data in the
+    stage is new work. Only the test repositories of cargo-berth can be there before the rename, and not in a Verify
+    output.
+    A task clone has its Git data before the rename. Its own removal completes such a stage.
+    A stage in the main output of these tools is a source folder. Its Git data was there before the rename.
+    """
+    parent = stage.parent.relative_to(root).parts
+    in_unit = len(parent) == 2 and parent != _TOOLS_MAIN_OUTPUT
+    if in_unit and (reason := _copy_stage_keep(stage)):
+        return StageKept(reason)
+    return _recover_staged_folder(stage, wait=False, action=action, refuse_git=in_unit)
 
 
 def unfinished_removals(root: Path) -> Iterator[tuple[Path, ReadyStage | StageKept]]:
     """Release each stage lock before the caller receives the result."""
     for path in _stage_paths(root):
         try:
-            result = _recover_staged_folder(path, wait=False, action=_StageAction.REVIEW)
+            result = _sweep_stage(path, root, _StageAction.REVIEW)
         except (OSError, ValueError, RecursionError) as error:
             result = StageKept.error("cannot review the stage", error)
         assert isinstance(result, (ReadyStage, StageKept))
@@ -7764,11 +8084,10 @@ def finish_removal(stage: ReadyStage) -> StageRemoved | StageMetadataKept | Stag
     """Check the listed identity and all removal conditions again under the stage lock."""
     root = build_root()
     path = stage.path
-    if (not _HIDDEN_REMOVAL.fullmatch(path.name) or path.parent != root and
-            (path.parent.parent != root or _HIDDEN_REMOVAL.fullmatch(path.parent.name))):
+    if not _HIDDEN_REMOVAL.fullmatch(path.name) or not _can_hold_stages(path.parent, root):
         return StageKept("the stage is outside the sweep area")
     try:
-        result = _recover_staged_folder(path, wait=False, action=stage)
+        result = _sweep_stage(path, root, stage)
     except (OSError, ValueError, RecursionError) as error:
         return StageKept.error("cannot complete the removal", error)
     assert not isinstance(result, ReadyStage)
@@ -7891,9 +8210,11 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
 
     A folder whose lock is free and whose lease names an ended process is a stopped run's leftover:
     it is removed and its name reused. Any other folder is passed over.
+    When another run holds a parent name, wait for it with the limit of a lock wait.
     """
     root = parent if parent is not None else inherited_temporary_parent()
     number = 1
+    deadline: float | None = None
     while True:
         spec = BuildFolderSpec(kind="tool", parent=root, purpose=tool, suffix=f"-{number}" if number > 1 else "",
                                suffix_length=0, owner_pid=owner_pid)
@@ -7903,10 +8224,19 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
             raise
         except PublicationNameHeld as error:
             path = build_folder_path(spec)
-            names = path_change_names((path, removal_stage_path(path)))
-            if not any(folder_publication.verify_publication_name(name).key.contains(error.key) for name in names):
+            keys = publication_keys(path_change_names((path, removal_stage_path(path))))
+            if any(key.contains(error.key) for key in keys):
+                number += 1
+                continue
+            timing = folder_publication.probe_timing()
+            if deadline is None:
+                deadline = time.monotonic() + timing.wait_seconds
+            outer = folder_publication.publication_hold.get()
+            # Never wait for another name while a caller holds a prefix.
+            if (outer is not None and outer.descriptors or time.monotonic() >= deadline
+                    or not any(error.key.contains(key) for key in keys)):
                 raise
-            number += 1
+            time.sleep(timing.retry_seconds)
         except BlockingIOError:
             number += 1
         except FileExistsError:
@@ -7933,7 +8263,12 @@ def _lease_owner_state(path: Path, directory: int, *, allow_released: bool = Fal
     if allow_released and fields.get("released") is True:
         return LeaseOwnerState.ENDED
     pid = fields.get("pid")
-    if type(pid) is not int or pid <= 0:
+    return _process_owner_state(pid) if type(pid) is int else LeaseOwnerState.UNKNOWN
+
+
+def _process_owner_state(pid: int) -> LeaseOwnerState:
+    """Check whether the owner process still runs."""
+    if pid <= 0:
         return LeaseOwnerState.UNKNOWN
     try:
         os.kill(pid, 0)
@@ -8138,8 +8473,19 @@ def _link_verify_bytecode(repository: Path, directory: int) -> None:
                             os.symlink(entry.path, entry.name, dir_fd=cache)
 
 
+def _remove_ended_verify_pins(parent_path: Path) -> None:
+    """Remove the script copies of stopped runs. The sweep lock keeps a copy in use."""
+    for path in sorted(parent_path.glob("verify-scripts.*")):
+        with suppress(OSError, ValueError):
+            info = path.lstat()
+            owner = int((path / ".verify-owner").read_text())
+            if _process_owner_state(owner) is LeaseOwnerState.ENDED:
+                remove_verify_pin(path, owner, (info.st_dev, info.st_ino))
+
+
 def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: str) -> tuple[str, str] | None:
     """Create and fill the script copy under a checked hold."""
+    _remove_ended_verify_pins(parent_path)
     path = parent_path / f"verify-scripts.{_new_suffix(8, folder_publication.folder_settings())}"
     with authorized_removal_parent(path, root=parent_path) as parent, hold_removal_names(path, parent):
         os.mkdir(path.name, mode=0o700, dir_fd=parent.directory)

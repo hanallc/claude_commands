@@ -74,6 +74,17 @@ def state_of(alert: registry.Alert, found: dict[int, active.ActiveAlert]) -> Sta
     return State.ACTIVE if alert.number in found else State.WORKING
 
 
+def reading_order(text: str) -> str:
+    """The key that puts shown text from A to Z: case does not count, and a number sorts by its value."""
+    return re.sub(r"\d+", lambda number: number[0].zfill(20), text.casefold())
+
+
+def shown_sections() -> list[tuple[str, list[registry.Alert]]]:
+    """Each group title with its alerts, from A to Z: the one order of the index and the details."""
+    return [(section.title, sorted(section.alerts, key=lambda alert: reading_order(alert.name)))
+            for section in sorted(registry.SECTIONS, key=lambda section: reading_order(section.title))]
+
+
 def worst(rows: list[Row]) -> State:
     return State.ACTIVE if any(row.state is State.ACTIVE for row in rows) else State.WORKING
 
@@ -310,7 +321,7 @@ def row_html(row: Row, configs: registry.Configs, record: staff.StaffSnapshot | 
     starts = registry.row_text(alert.starts, configs)
     goes_to, receiver = _receivers_html(alert, configs, record)
     clears = registry.row_text(alert.clears, configs)
-    sort = {"num": str(alert.number), "name": alert.name, "start": starts,
+    sort = {"num": str(alert.number), "name": reading_order(alert.name), "start": starts,
             "value": row.threshold, "to": goes_to, "rep": row.repeats, "clear": clears, "prog": alert.program}
     keys = "".join(f' data-sort-{key}="{html.escape(value.casefold(), quote=True)}"' for key, value in sort.items())
     return ((f'<tr id="alert-{alert.number}" data-state="{row.state.value}"{keys}>'
@@ -338,12 +349,12 @@ def head() -> str:
     return f'<colgroup>{cols}</colgroup><thead><tr>{cells}</tr></thead>'
 
 
-def section_html(section: registry.Section, rows: list[Row], configs: registry.Configs,
+def section_html(title: str, rows: list[Row], configs: registry.Configs,
                  record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
     state = worst(rows)
     opened = " open" if state is State.ACTIVE else ""
-    return (f'<details class="alerts-group" id="{slug(section.title)}" data-section{opened}>'
-            f'<summary>{CHEVRON}<i class="dot {state.value}"></i><span class="title">{html.escape(section.title)}</span>'
+    return (f'<details class="alerts-group" id="{slug(title)}" data-section{opened}>'
+            f'<summary>{CHEVRON}<i class="dot {state.value}"></i><span class="title">{html.escape(title)}</span>'
             f'<span class="meta">{meta(rows)}</span></summary>'
             f'<div class="alerts-wrap"><table class="alerts">{head()}<tbody>'
             f'{"".join(row_html(row, configs, record) for row in rows)}</tbody>'
@@ -358,22 +369,22 @@ def content(now: float | None = None) -> str:
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"alerts staff: {error}", file=sys.stderr)
         record = ReceiverUnavailable()
-    sections = [(section, [Row(alert, state_of(alert, found), found.get(alert.number),
-                               registry.parts_text(alert.threshold, configs), registry.parts_text(alert.repeats, configs),
-                               switch_state(alert, off, own))
-                           for alert in section.alerts])
-                for section in registry.SECTIONS]
+    sections = [(title, [Row(alert, state_of(alert, found), found.get(alert.number),
+                             registry.parts_text(alert.threshold, configs), registry.parts_text(alert.repeats, configs),
+                             switch_state(alert, off, own))
+                         for alert in alerts])
+                for title, alerts in shown_sections()]
     every = [row for _, rows in sections for row in rows]
     roll = [f'<li><span class="overall"><i class="dot {worst(every).value}"></i>All alerts</span></li>']
     roll += [(f'<li><span class="line"><i class="dot {worst(rows).value}"></i>'
-              f'<a class="sec" href="#{slug(section.title)}" data-section-link>{html.escape(section.title)}</a></span></li>')
-             for section, rows in sections]
+              f'<a class="sec" href="#{slug(title)}" data-section-link>{html.escape(title)}</a></span></li>')
+             for title, rows in sections]
     chips = "".join((f'<button type="button" class="chip" aria-pressed="false" data-filter="{state.value}">'
                      f'<i class="dot {state.value}"></i>{word}</button>') for state, word in LEGEND)
     return ((f'<ul class="alerts-roll">{"".join(roll)}</ul>'
              f'<div class="alerts-bar"><div class="alerts-legend" role="group" aria-label="Filter">{chips}</div>'
              f'<button type="button" data-fold>{EXPAND_ALL}Expand all</button></div>')
-            + "".join(section_html(section, rows, configs, record) for section, rows in sections)
+            + "".join(section_html(title, rows, configs, record) for title, rows in sections)
             + '<p data-empty hidden>No alerts in this view.</p>' + _receiver_menu(record))
 
 
@@ -593,13 +604,14 @@ function updateReceivers(duty,recipient,name){
  hideReceiverTip();apply();
 }
 // The control shows the choice at the press (pageLatestSave). A failed save shows the saved state again.
-async function saveAlert(values){
+async function saveAlert(values,buttonName){
  saving++;generation++;active=false;pageRefresh.abandon();
  let saved=false;
  try{
   const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    slot:values.duty ? 'receiver/'+values.duty : 'alert/'+values.alert,replace:true,
-   itemName:values.duty || 'Alert '+values.alert,buttonName:values.switch || values.recipient,
+   itemName:document.getElementById('alert-'+values.alert).querySelector('.name').textContent.trim(),
+   buttonName,hasWords:false,
    body:new URLSearchParams(values)});
   const reply=await pageSaveReply(response);
   saved=true;noteSaveSuccess('Alerts');
@@ -621,7 +633,7 @@ function receiverCells(duty){
  return ()=>{cells.forEach(restore=>restore());hideReceiverTip();apply();};
 }
 // What the user chose stays across each refresh: the filter, the sort, the open sections and the open rows.
-let filter='',sort={key:'num',order:'ascending'},opened=null;const rows=new Set();
+let filter='',sort={key:'name',order:'ascending'},opened=null;const rows=new Set();
 function sections(){return [...content.querySelectorAll('[data-section]')];}
 function apply(){
  content.querySelectorAll('[data-filter]').forEach(chip=>chip.setAttribute('aria-pressed',String(chip.dataset.filter===filter)));
@@ -631,7 +643,7 @@ function apply(){
   const body=section.querySelector('tbody'),list=[...body.querySelectorAll('tr[data-state]')];
   const value=row=>row.dataset['sort'+sort.key[0].toUpperCase()+sort.key.slice(1)] || '';
   list.sort((a,b)=>{const x=value(a),y=value(b);
-   const order=sort.key==='num' ? Number(x)-Number(y) : x.localeCompare(y);
+   const order=sort.key==='num' ? Number(x)-Number(y) : x<y ? -1 : Number(x>y);
    return sort.order==='ascending' ? order : -order;});
   let count=0;
   for(const row of list){
@@ -683,7 +695,7 @@ function bind(){
    saved:button.getAttribute('aria-checked')==='true',
    show:on=>button.setAttribute('aria-checked',String(on)),
    send:async on=>{
-    const result=await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'});
+    const result=await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'},button.getAttribute('aria-label'));
     return result.replaced ? result : on;
    },
    failed:failure=>showSaveFailure(status,'Alerts',failure),
@@ -721,7 +733,7 @@ function bind(){
     // A function is the saved state from before the first save; an object is a receiver.
     show:value=>typeof value==='function' ? value() : updateReceivers(duty,value.recipient,value.name),
     send:async value=>{
-     const result=await saveAlert({alert:value.alert,duty,recipient:value.recipient});
+     const result=await saveAlert({alert:value.alert,duty,recipient:value.recipient},value.name);
      return result.replaced ? result : {recipient:value.recipient,name:result.receiver ?? value.name};
     },
     failed:error=>showSaveFailure(entry.failure,'Alerts',error),

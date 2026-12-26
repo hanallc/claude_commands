@@ -201,7 +201,7 @@ TEST_CONFIG_DEFAULTS = {
         "roots.gate=/dev/shm\n"
         "roots.copies=/tmp/claude/copies\n"
         "roots.session.natedev=/session\n"
-        "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main\n"
+        "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main /build/<repo>/.verify/w-<hash>\n"
         "removal.path_templates.nates-macbook-pro-2023=~/build/<repo>/<unit>/<short> ~/build/<repo>/<unit>/<number> ~/build/<repo>/ci/<number> ~/build/<repo>/<unit> ~/build/<repo> ~/build/<repo>/main\n"
         "patterns.named={showrunner}-{unit}/{work}-{purpose}\n"
         "patterns.temporary={repository}/{owner}-{purpose}-{suffix}\n"
@@ -304,7 +304,7 @@ TEST_CONFIG_DEFAULTS = {
         "# range: 0.01..10\n"
         "cap.cargo-aws.cargo-liner=0.157\n"
         "needs.cargo-aws.cargo-liner=cpu\n"
-        "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
+        "# what: The repositories we build or test ourselves.\n"
         "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
         "kind.hana-gpu=ssh\n"
@@ -434,11 +434,6 @@ TEST_CONFIG_DEFAULTS = {
         "page.aws.title=AWS\n"
         "page.aws.url=python:scripts.aws_target.aws_page:page_url\n"
         "page.aws.owner=be0d886f-1fae-4a41-abde-984a9f3226c2\n"
-        "page.aws_machines.label=AWS Machines\n"
-        "page.aws_machines.icon=server\n"
-        "page.aws_machines.title=AWS Machines\n"
-        "page.aws_machines.url=python:scripts.aws_target.machines_page:page_url\n"
-        "page.aws_machines.owner=be0d886f-1fae-4a41-abde-984a9f3226c2\n"
         "page.builds.label=Builds\n"
         "page.builds.icon=hammer\n"
         "page.builds.title=Builds\n"
@@ -466,11 +461,6 @@ TEST_CONFIG_DEFAULTS = {
         "page.studio.title=The Studio\n"
         "page.studio.url=python:scripts.review_links.studio_page:page_url\n"
         "page.studio.owner=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a\n"
-        "page.review.label=Review\n"
-        "page.review.icon=inbox\n"
-        "page.review.title=Review\n"
-        "page.review.url=python:scripts.review_links.review_page:page_url\n"
-        "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
         "page.review.owner=20b0427d-945b-4c40-bb24-a6bec83dd648\n"
         "page.placement_disk.label=Placement disk POC\n"
         "page.placement_disk.icon=torus\n"
@@ -533,7 +523,7 @@ TEST_CONFIG_DEFAULTS = {
         "name./=System drive\n"
         "measure.memory_max=2G\n"
         "cleanup.dead.natedev=/build/p-9om5yz3a, /build/p-_5sb323i, /build/p-f0k3fxl8, /build/p-hlvomrad, /build/p-n_s_43bh, /build/p-nbppoc1y, /build/p-z1w_2_l_, ~/worktrees/gates, /tmp/claude/p34-merge-13b549f57c, ~/port-gate-tree*, ~/.cache/trunk_catalyst/target, ~/.cache/trunk_p175/target, ~/.local/state/tile-deploy31/target, ~/.local/state/tile-deploy-main/target, ~/.local/state/tile-p49/target, ~/.local/state/tile-p43/discovery-red-src/target, ~/rust/.saved-target-*, ~/worktrees/**/.saved-target-*\n"
-        "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh, ~/build/cargo/claude_commands-slot1\n"
+        "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh\n"
         "cleanup.list_only.natedev=/build/sccache\n"
         "cleanup.list_only_reason.natedev=shared tool cache\n"
     ),
@@ -590,7 +580,6 @@ TEST_CONFIG_DEFAULTS = {
         "doc=on\n"
         "fmt=on\n"
         "sweep=off\n"
-        "folder_state_dir=~/.local/state/folder-sweep\n"
         "sweep_floor_roots=~/rust ~/.local/state ~/.cache /tmp\n"
         "sweep_ci_targets=/build/hana/ci/1 /build/hana/ci/2\n"
     ),
@@ -686,7 +675,10 @@ TEST_CONFIG_DEFAULTS = {
         "[claude.context]\n"
         "default=200k\n"
         "mythos=5:1m\n\n"
-        "[producer_creations]\n"
+        "[producer_creations]\n\n"
+        "[code_mode]\n"
+        "unit=false\n"
+        "showrunner=false\n"
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
@@ -861,9 +853,8 @@ TEST_CONFIG_DEFAULTS = {
         "account.claude6=#beffdb\n"
     ),
     "style_reader.conf": (
-        "reader=rust\n"
-        "selection=python\n"
-        "membership=python\n"
+        "cargo_style_commit=5a1869ab2b75a4c90c888787c3c8c84eed123f97\n"
+        "protocol=1\n"
         "minimum_version=0.1.0\n"
     ),
     "test_times.conf": (

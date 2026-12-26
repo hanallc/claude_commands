@@ -5,7 +5,10 @@ Claude and Codex allow the edit when this hook does not end before their limit. 
 its steps and its start: 25 seconds for Codex, which ends the hook after 30 seconds, and 90 seconds for Claude, which
 waits 600 seconds. At this limit it refuses the edit and gives the reason, and the agent makes the same edit again.
 
-A fault in the limit itself stops no edit: the check then runs with no limit, as before List 6170.
+If the timer fails, the check runs without a limit.
+
+The edit and shell hooks name each holder once per file in a session. A refusal keeps all recorded orders.
+The hook saves the reservation IDs after it sends the notice.
 
 The hook sets CARGO_BERTH_NO_REMOTE_READ=1 for each cargo-berth command that it starts, so none makes a network read.
 """
@@ -20,7 +23,12 @@ import os
 import subprocess
 import sys
 import time
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from scripts.hooks.berth_checked_record import HolderIds, Pending
 
 
 class Answer(NamedTuple):
@@ -29,6 +37,7 @@ class Answer(NamedTuple):
     code: int = 0
     output: str = ""
     errors: str = ""
+    notices: tuple[tuple[Path, HolderIds], ...] = ()
 
 
 ALLOWED = Answer()
@@ -40,6 +49,14 @@ def _deny(reason: str) -> Answer:
         "permissionDecision": "deny",
         "permissionDecisionReason": reason,
     }}) + "\n")
+
+
+def _allow(notice: str) -> Answer:
+    """Allow the edit and give the agent the notice."""
+    return Answer(output=json.dumps({"systemMessage": notice, "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "additionalContext": notice,
+    }}) + "\n") if notice else ALLOWED
 
 
 def _refuse(reason: str) -> Answer:
@@ -71,6 +88,7 @@ def _check(raw: str, *, claude: bool) -> Answer:
         from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 
         bound_environment = BOUND_PHASE_ENVIRONMENT
+        from scripts.berth.holders import default_order_notice
         from scripts.hooks import berth_edit_check
 
         answer = berth_edit_check.check_edit(fields, claude=claude)
@@ -83,7 +101,48 @@ def _check(raw: str, *, claude: bool) -> Answer:
         return _native_claude_hook(raw)
     if answer.native_claude:
         return _native_claude_hook(raw)
-    return _refuse(answer.reason) if answer.reason else ALLOWED
+    if answer.reason:
+        return _refuse(answer.reason)
+    if not answer.default_orders:
+        return ALLOWED
+    from scripts.hooks.berth_checked_record import new_orders
+
+    pending: Pending = {}
+    notice = default_order_notice(new_orders(fields, answer.default_orders, pending))
+    return _allow(notice)._replace(notices=tuple(pending.items())) if notice else ALLOWED
+
+
+def _with_alerts(answer: Answer) -> Answer:
+    """Add the alerts of cargo-berth to the answer. An alert changes no result."""
+    try:
+        from scripts.berth import alerts
+
+        told = " ".join(alerts.take())
+    except Exception:
+        return answer  # Without this module, no check kept an alert.
+    if not told:
+        return answer
+    if answer.code:
+        return answer._replace(errors=f"{answer.errors}{told}\n")
+    if not answer.output.strip():
+        return _allow(told)._replace(errors=answer.errors)
+    try:
+        value = cast(object, json.loads(answer.output))
+    except ValueError:
+        return answer._replace(errors=f"{answer.errors}{told}\n")
+    fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
+    detail_value = fields.get("hookSpecificOutput")
+    detail = cast(dict[str, object], detail_value) if isinstance(detail_value, dict) else {"hookEventName": "PreToolUse"}
+
+    def added(old: object) -> str:
+        return f"{old} {told}" if isinstance(old, str) and old else told
+
+    if detail.get("permissionDecision") == "deny":
+        detail["permissionDecisionReason"] = added(detail.get("permissionDecisionReason"))
+    else:
+        detail["additionalContext"] = added(detail.get("additionalContext"))
+        fields["systemMessage"] = added(fields.get("systemMessage"))
+    return answer._replace(output=json.dumps({**fields, "hookSpecificOutput": detail}) + "\n")
 
 
 def _check_in_time(raw: str, *, claude: bool, whole_process: bool) -> Answer:
@@ -104,8 +163,13 @@ def _check_in_time(raw: str, *, claude: bool, whole_process: bool) -> Answer:
 
 def decide(raw: str, *, claude: bool = False, whole_process: bool = False) -> int:
     """Print the answer for this edit. With `whole_process`, the time limit also counts the start of the process."""
-    answer = _check_in_time(raw, claude=claude, whole_process=whole_process)
+    answer = _with_alerts(_check_in_time(raw, claude=claude, whole_process=whole_process))
     _ = sys.stdout.write(answer.output)
+    if answer.notices:
+        from scripts.hooks.berth_checked_record import remember
+
+        _ = sys.stdout.flush()
+        remember(dict(answer.notices))
     _ = sys.stderr.write(answer.errors)
     return answer.code
 

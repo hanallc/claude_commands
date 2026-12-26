@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfoNotFoundError
 
+from scripts.accounts import role_map
 from scripts.agents import remote
 from scripts.lib import atomic_file, conf, file_lock, user_zone
 
@@ -263,6 +265,7 @@ def publish() -> PublishResult | PeerReadFailed:
         local = observe()
         atomic_file.write_text_atomic(folder / f"{machine}.json", local.json_line())
         attempt = folder / f"{peer}.attempt"
+        unanswered = folder / f"{peer}.unanswered"
         now = datetime.now(timezone.utc)
         interval = _remote_read_interval()
         if interval > SHORT_INTERVAL:
@@ -271,12 +274,43 @@ def publish() -> PublishResult | PeerReadFailed:
                 interval = SHORT_INTERVAL
         if not _peer_read_due(attempt, now, interval):
             return PublishResult.COMPLETE
+        # A stop during the read must leave the read unanswered.
+        unanswered.touch()
         atomic_file.write_text_atomic(attempt, now.isoformat() + "\n")
         observation = _read_peer(peer)
         if observation is ObservationUnavailable.VALUE:
             return PeerReadFailed(peer)
         atomic_file.write_text_atomic(folder / f"{peer}.json", observation.json_line())
+        unanswered.unlink(missing_ok=True)
         return PublishResult.COMPLETE
+
+
+def publish_when_due() -> PublishResult | PeerReadFailed:
+    """Publish when the saved local check is one peer read interval old, or five minutes after a failed peer read."""
+    machine, peer = _machine_names()
+    folder = _state_dir()
+    now = datetime.now(timezone.utc)
+    interval = _remote_read_interval()
+    try:
+        checked_at = _decode((folder / f"{machine}.json").read_text(encoding="utf-8")).checked_at
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return publish()
+    if timedelta(0) <= now - checked_at < interval:
+        if not (folder / f"{peer}.unanswered").exists() or not _peer_read_due(folder / f"{peer}.attempt", now, SHORT_INTERVAL):
+            return PublishResult.COMPLETE
+        request_check(peer)
+    return publish()
+
+
+def publish_report(publisher: Callable[[], PublishResult | PeerReadFailed]) -> str:
+    """Run the publisher and return its failure text, or an empty text."""
+    try:
+        result = publisher()
+    except (OSError, ValueError):
+        return "GitHub unlock: could not publish status"
+    if isinstance(result, PeerReadFailed):
+        return f"GitHub unlock: could not read status from {result.machine}"
+    return ""
 
 
 def _read(folder: Path, machine: str, now: datetime, max_age: timedelta, days: int | None, *,
@@ -311,7 +345,10 @@ def _state(observation: UnlockObservation, now: datetime, days: int | None) -> W
 
 
 def _observation_limits(local: str, peer: str) -> dict[str, timedelta]:
-    return {local: LATE_INTERVALS * SHORT_INTERVAL, peer: LATE_INTERVALS * _remote_read_interval()}
+    # The notes timer saves the natedev state each pass. The Mac job saves its state one time in each interval.
+    interval = _remote_read_interval()
+    return {local: LATE_INTERVALS * (SHORT_INTERVAL if local == role_map.ROLE_MAP_HOST else interval),
+            peer: LATE_INTERVALS * interval}
 
 
 def read_all(now: datetime, *, include_stale: bool = False) -> tuple[MachineUnlock, ...]:
@@ -391,12 +428,17 @@ def main() -> int:
             code, message = _end()
             print(message)
             return code
+        case ["publish"]:
+            failure = publish_report(publish_when_due)
+            if failure:
+                print(failure, file=sys.stderr)
+            return 1 if failure else 0
         case ["relock"]:
             result = relock()
             print(result.value)
             return 1 if result in (Relock.NO_SETTING, Relock.FAILED) else 0
         case _:
-            print("Usage: python3 -m scripts.whoami.github_unlock (observe | end | relock)", file=sys.stderr)
+            print("Usage: python3 -m scripts.whoami.github_unlock (observe | end | publish | relock)", file=sys.stderr)
             return 2
 
 

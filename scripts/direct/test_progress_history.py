@@ -12,7 +12,8 @@ from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.lib import unit_runs
+from scripts.lib import session_folder, unit_runs
+from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.agents import detached_runs
 from scripts.usage.agents_log import Assignment
 
@@ -43,7 +44,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, isolated_staff_file, isolated_source_readers, source_environment,
     fixture_member, fixture_worker, fixture_runtime_id, fixture_session, recorded_showrunner, recorded_unit,
 )
-from scripts.direct import phase_paths, phase_reservation, phase_table, plan_history, progress_history, recorder_state, work_record
+from scripts.direct import phase_paths, phase_reservation, phase_table, plan_history, progress_history, recorder_state, subagent_reviews, work_record
 # These regressions check the private verifier's semantic result before wait closure.
 from scripts.direct.progress_history import _supplier_message  # pyright: ignore[reportPrivateUsage]
 from scripts.direct.recorder_fixture import invoke_recorder
@@ -51,7 +52,7 @@ from scripts.direct.findings_test_support import STANDARD_CONFIG, invoke_finding
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.history.rounds import load_phases
 from scripts.history import history as stage_history
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -356,7 +357,7 @@ class ProgressHistoryTests(unittest.TestCase):
     def write_interval(self, seconds: object) -> None:
         _ = write_config_fixture(
             self.config_file,
-            f"unit_progress_interval_seconds={seconds}\nrouting_from_round=4\nastra_after_failed_fixes=2\n"
+            f"unit_progress_interval_seconds={seconds}\nrouting_from_round=4\nreview_after_failed_fixes=2\n"
             + DIRECT_DISPLAY_SETTINGS,
         )
 
@@ -2310,6 +2311,31 @@ print('two homes isolated; recorder lock retained; caller restored')
         session, _, _ = self.forwarded_supplier_wait(name, supplier=supplier.name)
         body = f"Go.\nSender native id: codex:{supplier.current_session}\nSent: 02:14 +07"
         self.assert_supplier_finished(name, session, self.relay_prompt(body))
+
+    def test_a_wait_on_a_codex_showrunner_or_member_names_the_supplier(self) -> None:
+        name = "codex-showrunner-wait"
+        session = self.covered_wait_phase(name, unit_owned=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+                                                  "UNIT_NOW_EPOCH": "1020", "UNIT_SYNC_WRITES": "0"}))
+        showrunner = fixture_member("showrunner", name="reservation")
+        _ = staff.set_home(showrunner.id, staff.SessionHome(self.root / ".codex2"))
+        aliases = ("showrunner:reservation", showrunner.id, f"session:{showrunner.current_session}")
+        named = progress_history.NamedSupplier(f"codex:{showrunner.current_session}")
+        with (patch("scripts.message.sessions.live_sessions", return_value=[]),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))) as read):
+            self.assertTrue(progress_history.record_turn_wait(
+                session, "director", "Report sent.\n\n— blocked: waiting on the showrunner for the checkpoint"))
+            for alias in aliases:
+                for observed, expected in (
+                    (herdr.LiveConversation("codex", (200,)), named),
+                    (herdr.UnknownConversation("not proved"), named),
+                    (herdr.StoppedConversation(), progress_history.NoNamedSupplier("supplier's Codex thread does not run")),
+                ):
+                    with self.subTest(alias=alias, observed=observed):
+                        read.return_value = observed
+                        self.assertEqual(progress_history._supplier_address(alias), expected)  # pyright: ignore[reportPrivateUsage]
+        marker = cast(dict[str, object], json.loads((session / "turn_wait.json").read_text()))
+        self.assertEqual(marker["wait_kind"], "WaitingForSupplier")
 
     def test_claude_notice_preserves_postmaster_proof(self) -> None:
         name = "claude-postmaster"
@@ -6324,7 +6350,7 @@ with patch.object(fcntl, "flock", admission):
                     "# whole: 1..", "max_consecutive_same_kind_passes=3",
                     "# whole: 0..", "max_review_cancellations=1",
                     "# whole: 1..", "routing_from_round=4",
-                    "# whole: 1..", "astra_after_failed_fixes=2",
+                    "# whole: 1..", "review_after_failed_fixes=2",
                     "",
                 )
             ) + DIRECT_DISPLAY_SETTINGS,
@@ -7187,7 +7213,7 @@ with patch.object(fcntl, "flock", admission):
             "--activity", "reviewing the diff", "--started-at", moment(100), at=base + 2_000,
         )
         _ = self.run_command(
-            "finish-activity", "--session-dir", str(session_dir), "--finished-at", moment(1_300),
+            "finish-activity", "--session-dir", str(session_dir), "--finished-at", moment(1_300), "--result", "clean",
             at=base + 2_010,
         )
         started = self.phase_events("subagent-review", "activity_started")[-1]
@@ -7206,6 +7232,234 @@ with patch.object(fcntl, "flock", admission):
                 self.assertIn(f"review-worker minutes {minutes},", self.run_command(
                     "review-trial", "--session-dir", str(session_dir), "--started", moment(offset), at=base + 2_100,
                 ))
+
+    def record_subagent_review(self, session: Path, start: float, end: int, result: str,
+                               activity: str = "reviewing the diff", status: str = "completed",
+                               label: str = "Subagent review") -> None:
+        def moment(at: float) -> str:
+            return datetime.fromtimestamp(at, UTC).isoformat()
+
+        _ = self.run_command("start-activity", "--session-dir", str(session), "--label", label,
+                             "--activity", activity, "--started-at", moment(start), at=end)
+        _ = self.run_command("finish-activity", "--session-dir", str(session), "--finished-at", moment(end),
+                             "--result", result, "--status", status, at=end)
+
+    def open_subagent_finding(self, session: Path, at: int, *extra: str) -> None:
+        _ = self.run_findings(session, "open", "--severity", "minor", "--title", "review finding",
+                              "--caught-by", "worker", *extra, at=at)
+
+    def test_review_trial_adds_the_findings_named_by_subagent_reviews(self) -> None:
+        self.write_full_config()
+        base = 75_000
+        session = self.start_run("subagent-counts", base)
+        self.start_phase(session, base + 10)
+        self.record_subagent_review(session, base + 100, base + 160, "1 medium, 5 low")
+        self.record_subagent_review(session, base + 200, base + 260, "approve, 2 nits")
+        trial = ("review-trial", "--session-dir", str(session))
+        self.assertEqual(self.run_command(*trial, at=base + 300),
+                         "review trial: ux 0 findings, code 8 findings, review-worker minutes 2, "
+                         + "ux check minutes 0, ux repair minutes 0")
+        self.assertEqual(self.last_recorder_stderr, "")
+        start = datetime.fromtimestamp(base + 101, UTC).isoformat()
+        self.assertIn("code 2 findings, review-worker minutes 1,", self.run_command(*trial, "--started", start, at=base + 300))
+        # This finding comes from the review before the window, so the second review still adds its own.
+        self.open_subagent_finding(session, base + 210)
+        self.assertIn("code 3 findings, review-worker minutes 1,", self.run_command(*trial, "--started", start, at=base + 300))
+
+    def test_review_trial_counts_a_subagent_review_in_the_ledger_once(self) -> None:
+        self.write_full_config()
+        base = 76_000
+        session = self.start_run("subagent-ledger", base)
+        self.start_phase(session, base + 10)
+        # The first two reviews ran at the same time, so they share the ledger entries.
+        self.record_subagent_review(session, base + 100, base + 200, "2 minor")
+        self.record_subagent_review(session, base + 110, base + 210, "wrong test expectations")
+        self.open_subagent_finding(session, base + 220)
+        self.open_subagent_finding(session, base + 310)
+        trial = ("review-trial", "--session-dir", str(session))
+        self.assertIn("code 2 findings,", self.run_command(*trial, at=base + 320))
+        # The second finding opened while this review ran, but it comes from the reviews that had ended.
+        self.record_subagent_review(session, base + 300, base + 400, "all closed, 3 low")
+        self.assertIn("code 5 findings,", self.run_command(*trial, at=base + 410))
+        # A UX finding or the unit director's own finding does not record the review.
+        self.open_subagent_finding(session, base + 415, "--lens", "ux")
+        _ = self.run_findings(session, "open", "--severity", "minor", "--title", "director finding",
+                              "--caught-by", "main", at=base + 420)
+        self.assertIn("code 6 findings,", self.run_command(*trial, at=base + 430))
+        self.open_subagent_finding(session, base + 440)
+        self.assertIn("code 4 findings,", self.run_command(*trial, at=base + 450))
+        self.assertEqual(self.last_recorder_stderr, "")
+
+    def test_review_trial_reports_an_unreadable_subagent_review_until_its_findings_are_entered(self) -> None:
+        self.write_full_config()
+        base = 77_000
+        session = self.start_run("subagent-unknown", base)
+        self.start_phase(session, base + 10)
+        self.record_subagent_review(session, base + 100, base + 160, "approve with fixes", "adversary lens")
+        self.record_subagent_review(session, base + 200, base + 260, "2 minor")
+        trial = ("review-trial", "--session-dir", str(session))
+        self.assertEqual(self.run_command(*trial, at=base + 300),
+                         "review trial: ux 0 findings, code unknown findings, review-worker minutes 2, "
+                         + "ux check minutes 0, ux repair minutes 0")
+        warning, known = self.last_recorder_stderr.splitlines()
+        self.assertEqual(known, "The readable part has 2 code findings.")
+        for words in ('"adversary lens"', "Jan 01, 1970, 21:25 UTC", '"approve with fixes"', "findings.py open --phase 3"):
+            self.assertIn(words, warning)
+        # An entry with the printed detail opens after the next review and still belongs to the first one.
+        detail = warning.split('--detail "')[1].split('"')[0]
+        self.open_subagent_finding(session, base + 310, "--detail", detail)
+        self.assertIn("code 3 findings,", self.run_command(*trial, at=base + 320))
+        self.assertEqual(self.last_recorder_stderr, "")
+
+    def test_review_trial_needs_the_result_of_each_subagent_review(self) -> None:
+        self.write_full_config()
+        base = 78_000
+        for status, code in (("interrupted", "unknown"), ("error", "unknown"), ("open", "unknown"), ("canceled", "2")):
+            with self.subTest(status=status):
+                session = self.start_run(f"subagent-{status}", base)
+                self.start_phase(session, base + 10)
+                self.record_subagent_review(session, base + 100, base + 160, "2 minor")
+                if status == "open":
+                    _ = self.run_command("start-activity", "--session-dir", str(session), "--label", "Subagent review",
+                                         "--activity", "contract lens", at=base + 200)
+                else:
+                    self.record_subagent_review(session, base + 200, base + 800, "", "contract lens", status)
+                trial = ("review-trial", "--session-dir", str(session))
+                self.assertIn(f"code {code} findings, review-worker minutes 1,", self.run_command(*trial, at=base + 900))
+                if status == "canceled":
+                    self.assertEqual(self.last_recorder_stderr, "")
+                else:
+                    warning, known = self.last_recorder_stderr.splitlines()
+                    self.assertEqual(known, "The readable part has 2 code findings.")
+                    for words in ('"contract lens"', "Jan 01, 1970, 21:43 UTC", "findings.py open --phase 3", "record the review again"):
+                        self.assertIn(words, warning)
+                # A review without a result is not the source of a finding, so the finding belongs to the completed review.
+                self.open_subagent_finding(session, base + 910)
+                _ = self.run_command(*trial, at=base + 920)
+                self.assertEqual(self.last_recorder_stderr.splitlines()[1:],
+                                 [] if status == "canceled" else ["The readable part has 1 code finding."])
+
+    def test_review_trial_settles_a_subagent_review_without_a_result(self) -> None:
+        self.write_full_config()
+        base = 80_000
+        for way in ("recorded again", "run again", "finding entered"):
+            with self.subTest(way=way):
+                session = self.start_run(f"subagent-{way.replace(' ', '-')}", base)
+                self.start_phase(session, base + 10)
+                # An earlier review with the same text and a later review with a different text settle nothing.
+                self.record_subagent_review(session, base + 100, base + 160, "clean", "adversary lens")
+                self.record_subagent_review(session, base + 200.5, base + 800, "", "adversary lens", "interrupted")
+                self.record_subagent_review(session, base + 810, base + 870, "clean", "contract lens")
+                trial = ("review-trial", "--session-dir", str(session))
+                self.assertIn("code unknown findings, review-worker minutes 2,", self.run_command(*trial, at=base + 900))
+                warning = self.last_recorder_stderr
+                detail = warning.split('--detail "')[1].split('"')[0]
+                printed_start = datetime.fromisoformat(warning.split("--started-at ")[1].split()[0]).timestamp()
+                self.assertEqual(printed_start, base + 200.5)
+                self.assertIn("with --phase-id 3, the same activity text", warning)
+                window = datetime.fromtimestamp(base + 201, UTC).isoformat()
+                self.assertIn("code 0 findings, review-worker minutes 1,",
+                              self.run_command(*trial, "--started", window, at=base + 900))
+                self.assertEqual(self.last_recorder_stderr, "")
+                if way == "finding entered":
+                    self.open_subagent_finding(session, base + 910, "--detail", detail)
+                else:
+                    # A start some seconds before the live record also settles the review.
+                    start = base + 195 if way == "recorded again" else base + 910
+                    self.record_subagent_review(session, start, start + 60, "1 minor", "adversary lens")
+                minutes = 2 if way == "finding entered" else 3
+                self.assertIn(f"code 1 findings, review-worker minutes {minutes},", self.run_command(*trial, at=base + 1_000))
+                self.assertEqual(self.last_recorder_stderr, "")
+
+    def test_review_trial_adds_the_findings_named_by_ux_reviews(self) -> None:
+        self.write_full_config()
+        base = 79_000
+        session = self.start_run("ux-counts", base)
+        self.start_phase(session, base + 10)
+
+        def review(start: int, result: str, status: str = "completed") -> None:
+            self.record_subagent_review(session, base + start, base + start + 60, result, "judging the shots", status, "UX review")
+
+        def trial(at: int) -> str:
+            return self.run_command("review-trial", "--session-dir", str(session), at=base + at)
+
+        review(100, "5 defects, moved to Phase 31")
+        review(200, "", "interrupted")
+        self.assertEqual(trial(300), "review trial: ux 5 findings, code 0 findings, review-worker minutes 2, "
+                         + "ux check minutes 2, ux repair minutes 0")
+        self.assertEqual(self.last_recorder_stderr, "")
+        review(210, "pass")
+        self.assertIn("ux 5 findings,", trial(300))
+        review(300, "1 defect, not this phase")
+        self.assertIn("ux unknown findings, code 0 findings,", trial(400))
+        warning, known = self.last_recorder_stderr.splitlines()
+        self.assertIn("--caught-by worker --lens ux", warning)
+        self.assertEqual(known, "The readable part has 5 UX findings.")
+        # The second review that names findings can repeat the rows of the first one.
+        review(400, "1 defect")
+        self.assertIn("ux unknown findings, code 0 findings,", trial(500))
+        warning, = self.last_recorder_stderr.splitlines()
+        self.assertIn("can repeat the same rows", warning)
+        self.assertEqual(warning.count("--caught-by worker --lens ux"), 1)
+        # One UX finding in the ledger settles each UX review of the phase.
+        self.open_subagent_finding(session, base + 510, "--lens", "ux")
+        self.assertIn("ux 1 findings, code 0 findings,", trial(520))
+        self.assertEqual(self.last_recorder_stderr, "")
+
+    def test_a_finding_comes_from_the_last_ended_review_and_its_overlaps(self) -> None:
+        def outside(spans: dict[str, tuple[int, int]], *found: tuple[int, str]) -> str:
+            reviews = [subagent_reviews.CompletedReview(name.lower() * 8, name, start, "", end)
+                       for name, (start, end) in spans.items()]
+            findings = [{"caught_by": "worker", "opened_at": at, "detail": detail} for at, detail in found]
+            return "".join(review.activity for review in subagent_reviews.outside_ledger(reviews, findings))
+
+        apart = {"A": (100, 200), "D": (300, 400)}
+        overlapping = {"A": (100, 200), "B": (110, 210), "C": (205, 300)}
+        for spans, opened, expected in (
+            (apart, 90, "AD"), (apart, 150, "D"), (apart, 200, "D"), (apart, 310, "D"), (apart, 410, "A"),
+            (overlapping, 215, "C"), (overlapping, 310, "A"),
+        ):
+            with self.subTest(spans=spans, opened=opened):
+                self.assertEqual(outside(spans, (opened, "")), expected)
+        both = "subagent review aaaaaaaa and subagent review dddddddd"
+        self.assertEqual(outside(apart, (410, both)), "")
+        self.assertEqual(outside(apart, (410, "subagent review aaaaaaaa")), "D")
+
+    def test_named_findings_reads_only_clear_results(self) -> None:
+        unreadable = subagent_reviews.NoReadableCount()
+        cases: tuple[tuple[str, int | subagent_reviews.NoReadableCount], ...] = (
+            ("1 medium, 5 low", 6), ("2 blockers, 5 minor, 1 nit", 8), ("0 blockers, 4 minor, 3 nits", 7),
+            ("5 findings", 5), ("2 P1, 2 P2, 3 P3", 7), ("1 medium and 1 low finding", 2), ("4 minor", 4),
+            ("one minor", 1), ("2 medium and 2 low findings", 4), ("5 findings: 2 medium, 3 low", 5),
+            ("approve with fixes: 1 minor, 3 nits", 4), ("approve, 2 nits", 2), ("no blocker, 2 minor", 2),
+            ("7 closed, 2 new minor", 2), ("all closed, 2 new nits", 2),
+            ("six points closed; 1 minor and 2 nits new", 3), ("all closed", 0),
+            ("all 8 points closed; no new finding", 0), ("1 high, 1 medium (rare), 3 small", 5),
+            ("2 minor, both accepted", 2), ("3 low, all repaired", 3), ("Approve. 2 Nits.", 2),
+            ("2 medium, 2 low faults", 4), ("one new defect", 1), ("6 style findings", 6), ("0 blocking, 1 low point", 1),
+            ("ready; two low points accepted", 2), ("2 nits accepted", 2), ("accepted, 9 closed, 2 minor open", 2),
+            ("2 medium closed; 1 new low", 1), ("1 low stays, 2 nits", 2),
+            ("closed, 1 new minor", 1), ("6 closed, 1 new minor", 1), ("5 accepted, 2 new nits", 2),
+            ("4 of 4 accepted; 1 nit", 1), ("8 findings closed; 1 new finding", 1),
+            ("5 closed, 3 new: 1 medium, 2 low", 3), ("reject: 1 blocker, 5 minor", 6), ("changes: 1 minor, 2 nits", 3),
+            ("1 minor, 4 nits; style pass", 5), ("2 findings repaired, 1 new nit", 1), ("4 defects", 4), ("5 defects, moved to Phase 31", 5),
+            ("4 defects, all moved", 4), ("4 defects, routed", 4),
+            *((text, 0) for text in ("0 findings: 0 medium, 0 low", "no findings, no blockers", "0 blockers, 0 minor", "style pass")),
+            *((text, 0) for text in ("closed", "fixed", "all fixed", "both fixed, no new finding", "4 of 4 fixed", "approve, 4 of 4 closed")),
+            *((text, 0) for text in ("clean", "pass", "approve", "approved", "accepted", "ready", "no findings", "0 open")),
+            *((text, unreadable) for text in (
+                "", "approve with fixes", "request changes", "low findings only, repaired",
+                "wrong test expectations and missing cause tests",
+                "4 of 5 closed; 1 new medium and 2 low; code can be smaller",
+                "no blocker", "7 closed", "5 accepted", "2 repaired", "3 of 4 fixed", "all repaired", "5 findings: 2 medium", "approve with fixes, no findings",
+                "approve (with fixes)", "1 minor (and two nits)", "5", "1 low stays", "2 medium closed",
+                "2 findings, 2 findings", "3 findings; 1 medium, 2 low", "1 medium, 2 low: 3 findings", "5 findings: 2 medium, 4 low",
+                "approve, 2 findings repaired", "approve, 2 findings accepted", "5 low; 3 low repaired",
+                "changes requested", "rejected", "changes: 0 blockers, 0 minor", "all moved", "1 defect, not this phase")),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(subagent_reviews.named_findings(text), expected)
 
     def test_a_back_dated_activity_time_out_of_bounds_is_refused(self) -> None:
         """Each refusal leaves the open activity active and records no finish."""
@@ -9887,6 +10141,17 @@ with patch.object(fcntl, "flock", admission):
             assert isinstance(record, work_record.WorkRecord), record
             return record
 
+        def work_folder(phase_id: str, at: int, *extra: str) -> Path:
+            return Path(self.run_command("work-folder", "--session-dir", str(session_dir), "--phase-id", phase_id,
+                                         *extra, at=at).strip())
+
+        # A folder made before the start has a record of open work. The start keeps the folder and gives the final kind.
+        early = work_folder("6", started_at + 1, "--item", "L2899")
+        for at in (started_at + 1, started_at + 2):
+            self.assertEqual(work_folder("6", at), early)
+            self.assertEqual(saved("6"), work_record.WorkRecord(
+                work_record.WorkKind.TASK, "6", "L2899", pass_recorder.iso_time(started_at + 1)))
+
         for phase_id, extra, kind, item in (
                 ("6", ("--work-order-file", str(order)), "phase", "L2899"),
                 ("l2217fail", (), "item", "L2217"),
@@ -9897,7 +10162,15 @@ with patch.object(fcntl, "flock", admission):
                 self.start_numbered_phase(session_dir, phase_id, started_at + 10, *extra)
                 self.assertEqual(saved(phase_id), work_record.WorkRecord(
                     work_record.WorkKind(kind), phase_id, item, pass_recorder.iso_time(started_at + 10)))
+                record = saved(phase_id)
+                folder = phase_paths.phase_directory(session_dir, phase_id)
+                (folder / work_record.FILE).unlink()
+                self.assertEqual(work_folder(phase_id, started_at + 15), folder)
+                self.assertEqual(saved(phase_id), record)
+        self.assertEqual(phase_paths.phase_directory(session_dir, "6"), early)
         self.finish_numbered_phase(session_dir, started_at + 20, "--phase-id", "6")
+        self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 20))
+        self.assertEqual(work_folder("6", started_at + 25), early)
         self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 20))
         self.start_numbered_phase(session_dir, "6", started_at + 30)
         self.assertEqual((saved("6").start, saved("6").end), (pass_recorder.iso_time(started_at + 30), ""))
@@ -11080,6 +11353,17 @@ class LastDispatchTests(StaffTestCase):
 
 
 class StaffProgressHistoryTests(StaffTestCase):
+    def test_a_worker_address_uses_the_owner_of_its_own_ended_run(self) -> None:
+        bind_private_run_roots(self, self.root)
+        showrunner, unit, worker = self.tree()
+        sessions = self.root / "session"
+        folder = sessions / "models/unit"
+        self.write_json(folder / unit_runs.ENDED_RUNS_DIR / "first.json", {"run_id": "first", unit_runs.OWNER_FIELD: unit.id})
+        self.write_json(folder / unit_runs.STATE_FILE, {"run_id": "second", unit_runs.OWNER_FIELD: showrunner.id})
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(sessions), "UNIT_RUN_ROOT": ""}):
+            self.assertEqual(progress_history._supplier_address(f"worker:first/{worker.id}"),  # pyright: ignore[reportPrivateUsage]
+                             progress_history.NamedSupplier("codex:" + worker.current_session))
+
     def test_run_end_recovery_lists_open_runs_from_the_retained_record(self) -> None:
         run = self.root / "run"
         row = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))

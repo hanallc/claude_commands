@@ -76,10 +76,10 @@ def select_role(word: str) -> Role:
         singular = "impl"
     if singular in ROLE_KINDS:
         return Role(ROLE_KINDS[singular])
-    for role in staff.WORKER_ROLES:
-        if role == singular:
-            return Role("worker", (role,))
-    raise ValueError(f"Unknown role {word}. Valid roles: {', '.join((*ROLE_KINDS, *staff.WORKER_ROLES))}")
+    names: dict[str, staff.WorkerRole] = {DESIGN_TASKS.get(role, role): role for role in staff.WORKER_ROLES}
+    if singular in names:
+        return Role("worker", (names[singular],))
+    raise ValueError(f"Unknown role {word}. Valid roles: {', '.join((*ROLE_KINDS, *names))}")
 
 
 def role_rows(record: staff.StaffSnapshot, role: Role) -> list[staff.StaffRow]:
@@ -344,6 +344,12 @@ class SessionResult:
     state: SessionState
     reason: str = ""
     account: str = ""
+    short_reason: str = ""
+
+
+def _short_reason_key(identity: staff.StaffId) -> str:
+    """Name the separate field of the short reason. A caller that does not know this field ignores it."""
+    return f"{identity}:short_reason"
 
 
 def _moving_sessions(rows: list[staff.StaffRow]) -> dict[staff.StaffId, SessionResult]:
@@ -476,7 +482,8 @@ def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple
     for row in rows:
         match payload.get(row.id):
             case [str() as state, str() as reason, str() as account] if command[0] in ("prove-profile", "move-account") and state in allowed:
-                results[row.id] = SessionResult(SessionState(state), reason, account)
+                short = payload.get(_short_reason_key(row.id))
+                results[row.id] = SessionResult(SessionState(state), reason, account, short if isinstance(short, str) else "")
             case [str() as state, str() as reason] if state in allowed:
                 results[row.id] = SessionResult(SessionState(state), reason)
             case _:
@@ -530,7 +537,10 @@ def on_remote(arguments: list[str]) -> int:
         if target is not None:
             result = results.pop(row.id)
             fields = [result.state, result.reason, result.account] if prove else [result.state, result.reason]
-            print(json.dumps({row.id: fields}), flush=True)
+            reply: dict[str, object] = {row.id: fields}
+            if result.short_reason:
+                reply[_short_reason_key(row.id)] = result.short_reason
+            print(json.dumps(reply), flush=True)
     if results:
         print(json.dumps({identity: [result.state, result.reason] for identity, result in results.items()}), flush=True)
     return 0
@@ -600,18 +610,10 @@ def _report_default_save(saved: models_registry.SavedRegistry) -> bool:
     return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
-def _refuse_codex_production(kind: str, family: str) -> None:
-    """Units and showrunners go on Codex only after its hooks run."""
-    if kind in ("unit", "showrunner") and family == "codex":
-        raise ValueError("units and showrunners start only on Claude until the pilot ends")
-
-
 def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings,
                   configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
-    if role.kind == "unit":
-        _refuse_codex_production(role.kind, target.kind)
     if role.kind == "worker":
         passes = staff.ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
@@ -637,6 +639,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
             for item in configuration.rows):
         rows = [row for row in rows if not _has_named_profile(row, record, configuration)]
     owners, changes = _default_edit(role, model, target, configuration)
+    rows, left_out = _without_locked_rows(rows, target.kind)
     if revalidate:
         edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=role.kind)
         registry_ok = _report_default_save(models_registry.apply_group_profile_edit(edit))
@@ -660,10 +663,18 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
             reason = ("the account move uses the new model and effort if it restarts this unit"
                       if row.id in moves_after_save else result.reason)
             print(f"{row.name}: {reason}")
+    for text in left_out:
+        print(text)
     if failed or not registry_ok:
         return 1
     print("100 percent")
     return 0
+
+
+def _without_locked_rows(rows: list[staff.StaffRow], family: str) -> tuple[list[staff.StaffRow], list[str]]:
+    """Leave out each unit that delivers mail for another family, and say why."""
+    locks = {row.id: staff.delivery_locks(row, leaving_for=family) for row in rows}
+    return ([row for row in rows if not locks[row.id]], [lock.left_out for row in rows for lock in locks[row.id]])
 
 
 def _has_named_profile(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -879,11 +890,8 @@ def _validate_profile_target(scope: ProfileMoveScope, target: ProfileMoveTarget)
 
 
 def _profile_role(role_name: str) -> tuple[Role, str]:
-    profile_role_name = role_name.removesuffix("s")
-    ad_hoc_role, selected_role = next(
-        ((name, task) for task, name in DESIGN_TASKS.items() if profile_role_name in (task, name)),
-        ("", role_name))
-    return select_role(selected_role), ad_hoc_role
+    name = role_name.removesuffix("s")
+    return select_role(role_name), name if name in DESIGN_TASKS.values() else ""
 
 
 @dataclass(frozen=True)
@@ -937,7 +945,7 @@ def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str,
             assert isinstance(selected.job_binding, staff.DocumentJobBinding)
             raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
                              "The job receipt records the model, effort, and account for this launch. " +
-                             f"Run `/set_model astra-{selected.job_binding.role} MODEL EFFORT` for future role assignments.")
+                             f"Run `/set_model {selected.job_binding.role} MODEL EFFORT` for future role assignments.")
 
 
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,
@@ -986,11 +994,11 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     key = edit.rows.changes[-1].key if edit is not None else _preview_key(profile_key)
     source = key if source_key == profile_key else _preview_key(source_key)
     native_family = actual.kind
+    for lock in staff.delivery_locks(enrolled, leaving_for=target.kind) if enrolled is not None else ():
+        raise ValueError(lock.refusal)
     if enrolled is not None and not is_test_kind(enrolled.kind):
         if scheduled:
             raise ValueError("Only test members can schedule a move.")
-        if native_family != target.kind:
-            _refuse_codex_production(enrolled.kind, target.kind)
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
     pin = (_profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None
            and not is_test_kind(enrolled.kind) and native_family == target.kind else "")
@@ -1130,7 +1138,6 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
     role, _ = _profile_role(scope.role)
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     settings = models_registry.requested_model(target.model, target.effort, configuration)
-    _refuse_codex_production(role.kind, settings.kind)
     owners, _ = _default_edit(role, target.model, settings, configuration)
     owner = owners[0]
     actual = models_registry.resolve_owned_profile(owner, configuration).settings
@@ -1156,14 +1163,17 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
         account=account, requested_account=target.account, account_verified=not reason, eligible=not reason, reason=reason,
         actual_profile=_profile_values(actual), profile=_profile_values(settings), revision=configuration.revision,
         request_id=request_id, preview_id=_role_preview_id(role, target, request_id), actual_account=current)
-    rows = _live_role_rows(record, role, configuration)
+    rows, left_out = _without_locked_rows(_live_role_rows(record, role, configuration), settings.kind)
+    if left_out:
+        preview["left_out"] = left_out
     inherits = frozenset(row.id for row in rows)
     if role.kind == "worker":
         # A new account moves all workers. The same account restarts only the workers of this role.
         # A worker of this role changes its program now only if it has an open task.
         other = [row for row in rows if models_registry.member_family(row) not in ("assigned", settings.kind)]
         switched = worker_switch.with_open_task(other, record) if account else []
-        restarted = accounts.workers_to_restart(record, account, inherits) if account else ()
+        restarted = (accounts.workers_to_restart(record, account, inherits, same_account=account == current)
+                     if account else ())
         rows = [*(row for row in restarted if (account != current or row.id in inherits) and row not in switched), *switched]
     preview["members"] = [_role_member_preview(row, preview, record, configuration, inherits=row.id in inherits)
                           for row in rows]
@@ -1180,23 +1190,60 @@ class RoleMoveProgress(TypedDict):
     members: list[ProfileMemberResult]
 
 
-def _open_role_move(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> moves.ProfileSubmission | None:
-    """Find the same Move of this role, if it saved the default and some sessions still wait for it."""
-    preview = prepared.preview
+def _role_submissions(role: Role) -> list[moves.ProfileSubmission]:
     registry = str(models_registry.registry_path().absolute())
-    for saved in reversed(tuple(moves.profile_submissions())):
-        scope, saved_target = saved.request_target()
-        if (scope.member or saved.registry != registry or saved_target != target
-                or _profile_role(scope.role)[0] != prepared.role):
+    records: list[moves.ProfileSubmission] = []
+    for saved in moves.profile_submissions():
+        if saved.registry != registry:
             continue
-        if saved.result or not saved.progress or preview["actual_profile"] != preview["profile"]:
-            return None
-        progress = cast(RoleMoveProgress, json.loads(saved.progress))
-        account = cast(ModelPreview, json.loads(saved.preview))["account"]
-        role_account = prepared.role.kind == "worker" or prepared.settings.kind == "claude"
-        replaced = role_account and progress["account_selected"] and prepared.current_account != account
-        return None if replaced else saved
-    return None
+        try:
+            scope, _ = saved.request_target()
+            if not scope.member and _profile_role(scope.role)[0] == role:
+                records.append(saved)
+        except ValueError as error:
+            print(f"Cannot read role move {saved.request_id}: {error}", file=sys.stderr)
+    return records
+
+
+def _open_role_move(prepared: PreparedRoleMove, target: ProfileMoveTarget,
+                    records: list[moves.ProfileSubmission]) -> moves.ProfileSubmission | None:
+    """Only the newest move of this role can continue."""
+    preview = prepared.preview
+    if not records or preview["actual_profile"] != preview["profile"]:
+        return None
+    saved = records[-1]
+    if saved.result or not saved.progress or saved.request_target()[1] != target:
+        return None
+    progress = cast(RoleMoveProgress, json.loads(saved.progress))
+    account = cast(ModelPreview, json.loads(saved.preview))["account"]
+    role_account = prepared.role.kind == "worker" or prepared.settings.kind == "claude"
+    replaced = role_account and progress["account_selected"] and prepared.current_account != account
+    return None if replaced else saved
+
+
+def _end_older_role_moves(records: list[moves.ProfileSubmission]) -> None:
+    for saved in records:
+        try:
+            if saved.result or moves.profile_submission_is_running(saved):
+                continue
+            progress = cast(RoleMoveProgress, json.loads(saved.progress or "{}"))
+            ended = {member["owner"]: member for member in progress.get("members", [])}
+            if progress.get("rollback_rows", {}).keys() - ended.keys():
+                # Resume needs the old setting until the program change ends.
+                continue
+            with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview) as old:
+                if old.result:
+                    continue
+                if old.progress != saved.progress:
+                    raise ValueError("The move changed before the claim.")
+                preview = cast(ModelPreview, json.loads(old.preview))
+                for member in preview.get("members", []):
+                    if member["owner"] not in ended:
+                        member.update(status="scheduled", reason="", operation_id=old.operation_id)
+                        ended[member["owner"]] = member
+                _ = _role_report(old, preview, ended, progress)
+        except (OSError, ValueError) as error:
+            print(f"Cannot end role move {saved.request_id}: {error}", file=sys.stderr)
 
 
 def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, target: ProfileMoveTarget, *,
@@ -1215,13 +1262,15 @@ def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, 
     prepared = _prepare_role_move(scope, target, request_id)
     if family and prepared.preview["profile"]["family"] != family:
         raise ValueError("The selected model belongs to a different family.")
+    older: list[moves.ProfileSubmission] = []
     if saved is None:
         prepared_id = prepared.preview["preview_id"]
         if (moves.profile_preview_digest(prepared_id) if digest else prepared_id) != preview_id:
             raise moves.StaleProfilePreview()
         if not prepared.preview["eligible"]:
             raise ValueError(prepared.preview["reason"])
-        started = _open_role_move(prepared, requested)
+        older = _role_submissions(prepared.role)
+        started = _open_role_move(prepared, requested, older)
         if started is not None:
             saved, digest = started, False
             request_id, inputs, preview_id = saved.request_id, saved.inputs, saved.preview_id
@@ -1239,6 +1288,7 @@ def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, 
         waiting = [member for member in preview.get("members", []) if member["owner"] not in ended]
         if not progress["default_saved"]:
             _save_role_default(prepared, target)
+            _end_older_role_moves(older)
             progress["default_saved"] = True
             progress["rollback_rows"] = _role_rollback_rows(prepared, waiting)
             submission = moves.record_profile_submission_progress(submission, json.dumps(progress))
@@ -1249,21 +1299,26 @@ def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, 
         outcomes = _restart_role_members(prepared, waiting, submission.operation_id, progress, resumed=saved is not None)
         progress["members"].extend(member for member in outcomes if member["status"] != "pending")
         ended.update((member["owner"], member) for member in outcomes)
-        report = preview.copy()
-        report["operation_id"] = submission.operation_id
-        report["members"] = [ended[member["owner"]] for member in preview.get("members", [])]
-        statuses = {member["status"] for member in report["members"]}
-        report["status"] = next((status for status in ("pending", "rolled back", "confirmed") if status in statuses),
-                                "scheduled")
-        report["reason"] = "; ".join(f"{member['member']}: {member['reason']}" for member in report["members"]
-                                     if member["status"] == report["status"] and member["reason"])
-        code = int(bool(statuses & {"pending", "rolled back"}))
-        report["exit_code"] = code
-        if "pending" in statuses:
-            _ = moves.record_profile_submission_progress(submission, json.dumps(progress))
-        else:
-            moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
-        return ProfileMoveResult(report, code)
+        return _role_report(submission, preview, ended, progress)
+
+
+def _role_report(submission: moves.ProfileSubmission, preview: ModelPreview,
+                 ended: dict[str, ProfileMemberResult], progress: RoleMoveProgress) -> ProfileMoveResult:
+    report = preview.copy()
+    report["operation_id"] = submission.operation_id
+    report["members"] = [ended[member["owner"]] for member in preview.get("members", [])]
+    statuses = {member["status"] for member in report["members"]}
+    report["status"] = next((status for status in ("pending", "rolled back", "confirmed") if status in statuses),
+                            "scheduled")
+    report["reason"] = "; ".join(f"{member['member']}: {member['reason']}" for member in report["members"]
+                                 if member["status"] == report["status"] and member["reason"])
+    code = int(bool(statuses & {"pending", "rolled back"}))
+    report["exit_code"] = code
+    if "pending" in statuses:
+        _ = moves.record_profile_submission_progress(submission, json.dumps(progress))
+    else:
+        moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
+    return ProfileMoveResult(report, code)
 
 
 def _save_role_default(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> None:
@@ -1370,12 +1425,12 @@ def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMembe
 def _switch_role_worker(switch: Callable[[staff.StaffRow], ProfileMemberResult], results: Mapping[str, ProfileMemberResult],
                         operation: str, row: staff.StaffRow) -> ProfileMemberResult:
     """Change the program of one worker, unless its task ended before the change started."""
-    from scripts.agents import stop_resume, worker_switch
+    from scripts.accounts import pane_moves
+    from scripts.agents import stop_resume
 
     result = results[row.id]
     try:
-        if (isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
-                and worker_switch.saves_setting_only(row, staff.authority_snapshot())
+        if (pane_moves.program_changes_at_next_task(row, staff.authority_snapshot())
                 and not stop_resume.profile_switch_is_terminal(row, operation)):
             result["status"], result["reason"] = "scheduled", ""
             return result
@@ -1407,9 +1462,54 @@ def _select_role_account(prepared: PreparedRoleMove, account: str, why: str) -> 
             _ = moves.pin_member(row.id, group, current, test_member=False)
 
 
+def _local_member(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    machine = staff.member_machine(row)
+    if not machine and base_kind(row.kind) == "worker":
+        parent = record.parent_of(row)
+        if parent is not None:
+            machine = staff.member_machine(parent)
+    return bool(machine) and staff.same_worktree_host(machine, remote.local_machine())
+
+
+def _prove_worker_pass(row: staff.StaffRow, record: staff.StaffSnapshot, result: ProfileMemberResult) -> bool:
+    from scripts.accounts import pane_moves
+    from scripts.direct import progress_history, recorder_state
+    from scripts.herdr import worker_panes
+
+    try:
+        run = pane_moves.run_for_worker(row, record)
+        passed = worker_panes.worker_pass(row, run, record=record) if run != Path() else {}
+        if passed.get("status") not in ("active", "refused"):
+            result["status"], result["reason"] = "scheduled", ""
+            return True
+        launch = progress_history.parked_worker_launch(passed)
+        if isinstance(launch, progress_history.ParkedLaunchUnavailable):
+            result["status"], result["reason"] = "pending", launch.value
+            return False
+        account = _profile_member_account(row, launch.family)
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        result["status"], result["reason"] = "pending", f"Cannot read the worker pass: {error}"
+        return False
+    profile = result["profile"]
+    for field, actual, expected in (("conversation", launch.thread, row.current_session),
+                                    ("family", launch.family, profile["family"]), ("model", launch.model, profile["model"]),
+                                    ("effort", launch.effort, profile["effort"]), ("account", account, result["account"])):
+        if actual != expected:
+            result["status"], result["reason"] = "pending", f"The worker {field} is {actual!r}. Expected {expected!r}."
+            return False
+    result.update(status="confirmed", reason="", observed_account=account,
+                  observed_profile=PreviewProfile(family=launch.family, model=launch.model, effort=launch.effort))
+    return True
+
+
 def _prove_role_member(row: staff.StaffRow, result: ProfileMemberResult) -> bool:
     """Record the native settings of a restarted session."""
     proof = _profile_account_proof(row, settings_from_profile(result["profile"]))
+    if proof.state is SessionState.ABSENT and row.kind == "worker":
+        record = staff.initial_snapshot()
+        current = record.by_id(row.id) or row
+        if _local_member(current, record):
+            return _prove_worker_pass(current, record, result)
     if proof.state is SessionState.CONFIRMED and proof.account == result["account"]:
         result["status"], result["reason"] = "confirmed", ""
         result["observed_profile"], result["observed_account"] = result["profile"], proof.account
@@ -1424,7 +1524,7 @@ def _record_restart(row: staff.StaffRow, result: ProfileMemberResult, outcome: a
 
     if isinstance(outcome, stop_results.ClaudeUp):
         return _prove_role_member(row, result)
-    if outcome is None or isinstance(outcome, accounts.SessionIdlePaneClosed) or (
+    if outcome is None or isinstance(outcome, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)) or (
             isinstance(outcome, accounts.SessionMoveRefused) and outcome.returncode == 0):
         # The session has no work now. Its next start uses the role default.
         result["status"], result["reason"] = "scheduled", ""
@@ -1434,6 +1534,7 @@ def _record_restart(row: staff.StaffRow, result: ProfileMemberResult, outcome: a
     else:
         result["status"] = "pending"
         result["reason"] = accounts.move_result_line(outcome).removeprefix(f"{outcome.session_id}: ")
+        result["short_reason"] = accounts.move_result_short_reason(outcome)
     return True
 
 
@@ -1644,10 +1745,13 @@ def _prove_profile_pane(row: staff.StaffRow, owner: unit_lookup.LabeledSession |
 
 
 def _profile_account_proof(row: staff.StaffRow, settings: models_registry.LaunchSettings) -> SessionResult:
-    current = staff.initial_snapshot().by_id(row.id) or row
+    record = staff.initial_snapshot()
+    current = record.by_id(row.id) or row
     local = _observe([current])[current.id]
     if isinstance(local, unit_lookup.LabeledSession):
         return _prove_profile_pane(current, local, settings)
+    if _local_member(current, record):
+        return local
     peer = _peer_results([current], ["prove-profile", settings.kind, settings.model, settings.effort],
                          (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
                           SessionState.ABSENT, SessionState.NO_PANE, SessionState.MOVING))[current.id]
@@ -1667,7 +1771,8 @@ def _move_peer_account(row: staff.StaffRow, record: staff.StaffSnapshot, owner: 
         _ = _pilot_profile_account(destination, settings, models_registry.preview_snapshot())
     outcome = accounts.move_profile_account(row, record, destination, operation, source)
     if not isinstance(outcome, stop_results.ClaudeUp):
-        return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome))
+        return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome),
+                             short_reason=accounts.move_result_short_reason(outcome))
     current = staff.initial_snapshot().by_id(row.id) or row
     return _prove_profile_pane(current, _observe([current])[current.id], settings)
 
@@ -1723,7 +1828,10 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         proof = _peer_results([row], command, tuple(SessionState),
                                               limit=remote.WhileLinkAlive(kind="while link alive"))[row.id]
                         if proof.state is not SessionState.CONFIRMED or proof.account != target.account:
-                            raise ValueError(proof.reason or "the destination native account is unproved")
+                            result["reason"] = proof.reason or "the destination native account is unproved"
+                            if proof.short_reason:
+                                result["short_reason"] = proof.short_reason
+                            continue
                         result["observed_account"], result["observed_profile"] = proof.account, profile
                         result["status"], result["reason"] = "confirmed", ""
                         progress[row.id] = result
@@ -1757,10 +1865,11 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         progress[row.id] = AppliedAccountMove(applied_pane=pane, applied_native=applied_id)
                         submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
                         applied = True
-                    elif isinstance(outcome, accounts.SessionIdlePaneClosed):
+                    elif isinstance(outcome, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
                         result["status"], result["reason"] = "scheduled", ""
                     else:
                         result["reason"] = accounts.move_result_line(outcome)
+                        result["short_reason"] = accounts.move_result_short_reason(outcome)
                 if applied:
                     if not pane:
                         raise ValueError("the destination native owner is unproved")
@@ -2032,6 +2141,8 @@ def _profile_switch_outcome(result: ProfileMemberResult, switched: stop_resume.P
 
     if isinstance(switched, stop_resume.ProfileSwitchPending):
         result["status"], result["reason"] = "pending", switched.reason
+        if switched.short_reason:
+            result["short_reason"] = switched.short_reason
     elif isinstance(switched, stop_resume.ProfileSwitchRolledBack):
         result["status"], result["reason"] = "rolled back", switched.reason
         result["observed_profile"] = result["actual_profile"]
@@ -2071,7 +2182,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                           save_idle_account_move: Callable[[staff.StaffId], None]
                           ) -> ProfileMemberResult | StagedProfileMember:
     from scripts.accounts import pane_moves
-    from scripts.agents import stop_results, stop_resume, worker_switch
+    from scripts.agents import stop_results, stop_resume
 
     result = expected.copy()
     result["operation_id"] = operation.id
@@ -2090,8 +2201,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                            and target.account == expected.get("actual_account"))
     program_changes = before.kind != settings.kind
     saves_only = isinstance(row.paused, staff.Paused) or (
-        program_changes and isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
-        and worker_switch.saves_setting_only(row, prepared.record))
+        program_changes and pane_moves.program_changes_at_next_task(row, prepared.record))
     if saves_only and program_changes:
         try:
             saves_only = not stop_resume.profile_switch_is_terminal(row, operation.id)
@@ -2101,11 +2211,14 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         if program_changes and not legacy_group:
             claim = moves.read_member_move_claims(row.id).admitted
             if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
-                result["status"] = "pending"
-                result["reason"] = (f"the member paused during the switch. To finish the move, run `agents resume {row.name}`."
-                                    if claim.request.operation in (operation.id, operation.previous)
-                                    else stop_resume.open_move_refusal(row, claim.request))
-                return result
+                if claim.request.operation in (operation.id, operation.previous):
+                    pending = stop_resume.ProfileSwitchPending(
+                        f"the member paused during the switch. To finish the move, run `agents resume {staff.command_reference(row)}`.",
+                        "The session paused during the move.")
+                else:
+                    refusal = stop_resume.OpenMoveRefused(row, claim.request)
+                    pending = stop_resume.ProfileSwitchPending(str(refusal), refusal.short_reason)
+                return _profile_switch_outcome(result, pending)
         if target.account and not program_changes and not keep_worker_account:
             reason = _publish_paused_profile(member, expected, operation.id, pilot=prepared.pilot)
             if reason:
@@ -2167,11 +2280,12 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                         return result
                 moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
                                                       expected.get("actual_account", ""))
-                if isinstance(moved, accounts.SessionIdlePaneClosed):
+                if isinstance(moved, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
                     save_idle_account_move(row.id)
                     idle_account_move = True
                 elif not isinstance(moved, stop_results.ClaudeUp):
                     result["status"], result["reason"] = "pending", accounts.move_result_line(moved)
+                    result["short_reason"] = accounts.move_result_short_reason(moved)
                     return result
                 else:
                     proof = _profile_account_proof(row, before)

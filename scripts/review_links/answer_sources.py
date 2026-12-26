@@ -6,7 +6,7 @@ import hashlib
 import json
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -29,7 +29,7 @@ from scripts.production.list_exchange import (
     QuestionRecord, QuestionSlot, ReplyOrigin, TaggedReply, UnboundExchange, ReplyWithoutEvent,
 )
 from scripts.review_links import (
-    image_store, new_item_dialog, question_path, question_record,
+    image_store, new_item_dialog, pasted_image, question_path, question_record,
     review_events, review_items, review_submissions,
 )
 from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
@@ -1121,7 +1121,9 @@ class ExchangeVerifier:
         if record is not None and (legacy_bug or (record.kind is investigation.InvestigationKind.INVESTIGATION
                 and record.purpose in (investigation.InvestigationPurpose.INVESTIGATE,
                                        investigation.InvestigationPurpose.LIST_INVESTIGATION))):
-            prompt = _Prompt(QuestionRecord("initial"), "initial", record.question, item.times.filed)
+            filed = item.times.filed
+            assert isinstance(filed, datetime), "An Investigation always has its filed date."
+            prompt = _Prompt(QuestionRecord("initial"), "initial", record.question, filed)
             match = self._select(InitialReportReply(position) for position in self.answers if position < self.boundary)
             if isinstance(match, VerifiedReply):
                 initial = from_event(prompt, match)
@@ -1173,8 +1175,11 @@ class ExchangeVerifier:
         if slot.tag not in bound_slots:
             item = self.source
             assert isinstance(item, review_items.ReviewItem)
-            prompt = _slot_prompt(slot, self.prompts, item.times.filed)
-            if self.saved_slots.get(slot.tag, set()) - {prompt.identity}:
+            filed = item.times.filed
+            identity = "question:" + slot.tag
+            origin, asked = _slot_question(slot, identity, self.prompts,
+                                           filed if isinstance(filed, datetime) else TimeNotRecorded.ABSENT)
+            if self.saved_slots.get(slot.tag, set()) - {identity}:
                 return
             reply = self._select(CurrentSlotReply(position) for position in self.tagged_replies.get(slot.tag, ()))
             if isinstance(reply, VerifiedReply):
@@ -1182,11 +1187,11 @@ class ExchangeVerifier:
                 event = self.log[position]
                 binding, time, author, text = reply.binding, event.time, self.authors[position], event.words[8:]
             else:
-                binding = ExchangeBinding(prompt.origin, ReplyWithoutEvent.SLOT)
+                binding = ExchangeBinding(origin, ReplyWithoutEvent.SLOT)
                 time, author, text = slot.time, slot.author, slot.answer
             answer = ExchangeAnswer(text, time, _read_state(time, read_times, acknowledged=acknowledged))
-            accepted[prompt.identity] = Exchange(Source.SCOPED_REPLY, key, prompt.identity, Direction.ANSWER_TO_NATE,
-                                                 slot.text, prompt.time, Nate.USER, author, answer, links, binding=binding)
+            accepted[identity] = Exchange(Source.SCOPED_REPLY, key, identity, Direction.ANSWER_TO_NATE,
+                                          slot.text, asked, Nate.USER, author, answer, links, binding=binding)
         for exchange in accepted.values():
             binding, answer = exchange.binding, exchange.answer
             if (isinstance(binding, ExchangeBinding) and binding.slot_id == slot.tag
@@ -1287,6 +1292,9 @@ class ExchangeVerifier:
         native = isinstance(source, update_registration.QuestionRecord)
         accepted = self.resolve(key, ())
         exchanges = tuple(exchange for exchange in accepted.exchanges if _eligible(exchange))
+        if native and update_registration.list_question_path(source.path):
+            # The List item holds this question, so its conversation replaces the filed copy.
+            saved = tuple(map(list_exchange.FiledExchange.from_exchange, exchanges))
         card_can_move = native or self.report is not None
         current = {content for exchange in exchanges if (content := self._handoff_content(
             list_exchange.FiledExchange.from_exchange(exchange))) is not None}
@@ -1387,12 +1395,13 @@ class ExchangeVerifier:
         return frozenset(positions), filed_slot_id
 
 
-def _slot_prompt(slot: AnsweredQuestionSlot, prompts: dict[int, _Prompt], filed: datetime) -> _Prompt:
-    identity = "question:" + slot.tag
+def _slot_question(slot: AnsweredQuestionSlot, identity: str, prompts: dict[int, _Prompt],
+                   filed: datetime | TimeNotRecorded) -> tuple[QuestionOrigin, datetime | TimeNotRecorded]:
+    """The origin and the time of the slot question. The filed date is the time if no event asks it."""
     tagged = [prompt for prompt in prompts.values() if prompt.identity == identity]
     if len(tagged) == 1 and _same_prompt(tagged[0].text, slot.text):
-        return tagged[0]
-    return _Prompt(QuestionSlot(slot.tag), identity, slot.text, filed)
+        return tagged[0].origin, tagged[0].time
+    return QuestionSlot(slot.tag), filed
 
 
 def _saved_scoped_exchange(saved: list_exchange.FiledExchange, links: tuple[ListLink, ...],
@@ -1963,6 +1972,7 @@ class NoExchangeFiling(StrEnum):
     UNRESOLVED_QUESTION = "The question has no verified List destination."
 
 
+@the_list.start_notices_after_locks()
 def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges, *,
                 question_filing: the_list.QuestionFiling = the_list.QuestionFiling.LIVE,
                 submission_question: list_records.NativeQuestionItem | list_records.NoQuestionItem = list_records.NoQuestionItem.ORDINARY
@@ -2010,7 +2020,8 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             owner = staff.StaffId(actor) if not isinstance(actor, RecordedAnswerer) else staff.StaffId("")
         if not first.question.strip():
             raise list_records.ListError("The source question has no text.")
-        title = first.source_title or review_submissions.submission_title(first.question)
+        title = first.source_title or review_submissions.submission_title(
+            pasted_image.without_images(first.question).strip() or "Question about a picture")
         if submission_question is list_records.NoQuestionItem.ORDINARY:
             submission_question = first.question_origin
         try:
@@ -2944,6 +2955,14 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
     current = the_list.ReviewHandoffIndex(zone) if index is None else index
     return project_review_handoffs(items, keys, keys.read(sources, zone, current), zone,
                                    staff.snapshot() if members is None else members, sources)
+
+
+def apply_page_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                        members: staff.StaffSnapshot,
+                        opened: Sequence[list_records.ScannedListRow] = ()) -> list[review_items.ReviewItem]:
+    """Apply the handoffs of the saved index. Read the opened items instead of their index rows."""
+    return apply_review_handoffs(items, zone, sources=sources, members=members,
+                                 index=the_list.ReviewHandoffIndex.for_page(zone, opened))
 
 
 def project_review_handoffs(items: list[review_items.ReviewItem], keys: ReviewHandoffKeys,

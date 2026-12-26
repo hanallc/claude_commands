@@ -21,6 +21,7 @@ import time
 import traceback
 import types
 import unittest
+from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -39,6 +40,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import conf
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
+from scripts.lib.testing_marker import active_test_run_folder
 from scripts.message import review_hold
 from scripts.accounts import worker_names
 from scripts.production import staff
@@ -54,9 +56,11 @@ if TYPE_CHECKING:
 # A live worker moves only with an open task, so its tests are in test_worker_switch.py.
 LIVE_DIRECTOR_KINDS: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-# A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
-# stderr that the test reads, so the folder is removed at exit instead (List 2840).
-_FIXTURE_ACCOUNTS = Path(tempfile.mkdtemp(prefix="staff-test-accounts-"))
+# The import makes no folder. The first fixture makes it below the run folder, when the run starts
+# before the import. The cleanup of that folder removes it after a stop (List 6475). A TemporaryDirectory
+# that is collected during a test writes a ResourceWarning into the stderr that the test reads (List 2840).
+_FIXTURE_PARENT = active_test_run_folder() or Path(tempfile.gettempdir())
+_FIXTURE_ACCOUNTS = _FIXTURE_PARENT / f"staff-test-accounts-{secrets.token_hex(8)}"
 _ = atexit.register(shutil.rmtree, _FIXTURE_ACCOUNTS, ignore_errors=True)
 _PRIVATE_STAFF_FILE: ContextVar[Path | None] = ContextVar("private_staff_file", default=None)
 
@@ -644,6 +648,63 @@ def private_publication_peer(root: Path) -> Generator[None]:
         yield
 
 
+# Programs such as cargo-style can keep a path after the fixture ends.
+_PROGRAM_FOLDERS: dict[tuple[int, Path], Path] = {}
+
+
+def _remove_program_folder(owner: int, folder: Path) -> None:
+    # A fork also copies the exit callbacks.
+    if os.getpid() == owner:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _programs_without_courier(source: Path) -> str:
+    key = (os.getpid(), source)
+    folder = _PROGRAM_FOLDERS.get(key)
+    if folder is None:
+        folder = Path(tempfile.mkdtemp(prefix="programs-", dir=_FIXTURE_PARENT))
+        _ = atexit.register(_remove_program_folder, key[0], folder)
+        _PROGRAM_FOLDERS[key] = folder
+    else:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    present = set(os.listdir(folder))
+    for name in os.listdir(source):
+        if name != "cargo-courier" and name not in present:
+            (folder / name).symlink_to(source / name)
+    return str(folder)
+
+
+def _hide_courier(variables: dict[str, str], root: Path, contexts: ExitStack) -> None:
+    """Hide the machine's cargo-courier during the fixture. Keep programs below the test root visible."""
+    if "PATH" not in variables:
+        return
+    # A nested fixture can already have the folder of links in PATH.
+    originals: dict[str, deque[str]] = {}
+    folders: list[str] = []
+    for entry in variables["PATH"].split(os.pathsep):
+        folder = entry
+        if os.path.exists(os.path.join(entry, "cargo-courier")):
+            source = Path(entry).resolve()
+            if not source.is_relative_to(root):
+                folder = _programs_without_courier(source)
+        originals.setdefault(folder, deque()).append(entry)
+        folders.append(folder)
+    search = os.pathsep.join(folders)
+    if search == variables["PATH"]:
+        return
+    variables["PATH"] = search
+
+    def restore() -> None:
+        # A folder that the caller added to PATH stays.
+        if "PATH" in variables:
+            variables["PATH"] = os.pathsep.join(
+                originals[entry].popleft() if originals.get(entry) else entry
+                for entry in variables["PATH"].split(os.pathsep)
+            )
+
+    _ = contexts.callback(restore)
+
+
 @contextmanager
 def isolated_staff_file(path: Path, environment: dict[str, str], *, private_model_config: bool = False,
                         message_root: Path | None = None) -> Generator[None]:
@@ -681,10 +742,14 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
     # A row removal edits the restart record; a fixture never edits the live one.
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
     with ExitStack() as contexts:
+        inherited = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
+        for variables in (environment, inherited):
+            _hide_courier(variables, root, contexts)
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
         # The gate selects the settings of the checkout for each module. A fixture writes to its own folder.
         if private_model_config or configured is None or Path(configured).resolve() == CHECKOUT / "config":
-            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
+            root.mkdir(parents=True, exist_ok=True)
+            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir=root))
             folder = Path(configured)
             if private_model_config:
                 _ = write_registry(folder / "models.conf")
@@ -707,6 +772,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
         environment["CONF_DIR"] = configured
         _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "STAFF_FILE": str(path),
+            **inherited,
             "CLAUDE_CONFIG_DIR": environment["CLAUDE_CONFIG_DIR"],
             "NOTIFIER_STATE_DIR": environment["NOTIFIER_STATE_DIR"],
             "SHOWRUNNER_STATE_DIR": environment["SHOWRUNNER_STATE_DIR"],

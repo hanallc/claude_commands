@@ -184,7 +184,7 @@ class LifecycleTests(LifecycleFixture):
                 member = record.by_id(holder.id)
                 assert member is not None
                 with self.assertRaises(staff.StaffRefused) as refusal:
-                    _ = staff.hand_over_retirement_duties(record, member, None)
+                    _ = staff.hand_over_retirement_duties(record, member)
                 before = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()
                 with mock.patch.object(showrunners, "tell_others") as tell:
                     result = self.run_lifecycle("wrap", "--no-ci")
@@ -533,7 +533,7 @@ class LifecycleTests(LifecycleFixture):
 
             self.assertEqual(production_lifecycle.capture_release("example").told, (parent.id, child_id))
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{current}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{parent.id}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; its recorded parent is retained for history.")
         self.assertEqual(json.loads(saved.read_text()), {
@@ -715,11 +715,12 @@ class LifecycleTests(LifecycleFixture):
     def test_legacy_open_and_wrap_submit_sweeps_after_main_pushes(self) -> None:
         submitted: list[str] = []
 
-        def record_submission(source: Path) -> None:
+        def record_submission(source: Path, merged: output_sweep_request.MergedCommits | output_sweep_request.UnknownMerge) -> None:
             self.assertEqual(source, self.checkout)
+            del merged
             submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
 
-        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep", side_effect=record_submission):
+        with mock.patch.object(output_sweep_request, "submit_merged_worktree_sweep", side_effect=record_submission):
             with self.subTest(action="open"):
                 self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
                 _ = self.git("commit", "-am", "Use main for the fixture production")
@@ -2178,7 +2179,7 @@ esac
         self.assertRegex(result.stdout, r"(?m)^tree: ok — retained parent top; retained children kid; told top; "
                          + r"kid is not running: tell it when it starts$")
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{showrunners.owner_for('top').current_session}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{showrunners.owner_for('top').id}")
         self.assertEqual(sent[sent.index("--text") + 1], "example wrapped; its recorded parent is retained for history.")
         self.assertIn("wrapped", self.doc.read_text())
 
@@ -2301,6 +2302,17 @@ esac
             self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
             self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
 
+    def test_wrap_holds_while_a_child_showrunner_runs_on_codex(self) -> None:
+        self.showrunner("kid")
+        _ = self.reports_to("kid", "example")
+        _ = staff.set_home(self.owner_id("kid"), staff.SessionHome(self.root / ".codex2"))
+        membership = staff.snapshot()
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))),
+              self.assertRaisesRegex(production_lifecycle.LifecycleStop, "kid still reports to example")):
+            production_lifecycle.refuse_running_children("example", membership)
+        with mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()):
+            production_lifecycle.refuse_running_children("example", membership)
+
     def test_wrap_detaches_and_tells_a_style_child_without_retiring_its_work(self) -> None:
         self.merged_units()
         style = self.root / "checkout-style"
@@ -2335,7 +2347,7 @@ esac
         self.assertIsInstance(runner.doc, staff.WrappedDoc)
         self.assertIn("retained children kid", result.stdout)
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{child.current_session}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{child.id}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; kid keeps its recorded parent for history.")
         for path, content in preserved.items():

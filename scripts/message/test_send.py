@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.herdr import foreground_test_support
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib.checkout_test_support import python_tool_source
 import io
 import builtins
@@ -42,7 +42,7 @@ from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, folder_publication, operation_deadline, peer_reach, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory
+from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory, socket_address
 from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
 from scripts.message import review_hold, send
 from scripts.message import repeat_guard
@@ -118,7 +118,48 @@ class RelayAccountTests(unittest.TestCase):
                     else:
                         self.assertEqual(result.stdout, "")
 
+    def private_system_root(self) -> Path:
+        """Give the relay sockets a private short root."""
+        root = Path(self.enterContext(shared_socket_directory()))
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = config_environment(config)
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.system={root}\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        return root
+
+    def test_the_relay_socket_address_stays_short_with_a_long_tmpdir(self) -> None:
+        live_root = Path(conf.read(conf.repository_root() / "config/build_folders.conf").text("roots.system")).expanduser()
+        root = self.private_system_root()
+        with tempfile.TemporaryDirectory() as temporary:
+            long_tmpdir = Path(temporary) / ("long-session-" * 8)
+            long_tmpdir.mkdir()
+            with (mock.patch.dict(os.environ, {"TMPDIR": str(long_tmpdir)}),
+                  send._relay_proxy_directory() as directory):  # pyright: ignore[reportPrivateUsage]
+                folder = Path(directory)
+                self.assertTrue(folder.is_dir())
+                _ = socket_address(live_root / folder.relative_to(root), send.RELAY_SOCKET_LEAF)
+                self.assertEqual(list(long_tmpdir.iterdir()), [])
+            self.assertEqual(list((root / send.RELAY_SOCKET_PARENT).iterdir()), [])
+
+    def test_the_relay_refuses_a_socket_parent_that_is_not_private(self) -> None:
+        root = self.private_system_root()
+        other = root / "other"
+        other.mkdir()
+        parent = root / send.RELAY_SOCKET_PARENT
+        parent.symlink_to(other)
+        with self.assertRaisesRegex(OSError, "must be a real folder of this user"):
+            with send._relay_proxy_directory():  # pyright: ignore[reportPrivateUsage]
+                self.fail("the relay used a link")
+        self.assertEqual(list(other.iterdir()), [])
+        parent.unlink()
+        parent.mkdir()
+        parent.chmod(0o777)
+        with self.assertRaisesRegex(OSError, "must be a real folder of this user"):
+            with send._relay_proxy_directory():  # pyright: ignore[reportPrivateUsage]
+                self.fail("the relay used a folder that others can write")
+
     def test_killing_the_sender_removes_the_private_relay_socket(self) -> None:
+        root = self.private_system_root()
         with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = str(Path(directory) / "recipient.sock")
             listener.bind(path)
@@ -130,7 +171,7 @@ import os, re, signal, sys
 from scripts.message import review_hold, send, send_later
 
 def killed(_command, prompt, _timeout, _environment, _cwd):
-    print(re.search(r'uds:(/tmp/claude-send-[^"]+/delivery.sock)', prompt)[1], flush=True)
+    print(re.search(r'uds:([^"]+/delivery.sock)', prompt)[1], flush=True)
     os.kill(os.getpid(), signal.SIGKILL)
 
 send.run = killed
@@ -144,13 +185,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                                     cwd=Path(send.__file__).resolve().parents[2])
             self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
             proxy = Path(result.stdout.strip())
-            try:
-                self.assertFalse(proxy.parent.exists(), str(proxy))
-            finally:
-                if proxy.parent.name.startswith("claude-send-"):
-                    proxy.unlink(missing_ok=True)
-                    if proxy.parent.exists():
-                        proxy.parent.rmdir()
+            self.assertEqual(proxy.parent.parent, root / send.RELAY_SOCKET_PARENT)
+            self.assertFalse(proxy.parent.exists(), str(proxy))
 
     def test_recovered_session_without_a_socket_stays_queued(self) -> None:
         address = "uds:/fixture/missing.sock"
@@ -2200,7 +2236,7 @@ class SendTests(SendFixture):
             self.assertEqual(send.deliver_kept(identity), 0)
             notice.assert_not_called()
         self.assertEqual(len(self.relayed), 1)
-        self.assertEqual([row["outcome"] for row in self.log()], ["unconfirmed", "sent"])
+        self.assertEqual([row["outcome"] for row in self.log()], ["unconfirmed", "measured", "sent"])
         self.assertIn("transcript", str(self.log()[-1]["detail"]))
         self.assertEqual(self.log()[-1]["kept_event"], "delivered")
         self.assertEqual(send.pending(identity), "")
@@ -3771,10 +3807,16 @@ class SendTests(SendFixture):
         base = send.STATE / "keys.json"
         changes = send.STATE / "keys.changes"
         _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
-        for old_sends in (True, False):
-            with self.subTest(old_sends=old_sends):
-                key = f"install-{old_sends}"
-                records: dict[str, object] = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
+
+        # Row 1a reads both files and writes the full snapshot under the same lock.
+        def save_snapshot(records: review_hold.MessageKeyRecords, directory: Path) -> None:
+            review_hold.write_message_keys(directory, dict(records))
+
+        for old_sends, field in ((True, "once_accepted"), (False, "notice_failures"), (False, "delay_notice_attempted")):
+            with self.subTest(old_sends=old_sends, field=field):
+                key = f"install-{field}"
+                records: dict[str, object] = {key: {"last": {}, "once_accepted": True},
+                                             "padding": {"last": {"p": "x" * 1024}}}
                 review_hold.write_message_keys(send.STATE, records)
                 review_hold.prepare_message_keys(send.STATE, send.now())
                 if old_sends:
@@ -3782,23 +3824,63 @@ class SendTests(SendFixture):
                         del states[key]["once_accepted"]
                 else:
                     with send.key_states(require_readable=True) as states:
-                        states[key]["notice_failures"] = 1
-                self.assertFalse(changes.exists())
-                old = cast(send.KeyStates, json.loads(base.read_bytes()))
+                        if field == "notice_failures":
+                            states[key]["notice_failures"] = 1
+                        else:
+                            states[key]["delay_notice_attempted"] = True
+                self.assertTrue(changes.exists())
+                stored = cast(send.KeyStates, json.loads(base.read_bytes()))
+                self.assertTrue(stored[key].get("once_accepted"))
                 if not old_sends:
-                    del old[key]["once_accepted"]
-                old["unrelated"] = {"last": {}}
-                write_text_atomic(base, json.dumps(old))
+                    with (mock.patch.object(review_hold.MessageKeyRecords, "save", save_snapshot),
+                          send.key_states(require_readable=True) as old):
+                        del old[key]["once_accepted"]
+                        old["unrelated"] = {"last": {}}
+                    self.assertFalse(changes.exists())
+                    review_hold.prepare_message_keys(send.STATE, send.now())
                 with ExitStack() as stack:
                     if old_sends:
-                        # The previous reader sees only the base. Use the real send decision.
-                        _ = stack.enter_context(mock.patch.object(review_hold, "read_message_keys", return_value=old))
+                        _ = stack.enter_context(mock.patch.object(review_hold.MessageKeyRecords, "save", save_snapshot))
                     result = send.send(local_options([
                         "--to", "session:id-1", "--from", "test", "--text", key, "--key", key, "--once-per-key",
                     ]))
                 self.assertEqual(result.outcome, "sent", result.detail)
                 self.assertIn(key, [message.text for message in self.relayed])
-                self.assertFalse(changes.exists())
+                self.assertEqual(changes.exists(), not old_sends)
+                self.assertTrue(send.once_accepted(key))
+
+    def test_a_damaged_key_line_stops_no_send_and_gives_one_notice(self) -> None:
+        self.session("id-1", "recipient")
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        wake = self.enterContext(mock.patch.object(review_hold, "request_kept_delivery", return_value=True))
+        review_hold.write_message_keys(send.STATE, {"padding": {"last": {"p": "x" * 1024}}})
+        review_hold.prepare_message_keys(send.STATE, send.now())
+        _ = (send.STATE / "keys.changes").write_bytes(b"broken\n")
+        for key in ("first", "second", "third"):
+            self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", key, "--key", key).outcome, "sent")
+        self.assertEqual([message.text for message in self.relayed], ["first", "second", "third"])
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+        damaged, = send.STATE.glob(review_hold.DAMAGED_KEYS + "*")
+        self.assertIn(str(damaged), notice["text"])
+        self.assertEqual(damaged.read_bytes(), b"broken\n")
+        wake.assert_called_once_with(send.PENDING_READER)
+
+    def test_a_failed_damage_notice_waits_for_the_next_send(self) -> None:
+        self.session("id-1", "recipient")
+        _ = self.enterContext(mock.patch.object(review_hold, "request_kept_delivery", return_value=True))
+        damaged = send.STATE / review_hold.DAMAGED_KEYS
+        damaged.parent.mkdir(parents=True, exist_ok=True)
+        _ = damaged.write_bytes(b"broken\n")
+        with (mock.patch.object(send, "save_failed_message", side_effect=OSError("no space")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", "first").outcome, "sent")
+        self.assertIn("no space", errors.getvalue())
+        self.assertTrue(damaged.exists())
+        self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", "second").outcome, "sent")
+        self.assertFalse(damaged.exists())
+        _ = damaged.write_bytes(b"broken\n")
+        self.assertEqual(self.send("--to", "session:id-1", "--from", "test", "--text", "third").outcome, "sent")
+        self.assertEqual(len(send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))), 1)
 
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
@@ -4601,7 +4683,7 @@ class SendTests(SendFixture):
                 for _ in range(4):
                     self.assertEqual(send.deliver_kept(identity), send.EXIT["failed"])
                 self.assertEqual(send.delivery_copies(keys, identity), int(submitted))
-                self.assertEqual(self.log()[-1]["outcome"], "kept")
+                self.assertEqual([entry["outcome"] for entry in self.log()[-2:]], ["kept", "measured"])
                 queue.return_value = codex_daemon.Queued()
                 self.assertEqual(send.deliver_kept(identity), 0)
                 self.assertEqual(queue.call_count, 6)
@@ -4760,8 +4842,8 @@ class SendTests(SendFixture):
             self.assertEqual(launch.call_args.kwargs["stdin"], lock.fileno())
             self.assertEqual(launch.call_args.args[0][-2:], ["release-worker", "confirm"])
             self.assertEqual(channels[0].recv(1), b"G")
-            self.assertEqual(self.log()[-1]["summary"], "Release worker past lifetime")
-            self.assertEqual(self.log()[-1]["outcome"], "measured")
+            # The successor can start before the last request logs its wait.
+            self.assertEqual([row["outcome"] for row in self.log() if row["summary"] == "Release worker past lifetime"], ["measured"])
             select.assert_not_called()
             self.assertFalse(request.exists())
             self.assertTrue(pending.exists())
@@ -4773,6 +4855,91 @@ class SendTests(SendFixture):
             deliver.assert_called_once_with(third)
             self.assertFalse(pending.exists())
             arm.assert_called_once_with(first, at.timestamp() + 60)
+
+    def test_successor_starts_at_the_lifetime_while_a_delivery_still_runs(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf",
+                                 "# whole: 1..\nrelease_worker_max_seconds=1\nsession_batch_minutes=15")
+        folder = review_hold.release_inbox()
+        identity = self.staff_rows["recipient"].id
+        request, payload = review_hold.release_request(review_hold.kept_command(identity))
+        retry, _ = review_hold.release_request([*review_hold.kept_command(identity), "timer"])
+        for failures, expected in (([None], ["successor", "delivery ends"]),
+                                   ([OSError("no process"), None], ["successor", "delivery ends", "successor"])):
+            write_text_atomic(request, payload)
+            order: list[str] = []
+            handed_over = Event()
+
+            def deliver(_identity: staff.StaffId) -> int:
+                self.assertTrue(handed_over.wait(TEST_HANG_GUARD_SECS))
+                order.append("delivery ends")
+                return send.EXIT["failed"]
+
+            def hand_over(_descriptor: int) -> None:
+                order.append("successor")
+                handed_over.set()
+                if (failure := failures.pop(0)) is not None:
+                    raise failure
+
+            with (self.subTest(expected=expected), (folder / "owner").open("a") as lock,
+                  mock.patch.object(send, "deliver_kept", side_effect=deliver),
+                  mock.patch.object(send, "hand_over_release_worker", side_effect=hand_over),
+                  mock.patch.object(review_hold, "arm_kept_timer") as arm, mock.patch.object(os, "execv") as replace_worker):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+                self.assertEqual(order, expected)
+                arm.assert_not_called()
+                replace_worker.assert_not_called()
+            # The successor sets the time of the next try.
+            self.assertTrue(retry.exists())
+            retry.unlink()
+
+    def test_two_workers_release_one_recipient_in_turn(self) -> None:
+        order: list[str] = []
+
+        def release(name: str, expires: float) -> None:
+            task = partial(order.append, name)
+            send.run_release_groups({"recipient": [send.ScannedRelease(("mailbox", name), task) if name == "scan" else task]},
+                                    wake=reader.fileno(), collect=dict, expires=expires)
+
+        reader, writer = socket.socketpair()
+        with reader, writer, ThreadPoolExecutor(1) as pool:
+            with send.release_turn("recipient", 0) as acquired:
+                self.assertTrue(acquired)
+                # A request stays on disk for the next worker. A scanned task has no request.
+                release("request", 0)
+                release("scan", 0)
+                self.assertEqual(order, ["scan"])
+                waiting = pool.submit(release, "later", time.monotonic() + TEST_HANG_GUARD_SECS)
+                time.sleep(0.1)
+                order.append("first worker ends")
+            waiting.result(TEST_HANG_GUARD_SECS)
+        self.assertEqual(order, ["scan", "first worker ends", "later"])
+
+    def test_a_try_without_a_delivery_logs_its_reason(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        owner = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(owner, "send.py", "", "Report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        entry, = send.read_queue(send.queue_path(owner))
+
+        def tries() -> list[tuple[object, object, object]]:
+            return [(row["outcome"], row["detail"], row["kept_ids"]) for row in self.log()
+                    if row["summary"] == "Delivery try without an arrival"]
+
+        with send.kept_turn(owner):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(tries(), [("measured", "Another delivery holds the mailbox.", [])])
+        with (redirect_stderr(io.StringIO()),
+              mock.patch.object(send, "send_kept", return_value=send.Result("retry", "The socket\nis busy."))):
+            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+        self.assertEqual(tries()[1:], [("measured", "retry: The socket is busy.", [entry.get("kept_id")])])
+        with (mock.patch.object(send, "deliver_kept_group", side_effect=TimeoutError("limit")),
+              self.assertRaises(TimeoutError)):
+            _ = send.deliver_kept(member.id)
+        self.assertEqual(tries()[2:], [("measured", "TimeoutError: limit", [entry.get("kept_id")])])
+        self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(len(tries()), 3)
 
     def test_successor_waits_for_a_delayed_parent_or_socket_closure(self) -> None:
         for permission in (b"G", b""):
@@ -4847,7 +5014,7 @@ class SendTests(SendFixture):
               mock.patch.object(process_stop, "own_scope_prefix", return_value=[sys.executable, "-c", "raise SystemExit(1)"]),
               mock.patch.object(os, "dup2") as inherit, mock.patch.object(os, "execv") as replace_worker):
             fcntl.flock(lock, fcntl.LOCK_EX)
-            send.hand_over_release_worker(lock.fileno())
+            send.replace_release_worker(lock.fileno())
             inherit.assert_called_once_with(lock.fileno(), 0)
             replace_worker.assert_called_once_with(sys.executable, [sys.executable, str(Path(send.__file__).resolve()), "release-worker"])
             self.assertIn("did not confirm", cast(str, self.log()[-1]["detail"]))
@@ -7299,7 +7466,7 @@ with open(sys.argv[1], "a") as log:
                     _ = send.unread_peers(previous, current, "staff:reader", [], checkpoint)
                 _ = source.write_text("{}\n" + record)
                 damage: list[str] = []
-                messages = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
+                messages = send.unread_peers(previous, current, "staff:reader", damage, checkpoint).messages
                 self.assertEqual([message.summary for message in messages], ["Question"])
                 self.assertEqual(damage, [])
 
@@ -7344,6 +7511,20 @@ with open(sys.argv[1], "a") as log:
             _ = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
         self.assertEqual(damage, [f"{source}:3: skipped a damaged transcript record."])
 
+    def test_a_checkpoint_with_a_line_number_at_offset_zero_starts_a_new_scan(self) -> None:
+        previous, current = str(uuid4()), str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text('{}\n{"type":"queue-operation","operation":"enqueue",\n')
+        info = source.stat()
+        checkpoint = self.root / "position.scan"
+        _ = checkpoint.write_text(json.dumps({f"{source}:{info.st_dev}:{info.st_ino}": {
+            "offset": 0, "number": 5, "enqueued": {}, "received": [], "damage": [], "late": None}}))
+        damage: list[str] = []
+        with redirect_stderr(io.StringIO()):
+            _ = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
+        self.assertEqual(damage, [f"{source}:2: skipped a damaged transcript record."])
+
     def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
         self.session("recipient", "Reader")
@@ -7375,7 +7556,8 @@ with open(sys.argv[1], "a") as log:
 
         _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=1")
         text = '<cross-session-message from-name="relay/Writer">\nLate\n</cross-session-message>'
-        _ = source.write_text('{}\n{}\n' + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+        # The third try ends directly after the last record, which has no line end. The fourth try reads it again.
+        _ = source.write_text('{}\n' * 5 + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
         read = transcripts.transcript_lines
 
         def timed_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
@@ -7386,11 +7568,16 @@ with open(sys.argv[1], "a") as log:
 
         with ((folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()),
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              # A busy lock must wait on the same clock.
+              mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
               mock.patch.object(transcripts, "transcript_lines", timed_lines)):
             fcntl.flock(lock, fcntl.LOCK_EX)
             review_hold.request_unread_delivery(identity, previous)
+            request, = folder.glob("*.json")
+            # Each timeout of an old request counts, also when the scan advances.
+            os.utime(request, (0, 0))
             for attempt in range(5):
-                _ = send.drain_release_requests(folder, expires=elapsed + 1)
+                _ = send.drain_release_requests(folder, expires=elapsed + 2)
                 if attempt == 1:
                     with self.subTest(case="notice before the next timeout"):
                         pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
@@ -7625,7 +7812,8 @@ with open(sys.argv[1], "a") as log:
             "type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-24T06:09:11.000Z",
             "content": f'<cross-session-message from-name="relay/send.py" from-mode="auto">\n{again}\n</cross-session-message>'}))
         write_text_atomic(current, "")
-        message, = send.unread_peers(previous, str(member.current_session), "staff:reader", [], self.root / "again.scan")
+        message, = send.unread_peers(previous, str(member.current_session), "staff:reader", [],
+                                      self.root / "again.scan").messages
         self.assertEqual(send.agent_text(message, via_relay=True), again)
 
     def test_a_restart_of_the_same_session_recovers_the_messages_that_the_stopped_process_lost(self) -> None:
@@ -7655,7 +7843,7 @@ with open(sys.argv[1], "a") as log:
             queued(-10, peer("Lost at this restart")),
             queued(5, peer("In the queue of the new process")))))
         # The recovery of the earlier restart saved its message.
-        send.save_recovered_until(send.staff_queue_key(identity), session, at - timedelta(minutes=80))
+        send.save_recovered_until(send.staff_queue_key(identity), session, at - timedelta(minutes=80), {})
         hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
         main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
         folder = review_hold.release_inbox()
@@ -7675,9 +7863,255 @@ with open(sys.argv[1], "a") as log:
         # The next restart searches only the time after this restart.
         damage: list[str] = []
         lost, = send.unread_peers(session, session, send.staff_queue_key(identity), damage, self.root / "next.scan",
-                                  live=True, restarted=at + timedelta(minutes=10))
+                                  live=True, restarted=at + timedelta(minutes=10)).messages
         self.assertIn("In the queue of the new process", lost.text)
         self.assertEqual(damage, [])
+
+    def restarted_session(self) -> tuple[staff.StaffId, staff.StaffId, Path]:
+        session = staff.native_id(str(uuid4()))
+        self.session(session, "Recipient")
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        return self.staff_rows[session].id, session, source
+
+    @staticmethod
+    def queued_peer(at: datetime, name: str) -> str:
+        text = (f'<cross-session-message from-name="relay/Writer">\n{name}\nSender native id: unavailable'
+                f'\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n</cross-session-message>')
+        return json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text,
+                           "timestamp": at.isoformat(timespec="milliseconds").replace("+00:00", "Z")}) + "\n"
+
+    def test_unread_timeouts_give_a_notice_only_without_progress_or_after_the_limit(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3\nsession_batch_minutes=15")
+        folder = review_hold.release_inbox()
+        restarted = datetime.now(timezone.utc)
+        pending = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        read = transcripts.transcript_lines
+
+        def expired_after(count: int) -> Callable[..., Generator[bytes]]:
+            def lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
+                for _, line in zip(range(count), read(path, offset=offset)):
+                    yield line
+                raise TimeoutError("deadline passed")
+
+            return lines
+
+        def refuse_checkpoint(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path.suffix == ".scan":
+                raise OSError("No space for the checkpoint")
+            write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+        begin = send.TranscriptPosition()
+        for case, count, age, writer, start, notices in (
+                ("progress", 2, 0, write_text_atomic, begin, 0), ("no progress", 0, 0, write_text_atomic, begin, 1),
+                ("no progress after a saved position", 0, 0, write_text_atomic,
+                 send.TranscriptPosition.after(b"{}\n", 3, 1), 1),
+                ("progress in a shorter file", 2, 0, write_text_atomic,
+                 send.TranscriptPosition.after(b"{}\n", 9999, 99), 0),
+                ("old request", 2, 16 * 60, write_text_atomic, begin, 1),
+                ("no checkpoint", 2, 0, refuse_checkpoint, begin, 1)):
+            with (self.subTest(case=case), (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO())):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                identity, session, source = self.restarted_session()
+                _ = source.write_text("{}\n" * 6 + self.queued_peer(restarted - timedelta(minutes=1), f"Lost {case}"))
+                info = source.stat()
+                send.save_recovered_until(send.staff_queue_key(identity), session, restarted - timedelta(minutes=30),
+                                          {f"{source}:{info.st_dev}:{info.st_ino}": start})
+                review_hold.request_unread_delivery(identity, session, restarted=restarted.isoformat())
+                request, = (path for path in folder.glob("*.json") if "--unread" in path.read_text())
+                at = time.time() - age
+                os.utime(request, (at, at))
+                with (mock.patch.object(transcripts, "transcript_lines", expired_after(count)),
+                      mock.patch.object(send, "write_atomic", writer)):
+                    _ = send.drain_release_requests(folder)
+                    # The first try already shows whether the timeout counts.
+                    self.assertEqual(request.with_suffix(".warning").exists(), bool(notices))
+                    for _ in range(2):
+                        _ = send.drain_release_requests(folder)
+                self.assertTrue(request.exists())
+                texts = [row["text"] for row in send.read_queue(pending)]
+                self.assertEqual(sum(session in text for text in texts), notices)
+                for _ in range(2):
+                    _ = send.drain_release_requests(folder)
+                _ = send.deliver_kept(identity)
+                self.assertFalse(request.exists())
+                self.assertEqual(sum(f"Lost {case}" in message.text for message in self.relayed), 1)
+
+    def test_the_next_restart_reads_from_the_first_record_that_the_last_recovery_left_out(self) -> None:
+        identity, session, source = self.restarted_session()
+        folder = review_hold.release_inbox()
+        first = datetime.now(timezone.utc)
+        second = first + timedelta(minutes=20)
+        saved = "{}\n" + self.queued_peer(first - timedelta(minutes=5), "Before the first restart")
+        _ = source.write_text(saved + self.queued_peer(first, "Between the restarts") + "{}\n" * 3)
+        read = transcripts.transcript_lines
+        reads: list[tuple[int, int]] = []
+
+        def recorded(path: Path, *, offset: int = 0) -> Generator[bytes]:
+            count = 0
+            try:
+                for line in read(path, offset=offset):
+                    # The first try ends after it read the late record.
+                    if not reads and count == 4:
+                        raise TimeoutError("deadline passed")
+                    count += 1
+                    yield line
+            finally:
+                reads.append((offset, count))
+
+        with ((folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()),
+              mock.patch.object(transcripts, "transcript_lines", recorded)):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, session, restarted=first.isoformat())
+            for _ in range(3):
+                _ = send.drain_release_requests(folder)
+            _ = send.deliver_kept(identity)
+            self.assertEqual(reads, [(0, 4), (source.stat().st_size - 6, 2)])
+            self.assertEqual([len(self.relayed), "Before the first" in self.relayed[0].text], [1, True])
+            with source.open("a") as stream:
+                _ = stream.write(self.queued_peer(second - timedelta(minutes=1), "After the first read"))
+            reads.append((-1, -1))
+            review_hold.request_unread_delivery(identity, session, restarted=second.isoformat())
+            for _ in range(3):
+                _ = send.drain_release_requests(folder)
+            _ = send.deliver_kept(identity)
+        self.assertEqual(reads[3:], [(len(saved.encode()), 5)])
+        later = "\n".join(message.text for message in self.relayed[1:])
+        self.assertEqual([later.count(name) for name in
+                          ("Before the first restart", "Between the restarts", "After the first read")], [0, 1, 1])
+
+    def test_damage_at_the_saved_start_position_gives_its_line_number(self) -> None:
+        identity, session, source = self.restarted_session()
+        owner = send.staff_queue_key(identity)
+        at = datetime.now(timezone.utc)
+        record = self.queued_peer(at - timedelta(minutes=5), "Saved")
+        _ = source.write_text("{}\n" + record)
+        size = source.stat().st_size
+        search = send.unread_peers(session, session, owner, [], self.root / "first.scan", live=True, restarted=at)
+        self.assertEqual(list(search.next_starts.values()), [send.TranscriptPosition.after(record.encode(), size, 2)])
+        send.save_recovered_until(owner, session, at, search.next_starts)
+        with source.open("a") as stream:
+            _ = stream.write('{"type":"queue-operation","operation":"enqueue","content":"<cross-session-message\n')
+        damage: list[str] = []
+        with redirect_stderr(io.StringIO()):
+            again = send.unread_peers(session, session, owner, damage, self.root / "second.scan", live=True,
+                                      restarted=at + timedelta(minutes=10))
+        self.assertEqual([again.messages, damage], [[], [f"{source}:3: skipped a damaged transcript record."]])
+
+    @staticmethod
+    def rewritten(record: str, position: int) -> str:
+        """The record is before the position, and a line end is directly before the position."""
+        return record.rstrip("\n").ljust(position - 1) + "\n" + "{}\n" * 400
+
+    def test_an_unread_checkpoint_continues_only_in_an_unchanged_file(self) -> None:
+        at = datetime.now(timezone.utc)
+        read = transcripts.transcript_lines
+        filler = "{}\n" * 400
+        for case, next_offsets in (("unchanged file", [1200]), ("rewritten file", [0]), ("no late value", [0]),
+                                   ("no mark", [0]), ("found record removed", [0]), ("late line end", [1197, 0])):
+            with self.subTest(case=case):
+                identity, session, source = self.restarted_session()
+                owner = send.staff_queue_key(identity)
+                lost = self.queued_peer(at - timedelta(minutes=5), "Lost")
+                _ = source.write_text(lost + filler if case == "found record removed" else
+                                      filler.rstrip("\n") if case == "late line end" else filler + lost)
+                checkpoint = self.root / f"{case}.scan"
+                offsets: list[int] = []
+
+                def recorded(path: Path, *, offset: int = 0) -> Generator[bytes]:
+                    offsets.append(offset)
+                    yield from read(path, offset=offset)
+
+                def expired(path: Path, *, offset: int = 0) -> Generator[bytes]:
+                    for _, line in zip(range(400), recorded(path, offset=offset)):
+                        yield line
+                    raise TimeoutError("deadline passed")
+
+                def expired_try() -> None:
+                    with (mock.patch.object(transcripts, "transcript_lines", expired),
+                          self.assertRaises(send.UnreadScanAdvanced)):
+                        _ = send.unread_peers(session, session, owner, [], checkpoint, live=True, restarted=at)
+
+                expired_try()
+                match case:
+                    case "rewritten file":
+                        _ = source.write_text(self.rewritten(lost, len(filler)))
+                    case "found record removed":
+                        _ = source.write_text(self.rewritten("{}", len(lost + filler) - 3))
+                    case "late line end":
+                        _ = source.write_text(filler)
+                        expired_try()
+                        _ = source.write_text(self.rewritten(lost, len(filler)))
+                    case "no late value" | "no mark":
+                        removed = {"late"} if case == "no late value" else {"tail_size", "tail_hash"}
+                        scans = send.as_dict(send.loads(checkpoint.read_text()))
+                        _ = checkpoint.write_text(json.dumps({
+                            key: {name: value for name, value in send.as_dict(scan).items() if name not in removed}
+                            for key, scan in scans.items()}))
+                    case _:
+                        pass
+                with mock.patch.object(transcripts, "transcript_lines", recorded):
+                    found = send.unread_peers(session, session, owner, [], checkpoint, live=True, restarted=at).messages
+                self.assertEqual(offsets, [0, *next_offsets])
+                self.assertEqual(sum("Lost" in message.text for message in found), 1)
+
+    def test_an_unsafe_start_position_gives_a_full_read(self) -> None:
+        at = datetime.now(timezone.utc)
+        read = transcripts.transcript_lines
+        late = self.queued_peer(at + timedelta(minutes=5), "Late")
+
+        for case in ("saved position", "replaced file", "shorter file", "position in a record",
+                     "line end before the position", "damaged file", "old form", "damaged offset", "damaged number",
+                     "no mark", "empty mark", "damaged mark"):
+            with self.subTest(case=case), redirect_stderr(io.StringIO()):
+                identity, session, source = self.restarted_session()
+                owner = send.staff_queue_key(identity)
+                text = "{}\n" * 400 + self.queued_peer(at - timedelta(minutes=5), "Saved") + late
+                _ = source.write_text(text)
+                checkpoint = self.root / f"{case}.scan"
+                search = send.unread_peers(session, session, owner, [], checkpoint, live=True, restarted=at)
+                send.save_recovered_until(owner, session, at, search.next_starts)
+                recovered = send.queue_path(owner).with_suffix(".recovered")
+                saved = send.as_dict(send.loads(recovered.read_text()))
+                match case:
+                    case "replaced file":
+                        write_text_atomic(source, late + text)
+                    case "shorter file":
+                        _ = source.write_text(late)
+                    case "position in a record":
+                        # The same inode has a shorter start and a longer end.
+                        _ = source.write_text(text[30:] + "{}\n" * 20)
+                    case "line end before the position":
+                        _ = source.write_text(self.rewritten(late, text.index(late)))
+                    case "damaged file":
+                        _ = recovered.write_text("{")
+                    case "old form":
+                        del saved["starts"]
+                        _ = recovered.write_text(json.dumps(saved))
+                    case "damaged offset" | "damaged number" | "no mark" | "empty mark" | "damaged mark":
+                        damage: dict[str, object] = {
+                            "damaged offset": {"offset": "1"}, "damaged number": {"offset": 0, "number": 5},
+                            "no mark": {"tail_size": None, "tail_hash": None},
+                            "empty mark": {"tail_size": 0, "tail_hash": send.text_hash("")},
+                            "damaged mark": {"tail_hash": "0" * 64}}
+                        saved["starts"] = {key: send.as_dict(start) | send.as_dict(damage[case])
+                                           for key, start in send.as_dict(saved["starts"]).items()}
+                        _ = recovered.write_text(json.dumps(saved))
+                        self.assertEqual([start.number for start in send.saved_recovery(owner, session).starts.values()],
+                                         {"damaged number": [0], "damaged mark": [401]}.get(case, []))
+                    case _:
+                        pass
+                offsets: list[int] = []
+
+                def recorded(path: Path, *, offset: int = 0) -> Generator[bytes]:
+                    offsets.append(offset)
+                    yield from read(path, offset=offset)
+
+                with mock.patch.object(transcripts, "transcript_lines", recorded):
+                    found = send.unread_peers(session, session, owner, [], self.root / f"{case}.next.scan", live=True,
+                                              restarted=at + timedelta(minutes=10)).messages
+                self.assertEqual(offsets, [len(text.encode()) - len(late.encode()) if case == "saved position" else 0])
+                self.assertEqual(sum("Late" in message.text for message in found), 1)
 
     def test_received_prints_a_read_message_again_by_sender_and_time(self) -> None:
         session = str(uuid4())
@@ -7700,11 +8134,15 @@ with open(sys.argv[1], "a") as log:
             {"type": "attachment", "attachment": {"type": "queued_command", "prompt": first}},
             {"type": "user", "message": {"content": first}},
             {"type": "user", "message": {"content": single("simone-style", "13:06", "Other sender")}},
-            {"type": "user", "message": {"content": [{"type": "text", "text": group}]}}))))
+            {"type": "user", "message": {"content": [{"type": "text", "text": group}]}})))
+            + "".join(json.dumps({"type": "user", "message": {"content": single("simone", at, "No time")}} | extra) + "\n"
+                      for at, extra in (("14:01", {}), ("14:02", {"timestamp": "damaged"}))))
         for name, at, expected, day in (
                 ("Simone", "13:06", "Body of Six points", "Dec 21, 2026, 06:06 UTC"),
                 ("simone", "13:13", "From simone", "Dec 24, 2026, 06:06 UTC"),
                 ("familyplan", "13:06", "From familyplan", "Dec 24, 2026, 06:06 UTC"),
+                ("simone", "14:01", "Body of No time", "No time"),
+                ("simone", "14:02", "Body of No time", "No time"),
                 ("simone", "13:21", "", "read no message")):
             with (self.subTest(name=name, at=at),
                   mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session, "USER_ZONE": "UTC"}),
@@ -7714,7 +8152,43 @@ with open(sys.argv[1], "a") as log:
             text = output.getvalue()
             self.assertIn(expected, text)
             self.assertIn(day, text)
+            self.assertEqual(text.count("Read: "), int(day.startswith("Dec")))
             self.assertEqual(text.count("Sent: "), int(bool(expected)))
+
+    def test_received_shows_the_messages_of_cargo_courier(self) -> None:
+        session = str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+
+        def single(name: str, day: str, first: str, rest: str) -> str:
+            return (f'<cross-session-message from="uds:/run/courier/out" from-name="courier">\n{first}\n'
+                    f'Sender native id: codex:a-1\nSender: {name}\nReply to: staff:sffffffffff0\n'
+                    f'Sent: {day} 01:12 +07\n{rest}\n\n'
+                    'Delivery ID: 01920000-0000-7000-8000-000000000009\n</cross-session-message>')
+
+        group = ('<cross-session-message from-name="courier">\nGrouped messages: 2 from tester, reviewer\n\n'
+                 '1. tester\n   Sent: 2026-12-25 01:12 +07\n   Sender native id: session:b-2\n'
+                 '   Reply to: session:b-2 on laptop\n   From tester\n\n'
+                 '2. reviewer\n   Sent: 2026-12-25 01:12 +07\n   Sender native id: codex:c-3\n'
+                 '   Reply to: unavailable\n   From reviewer\n\n'
+                 'Delivery ID: 01920000-0000-7000-8000-000000000009\n</cross-session-message>')
+        old = ('<cross-session-message from-name="relay/x">\nOld\nSender native id: unavailable\nShown sender: simone\n'
+               'Sent: 01:12 +07\nBody of Old\n</cross-session-message>')
+        write_text_atomic(source, "".join(
+            json.dumps({"type": "user", "message": {"content": text}}) + "\n"
+            for text in (single("builder", "2026-12-24", "First", "One day"),
+                         single("builder", "2026-12-25", "First", "Another day"),
+                         single("writer", "2026-12-25", "", "After an empty line"), group, old)))
+        for name, expected in (("builder", ("Sent: 2026-12-24 01:12 +07\nOne day", "Sent: 2026-12-25 01:12 +07\nAnother day")),
+                               ("writer", ("After an empty line",)), ("tester", ("From tester",)),
+                               ("reviewer", ("From reviewer",)), ("simone", ("Body of Old",))):
+            with (self.subTest(name=name),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(send.main(["received", name, "01:12"]), 0)
+                for text in expected:
+                    self.assertIn(text, output.getvalue())
+                self.assertEqual(output.getvalue().count("Sent: "), len(expected))
 
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
@@ -8130,7 +8604,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
             self.assertEqual(len(self.relayed), 1)
             self.assertEqual(len(self.kept_entries(member)), 2)
-            self.assertEqual(self.log()[-1]["outcome"], "kept")
+            self.assertEqual([entry["outcome"] for entry in self.log()[-2:]], ["kept", "measured"])
             with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
                 pending = send.pending(None)
                 self.assertEqual(pending.count("First report."), 1)

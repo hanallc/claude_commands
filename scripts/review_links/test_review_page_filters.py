@@ -2,9 +2,9 @@
 from __future__ import annotations
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, issues as issue_store, change_review, change_routing, footer_counts,
-    investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list,
-    update_registration,
+    change_move, change_review, change_routing, footer_counts, issues as issue_store, list_destination, list_records,
+    list_settings, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list,
+    unrouted_alert, update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.change_review_test_support import pictured_changes
@@ -22,7 +22,6 @@ import unittest
 from collections.abc import Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, tzinfo
-from http.server import BaseHTTPRequestHandler
 from typing import Callable, Literal, Self, TextIO, cast, override
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, conf_reads
@@ -30,7 +29,7 @@ from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from scripts.agents.remote import local_machine
@@ -38,9 +37,9 @@ from scripts.for_you.action import ActionStore, PRICE_READ_REQUESTER
 from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.review_links import (
-    answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page,
+    answer_sources, change_browser, change_page, console, for_you, record_table, review_items, review_page,
     question_path, question_record, review_link, for_you_page, list_page, staff_names, test_change_page,
     efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug,
     review_submissions,
@@ -83,7 +82,10 @@ class ReviewPageTests(ReviewPageFixture):
                 card = for_you_page.card(row, names=snapshot.names)
                 self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{expected}</span>', card)
                 self.assertNotIn("Producer ", card)
-                self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
+                self.assertIn(f'<p class="stop-chain">{expected}</p>', card)
+                self.assertEqual(card.count('<dt>Item</dt>'), 1)
+                self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
+                self.assertEqual(card.casefold().count('no list item'), 1)
 
     def test_for_you_cards_show_the_units_chain_for_each_worker_role(self) -> None:
         lead = fixture_member('showrunner', name='Release lead')
@@ -105,8 +107,12 @@ class ReviewPageTests(ReviewPageFixture):
         for role, row in zip(roles, rows, strict=True):
             with self.subTest(role=role):
                 card = for_you_page.card(row, names=snapshot.names)
-                self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
+                self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name}</p>',
                                       re.sub('<(?!/p>)[^>]+>', '', card))
+                self.assertEqual(card.count('<dt>Item</dt>'), 1)
+                self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
+                self.assertEqual(card.casefold().count('no list item'), 1)
+
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_owner_chip_moves_the_selected_legacy_key_after_refresh(self) -> None:
         question_key = self.question()
@@ -184,8 +190,7 @@ class ReviewPageTests(ReviewPageFixture):
                     replace(second_question, owner=second, source_unit=second)])
                 self.check_owner_refresh(page, initial, fresh, selected, expected, keys)
 
-    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_needs_me_count_and_review_actions_keep_the_review_draft(self) -> None:
+    def test_closed_actions_are_not_in_review_and_the_needs_me_count_keeps_the_known_actions(self) -> None:
         self.use_legacy_change_index()
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
@@ -203,155 +208,10 @@ class ReviewPageTests(ReviewPageFixture):
                 self.assertNotIn(closed.key, snapshot.records)
                 self.assertNotIn(closed.key.encode(), snapshot.index_response())
             review = browser_pages(snapshot, ('open',))['open']
-        review = review.replace('<head>', r"""<head><script>
-window.fetch=async(_url,options)=>options?.method==='POST'
- ? Response.json({answer:'Done',words_saved:false,state:'Done'})
- : new Response(null,{status:304});
-</script>""", 1)
-        pages = (console.ConsolePage('review', 'Review', 'inbox', 'Review',
-                                     console.AvailablePage('/console/review.html')),
-                 console.ConsolePage('studio', 'Studio', 'clapperboard', 'The Studio',
-                                     console.AvailablePage(page_frame.STUDIO_PAGE_PATH)))
-        list_counts = ''.join(list_page.count_link(alias, path+'#showrunner=page-owner', alias)
-                              for alias, path in (('changes', '/console/changes.html'),
-                                                  ('questions', '/console/changes.html?type=questions')))
-        list_html = change_page.document(list_counts+'<img hidden src="/list-load">', 'List fixture')
-        error_html = change_page.document('<p data-review-unavailable>The Review page is not available.</p>')
-        shell = console.render(pages, console.AvailablePage('/console/rebuilds.html')).decode()
-        shell = shell.replace('<head>', r"""<head><script>
-const sendProbe=fetch;
-window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resolve(Response.json(NOTIFIER)) :
- String(url).endsWith('/console/news') ? Promise.resolve(Response.json({new:[]})) : sendProbe(url,options);
-</script>""".replace('NOTIFIER', json.dumps(payload).replace('</', '<\\/')), 1)
-        probe = r"""<script>
-(async()=>{
- const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- // The limit only names a stuck step; each wait ends when its condition holds.
- const until=async(predicate,label)=>{
-  const end=performance.now()+20000;
-  while(!predicate()){
-   if(performance.now()>end) throw new Error('Timed out waiting for '+label+'.');
-   await nextFrame();
-  }
- };
- const frame=document.querySelector('[data-console-page=review]');
- const review=()=>frame.contentDocument;
- const row=key=>review().querySelector('[data-list-item][data-key="'+key+'"]');
- const detail=key=>frame.contentWindow.recordDetails(row(key));
- const draft=()=>detail('page-owner/C1')?.querySelector('textarea');
- const words='Keep these unsent words.';
- const nav=page=>document.querySelector('[data-page='+page+']');
- const list=()=>document.querySelector('[data-console-page=studio]')?.contentDocument;
- const aliasLink=alias=>list()?.querySelector('a[href*="page='+alias+'&"]');
- const selectedType=type=>review().querySelector('[data-filter-row="type"] [data-filter-value="'+type+'"][aria-pressed="true"]');
- try{
-  await until(()=>review().readyState==='complete' && review().querySelector('[data-review-unavailable]'),
-   'the failed Review document');
-  const failed=review();
-  check(typeof frame.contentWindow.consoleNavigate==='undefined','The error page does not register navigation.');
-  nav('studio').click();
-  // The console intercepts List links only after its ready handler runs, a task after readyState changes.
-  let listConnected=false;
-  document.querySelector('[data-console-page=studio]').addEventListener('console-document-ready',
-   ()=>{listConnected=true;},{once:true});
-  await until(()=>listConnected && list()?.readyState==='interactive' && aliasLink('questions'),
-   'the connected interactive List document');
-  aliasLink('questions').click();
-  // Firefox can keep the end of a held response unparsed, so wait for the loading document, not its last element.
-  await until(()=>review()!==failed && new URL(review().URL).pathname===REVIEW_PATH && review().readyState==='loading',
-   'the second Review request');
-  check(review().readyState==='loading','The second Review document waits for the fixture.');
-  check(frame.contentWindow.location.hash.startsWith('#') && !frame.contentWindow.location.search,
-   'The alias reloads Review at a fragment URL.');
-  nav('studio').click();
-  aliasLink('questions').click();
-  nav('studio').click();
-  aliasLink('changes').click();
-  await fetch('/release-pages');
-  await until(()=>selectedType('change'),'the last requested alias');
-  check(review()!==failed && !frame.hidden,'The alias replaces the 503 document.');
-  const original=review();
-  row('page-owner/C1').querySelector('.list-toggle').click();
-  await until(draft,'the draft field');
-  draft().value=words;
-  draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
-  const entry=nav('studio'),badge=entry.querySelector('[data-studio-count]');
-  await until(()=>!badge.hidden,'the Needs me count');
-  check(badge.textContent==='2' && entry.hasAttribute('data-stale'),
-        'The badge shows the known count when a source fails.');
-  entry.click();
-  check(frame.hidden && !document.querySelector('[data-console-page=studio]').hidden,'The Studio opens in its own frame.');
-  nav('review').click();
-  check(review()===original && draft()?.value===words,'The console keeps the Review document and draft.');
-  const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];
-  check(chips[0].dataset.filterValue==='all' && !chips.some(chip=>chip.dataset.filterValue==='for-you'),
-        'Review has no action filter.');
-  for(const [alias,type] of [['questions','question'],['changes','change']]){
-   nav('studio').click();
-   aliasLink(alias).click();
-   await until(()=>selectedType(type),'the Review filter for '+alias);
-   check(new URL(location.href).searchParams.get('page')==='review' && !frame.hidden && review()===original,
-    'The List '+alias+' link selects the existing Review frame.');
-   check(review().querySelector('[data-filter-row="owner"] [data-filter-value][aria-pressed="true"]').dataset.ownerName==='page-owner',
-    'The List '+alias+' link keeps the selected owner.');
-  }
-  row('page-owner/C1').querySelector('.list-toggle').click();
-  await until(draft,'the restored draft field');
-  check(draft().value===words,'Review keeps the draft after navigation.');
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        probe = probe.replace('REVIEW_PATH', json.dumps(review_page.PAGE_PATH))
-        shell_html = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+
-                                   probe+'<img hidden src="/complete"></body>', 1).encode()
-        review_head, review_body = review.split('</head>', 1)
-        review_start = (review_head+'</head><body>').encode()
-        review_end = review_body.removeprefix('<body>').encode()
-        results: list[list[str]] = []
-        review_requests: list[tuple[int, str]] = []
-        released, complete = threading.Event(), threading.Event()
-
-        class Probe(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                path = urlsplit(self.path).path
-                if path == '/complete':
-                    _ = complete.wait(TEST_HANG_GUARD_SECS)
-                elif path == '/list-load':
-                    _ = released.wait(TEST_HANG_GUARD_SECS)
-                elif path == '/release-pages':
-                    released.set()
-                status = 200
-                if path == '/console/review.html':
-                    status = 200 if review_requests else 503
-                    review_requests.append((status, self.path))
-                    body = review_start if status == 200 else error_html
-                else:
-                    body = {'/console/': shell_html, page_frame.STUDIO_PAGE_PATH: list_html,
-                            '/console/rebuilds.html': b'<h1>Rebuilds</h1>'}.get(path, b'')
-                self.send_response(status)
-                self.send_header('Content-Type', 'text/html; charset=utf-8')
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers()
-                _ = self.wfile.write(body)
-                if path == '/console/review.html' and status == 200:
-                    _ = released.wait(TEST_HANG_GUARD_SECS)
-                    _ = self.wfile.write(review_end)
-
-            def do_POST(self) -> None:
-                results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
-                released.set()
-                complete.set()
-                self.send_response(204)
-                self.end_headers()
-
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        self.run_browser_probe(Probe, complete, route='/console/?page=review')
-        self.assertEqual(results, [[]])
-        self.assertEqual(review_requests, [(503, review_page.PAGE_PATH), (200, review_page.PAGE_PATH)])
+        if payload["available"] is not True:
+            self.fail("The Needs me count is not available.")
+        self.assertEqual((payload["count"], payload.get("partial")), (2, True))
+        self.assertNotIn('data-filter-value="for-you"', review)
 
     def test_validating_change_has_a_card_and_uses_only_a_saved_handoff_time(self) -> None:
         key = 'page-owner/C1'
@@ -628,6 +488,50 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
             self.assertTrue(read.hidden_until(now))
             self.assertFalse(read.for_you(now))
             self.assertEqual(review_later.times()[key], until)
+
+    def test_feedback_reply_after_a_verdict_keeps_the_reviewed_change(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        path = self.fixture.review_list
+        verdict = 'not works: The margin is too narrow.'
+        day = date(2026, 12, 20)
+        members = staff.snapshot()
+        renamed = replace(members, rows=tuple(replace(member, name='new-owner') if member.id == self.fixture.showrunner_id
+                                              else member for member in members.rows))
+        retired = replace(members, rows=tuple(member for member in members.rows if member.id != self.fixture.unit.id))
+        for row, moved, current in (('C1', False, renamed), ('C2', True, retired)):
+            with self.subTest(row=row, moved=moved):
+                key = 'page-owner/' + row
+                words = f'The margin in {row} is wider now.'
+                snapshot = review_page.build_snapshot(self.root)
+                feedback = change_page.answer_row(self.fixture.page, row)['Change']
+                body = self.card_body(snapshot, key, 'feedback', feedback)
+                delivery, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                change_page.deliver(delivery, self.status)
+                request = self.status.slots(delivery.page, row).question
+                assert isinstance(request, change_page.OpenFeedback)
+                item, = (entry for entry in the_list.records(keeper) if isinstance(entry.report, list_records.ListReport)
+                         and entry.report.evidence_key == key)
+                if moved:
+                    history = change_move.read(key, path, item, staff.snapshot())
+                    change_move.save(keeper, item.id, history, datetime.now(user_zone()))
+                    routes = {list_settings.Family.CHANGES: list_settings.Route.MOVED}
+                    list_settings.write_routes(list_records.folder(keeper), routes)
+                _ = change_review.record_verdict(path, row, verdict, day, self.fixture.production)
+                before = list_records.load(keeper, item.id)
+                with staff.supplied_snapshot(current):
+                    self.assertTrue(change_page.answer_item(key, words, request.question_id, self.status))
+                    self.assertEqual(self.status.slots(delivery.page, row).question,
+                                     change_page.CompletedFeedback(request.question_id, request.text, words))
+                    saved, = (entry for entry in change_review.review_snapshot(path).reviewed if entry['#'] == row)
+                    self.assertEqual((saved['Verdict'], saved['Date']), (verdict, day.isoformat()))
+                    after = list_records.load(keeper, item.id)
+                    self.assertEqual(after.state, before.state)
+                    if moved:
+                        page = self.studio_item_detail(keeper, after)
+                    else:
+                        page = change_page.render(replace(self.fixture.page, rows=(row,)), self.status).decode()
+                    self.assertIn(words, page)
 
     def test_linked_change_renders_feedback_answer_from_the_delivery_slot(self) -> None:
         page = self.fixture.page
@@ -961,7 +865,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertIn(f'investigation/{waiting.owner}/{waiting.id}', {entry['key'] for entry in entries})
         self.assertEqual(set(entries[0]), {'key', 'id', 'type', 'owner', 'sourceOwner', 'ownerName',
                                         'title', 'state', 'filed', 'updated', 'hiddenUntil', 'sourceName', 'urgency', 'ownerHtml', 'sourceHtml'})
-        self.assertEqual([entry['updated'] for entry in entries], [item.times.updated.isoformat() for item in active])
+        self.assertEqual([entry['updated'] for entry in entries], [item.times.revision for item in active])
         encoded = review_page.index_json(entries)
         self.assertNotIn('<', encoded)
         self.assertNotIn('&', encoded)
@@ -2441,11 +2345,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(report_item.reviews, ())
         review_records = {item.key: item for item in review_items.read(self.root)}
         result_html = '<h3>Validation result</h3><p>' + words + '</p>'
-        details = list_page.review_links(report_item, review_records, the_list.now())
+        links = list_page.AnswerLinks(keeper.id, list_page.NO_LINKS, 0)
+        details = list_page.review_links(report_item, review_records, the_list.now(), links)
         self.assertIn(result_html, details)
         self.assertNotIn('data-list-review-card', details)
         self.assertNotIn(result_html, list_page.review_links(
-            list_records.load(keeper.id, other.id), review_records, the_list.now()))
+            list_records.load(keeper.id, other.id), review_records, the_list.now(), links))
         self.assertEqual(sum(self.studio_item_detail(keeper.id, item).count(result_html)
                              for item in the_list.records(keeper.id)), 1)
 
@@ -2576,6 +2481,27 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertIsInstance(third_result, change_review.VerdictSaved)
         page = self.studio_item_detail(keeper.id, list_records.load(keeper.id, saved.id))
         self.assertEqual(re.findall(r'<h3>Validation result</h3><p>(.*?)</p>', page), [words])
+
+    def test_move_review_waits_tells_the_missing_agent_holder_once(self) -> None:
+        keeper = fixture_member('producer', name='morty')
+        producer = fixture_member('producer', name='writer')
+        holder = fixture_member('producer', name='last-resort')
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, holder.id)
+        _ = staff.set_hold(producer.id, staff.Exited('2026-12-25T00:00:00+00:00', 'nate', 'The work ended.'))
+        listing = self.fixture.review_list
+        _ = listing.write_text(listing.read_text().replace(self.fixture.unit.id, producer.id))
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=unrouted-alerts\n')
+        with (production_staff_record(), patch.object(unrouted_alert, 'send_message') as send,
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(staff, 'caller_identity', return_value=keeper.current_session),
+              patch.object(review_link, 'review_root', return_value=self.root)):
+            for _run in range(2):
+                self.assertEqual(the_list.main(['move-review-waits']), 0)
+        sent = [cast(tuple[str, str, str], call.args) for call in send.call_args_list]
+        self.assertEqual({recipient for recipient, _, _ in sent}, {f'staff:{holder.id}'},
+                         'move-review-waits sent the alert to the unrouted-alerts holder.')
+        self.assertEqual([line for _, _, message in sent for line in message.splitlines() if line.startswith('Row: ')],
+                         ['Row: C1', 'Row: C2', 'Row: C3'], 'Each change must have one message.')
 
     def test_move_review_waits_retries_without_duplicate_items_or_log_lines(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -2989,7 +2915,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             before = results()
         self.assertEqual(results(), before, 'Counts, /next and The List keep the same results.')
         now = datetime.now(user_zone())
-        expected_news = frozenset(item.key+'/'+item.times.updated.isoformat() for item in review_items.read(self.root)
+        expected_news = frozenset(item.key+'/'+item.times.revision for item in review_items.read(self.root)
                                   if item.for_you(now) and review_page.listed_in_review(item))
         self.assertEqual(review_page.waiting_items(console.NewsRequest(self.root)), expected_news,
                          'Console news and the nav new mark keep the same records and revisions.')
@@ -3016,14 +2942,11 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         proposals.assert_called_once()
         efficiency.assert_called_once()
 
-    def test_review_nav_replaces_the_three_pages_and_marks_only_for_you(self) -> None:
+    def test_no_old_review_page_has_a_menu_entry_and_a_question_waits(self) -> None:
         _ = self.question()
         _ = self.investigation(False)
-        pages = console.read_pages()
-        identities = tuple(page.identity for page in pages)
-        self.assertEqual(next(page.icon for page in pages if page.identity == 'review'), 'inbox', 'F009: use the Review icon')
-        self.assertIn('review', identities)
-        self.assertFalse({'changes','questions','investigations'}.intersection(identities))
+        identities = {page.identity for page in console.read_pages()}
+        self.assertFalse({'review', 'changes', 'questions', 'investigations'} & identities)
         request = console.NewsRequest(self.root)
         waiting = review_page.waiting_items(request)
         self.assertFalse(any(key.startswith('investigation/') for key in waiting))
@@ -3283,7 +3206,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         key = self.file_response(producer.id)
         members = staff.snapshot()
         identities = update_registration.QuestionStaff.for_record(members)
-        item = review_page.build_snapshot(self.root).records[key]
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(key, {row['key'] for row in snapshot.entries})
+        item = snapshot.records[key]
         self.assertIs(item.type, review_items.ReviewType.RESPONSE)
         self.assertIs(item.state, review_items.ReviewState.OPEN)
         self.assertIn('read', item.actions)
@@ -4361,7 +4286,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         producer = fixture_member('producer', name='fixture-producer', doc=staff.LiveDoc(local_machine(), doc))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
-        created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id))
+        with legacy_question_store():
+            created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id))
         with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
             self.assertTrue(review_submissions.answer(created.saved.key, 'The test passed.', created.saved.reply_token))
         snapshot = review_page.build_snapshot(self.root)

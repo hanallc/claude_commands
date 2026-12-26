@@ -96,7 +96,7 @@ class CopyOrderTests(CopyOrderFixture):
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 75, output + errors)
         self.assertEqual(copy_folders(self.copy_root), [])
-        self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
+        self.assertFalse(list(self.copy_root.glob("*/*/[0-9]*.lease.json")))
         self.assertFalse(list((self.root / "session").rglob("Cargo.toml")))
         with self.queue.loop_turn():
             self.assertFalse(self.queue.server.waiters)

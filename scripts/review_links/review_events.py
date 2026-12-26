@@ -7,6 +7,11 @@ from datetime import datetime
 from enum import StrEnum
 from typing import NotRequired, TypedDict, cast
 
+from scripts.lib.user_zone import user_zone
+
+
+RECORDED_ANSWER_PREFIX = "nate, recorded by "
+
 
 @dataclass(frozen=True)
 class ReviewLog:
@@ -15,6 +20,9 @@ class ReviewLog:
     words: str
     feedback_request_id: str = ''
     explicit_fault: bool = field(default=False, compare=False, kw_only=True)
+
+    def recorded_for_nate(self) -> bool:
+        return self.who.startswith(RECORDED_ANSWER_PREFIX)
 
     def matches_feedback(self, request_id: str, text: str) -> bool:
         """Match by ID when the log has one."""
@@ -107,12 +115,22 @@ def rows(events: tuple[ReviewLog, ...]) -> list[StoredReviewLog]:
     return stored
 
 
+def _reads_later(event: ReviewLog, last: ReviewLog) -> bool:
+    """Tell if a receipt reads a later answer. A receipt has the time of the newest answer that nate saw."""
+    if event.words != 'Marked read':
+        return False
+    # Older records have times with no zone.
+    time, before = (value if value.tzinfo is not None else value.replace(tzinfo=user_zone()) for value in (event.time, last.time))
+    return time > before
+
+
 def append(events: tuple[ReviewLog, ...], event: ReviewLog) -> tuple[ReviewLog, ...]:
     if event.feedback_request_id:
         if any(saved.feedback_request_id == event.feedback_request_id for saved in events):
             return events
     elif events:
         last = events[-1]
-        if not last.feedback_request_id and (last.who, last.words) == (event.who, event.words):
+        if (not last.feedback_request_id and (last.who, last.words) == (event.who, event.words)
+                and not _reads_later(event, last)):
             return events
     return (*events, event)

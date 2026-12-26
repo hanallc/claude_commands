@@ -7,10 +7,13 @@ from enum import Enum
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import re
+import stat
 import subprocess
 
 from scripts.buildlog.repository import checkout_git_environment, repository_git_timeout
-from scripts.lib import folder_publication, git_files, process_start
+from scripts.lib import equal_changes, folder_publication, git_files, process_start, removal_guard
+from scripts.lib.display_text import display_field
 
 
 MAC_SCAN_SECONDS = 1
@@ -213,6 +216,9 @@ class WorktreeKeepReason(Enum):
     RETIREMENT_CHANGED = "the retirement check failed"
     RESCUE_FAILED = "Git could not preserve the commits"
     HEAD_CHANGED = "the checkout HEAD changed after the save"
+    COMMIT_UNTOLD = "no message names its commit"
+    OWN_COMMITS = "the reflog of the copy names commits made in the copy that no branch or other ref holds"
+    REFLOG_UNAVAILABLE = "Git could not check the reflog of the copy"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
     IGNORED_FILES = "the worktree has ignored files that no build or tool makes again"
@@ -244,9 +250,14 @@ def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
 
 def checkout_keep_reason(path: Path, *,
                          read_directories: ProcessDirectoryScan = process_directories,
-                         generated: tuple[str, ...] = ()) -> WorktreeKeepReason | None:
-    """Keep a checkout when Git or the process scan cannot prove it safe to remove."""
-    result = inspect_checkout(path, read_directories=read_directories, generated=generated, retired=False)
+                         generated: tuple[str, ...] = (),
+                         accept_equal_changes: bool = False) -> WorktreeKeepReason | None:
+    """Keep a checkout when Git or the process scan cannot prove it safe to remove.
+
+    The end of a finished worktree also accepts a HEAD whose changes are on origin/main in other commits.
+    """
+    result = inspect_checkout(path, read_directories=read_directories, generated=generated, retired=False,
+                              accept_equal_changes=accept_equal_changes)
     return result if isinstance(result, WorktreeKeepReason) else None
 
 
@@ -257,11 +268,124 @@ class CheckedRetiredHead:
     outside_main: bool
 
 
+@dataclass(frozen=True)
+class OwnCommit:
+    """A commit that the copy could lose because no shared ref holds it."""
+    commit: str
+    date: str
+    subject: str
+
+
+@dataclass(frozen=True)
+class OwnCommits:
+    """The commits that keep the copy, and each hash that the owner gave but that names no such commit."""
+    commits: tuple[OwnCommit, ...]
+    unknown: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReflogCheck:
+    """Check the reflog and HEAD. The owner can discard the commits in not_needed."""
+    not_needed: frozenset[str] = frozenset()
+
+
+_COMMIT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# These refs belong to one worktree, so they go with the copy.
+_WORKTREE_REFS = ("refs/bisect/*", "refs/worktree/*", "refs/rewritten/*")
+
+
+def _reflog_commits_made_here(registration: int) -> list[str]:
+    """Read the commits of the HEAD reflog entries that are no checkout.
+
+    A checkout only puts in a commit that was made in another place. Git writes the first entry with no message
+    when it creates the worktree. A later entry with no message counts as made in the copy.
+    """
+    log = os.open("logs/HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=registration)
+    with open(log, "rb") as opened:
+        if not stat.S_ISREG(os.fstat(log).st_mode):
+            raise ValueError("the reflog is not a regular file")
+        data = opened.read()
+    if not data.endswith(b"\n"):
+        raise ValueError("the reflog is empty, or its last entry is not complete")
+    commits: dict[str, None] = {}
+    for number, line in enumerate(data.split(b"\n")[:-1]):
+        head, _, message = line.partition(b"\t")
+        old, _, rest = head.partition(b" ")
+        new, separator, _ = rest.partition(b" ")
+        if not separator or not _COMMIT_ID.fullmatch(old) or not _COMMIT_ID.fullmatch(new):
+            raise ValueError(f"reflog entry {number + 1} is damaged")
+        created = number == 0 and not message and not old.strip(b"0")
+        if not created and not message.startswith(b"checkout: ") and new.strip(b"0"):
+            commits[new.decode("ascii")] = None
+    return list(commits)
+
+
+def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChildPaths, env: dict[str, str],
+                  command: list[str], timeout: float, outside_heads: set[str], check: ReflogCheck) -> OwnCommits:
+    """Find commits that no shared ref holds. Only a named HEAD outside main adds its ancestors."""
+    made = set(_reflog_commits_made_here(checkout.registration))
+    if made:
+        # A copy cannot save a commit whose object is gone. Git answers "missing" for an object that it
+        # cannot read too, but then it also writes an error.
+        found = subprocess.run([*command, "cat-file", "--batch-check=%(objectname)"],
+                               input="".join(f"{commit}\n" for commit in sorted(made)).encode("ascii"),
+                               cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
+                               capture_output=True, timeout=timeout, check=True)
+        if found.stderr:
+            raise ValueError("Git cannot read a commit of the reflog")
+        made -= {line.removesuffix(" missing") for line in found.stdout.decode("ascii").splitlines()
+                 if line.endswith(" missing")}
+    own: list[OwnCommit] = []
+    if made or outside_heads:
+        # For a named HEAD, exclude only refs under refs/. The copy loses HEAD at removal.
+        refs = "--glob=refs/*" if outside_heads else "--all"
+        listed = subprocess.run(
+            [*command, "rev-list", "--single-worktree", "--topo-order", "--no-commit-header", "--encoding=UTF-8",
+             "--format=%H%x09%P%x09%cI%x09%s", *sorted(made | outside_heads), "--not",
+             *(f"--exclude={name}" for name in _WORKTREE_REFS), refs],
+            cwd=child.work_tree, env=env, pass_fds=checkout.descriptors, capture_output=True,
+            timeout=timeout, check=True)
+        # Git lists children before parents. Follow parents only from HEAD, never from an unrelated reflog entry.
+        reachable = outside_heads.copy()
+        for line in listed.stdout.decode(errors="replace").split("\n"):
+            if not line:
+                continue
+            commit, parents, date, subject = line.split("\t", 3)
+            if not _COMMIT_ID.fullmatch(commit.encode()):
+                raise ValueError("Git gave a commit list that cannot be read")
+            if commit in reachable:
+                reachable.update(parents.split())
+            elif commit not in made:
+                continue
+            own.append(OwnCommit(commit, date, display_field(subject)))
+    unknown = check.not_needed - outside_heads - {commit.commit for commit in own}
+    return OwnCommits(tuple(commit for commit in own if commit.commit not in check.not_needed), tuple(sorted(unknown)))
+
+
+def hidden_work_reason(files: bytes, registration: int) -> str:
+    """Return the reason to keep work that Git status can omit."""
+    flagged = [removal_guard.single_line(os.fsdecode(entry[2:])) for entry in files.split(b"\0")
+               if entry[:1].islower() or entry[:1] == b"S"]
+    if flagged:
+        return f"git status can hide edits of {' '.join(flagged)} (assume-unchanged or skip-worktree)"
+    # The registration can hold the only record of an automatic stash.
+    for name in ("MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"):
+        try:
+            _ = os.stat(name, dir_fd=registration, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return f"a stopped merge or rebase can hold saved edits ({name})"
+    return ""
+
+
 def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, generated: tuple[str, ...],
-                     retired: bool) -> WorktreeKeepReason | CheckedRetiredHead | None:
+                     retired: bool, accept_equal_changes: bool = False, reflog: ReflogCheck | None = None,
+                     ) -> WorktreeKeepReason | CheckedRetiredHead | OwnCommits | None:
+    """Check the commits, the files and the process use. Only a copy gets the reflog check."""
     head = "HEAD"
     repository = path
     failure = WorktreeKeepReason.ANCESTRY_UNAVAILABLE
+    unresolved = OwnCommits(())
     try:
         with git_files.hold_checkout(path) as checkout:
             child = checkout.child_paths()
@@ -277,8 +401,9 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                             capture_output=True, timeout=timeout, check=True)
                     return result.stdout.decode("ascii").strip()
 
-                if retired:
+                if retired or reflog is not None:
                     head = read_head()
+                if retired:
                     common = git_files.directory_path(checkout.common)
                     repository = common.parent
                     if checkout.registration == checkout.common or common.name != ".git" or common.is_relative_to(path):
@@ -287,26 +412,44 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                           cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                           capture_output=True, timeout=timeout, check=False)
                 outside = ancestor.returncode == 1 and not ancestor.stderr
-                if outside and not retired:
-                    return WorktreeKeepReason.AWAITING_MAIN
+                outside_heads: set[str] = set()
+                if outside and not retired and reflog is not None and head in reflog.not_needed:
+                    outside_heads.add(head)
+                elif outside and not retired:
+                    if not accept_equal_changes:
+                        return WorktreeKeepReason.AWAITING_MAIN
+                    head = read_head()
+                    if not equal_changes.on_main(path, head, "refs/remotes/origin/main"):
+                        return WorktreeKeepReason.AWAITING_MAIN
                 if not outside and (ancestor.returncode or ancestor.stderr):
                     return failure
+                if reflog is not None:
+                    failure = WorktreeKeepReason.REFLOG_UNAVAILABLE
+                    unresolved = _copy_commits(checkout, child, env, command, timeout, outside_heads, reflog)
                 failure = WorktreeKeepReason.STATUS_UNAVAILABLE
                 status = subprocess.run([*command, "status", "--porcelain=v1", "-z", "--ignored=matching",
                                          "--untracked-files=all", "--ignore-submodules=none"],
                                         cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                         capture_output=True, timeout=timeout, check=False)
-                if retired and read_head() != head:
-                    return WorktreeKeepReason.HEAD_CHANGED
+                files = subprocess.run([*command, "ls-files", "-v", "-z"],
+                                       cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
+                                       capture_output=True, timeout=timeout, check=False)
+                if status.returncode or status.stderr or files.returncode or files.stderr:
+                    return failure
+                if hidden_work_reason(files.stdout, checkout.registration):
+                    return WorktreeKeepReason.DIRTY
+                if head != "HEAD" and read_head() != head:
+                    # The proof was for the old HEAD, so the new one counts as work outside main.
+                    return WorktreeKeepReason.HEAD_CHANGED if retired else WorktreeKeepReason.AWAITING_MAIN
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return failure
-    if status.returncode or status.stderr:
         return failure
     entries = os.fsdecode(status.stdout).split("\0")
     if any(entry and not entry.startswith("!! ") for entry in entries):
         return WorktreeKeepReason.DIRTY
     if kept_ignored_files(entries, generated=generated):
         return WorktreeKeepReason.IGNORED_FILES
+    if unresolved.commits or unresolved.unknown:
+        return unresolved
     use = checkout_use_reason(path, read_directories=read_directories)
     if use is not None or not retired:
         return use

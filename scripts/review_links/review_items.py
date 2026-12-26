@@ -1,7 +1,7 @@
 """Read the five review stores through one model of whose turn it is."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -24,6 +24,7 @@ from scripts.production import list_destination, list_settings
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
 if TYPE_CHECKING:
+    from scripts.production import list_records
     from scripts.production.update_registration import QuestionStaff
 
 from scripts.lib import conf, urgency
@@ -269,8 +270,6 @@ def guard_source(path: Path, sources: list[Path] | None, *,
         raise
     except Exception as error:
         source = error.path if isinstance(error, change_routing.ProductionPathUnreadable) else path
-        if isinstance(sources, LinkedReviewSourceStamps) and isinstance(error, change_review.ChangeReviewError):
-            raise
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped(source, entry, error, stage=stage, guard_path=path)
         elif change_list and isinstance(error, (change_review.ChangeReviewError, OSError, UnicodeError)):
@@ -368,11 +367,31 @@ def open_view(show: str) -> bool:
     return show in ('open', 'Open', 'For you', 'for-you', 'for you')
 
 
+class NoReviewDate(Enum):
+    ABSENT = 'no date'
+
+
+type ReviewDate = datetime | NoReviewDate
+
+
 @dataclass(frozen=True)
 class ReviewTimes:
-    filed: datetime
-    updated: datetime
+    filed: ReviewDate
+    updated: ReviewDate
     later: datetime | NoLaterTime = NoLaterTime()
+
+    @property
+    def revision(self) -> str:
+        """Identify the last update. The text is empty if the item has no date."""
+        return self.updated.isoformat() if isinstance(self.updated, datetime) else ''
+
+
+@dataclass(frozen=True)
+class UndatedReviewLine:
+    """A log line of a change that records no time for the line."""
+
+    who: str
+    words: str
 
 
 @dataclass(frozen=True)
@@ -428,10 +447,10 @@ def change_history_fields(path: Path, row: str, transport: object) -> object:
     if not path.name.startswith(change_review.PREFIX) or not item_changes.moved():
         return transport
     key = item_changes.row_key(path, row)
-    index = item_changes.index()
-    if key not in index.holders:
+    holder = item_changes.holder(key)
+    if holder is item_changes.NoChangeHolder.ABSENT:
         return transport
-    item = index.items[index.holders[key]].item
+    item = holder.item
     details = cast(new_records.ChangeDetails, item.record_details[key])
     fields = dict(cast(dict[str, object], transport)) if isinstance(transport, dict) else {}
     validation = details.get("validation", {})
@@ -460,7 +479,9 @@ def change_history_fields(path: Path, row: str, transport: object) -> object:
         for pair in item.filed_exchanges:
             if pair.source_key != key or pair.exchange_id != "question:" + tag:
                 continue
-            if pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED:
+            # The move closed the feedback of each change with a verdict. It still waits here until a reply.
+            # A Works verdict shows the change as done.
+            if pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED and "kind" not in question:
                 _ = fields.pop("question", None)
                 return fields or None
             question["text"] = pair.question
@@ -636,6 +657,8 @@ class ReviewItem:
     followup_log_copies: tuple[FollowupLogCopy, ...] = ()
     moved_report: list_destination.ListDestination | investigation.NoListDestination = investigation.NoListDestination.ABSENT
     question_answer_due: QuestionAnswerStatus | StaffAnswerDue = QuestionAnswerStatus.NO_ANSWER_DUE
+    # These lines come before each line of `log`.
+    undated_log: tuple[UndatedReviewLine, ...] = ()
 
     def retry_change_ask(self) -> bool:
         return self.type == ReviewType.CHANGE and self.state == ReviewState.OPEN and self.actions == ('question',)
@@ -792,6 +815,10 @@ def aware(value: datetime, zone: ZoneInfo) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=zone)
 
 
+def aware_date(value: ReviewDate, zone: ZoneInfo) -> ReviewDate:
+    return aware(value, zone) if isinstance(value, datetime) else value
+
+
 def dated_review_log(text: str, zone: ZoneInfo) -> tuple[ReviewLog, ...]:
     return tuple(replace(event, time=aware(event.time, zone)) if event.time.tzinfo is None else event
                  for event in review_events.decode(text))
@@ -799,13 +826,11 @@ def dated_review_log(text: str, zone: ZoneInfo) -> tuple[ReviewLog, ...]:
 
 def normalize_times(item: ReviewItem, zone: ZoneInfo) -> ReviewItem:
     times, rank = item.times, item.urgency
-    if (times.filed.tzinfo is not None and times.updated.tzinfo is not None
-            and (not isinstance(times.later, datetime) or times.later.tzinfo is not None)
-            and (rank.due is None or rank.due.tzinfo is not None)
-            and (rank.marked is None or rank.marked.tzinfo is not None)
+    if (all(not isinstance(value, datetime) or value.tzinfo is not None
+            for value in (times.filed, times.updated, times.later, rank.due, rank.marked))
             and all(event.time.tzinfo is not None for event in item.log)):
         return item
-    return replace(item, times=ReviewTimes(aware(times.filed, zone), aware(times.updated, zone),
+    return replace(item, times=ReviewTimes(aware_date(times.filed, zone), aware_date(times.updated, zone),
         aware(times.later, zone) if isinstance(times.later, datetime) else times.later),
         log=tuple(replace(event, time=aware(event.time, zone)) for event in item.log),
         urgency=replace(rank, due=None if rank.due is None else aware(rank.due, zone),
@@ -914,16 +939,25 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         handed_at = aware(handed_at, zone)
     if isinstance(answered_at, datetime):
         answered_at = aware(answered_at, zone)
-    filed = entry.since.replace(tzinfo=zone) if entry.since is not None else datetime(1970, 1, 1, tzinfo=zone)
-    logs = [ReviewLog(filed, name(source, members), 'Filed for your check')]
+    filed = entry.since.replace(tzinfo=zone) if entry.since is not None else NoReviewDate.ABSENT
+    logs: list[ReviewLog] = []
+    undated: list[UndatedReviewLine] = []
+
+    def add_line(who: str, words: str, request_id: str = '') -> None:
+        if isinstance(filed, datetime):
+            logs.append(ReviewLog(filed, who, words, request_id))
+        else:
+            undated.append(UndatedReviewLine(who, words))
+
+    add_line(name(source, members), 'Filed for your check')
     saved_log = dated_review_log(row.get('Review log', ''), zone)
-    words = {entry.words.casefold() for entry in saved_log}
+    words = {' '.join(entry.words.split()).casefold() for entry in saved_log}
     validating = state == ReviewState.VALIDATING
     validator_name = name(identity, members) if validating else ''
     validation_at = next((index for index in range(len(saved_log)-1, -1, -1)
                           if saved_log[index].words.partition(':')[0] == 'validate'), None)
     if slots.validation_requested and validation_at is None:
-        logs.append(ReviewLog(filed, 'nate', validation_log_label('validate', validator_name)))
+        add_line('nate', validation_log_label('validate', validator_name))
     request = slots.question
     status_time = question_path.answer_time(answered_at, saved_log)
     question_at = -1
@@ -945,8 +979,8 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
                                 for event in saved_log)
             validation_exchanges.add(prompt.casefold())
         if question_at < 0 and not legacy_prompt:
-            logs.append(ReviewLog(filed, 'nate', validation_log_label(prompt, validator_name)
-                                  if validating and not feedback else prompt, request.question_id))
+            add_line('nate', validation_log_label(prompt, validator_name)
+                     if validating and not feedback else prompt, request.question_id)
 
         if isinstance(request, delivery_state.AnsweredQuestion):
             answer = 'Answer: ' + request.answer
@@ -958,12 +992,17 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
             if not feedback:
                 validation_exchanges.add(answer.casefold())
             if answer_at < 0 and not legacy_answer:
-                if not validating or not feedback:
-                    body_answer_events.add(len(logs))
-                logs.append(ReviewLog(answered_at if isinstance(answered_at, datetime) else filed,
-                                      name(answered_by or identity, members), validation_log_label(answer, validator_name)
-                                      if validating and not feedback else answer,
-                                      question_path.answer_log_id(request.question_id)))
+                answer_stamp = answered_at if isinstance(answered_at, datetime) else filed
+                answerer = name(answered_by or identity, members)
+                answer_words = validation_log_label(answer, validator_name) if validating and not feedback else answer
+                if isinstance(answer_stamp, datetime):
+                    if not validating or not feedback:
+                        body_answer_events.add(len(logs))
+                    logs.append(ReviewLog(answer_stamp, answerer, answer_words,
+                                          question_path.answer_log_id(request.question_id)))
+                else:
+                    # The card shows the words of an answer that is not part of a validation.
+                    undated.append(UndatedReviewLine(answerer, answer_words if validating else 'Answered'))
     if validating and isinstance(status_time, datetime):
         boundary_times = [] if handed_at is None else [handed_at]
         if validation_at is not None:
@@ -976,9 +1015,14 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         if isinstance(request, delivery_state.OpenQuestion) or any(
                 status_time.timestamp() <= stamp.timestamp() for stamp in boundary_times):
             status_time = question_path.NO_ANSWER_TIME
-    if row.get('Verdict') and row['Verdict'].casefold() not in words and not any(
-            entry.words.startswith('feedback sent:') for entry in saved_log):
-        logs.append(ReviewLog(filed, 'nate', row['Verdict']))
+    if verdict := row.get('Verdict', ''):
+        saved_forms = ('feedback sent:', *((change_review.WITHDRAWAL_PREFIX,) if verdict == change_review.WITHDRAWN else ()))
+        # The table strips the cell. The log keeps the white space of the form.
+        verdict_words = ' '.join(verdict.split()).casefold()
+        if words.isdisjoint((verdict_words, f'closed: {verdict_words}')) and not any(
+                event.words.startswith(saved_forms) for event in saved_log):
+            # The Verdict cell does not name its author. Only the log does.
+            add_line('', verdict)
     for index, event in enumerate(saved_log):
         if (index == answer_at and isinstance(request, delivery_state.AnsweredQuestion)
                 and event.words == 'Answer: ' + request.answer and (not validating or not isinstance(request, CompletedFeedback))):
@@ -992,7 +1036,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     after = entry.after if '/' in entry.after else prefix+'/'+entry.after if entry.after else ''
     local = path.absolute() == current.absolute()
     return ReviewItem(item_changes.qualified(prefix, row['#']), shown, ReviewType.CHANGE, identity, source,
-        row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
+        row['Change'], state, ReviewTimes(filed, max((event.time for event in logs), default=NoReviewDate.ABSENT)), tuple(logs),
         () if item_changes.native(row['#']) and not item_changes.moved() else ('question',) if retry_ask
         else ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
         else ('works', 'not works', 'feedback') if state == ReviewState.WAITING and isinstance(
@@ -1003,7 +1047,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         row['#'] if local else item_changes.qualified(prefix, row['#']), change_review.prerequisite_key(entry.after, path, current),
         entry.value, change_review.describe(row, record=members),
         review_events.waiting_why(slots.waiting_why), answer_time=status_time,
-        body_answer_events=frozenset(body_answer_events))
+        body_answer_events=frozenset(body_answer_events), undated_log=tuple(undated))
 
 
 def change_queue_name(doc: Path, members: staff.StaffSnapshot, current: Path, below: bool = False) -> str:
@@ -2061,7 +2105,13 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             if owner in scopes.values() and selection.includes(saved.path):
                 on_list.append(saved)
     paths_by_scope: dict[Path, list[Path | staff.StaffId]] = {}
-    if own is None and not proposal_issue.moved():
+    on_disk = own is None and not proposal_issue.moved()
+    linked = isinstance(selection, ReviewRecordPaths)
+    if on_disk and linked:
+        # A List link holds the path, so this read searches no folder and no history. A prerequisite is in the same folder.
+        paths_by_scope = {path: list(scopes) for path in selection.paths
+                          if path.suffix == '.md' and record_store.in_record_scope(path)}
+    elif on_disk:
         folders: dict[Path, list[Path | staff.StaffId]] = {}
         for scope, owner in scopes.items():
             if exact:
@@ -2082,16 +2132,9 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                                                          strict=sources is not None, sources=sources,
                                                          history_scope=history_scope):
                     folders.setdefault(folder, []).append(scope)
-        if isinstance(selection, ReviewRecordPaths):
-            linked_scopes = {scope for folder, owners in folders.items()
-                             if any(path.parent == folder or any(path.is_relative_to(archive)
-                                    for archive in record_store.archive_folders((folder,))) for path in selection.paths)
-                             for scope in owners}
-            folders = {folder: [scope for scope in owners if scope in linked_scopes]
-                       for folder, owners in folders.items() if not linked_scopes.isdisjoint(owners)}
         for folder, owners in folders.items():
             for path in store_paths((folder,), sources):
-                if isinstance(selection, ReviewRecordPaths) or selection.includes(path):
+                if selection.includes(path):
                     paths_by_scope.setdefault(path, []).extend(owners)
 
     proposers = {owner:{owner, *(member.id for member in members.find(kind='unit', parent=owner))}
@@ -2102,7 +2145,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     linked_issues: list[Issue] = []
 
     def add_issue(issue: Issue, candidates: Iterable[Path | staff.StaffId]) -> None:
-        if (isinstance(selection, ReviewRecordPaths) and selection.includes(issue.path)
+        if (linked and selection.includes(issue.path)
                 and issue.value('record_type') != 'question'):
             linked_issues.append(issue)
         sent = isinstance(sent_proposal_origin(issue, sources), new_item_dialog.ReviewSubmission)
@@ -2130,6 +2173,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     fields = record_store.read_index_header(path, sources)
                 else:
                     fields = record_store.read_header(path, sources=sources, strict=sources is not None)
+                if linked and not {PROPOSAL_TAG, 'issue'}.intersection(fields.get('tags', ())):
+                    continue  # The path in a link can name a file that is no Proposal.
                 issue = Issue(path, fields)
                 add_issue(issue, candidates)
     else:
@@ -2143,7 +2188,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 if not readable:
                     continue
                 def prerequisite(path: Path, dependency: str) -> str:
-                    if exact:
+                    if exact or linked and on_disk:
                         return read_proposal_prerequisite(path, dependency, owner, proposers[owner],
                                                           retained_prerequisite, sources, members)
                     matching = references[scope].get(dependency, set())
@@ -2248,6 +2293,10 @@ def prepared_efficiency_rows(path: Path, revision: record_store.FileStamp) -> tu
     return prepared.rows
 
 
+class EfficiencyCandidateRead(Enum):
+    FROM_LIST = 'Read the candidates from the List.'
+
+
 class EfficiencyLedgerRead(Enum):
     DISCOVER = 'Discover the ledgers named in the production documents.'
 
@@ -2258,6 +2307,8 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                      owner_options: dict[staff.StaffId, str] | None = None,
                      shown_id: ReviewShownId | AllReviewRecords = ALL_RECORDS,
                      selection: ReviewSelection = ALL_RECORDS,
+                     saved_candidates: tuple[candidates.ListCandidate, ...] | EfficiencyCandidateRead
+                     = EfficiencyCandidateRead.FROM_LIST,
                      prepared_ledgers: tuple[tuple[Path, staff.StaffId], ...] | EfficiencyLedgerRead
                      = EfficiencyLedgerRead.DISCOVER) -> list[ReviewItem]:
     found: list[ReviewItem] = []
@@ -2272,7 +2323,9 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
         ledgers = prepared_ledgers
     identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) and new_records.list_path(selection.path) else ""
     on_list: set[str] = set()
-    for saved in candidates.list_candidates(identity_filter):
+    list_rows = (candidates.list_candidates(identity_filter) if isinstance(saved_candidates, EfficiencyCandidateRead)
+                 else saved_candidates)
+    for saved in list_rows:
         on_list.add(saved.key)
         old_path = Path(saved.key.removeprefix("efficiency/").rpartition("/")[0])
         if not selection.includes(saved.path, saved.key) and not (old_path.is_absolute() and selection.includes(old_path, saved.key)):
@@ -2394,10 +2447,23 @@ class ApplyListHandoffs(Protocol):
                  sources: list[Path] | None = None, members: staff.StaffSnapshot) -> list[ReviewItem]: ...
 
 
+class ApplyPageHandoffs(Protocol):
+    def __call__(self, items: list[ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                 members: staff.StaffSnapshot, opened: Sequence[list_records.ScannedListRow] = ()) -> list[ReviewItem]: ...
+
+
 def apply_list_handoffs(items: list[ReviewItem], zone: ZoneInfo, *,
                          sources: list[Path] | None = None, members: staff.StaffSnapshot) -> list[ReviewItem]:
     apply = cast(ApplyListHandoffs, import_module("scripts.review_links.answer_sources").apply_review_handoffs)
     return apply(items, zone, sources=sources, members=members)
+
+
+def apply_page_handoffs(items: list[ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                        members: staff.StaffSnapshot,
+                        opened: Sequence[list_records.ScannedListRow] = ()) -> list[ReviewItem]:
+    """Apply the saved handoffs for a page request, which must not wait for a new handoff index."""
+    apply = cast(ApplyPageHandoffs, import_module("scripts.review_links.answer_sources").apply_page_handoffs)
+    return apply(items, zone, sources=sources, members=members, opened=opened)
 
 
 @item_changes.session
@@ -2555,9 +2621,15 @@ def read_sent_proposal(selection: ExactReviewRecord, previous: Issue, members: s
     return normalize_times(item, zone)
 
 
+def order_date(item: ReviewItem) -> datetime:
+    """Order an item with no date as the oldest. Do not show this value."""
+    filed = item.times.filed
+    return filed if isinstance(filed, datetime) else datetime(1970, 1, 1, tzinfo=user_zone())
+
+
 def entry(item: ReviewItem) -> urgency.Entry[ReviewItem]:
     """Use the existing queue keys for pins, moves and prerequisites."""
-    return urgency.Entry(item.queue_key,item,item.urgency,item.times.filed,item.value,item.queue_after)
+    return urgency.Entry(item.queue_key,item,item.urgency,order_date(item),item.value,item.queue_after)
 
 
 def ordered(items: list[ReviewItem], sources: list[Path] | None, zone: ZoneInfo) -> list[ReviewItem]:
@@ -3005,7 +3077,7 @@ def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: st
     else:
         owner = scope if isinstance(scope,staff.StaffRow) else unit_lookup.doc_owner(scope,members)
         queue = urgency.scope_queue('investigation-'+owner.id,below)
-    return queue,[urgency.Entry(item.queue_key,next_item_text(item),item.urgency,item.times.filed.replace(tzinfo=None),
+    return queue,[urgency.Entry(item.queue_key,next_item_text(item),item.urgency,order_date(item).replace(tzinfo=None),
         item.value,item.queue_after) for item in selected]
 
 

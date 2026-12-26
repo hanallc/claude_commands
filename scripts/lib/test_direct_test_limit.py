@@ -34,7 +34,6 @@ DIRECT_TEST_STARTUP = STANDALONE_TEST_STARTUP + """
 import os
 
 startup = sys.modules["_devtools_python_startup"]
-startup._direct_lock_root = lambda: os.path.join(os.environ["HOME"], "locks")
 startup._is_agent = lambda pid: False
 if sys.platform == "linux":
     inherited_cgroup = startup.runtime_test_proof.process_cgroup(os.getpid())
@@ -124,8 +123,8 @@ def guard(event, arguments):
         if program == "busctl" and command[-2:] == ["RuntimeMaxUSec", "KillSignal"]:
             queries.append(command)
             return
-    # The write guard reads the session root here: this child has no inherited value.
-    if event == "open" and str(arguments[0]).endswith("/config/build_folders.conf"):
+    # The write guard reads the session root and the notes folder here: this child has no inherited value.
+    if event == "open" and str(arguments[0]).endswith(("/config/build_folders.conf", "/config/accounts.conf")):
         return
     if event == "subprocess.Popen" or event == "open" and str(arguments[0]).endswith(".conf"):
         raise AssertionError(f"Unexpected setup: {event} {arguments[0]}")
@@ -170,6 +169,8 @@ class DirectTestLimitTests(unittest.TestCase):
         self.environment = direct_test_fixture_environment(self.root, seconds=CASE_LIMIT)
         _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=2048\n")
         self.environment["HOME"] = str(self.root / "home")
+        # No caller has a folder in this session root, so each lock goes into TMPDIR.
+        self.environment["DEVTOOLS_TEST_LIVE_SESSIONS"] = str(self.root / "sessions")
         hooks = self.root / "startup"
         hooks.mkdir()
         _ = (hooks / "sitecustomize.py").write_text(LIMIT_FIXTURE)
@@ -255,6 +256,31 @@ runner.run(Example("test_second"))
         self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
         self.assertTrue(marker.exists())
 
+    def test_a_direct_test_keeps_its_lock_in_the_folder_of_its_session(self) -> None:
+        sessions = self.root / "sessions"
+        (sessions / ".id").mkdir(parents=True)
+        for caller, name in (("CODEX_THREAD_ID", "worker"), ("CLAUDE_CODE_SESSION_ID", "verify")):
+            with self.subTest(caller=caller):
+                (sessions / name).mkdir()
+                (sessions / ".id" / f"{name}-session").symlink_to(name)
+                self.environment |= {"CODEX_THREAD_ID": "", caller: f"{name}-session"}
+                result = self.run_case("test_short")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual({path.name for path in (sessions / name / "direct-test").iterdir()},
+                                 {"CACHEDIR.TAG", "lock"})
+
+    def test_a_held_lock_refuses_the_second_claim_and_adds_no_file(self) -> None:
+        folder = self.root / "direct-test"
+        with mock.patch.object(startup, "_agent_command", return_value=None):
+            for _ in range(2):
+                held = startup._claim_direct_test(str(folder))  # pyright: ignore[reportPrivateUsage]
+                try:
+                    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                        _ = startup._claim_direct_test(str(folder))  # pyright: ignore[reportPrivateUsage]
+                finally:
+                    os.close(held)
+                self.assertEqual({path.name for path in folder.iterdir()}, {"CACHEDIR.TAG", "lock"})
+
     def holding_test(self) -> subprocess.Popen[str]:
         _ = (self.root / "holder.py").write_text("""
 import os, sys, unittest
@@ -300,6 +326,8 @@ class Holder(unittest.TestCase):
         self.environment["CODEX_THREAD_ID"] = "holder"
         _ = self.holding_test()
         self.environment["CODEX_THREAD_ID"] = "sibling"
+        single = self.run_case("test_short")
+        self.assertEqual(single.returncode, 0, single.stdout + single.stderr)
         result = self.invoke(sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases", cwd=checkout)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")

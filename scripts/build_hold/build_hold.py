@@ -45,6 +45,7 @@ from scripts.build_hold.shared_state_defaults import (
     DEFAULT_RELEASE_DIRECTORY as DEFAULT_RELEASE_DIRECTORY,
     DEFAULT_PROC_ROOT,
     StopStatus as StopStatus,
+    has_holder_file as has_holder_file,
     hold_target,
     holder_directory as holder_directory,
     ssh_hold_target,
@@ -722,7 +723,7 @@ def holder_of(given: str | None) -> HolderIdentity:
     except staff.StaffAbsent:
         membership = staff.StaffSnapshot(())
     if given is None:
-        own = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        own = staff.lead_identity(record=membership)
         member = membership.by_current_session(own) if own else None
         if member is None:
             raise ValueError("give --holder: this caller has no staff row")
@@ -850,13 +851,6 @@ def read_holders(directory: Path) -> HoldState:
             continue
     holders = tuple(sorted(found, key=lambda holder: (holder.since, holder.name)))
     return ActiveHolders(holders) if holders else NoHolders()
-
-
-def has_holder_file(directory: Path) -> bool:
-    try:
-        return any(path.is_file() for path in directory.iterdir())
-    except FileNotFoundError:
-        return False
 
 
 def live_holds(cycle: HoldCycle, directory: Path) -> tuple[Holder, ...]:
@@ -2476,34 +2470,37 @@ def main(arguments: list[str]) -> int:
                 keep.append(ProcessIdentity(pid, start))
             purpose = cast(str, options.purpose)
             if clear_request is None:
-                publication_bound = 0
-
-                def record_publication_bound() -> None:
-                    nonlocal publication_bound
-                    publication_bound = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
-
                 directory = holder_directory()
                 path = holder_path(directory, identity.key)
-                # Renew before the scan can cross the old end. Check the file again under the lock.
-                if not (path.is_file() and start_hold(directory, identity, purpose, request, now, keep,
-                                                     before_publish=record_publication_bound, renew_only=True)):
+                # A renewal does not scan: a run that started during the hold must wait for the release.
+                # Check the file again under the lock.
+                if not (path.is_file() and start_hold(directory, identity, purpose, request, now, keep, renew_only=True)):
+                    publication_bound = 0
+
+                    def record_publication_bound() -> None:
+                        nonlocal publication_bound
+                        publication_bound = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
+
                     keep.extend(hold_enforcer().drain_identities(proc_root, identity))
                     _ = start_hold(directory, identity, purpose, request, now, keep,
                                    before_publish=record_publication_bound)
-                keep = [run for run in hold_enforcer().drain_identities(proc_root, identity)
-                        if int(run.start_time) < publication_bound]
-                with release_lock():
-                    if not path.is_file():
-                        print("the hold was released; drain ends", flush=True)
-                        return 0
-                    current = read_holder(path)
-                    _ = write_hold(directory, HolderIdentity(current.key, current.name), current.purpose,
-                                   current.release, current.since, keep, words=current.words)
-                print(f"{target_name} is draining for {current.purpose}. Existing runs finish; new {target_name} work waits until release.",
+                    keep = [run for run in hold_enforcer().drain_identities(proc_root, identity)
+                            if int(run.start_time) < publication_bound]
+                    with release_lock():
+                        # Do not restore a hold that was released during the scan.
+                        if path.is_file():
+                            current = read_holder(path)
+                            _ = write_hold(directory, HolderIdentity(current.key, current.name), current.purpose,
+                                           current.release, current.since, keep, words=current.words)
+                try:
+                    holder = read_holder(path)
+                except FileNotFoundError:
+                    print("the hold was released; drain ends", flush=True)
+                    return 0
+                print(f"{target_name} is draining for {holder.purpose}. Existing runs finish; new {target_name} work waits until release.",
                       flush=True)
                 hold_enforcer().start()
-                return hold_enforcer().wait_for_kept_runs(
-                    read_holder(path), proc_root)
+                return hold_enforcer().wait_for_kept_runs(holder, proc_root)
 
             caller, order = clear_request
 

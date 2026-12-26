@@ -32,6 +32,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -43,23 +44,23 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Final, Literal, TypedDict, TypeGuard, cast, override
 
 from scripts.production.development_roles import base_kind
-from scripts.agents import detached_run_process, worker_lifecycle
+from scripts.agents import detached_results, detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
-    CONFIRMED_STOP_SUFFIX, RunRecord as CommandRunRecord,
-    clear_committed_stop, is_detached_run_record, read_detached_record_if_present, stop_committed,
-    read_detached_stop_fields as _read_stop_fields, with_confirmed_detached_stop,
+    CONFIRMED_STOP_SUFFIX, CommandResult, CompletedCommand, RunRecord as CommandRunRecord, SupervisorLost,
+    clear_committed_stop, command_result, exit_words, is_detached_run_record, read_detached_record_if_present,
+    read_detached_stop_fields as _read_stop_fields, stop_committed, with_confirmed_detached_stop,
 )
 from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, unit_runs,
                          verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_stop import run_file_lock
+from scripts.lib.run_number import RUN_ID
 from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
 from scripts.production import staff
 
 if TYPE_CHECKING:
     from scripts.accounts.session_state import RunEvidence
     from scripts.build_queue.admission_records import ItemPayload, ItemRecord
-    from scripts.herdr import worker_panes
 
 GIB: Final = 1 << 30
 
@@ -86,7 +87,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.accounts.next_moves", "scripts.accounts.refusals", "scripts.accounts.role_map",
     "scripts.accounts.session_state", "scripts.accounts.status_note", "scripts.accounts.worker_names",
     "scripts.agents", "scripts.agents.catch_up", "scripts.agents.code_mode", "scripts.agents.codex_status_line",
-    "scripts.agents.codex_trust",
+    "scripts.agents.codex_trust", "scripts.agents.detached_results",
     "scripts.agents.detached_run_process", "scripts.agents.detached_run_record", "scripts.agents.detached_runs",
     "scripts.agents.member_launch",
     "scripts.agents.pane_record", "scripts.agents.remote", "scripts.agents.shutdown_record",
@@ -116,7 +117,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.lib.process_start", "scripts.lib.process_stop", "scripts.lib.python_startup",
     "scripts.lib.python_startup.runtime_test_proof", "scripts.lib.python_startup.sitecustomize",
     "scripts.lib.recorder_snapshot", "scripts.lib.registry_rows", "scripts.lib.removal_guard",
-    "scripts.lib.resume_message", "scripts.lib.scratch", "scripts.lib.script_envelope",
+    "scripts.lib.resume_message", "scripts.lib.run_number", "scripts.lib.scratch", "scripts.lib.script_envelope",
     "scripts.lib.script_prompts", "scripts.lib.session_folder", "scripts.lib.session_footer",
     "scripts.lib.session_paths", "scripts.lib.showrunner_state", "scripts.lib.ssh_command", "scripts.lib.ssh_text",
     "scripts.lib.terminal_cells", "scripts.lib.testing_marker", "scripts.lib.time_limit",
@@ -130,8 +131,8 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.notify.push_catalog", "scripts.notify.push_reference", "scripts.notify.push_texts",
     "scripts.notify.question_pushes", "scripts.notify.silence", "scripts.notify.user_action", "scripts.production",
     "scripts.production.claude_table_layout", "scripts.production.development_roles",
-    "scripts.production.display_cells", "scripts.production.duty_alert", "scripts.production.hold_registry",
-    "scripts.production.hold_words", "scripts.production.issues", "scripts.production.nate_turns",
+    "scripts.production.display_cells", "scripts.production.document_callers", "scripts.production.duty_alert",
+    "scripts.production.hold_registry", "scripts.production.hold_words", "scripts.production.issues", "scripts.production.nate_turns",
     "scripts.production.nightly_schedule", "scripts.production.production_doc",
     "scripts.production.production_names", "scripts.production.record_store", "scripts.production.session_staff",
     "scripts.production.showrunners", "scripts.production.staff", "scripts.production.stall_watch_config",
@@ -218,6 +219,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     finish_source_root: str
     waiter_pin: dict[str, str]
     waiter_stop_requested: Literal[True]
+    waiter_signaled: Literal[True]
     scope_attempted: Literal[True]
     copies_source_released: Literal[True]
     late_notice: Literal[True]
@@ -240,7 +242,8 @@ def _recorded_item(raw: object) -> ItemRecord:
 
 def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
     return (all(key not in fields or fields[key] is True
-                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested", "late_notice"))
+                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested", "waiter_signaled",
+                            "late_notice"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
             and isinstance(fields.get("temp_folder", ""), str)
@@ -695,7 +698,7 @@ def stop_with_reason(
         if index_stop:
             # Index the run before it can outlive its supervisor.
             pending_stop.touch(exist_ok=True)
-            stopping["stop_pass_requested"] = True
+            stopping["run_stop_committed"] = True
         signaled = False
         try:
             try:
@@ -1041,7 +1044,7 @@ def _stop_slice_command(
             if not recovered_commit:
                 if refused:
                     del record["scope_error"]
-                record.update(stop_reason=reason, stop_pass_requested=True)
+                record.update(stop_reason=reason, run_stop_committed=True)
                 if stop_notice_id:
                     record["stop_notice_id"] = stop_notice_id
             if new_hold_request:
@@ -1315,7 +1318,12 @@ class OrphanReapResult:
             try:
                 record = _read_record_if_present(path)
                 if record:
-                    _send_result(path, record)
+                    try:
+                        _send_result(path, record)
+                    finally:
+                        _remove_waiter_pin(record.get("waiter_pin", {}))
+            except WaiterPinCleanupInterrupted:
+                raise
             except (Exception, SystemExit) as error:
                 if isinstance(error, WorkerLockTimeout):
                     _request_result_delivery(path, error.worker)
@@ -1570,20 +1578,22 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     dispatch = record.get("pane_dispatch_id")
     if isinstance(dispatch, str) and dispatch and progress_history.worker_pass_stopped(path.parent.parent, identity, dispatch):
         record["after_stop"] = True
+    queue_result = (partial(send.queue_run_result, run_stopped=True) if run_was_stopped(record)
+                    else send.queue_run_result)
     with send.result_origin(path.parent.parent):
         if (dispatch or record.get("done_message_file")) and not record.get("after_stop"):
             link: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS
             if dispatch:
                 link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
             # A custom completion message can omit the exit status and log path.
-            send.queue_run_result(identity, record["run_id"], text, result_pass=link,
-                                  result_details=resume_details(record) if record.get("done_message_file") else "")
+            queue_result(identity, record["run_id"], text, result_pass=link,
+                         result_details=detached_results.resume_details(record) if record.get("done_message_file") else "")
         elif record.get("done_message_file"):
             verdict = result_verdict(record, command_result(record))
-            send.queue_run_result(identity, record["run_id"], text, after_stop=True,
-                                  result_details=f"Result: {verdict}\nLog: {record['log']}")
+            queue_result(identity, record["run_id"], text, after_stop=True,
+                         result_details=f"Result: {verdict}\nLog: {record['log']}")
         else:
-            send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
+            queue_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -2012,7 +2022,7 @@ def _start_ended_before_its_run(path: Path) -> bool:
     The proof has three parts. No live supervisor names the record. No process holds the record lock.
     The start process in the file name is gone, or its number belongs to a process that started after the record.
     """
-    name = _RUN_ID.fullmatch(path.stem)
+    name = RUN_ID.fullmatch(path.stem)
     supervisors = detached_run_process.supervisor_records()
     if (name is None or isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
             or path.resolve() in supervisors):
@@ -2219,7 +2229,7 @@ def _resume_run_context(runs: Path, record: RunRecord) -> str:
     command = shlex.join(["cat", "--", str(path), log])
     if record.get("memory_limit_hit"):
         result = command_result(record)
-        return (f"Detached run {record['run_id']} saved {_exit_words(result)}. "
+        return (f"Detached run {record['run_id']} saved {exit_words(result)}. "
                 f"Result: {result_verdict(record, result)}. Log: {log}. Read it with: `{command}`.")
     try:
         status = _saved_exit_status(path)
@@ -2552,12 +2562,11 @@ def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, ru
     return copies.resolve_item(value, command, run=run)
 
 
-# The run ID that _new_supervisor_log makes.
-_RUN_ID = re.compile(r"\d{8}T\d{6}-(?P<pid>\d+)-[0-9a-f]{4}(@.*)?")
-
-
 def _new_supervisor_log(runs: Path, owner: str) -> IO[str]:
-    """Create the supervisor log of a new run ID. The ID of an earlier run would replace the record of that run."""
+    """Create the supervisor log of a new run ID in the form of RUN_ID.
+
+    The ID of an earlier run would replace the record of that run.
+    """
     while True:
         run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}{owner}"
         with contextlib.suppress(FileExistsError):
@@ -2785,28 +2794,6 @@ def _tail(path: Path, count: int, budget: int) -> list[str]:
     return kept[::-1]
 
 
-@dataclass(frozen=True)
-class CompletedCommand:
-    code: int
-
-
-@dataclass(frozen=True)
-class SupervisorLost:
-    """The supervisor disappeared before it reported an exit status."""
-
-
-CommandResult = CompletedCommand | SupervisorLost
-
-
-def command_result(record: CommandRunRecord) -> CommandResult:
-    code = record.get("exit_code")
-    return CompletedCommand(code) if isinstance(code, int) else SupervisorLost()
-
-
-def _exit_words(result: CommandResult) -> str:
-    return f"exit {result.code}" if isinstance(result, CompletedCommand) else "no exit status"
-
-
 def _last_log_line(log: str) -> str:
     """Read the last line with text in the run log, or '' when the log is unreadable."""
     try:
@@ -2817,25 +2804,52 @@ def _last_log_line(log: str) -> str:
     return lines[-1] if lines else ""
 
 
+class RunEnd(Enum):
+    STOPPED = "a stop reason is saved"
+    MEMORY_LIMIT = "the command reached its memory limit"
+    CLEANUP_FAILED = "the cleanup of the run failed"
+    REPLACED = "a newer call replaced the run"
+    ENDED = "the exit status tells the result"
+
+
+def run_end(record: CommandRunRecord, result: CommandResult) -> RunEnd:
+    """The first cause that applies tells how the run ended."""
+    if record.get("stop_reason"):
+        return RunEnd.STOPPED
+    if record.get("memory_limit_hit"):
+        return RunEnd.MEMORY_LIMIT
+    if record.get("scope_error"):
+        return RunEnd.CLEANUP_FAILED
+    if isinstance(result, CompletedCommand) and result.code == SUPERSEDED_STATUS:
+        return RunEnd.REPLACED
+    return RunEnd.ENDED
+
+
+def run_was_stopped(record: RunRecord) -> bool:
+    """A person or a program stopped the run, or a newer call replaced it. A signal to the waiter is no such stop."""
+    return (run_end(record, command_result(record)) in (RunEnd.STOPPED, RunEnd.REPLACED)
+            and not record.get("waiter_signaled"))
+
+
 def result_verdict(record: CommandRunRecord, result: CommandResult) -> str:
     from scripts.lib import run_result
 
     exit_code = result.code if isinstance(result, CompletedCommand) else result
-    stop_reason = record.get("stop_reason", "")
-    if stop_reason:
-        verdict = f"STOPPED ({_exit_words(result)})"
-    elif record.get("memory_limit_hit"):
+    end = run_end(record, result)
+    if end is RunEnd.STOPPED:
+        verdict = f"STOPPED ({exit_words(result)})"
+    elif end is RunEnd.MEMORY_LIMIT:
         verdict = f"FAIL (stopped at the memory limit of {_integer(record.get('command_memory_max')) / GIB:g} GiB)"
-    elif record.get("scope_error"):
-        verdict = f"FAIL (cleanup; {_exit_words(result)})"
+    elif end is RunEnd.CLEANUP_FAILED:
+        verdict = f"FAIL (cleanup; {exit_words(result)})"
+    elif end is RunEnd.REPLACED:
+        verdict = "SUPERSEDED (exit 76)"
     elif isinstance(exit_code, SupervisorLost):
         verdict = ORPHAN_VERDICT
     elif exit_code == 0 and _last_log_line(record['log']).startswith(run_result.NO_TESTS_PREFIX):
         verdict = "NO TESTS (exit 0; no test ran, not a pass)"
     elif exit_code == 0:
         verdict = "PASS (exit 0)"
-    elif exit_code == SUPERSEDED_STATUS:
-        verdict = "SUPERSEDED (exit 76)"
     elif exit_code == TREE_CHANGED_STATUS:
         verdict = "CANCELLED (exit 77)"
     else:
@@ -2888,65 +2902,6 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
     return header + body
 
 
-class ResultPassOwnership(Enum):
-    CURRENT = "the result belongs to the current pass"
-    OTHER_PASS = "the result belongs to another pass or run folder"
-    OUTSIDE_PASS = "the result does not belong to a pass"
-    UNKNOWN = "the result's pass ownership is unknown"
-
-
-def result_pass_ownership(record: CommandRunRecord, worker: staff.StaffRow, run: Path,
-                          passed: dict[str, object]) -> ResultPassOwnership:
-    """Use the same ownership decision for submission and restore."""
-    if record["staff_id"] != worker.id:
-        return ResultPassOwnership.OTHER_PASS
-    instance = passed.get("instance_id")
-    linked = record.get("pane_dispatch_id")
-    if Path(record["session_dir"]).resolve() != run.resolve():
-        from scripts.direct import progress_history
-        from scripts.herdr import worker_panes
-
-        current = progress_history.recorded_dispatch_run(worker.id)
-        if (not isinstance(linked, str) or not linked or linked != instance
-                or not isinstance(current, progress_history.RecordedDispatchRun)
-                or current.directory.resolve() != run.resolve()
-                or worker_panes.worker_pass(worker, run).get("instance_id") != linked):
-            return ResultPassOwnership.OTHER_PASS
-    if isinstance(linked, str):
-        if linked == "":
-            return ResultPassOwnership.OUTSIDE_PASS
-        if isinstance(instance, str) and instance:
-            return ResultPassOwnership.CURRENT if linked == instance else ResultPassOwnership.OTHER_PASS
-        return ResultPassOwnership.UNKNOWN
-    if "pane_dispatch_id" in record:
-        return ResultPassOwnership.UNKNOWN
-    active = passed.get("status") in ("active", "refused")
-    if not instance and not active:
-        return ResultPassOwnership.OUTSIDE_PASS
-    started = passed.get("started_at")
-    if (isinstance(instance, str) and instance and active
-            and isinstance(started, (int, float)) and not isinstance(started, bool)
-            and 0 <= started <= record["started_at"] < math.inf):
-        return ResultPassOwnership.CURRENT
-    return ResultPassOwnership.UNKNOWN
-
-
-def matching_finished_result(worker: staff.StaffRow, run: Path, passed: dict[str, object],
-                             run_id: str) -> CommandRunRecord | None:
-    """Check the saved result against the worker and its current pass under the worker lock."""
-    if not run_id or Path(run_id).name != run_id:
-        return None
-    try:
-        record = read_detached_record_if_present(run / DETACHED_RUNS_DIR / (run_id + ".json"))
-    except SystemExit:
-        return None
-    if (record is None or record["status"] != "finished" or not record.get("pane_dispatch_id")
-            or record.get("pane_dispatch_id") != passed.get("instance_id")
-            or result_pass_ownership(record, worker, run, passed) is not ResultPassOwnership.CURRENT):
-        return None
-    return record
-
-
 def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, object], *, run_id: str = "") -> bool:
     from scripts.direct import progress_history
     from scripts.message import send
@@ -2960,39 +2915,9 @@ def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, o
         if (send.worker_result_unread(entry) and entry["to"] == owner and key.startswith("detached-run:")
                 and (not run_id or key == f"detached-run:{run_id}")
                 and ("result_pass" not in entry or entry["result_pass"] == passed.get("instance_id"))
-                and matching_finished_result(worker, run, passed, key.removeprefix("detached-run:")) is not None):
+                and detached_results.matching_finished_result(worker, run, passed, key.removeprefix("detached-run:")) is not None):
             return True
     return False
-
-
-@dataclass(frozen=True)
-class ResultSubmissionPass:
-    """The assignment and stage checked before input."""
-
-    instance: str
-    completion: str
-
-    def __post_init__(self) -> None:
-        if not self.instance or not self.completion:
-            raise ValueError("result receipt requires a pass and completion id")
-
-
-class UnknownResultStage(Enum):
-    UNKNOWN = "the worker stage is unknown"
-
-
-class ResultWithoutPass(Enum):
-    OUTSIDE = "the result was submitted outside a pass"
-
-
-def result_submission_pass(passed: dict[str, object]) -> ResultSubmissionPass | ResultWithoutPass | UnknownResultStage:
-    from scripts.direct import pass_record
-
-    instance = passed.get("instance_id")
-    if not isinstance(instance, str) or not instance:
-        return ResultWithoutPass.OUTSIDE
-    completion = pass_record.dispatch_delivery(passed).completion_id
-    return ResultSubmissionPass(instance, completion) if completion else UnknownResultStage.UNKNOWN
 
 
 def _delivery_lock_path(runs: Path, run_id: str) -> Path:
@@ -3061,31 +2986,14 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
         return ""
     if not waiting_worker_result(member, run, passed, run_id=record["run_id"]):
         return ""
-    stage = result_submission_pass(passed)
-    if (not isinstance(stage, ResultSubmissionPass)
-            or result_pass_ownership(record, member, run, passed) is not ResultPassOwnership.CURRENT):
+    stage = detached_results.result_submission_pass(passed)
+    if (not isinstance(stage, detached_results.ResultSubmissionPass)
+            or detached_results.result_pass_ownership(record, member, run, passed) is not detached_results.ResultPassOwnership.CURRENT):
         return "the parked pass changed"
-    if failure := resume_result_worker(member, hold, run, stage):
+    if failure := detached_results.resume_result_worker(member, hold, run, stage):
         return failure
     worker_panes.wake_worker_results(hold, member.id)
     return ResultWake.AFTER_UNLOCK
-
-
-def resume_result_worker(member: staff.StaffRow, hold: worker_panes.WorkerLockHold, run: Path,
-                         stage: ResultSubmissionPass) -> str:
-    """Resume the verified pass under the worker lock. Return the failure reason or an empty string."""
-    from scripts.herdr import worker_panes
-
-    worker = import_module("scripts.production.worker")
-    restore = cast(Callable[[staff.StaffRow, staff.StaffId, worker_panes.WorkerLockHold], Literal[True] | str],
-                   worker.restore_parked_worker)
-    clear = cast(Callable[[staff.StaffRow, worker_panes.ParkWaitingPass], bool], worker.clear_result_park)
-    restored = restore(member, hold.parent, hold)
-    if isinstance(restored, str):
-        return restored
-    if not clear(member, worker_panes.ParkWaitingPass(run, stage.instance, stage.completion)):
-        return "the parked pass changed"
-    return ""
 
 
 def result_message(record: CommandRunRecord, result: CommandResult) -> str:
@@ -3114,21 +3022,6 @@ def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
         print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
 
 
-def retry_pane_change(reason: str, start: float) -> bool:
-    """Give a changing pane two seconds to settle. The caller must release the worker lock first."""
-    from scripts.herdr import worker_panes
-
-    remaining = start + 2.0 - time.monotonic()
-    if remaining <= 0 or not isinstance(reason, worker_panes.PaneTransition):
-        return False
-    time.sleep(min(0.2, remaining))
-    return True
-
-
-def resume_details(record: CommandRunRecord) -> str:
-    return f"{_exit_words(command_result(record))}\nLog: {record['log']}"
-
-
 def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
     start = time.monotonic()
@@ -3150,7 +3043,7 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
                     raise
                 except (Exception, SystemExit) as error:
                     failure = f"cannot restore the parked worker: {error}"
-        if wake_after_unlock or not retry_pane_change(failure, start):
+        if wake_after_unlock or not detached_results.retry_pane_change(failure, start):
             break
     if failure:
         from scripts.message import send
@@ -3159,7 +3052,7 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
         print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
         try:
             _ = send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
-                                           resume_details(record))
+                                           detached_results.resume_details(record))
         except (Exception, SystemExit) as error:
             print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
     if wake_after_unlock:
@@ -3458,7 +3351,9 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
             return 0
         record = _recover_staged_pane_stop(path, record)
         if signaled and not record.get("waiter_stop_requested"):
-            _ = record.setdefault("stop_reason", "the waiter received a signal")
+            if not record.get("stop_reason"):
+                record["stop_reason"] = "the waiter received a signal"
+                record["waiter_signaled"] = True
             record["waiter_stop_requested"] = True
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
         if first and _scope_fallback_pending(record):
@@ -3515,9 +3410,11 @@ def _remove_waiter_pin(environment: Mapping[str, str]) -> None:
     if not isinstance(pin, verify_script_pin.VerifyScriptPin) or not (pin.folder / ".detached").is_file():
         return
     with contextlib.ExitStack() as signals:
-        for number in CANCELLATION_SIGNALS:
-            previous = signal.signal(number, _interrupt_waiter_pin_cleanup)
-            _ = signals.callback(signal.signal, number, previous)
+        # Only the main thread can set a signal handler.
+        if threading.current_thread() is threading.main_thread():
+            for number in CANCELLATION_SIGNALS:
+                previous = signal.signal(number, _interrupt_waiter_pin_cleanup)
+                _ = signals.callback(signal.signal, number, previous)
         try:
             pin.remove()
         except WaiterPinCleanupInterrupted as error:

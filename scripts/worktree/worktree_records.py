@@ -405,16 +405,27 @@ def main_checkout_path(repo: str) -> Path:
     return Path.home() / (".claude" if repo == settings.get(alias_key) else f"rust/{repo}")
 
 
+def built_repository_words() -> tuple[str, ...]:
+    """Return the repository words in build target order."""
+    names = conf.read_or_repository("build_targets").text("repositories").split()
+    return tuple("claude" if name == "claude_commands" else name for name in names)
+
+
+def main_checkout_words() -> tuple[str, ...]:
+    """Return the distinct repository words from main checkout keys in sorted order."""
+    words = {key.removeprefix(_MAIN_CHECKOUT_PREFIX).split(".", 1)[0]
+             for key in conf.read_or_repository("build_folders").keys() if key.startswith(_MAIN_CHECKOUT_PREFIX)}
+    return tuple(sorted(words))
+
+
 def configured_main_checkouts() -> tuple[Path, ...]:
     """Return each verified main checkout that a main_checkout key names on this machine.
 
     Only the key names are read here, so a fault in another setting does not stop the scan.
     A checkout that is absent, or whose origin names another repo word, is left out.
     """
-    words = {key.removeprefix(_MAIN_CHECKOUT_PREFIX).split(".", 1)[0]
-             for key in conf.read_or_repository("build_folders").keys() if key.startswith(_MAIN_CHECKOUT_PREFIX)}
     checkouts: list[Path] = []
-    for word in sorted(words):
+    for word in main_checkout_words():
         try:
             checkouts.append(main_checkout_for_word(word))
         except (ValueError, Refused):

@@ -89,13 +89,21 @@ def with_open_task(rows: list[staff.StaffRow], record: staff.StaffSnapshot) -> l
     """Select the workers that have an open task. One scan of the runs serves all of them."""
     if not rows:
         return []
-    read = cache(worker_panes.run_state)
-    scanned = worker_panes.parent_run_index(record, read=read)
+    scanned = worker_panes.parent_run_index(record)
+    try:
+        runs = worker_panes.PassRuns(record, scanned=scanned)
+    except (OSError, ValueError, staff.StaffRefused):
+        read = cache(worker_panes.run_state)
+
+        def run_for(row: staff.StaffRow) -> Path:
+            return worker_panes.worker_run(row, record=record, read=read, scanned=scanned)
+    else:
+        def run_for(row: staff.StaffRow) -> Path:
+            return runs.of(row)[0]
 
     def has_task(row: staff.StaffRow) -> bool:
         try:
-            run = worker_panes.worker_run(row, record=record, read=read, scanned=scanned)
-            return not isinstance(open_task(row, run, record), NoOpenWorkerTask)
+            return not isinstance(open_task(row, run_for(row), record), NoOpenWorkerTask)
         except (OSError, ValueError, staff.StaffRefused):
             return False
 
@@ -150,12 +158,12 @@ class TaskPromptSent(Enum):
 
 
 def _has_transcript(row: staff.StaffRow) -> bool:
-    """A session that got no prompt can have no transcript."""
+    """Treat an unreadable or unknown session as one with no transcript."""
     backend = staff.backend(row)
     if isinstance(backend, staff.BackendUnavailable):
         return False
     try:
-        return worker_admission.transcript_source(row, backend).is_file()
+        return worker_admission.has_transcript(row, backend)
     except (OSError, ValueError):
         return False
 

@@ -22,7 +22,8 @@ from typing import Protocol, TypedDict, cast, final, override
 from unittest import mock
 
 from scripts.style import add_style, style_config, style_reader
-from scripts.style.ledger_test_support import write_style_units
+from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.production import add_unit
 from scripts.style import rules
 from scripts.style import style_ledger
@@ -36,17 +37,13 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.lib import conf_fixture
 from scripts.lib.atomic_file import create_text_atomic
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.git_test_support import (copy_fixture_file, fixture_git_environment, make_fixture_repository,
+                                          pack_fixture_repository)
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file, recorded_showrunner
 
-from scripts.style.style_reader_test_support import python_reader
 from scripts.worktree import worktree_records, worktrees
 
 
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
-
-_COMPARISON_BINARY = Path(os.environ.get("STYLE_TEST_FINDING_BINARY", ""))
 SCRIPT = Path(add_style.__file__)
 STUB = '''import json
 import os
@@ -173,6 +170,7 @@ class AddStyleTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.repository_seed = Path(cls.enterClassContext(
             tempfile.TemporaryDirectory(prefix="add-style-seed-"),
         )) / "sample"
@@ -183,10 +181,7 @@ class AddStyleTests(unittest.TestCase):
         cls.initial_tip = fixture.initial_tip
 
     def prepare_repository(self) -> None:
-        self.repo.mkdir()
-        _ = self.git("init", "-q", "--initial-branch=main")
-        _ = self.git("config", "user.name", "Style bootstrap tests")
-        _ = self.git("config", "user.email", "style-tests@example.invalid")
+        make_fixture_repository(self.repo, "Style bootstrap tests", "style-tests@example.invalid", env=self.env)
         _ = (self.repo / "Cargo.toml").write_text('[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n')
         (self.repo / "src").mkdir()
         _ = (self.repo / "src/lib.rs").write_text("pub fn value() -> u32 { 1 }\n")
@@ -196,6 +191,7 @@ class AddStyleTests(unittest.TestCase):
         _ = self.git("add", "--all")
         _ = self.git("commit", "-q", "-m", "Create sample repository")
         self.initial_tip = self.git("rev-parse", "HEAD")
+        pack_fixture_repository(self.repo, env=self.env)
 
     @override
     def setUp(self) -> None:
@@ -204,7 +200,7 @@ class AddStyleTests(unittest.TestCase):
         home = self.root / "home"
         self.checkout = home / "worktrees" / self.repo.name / self.merge_name / "integration-sample-style"
         self.doc = self.repo / "docs" / f"sample-style-production{LIVE_DOCUMENT_SUFFIX}"
-        _ = shutil.copytree(self.repository_seed, self.repo)
+        _ = shutil.copytree(self.repository_seed, self.repo, copy_function=copy_fixture_file)
         with (self.repo / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write("\n/*-production.md\n")
         config = home / ".claude/config"
@@ -251,6 +247,7 @@ class AddStyleTests(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff/staff.json", self.env))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env, clear=True)))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", rule_root))
+        _ = self.enterContext(private_ticket_reader())
         self.parent = self.parent_doc("parent")
         self.checkout.parent.mkdir(parents=True)
         _ = self.git("worktree", "add", "-qb", self.style_branch, str(self.checkout), "main")
@@ -663,37 +660,37 @@ class AddStyleTests(unittest.TestCase):
 
         self.assertEqual(self.sync(), before)
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_setup_and_second_setup_match(self) -> None:
-        observations: list[list[str]] = []
-        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-            case = AddStyleTests()
-            try:
-                case.setUp()
-                case.add_workspace_packages()
-                with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                      mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY) as starts):
-                    invalid = case.run_bootstrap("--pilot", "types=unknown", success=False)
-                    self.assertEqual(invalid.returncode, 2)
-                    pilot = ("--pilot", "names=cargo-handler", "--pilot", "types")
-                    preview = case.run_bootstrap("--check", *pilot)
-                    first = case.run_bootstrap(*pilot)
-                    original = case.sync()
-                    second_preview = case.run_bootstrap("--check")
-                    second = case.run_bootstrap()
-                    self.assertEqual(original, case.sync())
-                    self.assertEqual(case.calls()[-1], case.resume_call())
-                    self.assertEqual(starts.call_count, 5 if source is style_config.ReaderSource.RUST else 0)
-                    plans = sorted((case.checkout / add_style.PLAN_DIRECTORY).glob("*.md"))
-                    self.assertEqual(len(plans), len(add_style.FAMILIES))
-                    evidence = [invalid.stderr, preview.stdout, first.stdout, second_preview.stdout, second.stdout,
-                                case.doc.read_text(), *(path.read_text() for path in plans), json.dumps(case.calls())]
-                    tip = case.git("rev-parse", "main")
-                    observations.append([text.replace(str(case.root), "ROOT").replace(tip, "TIP")
-                                         for text in evidence])
-            finally:
-                _ = case.doCleanups()
-        self.assertEqual(observations[0], observations[1])
+        self.add_workspace_packages()
+        tip = self.git("rev-parse", "main")
+        read = f"1. read {self.parent}; repository {self.repo}; Proposals {self.root / 'parent-issues'}"
+        with mock.patch.object(style_reader, "reader_binary", wraps=style_reader.reader_binary) as starts:
+            invalid = self.run_bootstrap("--pilot", "types=unknown", success=False)
+            self.assertEqual((invalid.returncode, invalid.stderr), (2, "add_style: unknown pilot crate 'unknown'\n"))
+            pilot = ("--pilot", "names=cargo-handler", "--pilot", "types")
+            self.assertEqual(self.run_bootstrap("--check", *pilot).stdout.splitlines(), [
+                read, "2. find standing sample-style under parent; branch point main",
+                f"3. ensure {self.style_branch} from {tip} and worktree {self.checkout}",
+                f"4. write missing production doc {self.doc}; pilot units sample-style-names; sample-style-types",
+                f"5. write missing standing plans for the configured units under {self.checkout / add_style.PLAN_DIRECTORY}; "
+                + "pilot scopes sample-style-names: cargo-handler; sample-style-types: all crates; preserve launched units",
+                f"6. exclude docs/style-production/, {self.doc} and docs/sample-style-log.md in shared info/exclude",
+                f"7. initialize ledger at {tip} with {self.style_branch}; launch via add_showrunner.py"])
+            self.assertEqual(self.run_bootstrap(*pilot).stdout, "")
+            original = self.sync()
+            self.assertEqual(self.run_bootstrap("--check").stdout.splitlines(), [
+                read, "2. attach standing sample-style under parent; branch point main",
+                *(f"{number}. skipped: sample-style already exists" for number in range(3, 7)),
+                "7. update Proposals, run style_sync.py resume; synced tip unchanged"])
+            self.assertEqual(self.run_bootstrap().stdout, "")
+            self.assertEqual(self.sync(), original, "a second setup keeps the synced tip")
+            self.assertEqual(starts.call_args_list.count(mock.call(use="ticket")), 5)
+        self.assertEqual(self.calls(), [
+            {"command": "launch.py", "arguments": ["--production", "sample-style", "--doc", str(self.doc),
+                                                   "--log", "docs/sample-style-log.md",
+                                                   "--model", "test-model", "--effort", "high"]},
+            {"command": "showrunners.py", "arguments": ["attach", "sample-style", "parent"]}, self.resume_call()])
+        self.assertEqual(len(tuple((self.checkout / add_style.PLAN_DIRECTORY).glob("*.md"))), len(add_style.FAMILIES))
 
     def test_rerun_keeps_plans_ledger_and_excludes_and_does_not_launch_twice(self) -> None:
         _ = self.run_bootstrap()
@@ -1106,29 +1103,36 @@ class AddStyleTests(unittest.TestCase):
         ]))
         return doc, log, plan
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_legacy_setup_routes_match(self) -> None:
         legacy, log, plan = self.legacy_bootstrap()
-        live_log = self.repo / log.relative_to(legacy.parent.parent)
-        for state in ("timer", "new", "conflict", "missing", "no log"):
+        checkout = legacy.parent.parent
+        live_log = self.repo / log.relative_to(checkout)
+        read = f"1. read {self.parent}; repository {self.repo}; Proposals {self.root / 'parent-issues'}\n"
+        attach = (read + "2. attach standing sample-style under parent; branch point main\n"
+                  + "".join(f"{number}. skipped: sample-style already exists\n" for number in range(3, 7))
+                  + "7. update Proposals, run style_sync.py resume; synced tip unchanged\n")
+        units = ", ".join(f"sample-style-{family}" for family in ("names", "values", "types", "modules"))
+        enroll = (read + "2. find standing sample-style under parent; branch point main\n"
+                  + f"3. ensure style/main from {self.initial_tip} and worktree {checkout}\n"
+                  + f"4. publish the legacy production document at {self.doc}\n"
+                  + "5. write missing standing plans for the configured units under "
+                  + f"{checkout / add_style.PLAN_DIRECTORY}; units {units}\n"
+                  + f"6. exclude docs/style-production/, {self.doc} and docs/custom-style-log.md in shared info/exclude\n"
+                  + f"7. initialize ledger at {self.initial_tip} with style/main; launch via add_showrunner.py\n")
+        conflict = f"add_style: {live_log}: conflicts with the"
+        for state, expected in (("timer", (0, attach, "")), ("new", (0, enroll, "")),
+                                ("conflict", (2, "", f"{conflict} legacy style log\n")),
+                                ("missing", (2, "", f"{conflict} missing legacy style log\n")), ("no log", (0, enroll, ""))):
             if state == "conflict":
                 _ = live_log.write_text("different")
             if state == "missing":
                 log.unlink()
             if state == "no log":
                 live_log.unlink()
-            results: list[tuple[int, str, str]] = []
-            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-                with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                      mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY),
-                      mock.patch.object(showrunners, "timer_names",
-                                        return_value={"sample-style"} if state == "timer" else set())):
-                    result = self.run_bootstrap("--check", success=False)
-                    results.append((result.returncode, result.stdout, result.stderr))
-            self.assertEqual(results[0][0], 2 if state in ("conflict", "missing") else 0, results)
-            if state == "timer":
-                self.assertIn("attach standing", results[0][1])
-            self.assertEqual(results[0], results[1], state)
+            with mock.patch.object(showrunners, "timer_names",
+                                   return_value={"sample-style"} if state == "timer" else set()):
+                result = self.run_bootstrap("--check", success=False)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), expected, state)
             self.assertTrue(plan.exists())
             self.assertFalse(self.doc.exists())
 

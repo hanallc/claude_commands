@@ -616,7 +616,8 @@ def _require_ended(state: scratch.Live | scratch.Ended | scratch.Unknown) -> Non
 
 
 def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: BorrowerIndex | None,
-                         parent: build_folders.AuthorizedRemovalParent | None) -> frozenset[Path]:
+                         parent: build_folders.AuthorizedRemovalParent | None,
+                         check_borrowers: bool = True) -> frozenset[Path]:
     if not numbered and path.parent != root and build_folders.is_temporary_build_folder(path.parent):
         raise BuildFolderInUse(f"{path.parent}: the parent has a temporary folder lease")
     with ExitStack() as probes:
@@ -654,6 +655,8 @@ def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: Bo
             raise BuildFolderInUse(f"{child.lock}: a lease lock or owner is active")
         if child is not None:
             raise BuildFolderInUse(f"{path}: a child lease cannot be verified")
+        if not check_borrowers:
+            return frozenset()
         borrowers = _borrower_index() if snapshot is None else snapshot
         missing_alternates: set[Path] = set()
         _require_ended(borrowers.lifetime(path, object_roots=roots,
@@ -681,7 +684,8 @@ def _copy_publication_names(path: Path, root: Path, parent: build_folders.Author
 
 @contextmanager
 def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | None = None,
-                         parent: build_folders.AuthorizedRemovalParent | None = None) -> Generator[ClaimedBuildFolder]:
+                         parent: build_folders.AuthorizedRemovalParent | None = None,
+                         check_borrowers: bool = True) -> Generator[ClaimedBuildFolder]:
     with ExitStack() as claim:
         try:
             if parent is None:
@@ -701,7 +705,8 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
             keep = build_folders.copy_keep_file(path)
             if numbered and (os.path.lexists(keep) if parent is None else parent.contains(keep.name)):
                 raise BuildFolderInUse(f"{path}: the numbered copy has a keep file")
-            missing_alternates = _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot, parent=parent)
+            missing_alternates = _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot, parent=parent,
+                                                      check_borrowers=check_borrowers)
             if parent is not None:
                 parent.check_current(path)
         except BuildFolderInUse:
@@ -732,6 +737,15 @@ def claim_unused_build_folder(path: Path) -> Generator[ClaimedBuildFolder]:
         yield claim
 
 
+def assess_unused_build_folder(path: Path) -> None:
+    """Run the claim checks without the search for Git borrowers, then release the claim.
+
+    This result does not permit a removal.
+    """
+    with _claim_unused_folder(path, build_folders.build_root(), check_borrowers=False):
+        pass
+
+
 @dataclass(frozen=True)
 class ReleasedCopy:
     """The owner released an idle numbered copy and its Git worktree entry."""
@@ -751,15 +765,6 @@ class KeptCopy:
 CopyRelease = ReleasedCopy | KeptCopy
 
 
-def release_unit_copies(parent: Path) -> list[CopyRelease]:
-    """Remove each idle numbered copy of one unit folder under the pool locks. A busy copy stays."""
-    try:
-        numbers = build_folders.copy_numbers(parent)
-    except FileNotFoundError:
-        return []
-    return [_release_copy(parent / str(number), present=present) for number, present in sorted(numbers.items())]
-
-
 class CheckoutCheck(Protocol):
     """Check a copy checkout before its removal.
 
@@ -767,6 +772,20 @@ class CheckoutCheck(Protocol):
     """
 
     def __call__(self, location: Path, /, *, delete_started: bool) -> None: ...
+
+
+def release_unit_copies(parent: Path, *, check_for: Callable[[Path], CheckoutCheck] | None = None) -> list[CopyRelease]:
+    """Remove each idle numbered copy of one unit folder under the pool locks. A busy copy stays.
+
+    check_for gives the checkout check of one copy. A copy that its check refuses stays.
+    """
+    try:
+        numbers = build_folders.copy_numbers(parent)
+    except FileNotFoundError:
+        return []
+    paths = ((parent / str(number), present) for number, present in sorted(numbers.items()))
+    return [_release_copy(path, present=present, check_checkout=None if check_for is None else check_for(path))
+            for path, present in paths]
 
 
 def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedBuildFolder,
@@ -865,16 +884,17 @@ def _require_no_staff_home(path: Path, root: Path) -> None:
         raise BuildFolderInUse(f"{path}: {reason}")
 
 
-def _release_copy(path: Path, *, present: bool) -> CopyRelease:
+def _release_copy(path: Path, *, present: bool, check_checkout: CheckoutCheck | None = None) -> CopyRelease:
     try:
         with build_folders.authorized_removal_parent(path) as parent:
             if not present:
-                return _finish_saved_removal(path, parent=parent)
+                return _finish_saved_removal(path, parent=parent, check_checkout=check_checkout)
             expected = parent.check_entry(path.name)
             with _claim_unused_folder(path, parent.build_root, parent=parent) as claim:
                 copy = _copy_source(path, parent=parent)
                 size = _disk_bytes(path)
-                if _remove_claimed_copy(copy, claim, parent, expected) is not build_folders.FolderRemovalResult.REMOVED:
+                result = _remove_claimed_copy(copy, claim, parent, expected, check_checkout=check_checkout)
+                if result is not build_folders.FolderRemovalResult.REMOVED:
                     return KeptCopy(path, "the guarded removal kept the folder")
                 return ReleasedCopy(path, size)
     except BuildFolderInUse as error:
@@ -1113,9 +1133,13 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
 def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age",
                          parent: build_folders.AuthorizedRemovalParent | None = None,
                          require_owner: Callable[[dict[str, object]], None] | None = None,
-                         check_checkout: CheckoutCheck | None = None) -> CopyRemoval:
-    """Remove a free numbered copy or release the records of an absent copy."""
-    sweeping = unused_before != "any age" or check_checkout is not None
+                         check_checkout: CheckoutCheck | None = None,
+                         caller_records: bool = False) -> CopyRemoval:
+    """Remove a free numbered copy or release the records of an absent copy.
+
+    A sweep and a caller with caller_records write their own build log row.
+    """
+    sweeping = unused_before != "any age" or caller_records
     with ExitStack() as opened:
         if parent is None:
             parent = opened.enter_context(build_folders.authorized_removal_parent(path))

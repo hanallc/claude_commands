@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime
@@ -423,6 +424,52 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
                     continue
                 self.assertIn("send.py check-reply-timers", calls.read_text())
                 self.assertIn("send.py check-reply-timers --results-only", calls.read_text())
+
+    def test_a_tick_checks_only_for_a_late_alert_of_cargo_courier(self) -> None:
+        calls = self.root / "launches"
+        _ = (self.launcher_dir / "systemd-run").write_text(f'#!/bin/sh\nprintf "%s " "$@" >> {shlex.quote(str(calls))}\n')
+        state = self.root / "home/.local/state"
+        pending = state / "cargo-courier/mailboxes/staff-one/pending"
+        pending.mkdir(parents=True)
+        told = state / "message/courier-unread.told"
+        told.parent.mkdir(parents=True)
+        mail = pending / "one.json"
+
+        def starts_the_check() -> bool:
+            calls.unlink(missing_ok=True)
+            result = subprocess.run(["zsh", str(SCRIPT), "tick"], env=self.owned.environment({
+                **os.environ, "HOME": str(self.root / "home"), "XDG_STATE_HOME": str(state),
+                "NOTIFIER_STATE_DIR": "", "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
+            }), capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return "courier_unread.py" in calls.read_text()
+
+        self.assertFalse(starts_the_check())
+        alert = '{"reason":"service_notice","priority":"urgent"}'
+        for text, minutes, expected in ((alert, 13, False), (alert, 16, True),
+                                        ('{"reason":"no_session","priority":"urgent"}', 16, False),
+                                        ('{"reason":"service_notice","priority":"routine"}', 16, False)):
+            with self.subTest(text=text, minutes=minutes):
+                _ = mail.write_text(text)
+                at = time.time() - minutes * 60
+                os.utime(mail, (at, at))
+                self.assertIs(starts_the_check(), expected)
+        _ = mail.write_text(alert)
+        os.utime(mail, (0, 0))
+        _ = told.write_text("one")
+        self.assertFalse(starts_the_check())
+        second = pending / "two.json"
+        _ = second.write_text('{"priority": "urgent", "reason": "service_notice"}')
+        os.utime(second, (0, 0))
+        self.assertTrue(starts_the_check())
+        _ = told.write_text("one\ntwo")
+        self.assertFalse(starts_the_check())
+        second.unlink()
+        self.assertTrue(starts_the_check())
+        # The check must also see the end of a condition that nate knows.
+        mail.unlink()
+        _ = told.write_text("one")
+        self.assertTrue(starts_the_check())
 
     def test_legacy_tick_adds_no_job_process_and_a_pending_job_enables_the_retry(self) -> None:
         launched = self.root / "job-retry.argv"
@@ -1043,6 +1090,22 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
                          ["unit-one: not refused: a | b", "run result exit 0"])
         self.assertEqual(self.run_cli("health", "example", now=MINUTE + 60).returncode, 0)
 
+    def test_overlapping_runs_keep_their_own_marked_lines(self) -> None:
+        job = self.root / "job"
+        # The first run starts the second run and waits for its end.
+        _ = job.write_text(f"#!/bin/sh\nif mkdir {shlex.quote(str(self.root / 'first'))} 2>/dev/null; then\n"
+                           + f"echo 'fire-log: first'\nzsh {shlex.quote(str(SCRIPT))} fire example >/dev/null\n"
+                           + "else echo 'fire-log: second'; fi\n")
+        job.chmod(0o755)
+        _ = self.successful("new", "example", "--every", "1", "--run", str(job))
+        folder = self.state_dir / "example"
+        _ = (folder / ".run-log.999999999.1").write_text("from a stopped run\n")
+        _ = self.successful("fire", "example")
+        self.assertEqual([line.split(" | ", 1)[-1] for line in self.lines()],
+                         ["second", "run result exit 0", "first", "run result exit 0"])
+        self.assertEqual((folder / "run.log").read_text(), "fire-log: first\n")
+        self.assertEqual(list(folder.glob(".run-*")), [])
+
     def test_health_fails_after_one_run_timeout(self) -> None:
         slow = self.root / "slow-run"
         blocked = self.root / "run-blocked"
@@ -1055,6 +1118,7 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         failing = self.run_cli("health", "example", now=MINUTE + 60)
         self.assertEqual(failing.returncode, 1)
         self.assertEqual(failing.stdout.strip(), "failing: last run timeout")
+        self.assertEqual(list((self.state_dir / "example").glob(".run-*")), [])
         self.assertFalse(self.send_args.exists())
 
     def test_run_marker_wait_reports_an_exited_child(self) -> None:

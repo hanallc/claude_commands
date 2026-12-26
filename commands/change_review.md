@@ -117,7 +117,8 @@ shows each unit's phase" --check "In a showrunner session on natedev, type
 check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`.
-The `add` receipt gives the agent a row ID for commands such as `edit --row C12`.
+The `add` receipt gives the agent the row ID for commands such as `edit --row <row ID>`.
+The row ID of a new change is its full key, `change/<staff id>/L<n>/<merge>`. An old change keeps its `C<n>` number.
 Show the user the List number and title, or only the title if the change has no List item.
 Keep row IDs out of user messages (List 2304).
 
@@ -210,7 +211,36 @@ Change images use `change-images/` and never appear on the Mockups page.
 `| image <id>` accepts a change image id or a Mockups page id.
 An Mockups page id copies its file into `change-images/` and uses the new id in the row.
 For a pair, it copies the after image. The source stays on the Mockups page.
-The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
+The hourly sweep deletes no change picture.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list unclaimed pictures older than `change_image_unclaimed_days`.
+The default is 14 days.
+
+The command checks these sources in order, even when no picture qualifies.
+
+1. It reads each `Change-Review:` line in local commits outside `refs/remotes/origin/main`, including commits in linked worktrees.
+2. It reads the text of each file in `.change-publication/` under the review root.
+3. It reads the saved text of each open or closed List item, including its changes.
+4. It reads pending and reviewed rows with or without an Item.
+   It checks each list in the review folder and each list that a showrunner's production document on this machine names.
+
+The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
+It makes no fetch. It cannot see a commit that exists only on another machine.
+A missing plan folder means no saved plans. The command skips a plan that disappears before the read.
+It skips a named list without a file if the list folder exists.
+
+The command returns 1 with one line on stderr and nothing on stdout for these errors.
+
+- The picture folder is missing or is a symlink. The command cannot read it or a candidate folder.
+- A checkout or its `refs/remotes/origin/main` is missing. Git fails or exceeds its time limit.
+- The command cannot read the plan folder or a saved plan.
+- The List root or review folder is missing or has no items or lists.
+- The command cannot read an item, review list, staff record or production document.
+- A local live or wrapped production document is missing or is not a file.
+- A review list is not a regular file or its folder is missing.
+
+The command only reads and takes no lock. A save can name a picture after the scan.
+Before removal, read all sources again under `change_review.image_reference_lock`.
+Keep the lock and remove only pictures that still have no name.
 
 ## list-ready and live
 
@@ -247,7 +277,7 @@ A hash outside `origin/main` takes the same refusal as `add --merged`.
 ## add-changes
 
 Each merge tool adds the entries of its main push.
-This command adds them again by hand, for example after a withdraw with `--off-item`:
+This command adds a missing entry by hand:
 
 ```sh
 … add-changes --repo <checkout> --production <showrunner> --merged <tip>
@@ -281,7 +311,7 @@ A delivery that already has a record is not listed.
 At the end of each merge tool (merge_checkpoint, gate.py and fast_track), and in the nightly run, `change_record_alert.py` counts the deliveries to main.
 The count starts on `change_record_count_since` in `config/change_review.conf`.
 A finished change counts when it has a visible Change-Review line and no entry on its List item.
-A record that waits for its reviewer does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
+A record that waits for its reviewer does not count. An entry that a person withdrew does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
 The number counts changes: one change for two items counts once.
 The holder of the duty in `change_record_alert_recipient` gets alert 72 once, and again only for a new missing change.
 A change that clears and comes back sends no second alert. With no duty holder, nothing is sent and stderr names the duty.
@@ -471,10 +501,12 @@ It ignores legacy page context and reads the current owner and production docume
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
 The console server logs each unrouted row and sends no alert.
-A command outside the server alerts `unrouted_alert_recipient` once for each unrouted row and reason.
+A command outside the server alerts once for each unrouted row and reason.
+If the producer has no current session, the alert goes to the holder of `missing-agent-questions`.
+For all other reasons, it goes to the holder of the duty in `unrouted_alert_recipient`.
 It alerts only for a list in the real change-review folder; a list elsewhere never alerts.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-This config key starts at `natedev`.
+`unrouted_alert_recipient` starts at `unrouted-alerts`.
 `unrouted_alert_retry_seconds` starts at 60 seconds and accepts 5 through 3600 seconds.
 Both keys are in `config/review_links.conf` and are read when used.
 Failed alerts remain pending until the configured pause ends.
@@ -494,7 +526,8 @@ Use the reply argument from `/next`, such as `--row <list>/C434`.
 
 ## A folder for the user to try
 
-When the user needs a folder to try a change in (a repro or a copy), make a worktree after `add` prints the row's number.
+When the user needs a folder to try a change in (a repro or a copy), make a worktree.
+These steps are for an old change with a `C<n>` number. A new change has no try folder name yet.
 The try folder needs a repository checkout. Never make the folder by hand.
 The team that made the row runs this from its own worktree:
 
@@ -509,7 +542,7 @@ Name that path in the row's How to check cell (`edit`).
 The row's verdict or withdraw sends the try folder to `worktrees.py remove` and keeps its branch.
 That removal lists the checkout and its build output for manual removal.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.
-Use `worktrees.py finish` for that removal: it proves that the branch is on main. With `--discard` and its approvals, it saves the commits first.
+Use `worktrees.py finish` for that removal: it proves that the branch, or each of its changes, is on main. With `--discard` and its approvals, it saves the commits first.
 The hold in `docs/as-built/removal-by-hand.md` keeps script removal off.
 A verdict checks only the worktree records on the machine that runs it.
 A try folder on another machine stays, and its team removes it there.
@@ -517,7 +550,7 @@ A try folder with uncommitted changes, or with commits that are on no remote, st
 The verdict or withdraw then prints one line with the path, the reason and the command the team runs after it saves the work.
 A Git, file or removal error prints `<path> not removed: <first line of the error>`.
 Any other error prints `try folder not checked: <first line of the error>`, and the row's verdict stays.
-A verdict from the review page keeps its retry record after a `try folder not checked:` line.
+A verdict from the Studio keeps its retry record after a `try folder not checked:` line.
 Cargo stores final binaries in `target_directory` and intermediates in `build_directory`.
 Check both output filesystems with `df -h` before a large build.
 
@@ -529,7 +562,7 @@ other start returns it to its unit. In a Hana or `~/.claude` production, the sho
 feature-log step of `/showrunner:produce` → `<CloseChangeReview/>`; a failure
 there leaves the row open.
 Different review rows can land feature-log notes on one merge link without `--separate-result`.
-The review page sends one failure alert per list, row, and error text.
+The Studio sends one feature-log failure alert per list, row, and error text.
 Then:
 
 ```sh
@@ -571,13 +604,16 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
-The row stays on its List item as withdrawn.
+Without `--off-item`, the row stays on its List item as withdrawn.
 Wait for any pending verdict message before you withdraw the row.
 
 An entry that a merge added from its delivery record can be on the wrong item.
-move-item refuses such an entry, so withdraw it with `--off-item` to repair it.
-`--off-item` also takes the row's link off its List item.
-The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
+move-item refuses such an entry, so withdraw it with `--off-item`.
+While the changes are in the change tables, `--off-item` also takes the row's link off its List item.
+When the changes are on the List items, `--off-item` has no more effect: the entry stays on its item as withdrawn.
+The withdrawn row is the answer for its item and merge: no tool adds the entry again, and the change record alert does not name it.
+To put the entry back, use `reopen`.
+An entry that a merge tool took back because its merge did not reach main is no answer. The next push of that merge adds it again.
 
 ## Validate
 

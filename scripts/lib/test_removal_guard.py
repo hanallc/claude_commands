@@ -9,19 +9,29 @@ import os
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
 from typing import override
 from unittest import mock
 
-from scripts.build_targets.target_config import SshTarget
 from scripts.disks import cleanup_old_folders
 from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, finished_output, removal_guard, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test import eligibility, offload
 from scripts.production import staff
+
+
+class SurveyTests(unittest.TestCase):
+    def test_a_hard_linked_file_counts_one_time(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="survey-") as name:
+            folder = Path(name).resolve() / "output"
+            folder.mkdir()
+            _ = (folder / "built").write_bytes(b"x" * 100_000)
+            size = removal_guard.survey(folder).size
+            os.link(folder / "built", folder / "linked")
+            self.assertEqual(removal_guard.survey(folder).size, size)
 
 
 class RemovalGuardTests(unittest.TestCase):
@@ -81,6 +91,24 @@ class RemovalGuardTests(unittest.TestCase):
              "worktree": {"machine": conf.local_host_key_name(), "path": str(checkout), "state": "present"}},
         ]
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
+
+    @unittest.skipUnless(sys.platform == "linux", "The picture sweep runs on Linux.")
+    def test_only_the_review_root_can_supply_a_picture(self) -> None:
+        from scripts.review_links import image_store
+
+        root = self.home / "reviews"
+        picture = root / image_store.CHANGE_FOLDER / "abc123def456"
+        picture.mkdir(parents=True)
+        image = picture / "image.png"
+        _ = image.write_bytes(b"saved picture")
+        with mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+            with removal_guard.check_picture(picture) as (_, survey, _):
+                self.assertEqual(survey.size, image.stat().st_blocks * 512)
+            for other in (self.home / image_store.CHANGE_FOLDER / picture.name, root / "other" / picture.name,
+                          picture.with_name(picture.name.upper()), picture.with_name(picture.name + "0")):
+                other.mkdir(parents=True)
+                with self.subTest(other=other), self.assertRaises(removal_guard.Refused), removal_guard.check_picture(other):
+                    self.fail(f"The guard accepted {other}")
 
     def test_guard_checks_build_forms_for_the_repository_alias(self) -> None:
         _ = write_config_fixture(self.config, "repo_word.claude_commands=claude\n")
@@ -531,38 +559,39 @@ class RemovalGuardTests(unittest.TestCase):
                 _ = guard.match_planned_path(root)
             self.assertIs(refused.exception.reason, removal_guard.RefusalReason.PROTECTED_PATH)
 
-    def test_planned_linux_mirror_checks_the_repository_key_and_slot(self) -> None:
-        with self.config.open("a", encoding="utf-8") as settings:
-            _ = settings.write("# whole: 1..64\nnames.repository_key_length=12\n")
-            _ = settings.write("repo_word.claude_commands=claude\n")
+    def assert_planned_refused(self, guard: removal_guard.RemovalGuard, *paths: Path) -> None:
+        for path in paths:
+            with self.subTest(path=path):
+                with self.assertRaises(removal_guard.Refused) as refused:
+                    _ = guard.match_planned_path(path)
+                self.assertIs(refused.exception.reason, removal_guard.RefusalReason.OUTSIDE_ROOT)
+
+    def test_planned_path_below_the_linux_mirror_root_is_refused(self) -> None:
         guard = self.guard()
-        repo = eligibility.KnownRepository(".claude", "https://example.invalid/tools/claude_commands")
-        target = SshTarget("mac-linux", "linux", self.fixture / "mac-linux.conf")
-        with mock.patch.object(eligibility, "configured_ssh_target", return_value=target):
-            mirror = self.home / offload.remote_mirror(repo, target="mac-linux", slot=2)
-        root = self.home / offload.linux_mirror_root()
-        self.assertEqual(mirror.parent.parent, root)
-        self.assertRegex(mirror.parent.name, r"^claude_commands-[a-f0-9]{12}$")
+        root = self.home / ".local/state/build-target/mirror"
+        mirror = root / "claude_commands-0123456789ab" / "mac-linux-s2"
+        paths = (mirror, mirror.parent, root / "unknown-0123456789ab" / mirror.name,
+                 root / "claude_commands-01234567" / mirror.name, mirror.with_name("mac-linux-s0"), root)
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assert_planned_refused(guard, *paths)
+            self.assertFalse(root.exists())
+            mirror.mkdir(parents=True)
+            self.assert_planned_refused(guard, *paths)
+        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+
+    def test_planned_path_below_the_linux_mirror_root_inside_build_is_refused(self) -> None:
+        build = self.home / ".local/state"
+        build.mkdir(parents=True)
+        _ = self.config.write_text("removal.path_templates=" + " ".join(
+            str(build.joinpath(*form.value)) for form in removal_guard.Form) + "\n")
+        names = removal_guard.KnownNames(frozenset(("build-target",)), frozenset(("mirror", "unit")))
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), build), build_top=build, names=names)
+        root = build / "build-target/mirror"
         with (mock.patch.object(sys, "platform", "linux"),
               mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
-            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
-            self.assertFalse(root.exists())
-            root.mkdir(parents=True)
-            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
-            self.assertFalse(mirror.parent.exists())
-            mirror.mkdir(parents=True)
-            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
-            for path, reason in (
-                (root / "unknown-0123456789ab" / mirror.name, removal_guard.RefusalReason.UNAPPROVED_REPO),
-                (root / "claude_commands-01234567" / mirror.name, removal_guard.RefusalReason.UNMATCHED_FORM),
-                (mirror.with_name("mac-linux-s0"), removal_guard.RefusalReason.UNMATCHED_FORM),
-                (root, removal_guard.RefusalReason.PROTECTED_PATH),
-            ):
-                with self.subTest(path=path):
-                    with self.assertRaises(removal_guard.Refused) as refused:
-                        _ = guard.match_planned_path(path)
-                    self.assertIs(refused.exception.reason, reason)
-        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+            self.assertIs(guard.matching_form(("build-target", "mirror", "short")), removal_guard.Form.SHORT)
+            self.assert_planned_refused(guard, root, root / "short", root / "sample-0123456789ab/mac-linux-s2")
+            self.assertIs(guard.match_planned_path(build / "build-target/unit/short"), removal_guard.Form.SHORT)
 
     def test_outside_path_below_a_file_is_outside_root(self) -> None:
         outside = self.fixture / "file"
@@ -767,6 +796,80 @@ class RemovalGuardTests(unittest.TestCase):
         empty_repo.mkdir()
         with guard.check(empty_repo) as checked:
             self.assertEqual(checked.form, removal_guard.Form.EMPTY_REPO)
+
+    def test_only_the_exact_verify_form_matches(self) -> None:
+        digits = "0123456789abcdef" * 4
+        name = f"w-{digits}"
+        guard = self.guard()
+        for repo in ("sample", "verify"):
+            path = self.root / repo / ".verify" / name
+            path.mkdir(parents=True)
+            with self.subTest(path=path), guard.check(path) as checked:
+                self.assertIs(checked.form, removal_guard.Form.VERIFY)
+        unmatched = removal_guard.RefusalReason.UNMATCHED_FORM
+        unapproved = removal_guard.RefusalReason.UNAPPROVED_REPO
+        cases = [
+            (("sample", ".verify"), unmatched), (("verify", ".verify"), unmatched),
+            *((("sample", ".verify", near), unmatched) for near in (
+                "x", "w-", f"w-{digits[1:]}", f"w-{digits}0", f"w-{digits.upper()}", f"W-{digits}", f"{name}.lock",
+                f"{name}.lease.json", f"{name}\n", digits)),
+            (("sample", ".verify", name, "debug"), unmatched), (("sample", ".Verify", name), unmatched),
+            (("sample", "verify", name), removal_guard.RefusalReason.UNAPPROVED_UNIT),
+            (("unknown", ".verify", name), unapproved), (("Verify", ".verify", name), unapproved),
+            (("session", ".verify", name), removal_guard.RefusalReason.OUTSIDE_ROOT),
+            *((("verify", *parts), unapproved) for parts in (
+                ("unit", "short"), ("unit", "42"), ("ci", "42"), ("unit",), (), ("main",), ("unit", name))),
+        ]
+        for parts, reason in cases:
+            with self.subTest(parts=parts), self.assertRaises(removal_guard.Refused) as result:
+                _ = guard.matching_form(parts)
+            self.assertIs(result.exception.reason, reason, parts)
+        self.assertIs(guard.matching_form(("sample", "unit", name)), removal_guard.Form.SHORT)
+
+    def refused_forms(self, guard: removal_guard.RemovalGuard, cases: tuple[tuple[str, ...], ...],
+                      reason: removal_guard.RefusalReason) -> None:
+        for parts in cases:
+            with self.subTest(parts=parts), self.assertRaises(removal_guard.Refused) as result:
+                _ = guard.matching_form(parts)
+            self.assertIs(result.exception.reason, reason, parts)
+
+    def test_the_dot_name_alone_is_refused_in_each_other_form(self) -> None:
+        names = removal_guard.KnownNames(frozenset(("sample", ".verify")), frozenset(("unit", ".verify")))
+        guard = replace(self.guard(), names=names)
+        self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            (".verify", "unit", "short"), (".verify", "unit"), (".verify", "main"), (".verify",),
+        ), removal_guard.RefusalReason.UNMATCHED_FORM)
+
+    def test_the_repository_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        self.assertIs(guard.matching_form(("verify", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("verify", "unit", "short"), ("verify", "unit", "42"), ("verify", "unit"), ("verify", "main"), ("verify",),
+        ), removal_guard.RefusalReason.UNAPPROVED_REPO)
+
+    def test_the_unit_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        # Without the dot rule, only the list of unit names refuses the name.
+        with mock.patch.object(removal_guard, "NAME", removal_guard.PART_NAME):
+            self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+            self.refused_forms(guard, (
+                ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            ), removal_guard.RefusalReason.UNAPPROVED_UNIT)
+
+    def test_a_verify_output_needs_its_config_entry_and_has_no_parts(self) -> None:
+        path = self.root / "sample" / ".verify" / f"w-{'0' * 64}"
+        part = path / "debug" / "deps"
+        part.mkdir(parents=True)
+        with self.assertRaises(removal_guard.Refused) as result, self.guard().check_part(path, part):
+            self.fail("the guard approved the part")
+        self.assertIs(result.exception.reason, removal_guard.RefusalReason.UNMATCHED_FORM)
+        template = f" {self.root.joinpath(*removal_guard.Form.VERIFY.value)}"
+        text = self.config.read_text()
+        self.assertEqual(text.count(template), 1)
+        _ = self.config.write_text(text.replace(template, ""))
+        self.assert_refused(path, removal_guard.RefusalReason.UNMATCHED_FORM)
 
     def test_bad_mount_reader_refuses(self) -> None:
         def unreadable() -> tuple[Path, ...]:

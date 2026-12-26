@@ -44,6 +44,7 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import worker_lifecycle, code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
+from scripts.agents.profile_switch_pane import NoSourcePane, ProfileSwitchPane as ProfileSwitchPane
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, IdleRestartBusy, shutdown_state_root
 from scripts.herdr import pane_launch
 from scripts.direct import phase_reservation
@@ -54,7 +55,6 @@ from scripts.whoami.account import UnknownAccountName, UnreadableAccount, named_
 UNKNOWN_ERROR_STEP = "Nate sends this error to the top-level showrunner."
 
 if TYPE_CHECKING:
-    from scripts.agents.profile_switch_journal import NoSourcePane
     from scripts.herdr.worker_panes import AllWorkers, SelectedWorkerRows as WorkerRowSelection
     from scripts.production.worker import RestoreReport
 
@@ -131,34 +131,6 @@ def account_matches(kind: Literal["claude", "codex"], environment: dict[str, str
 @dataclass(frozen=True)
 class DirectorSwitchAdmission:
     """The existing director or producer role will retain its staff row."""
-
-
-@dataclass(frozen=True)
-class ProfileSwitchPane:
-    session: str
-    pane: str
-    terminal: str
-
-    def verify(self, client: herdr.Herdr) -> None:
-        if client.session != self.session:
-            raise ValueError("the Herdr session does not match the saved switch")
-        herdr.forget_pane_evidence(self.session, self.pane)
-        try:
-            terminal = client.command_terminal(self.pane)
-        except herdr_types.HerdrFailure as error:
-            if isinstance(client.pane_row(self.pane), pane_reader.NoPane):
-                raise herdr_types.HerdrFailure(f"{self.pane}: the saved pane is missing", "pane_not_found") from error
-            raise
-        if terminal != self.terminal:
-            raise ValueError("the terminal does not match the saved switch")
-
-    def observe(self, client: herdr.Herdr, family: staff.NativeFamily, *, native: str = "") -> herdr.ForegroundLaunch:
-        self.verify(client)
-        foreground = client.foreground_launch(self.pane, family)
-        self.verify(client)
-        if native and foreground.process.current_identity != native:
-            raise ValueError("the destination native ID does not match the saved switch")
-        return foreground
 
 
 class UnreservedProfileStart(Enum):
@@ -313,6 +285,12 @@ def source_code_mode(row: staff.StaffRow) -> staff.CodeMode | staff.NoCodeMode:
     return code_mode.resume_mode(row, session, publication.entry["environment"] if publication is not None else {})
 
 
+def destination_code_mode(row: staff.StaffRow, source: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode
+                          ) -> staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode:
+    """Use the setting of the role for a new conversation. Another member keeps the mode of its source."""
+    return mode if isinstance(mode := code_mode.role_mode(row), staff.CodeMode) else source
+
+
 def _claude_switch_launch(row: staff.StaffRow, role: registry_rows.RoleKind, record: staff.StaffSnapshot,
                           settings: models_registry.LaunchSettings,
                           configuration: models_registry.LaunchModelConfiguration, home: Path,
@@ -330,7 +308,7 @@ def _claude_switch_launch(row: staff.StaffRow, role: registry_rows.RoleKind, rec
 
 def _other_machine_refusal(row: staff.StaffRow, settings: models_registry.LaunchSettings, label: str, machine: str) -> str:
     """Name the machine of the session and the command to run there."""
-    role = row.role.value if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
+    role = row.role.shown if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
     command = shlex.join(["set-model", role, settings.model, *([settings.effort] if settings.effort else []),
                           "--member", row.id, "--account", label])
     return f"{row.name}: its session runs on {machine}. On {machine}, run `agents {command}`."
@@ -338,11 +316,13 @@ def _other_machine_refusal(row: staff.StaffRow, settings: models_registry.Launch
 
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
-                           resume_source: bool = False,
+                           resume_source: bool = False, started: bool = False,
                            configuration: models_registry.LaunchModelConfiguration | None = None,
                            mode: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode =
                            staff.UnchangedCodeMode.CURRENT) -> ProfileSwitchLaunch:
-    """Check the enrolled role, launch host and account before changing its owner."""
+    """Check the enrolled role, launch host and account before changing its owner.
+
+    A destination that already started needs no capacity check."""
     from scripts.agents import remote
     from scripts.herdr import worker_panes
 
@@ -362,7 +342,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         account = (accounts.CodexWorkersAccount(label, row.home.path) if settings.kind == "codex"
                    else accounts.NamedAccount(label, row.home.path))
     else:
-        account = accounts.check_profile_switch_account(settings.kind, label)
+        account = accounts.check_profile_switch_account(settings.kind, label, completed=started)
     if configuration is None:
         configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
@@ -856,7 +836,7 @@ class DirectorResumeCheck:
             if state is ResumeCheckState.NO_WORK and row.get("type") == "assistant":
                 return ResumeCheckState.RESUMED
             if (row.get("type") == "user" and not row.get("isMeta", False)
-                    and self.text in worker_admission.transcript_entry(row, set())):
+                    and herdr.prompt_matches(self.text, herdr.turn_text(row))):
                 state = ResumeCheckState.NO_WORK
         return state
 
@@ -1417,6 +1397,7 @@ class WorkerRestoreReports:
             failures: dict[staff.StaffId, tuple[str, str]] = {}
             run_failures: dict[Path, str] = {}
             skipped: dict[staff.StaffId, str] = {}
+            named_skips: dict[staff.StaffId, str] = {}
             record_busy: set[staff.StaffId] = set()
             failure_actions: dict[staff.StaffId, RestoreFailureAction] = {}
             waiting_for_result: set[staff.StaffId] = set()
@@ -1425,6 +1406,7 @@ class WorkerRestoreReports:
                 failures.update(result.failures)
                 run_failures.update(result.run_failures)
                 skipped.update(result.skipped)
+                named_skips.update(result.named_skips)
                 record_busy.update(result.record_busy)
                 failure_actions.update(result.failure_actions)
                 waiting_for_result.update(result.waiting_for_result)
@@ -1468,6 +1450,8 @@ class WorkerRestoreReports:
             for run, reason in sorted(run_failures.items()):
                 print(f"restart anomaly: {owner.name}: cannot reap detached runs in {run}: "
                       + " ".join(reason.splitlines()), file=sys.stderr)
+            for identity, name in sorted(named_skips.items(), key=lambda item: item[1]):
+                print(f"{owner.name}: worker {name}: {skipped[identity]}")
             not_restored = len(failures.keys() - restored)
             if not_restored:
                 print(f"{owner.name}: {count} of {count + not_restored} workers restored; see anomaly")
@@ -1777,12 +1761,19 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
         entry, str(row.current_session), row.name, settings, configuration=configuration, mode=mode)
 
 
+class NoConversationToResume(OSError):
+    """The session has no launch record and no transcript that a launch can resume."""
+
+
 def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
+    missing: type[OSError] = NoConversationToResume
     try:
         entry = pane_record.launch_for_session(identity)
     except (OSError, ValueError) as error:
         print(f"{identity}: launch record anomaly: {str(error).splitlines()[0]}", file=sys.stderr)
         entry = None
+        # The unreadable record can name a conversation.
+        missing = OSError
     if entry is not None:
         return _saved_launch(entry, identity, name)
     for directory in sessions.config_dirs():
@@ -1795,7 +1786,7 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
             command = member_launch.codex_command(operation="resume", identity=identity, codex_home=directory)
             return "codex", command.environment, command.arguments
-    raise OSError(f"no transcript for {identity}")
+    raise missing(f"no transcript for {identity}")
 
 
 @dataclass(frozen=True)
@@ -2118,14 +2109,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             original = pane_record.launch(idle_restart.source.pane, row.current_session, foreground.cwd,
                 foreground.process.environment, foreground.arguments, kind=idle_restart.source.kind)
         projected = names.resume(original) if original is not None else None
-        switch = source_switch
-        if (isinstance(pending, code_mode.DirectorOpeningDelivery) and isinstance(switch, code_mode.ResumeConversation)
-                and not isinstance(idle_restart, IdleAgentRestart)):
-            home = pane_launch.config_home(projected, record=record) if projected is not None else row.home
-            reading = code_mode.switch_for(row, home)
-            if isinstance(reading, code_mode.TranscriptUnavailable):
-                raise OSError(" ".join(reading.reason.splitlines()))
-            switch = reading
         test_role = is_test_kind(row.kind)
         if base_kind(row.kind) == "producer":
             if test_role and configuration is None:
@@ -2136,8 +2119,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 environment = configuration.environment(environment)
         elif isinstance(pending, code_mode.PendingDirectorOpening) and original is None:
             kind = "claude"
-            environment = code_mode.launch_environment(row.code_mode, {})
-            arguments = code_mode.launch_form(row.code_mode, row.name, remote_control=True)
+            environment = code_mode.launch_environment(staff.CodeMode(), {})
+            arguments = code_mode.launch_form(staff.CodeMode(), row.name, remote_control=True)
         else:
             kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record,
                                                             configuration=configuration)
@@ -2149,11 +2132,15 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if role != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
                         role, member=row, record=record, session_id=row.current_session, configuration=configuration)]
+        switch = source_switch
         if (kind == "claude" and isinstance(switch, code_mode.ResumeConversation)
                 and isinstance(pending, code_mode.DirectorOpeningDelivery) and not isinstance(idle_restart, IdleAgentRestart)):
-            _place_conversation(row, Path(folder))
-        mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
-                else staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
+            home = pane_launch.config_home(projected, record=record) if projected is not None else row.home
+            switch = code_mode.switch_for(row, home)
+            if isinstance(switch, code_mode.ResumeConversation):
+                _place_conversation(row, Path(folder))
+        mode = (staff.CodeMode() if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
+                or environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
         if row.kind == "session":
             configured = member_launch.LaunchWithoutStaff()
         elif isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
@@ -2227,14 +2214,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(switch, code_mode.CodeModeSwitch):
             if kind != "claude":
                 raise ValueError(f"{row.name}: the Code Mode takeover requires Claude")
-            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(row.code_mode, row.name, remote_control=True)]
+            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(mode, row.name, remote_control=True)]
             source_pane_proof = stop_resume.takeover_source_pane(publication)
             opening = stop_resume.code_mode_opening(row, record, Path(folder), selected_home, switch, source_pane=source_pane_proof)
         elif isinstance(pending, code_mode.PendingDirectorOpening):
             saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
             selector = "--resume" if saved_transcript else "--session-id"
             arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
-                         *code_mode.launch_form(row.code_mode, row.name, remote_control=True)]
+                         *code_mode.launch_form(mode, row.name, remote_control=True)]
             opening = NO_RESTART_MESSAGE
         elif isinstance(opening, PausedRestartNotice):
             opening = opening.for_backend(kind)
@@ -3028,7 +3015,7 @@ def _restart_one(reference: str, why: str) -> str:
         if isinstance(live, herdr.UnknownConversation):
             raise OSError(live.reason)
         if isinstance(live, herdr.StoppedConversation):
-            raise OSError(f"The session has no unique live process. Run agents resume {shlex.quote(row.name)}")
+            raise OSError(f"The session has no unique live process. Run agents resume {staff.command_reference(row)}")
         if len(live.pids) != 1:
             raise OSError("The session has no unique live process")
         pid = live.pids[0]
@@ -3376,9 +3363,9 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 row = current_record.by_id(identity)
                 if row is None or base_kind(row.kind) != "worker" or row.role != staff.KnownWorkerRole(policy.role):
                     changed.add(identity)
-                    role = row.role.value if row is not None and isinstance(row.role, staff.KnownWorkerRole) else "unavailable"
+                    role = row.role.shown if row is not None and isinstance(row.role, staff.KnownWorkerRole) else "unavailable"
                     _anomaly(row or record.rows_by_id[identity],
-                             f"worker role changed from {policy.role} to {role}; worker kept running")
+                             f"worker role changed from {staff.shown_worker_role(policy.role)} to {role}; worker kept running")
         return changed
 
     def stop_holder(holder: staff.StaffRow, previous: Event, recorded: Event) -> tuple[bool, tuple[staff.StaffId, ...]] | None:

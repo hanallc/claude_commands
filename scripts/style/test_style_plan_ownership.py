@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import remove_ledger_guards, ticket_owner_id
 
 import sqlite3
 import unittest
 from contextlib import closing
-from typing import final
+from pathlib import Path
+from typing import cast, final
 from unittest import mock
 
 
 from scripts.style import style_plan, style_proposals
 
 from scripts.lib import berth_board
-from scripts.style import style_footprint, style_ledger
+from scripts.style import style_ledger, style_reader
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -62,11 +63,15 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(code, 0, errors)
         # Check the Python footprint cache separately. Rust selects the ticket.
         edits = style_plan.EditedFiles(self.repo, self.ledger(), style_plan.NoUnitBranch())
-        with mock.patch.object(style_footprint, "token_spans", wraps=style_footprint.token_spans) as reads:
+        with mock.patch.object(style_reader, "read_module_sites", wraps=style_reader.read_module_sites) as reads:
             edits.prepare((probe, gauge))
             self.assertIn("crates/alpha/src/lib.rs", edits.of(probe))
             self.assertIn("crates/alpha/src/lib.rs", edits.of(gauge))
-        self.assertEqual([call.args[0] for call in reads.call_args_list].count("mod gauge;\nmod probe;\nmod render;\n"), 1)
+        # One request reads the shared parent file once, for the two moves.
+        reads.assert_called_once()
+        queries = cast(tuple[Path, list[style_reader.ModuleQuery]], reads.call_args.args)[1]
+        parent, = (query for query in queries if query.path == "crates/alpha/src/lib.rs")
+        self.assertCountEqual([move.old for move in parent.moves], [probe.path, gauge.path])
         self.assertEqual(output.count(f"waiting {issue}: {probe.path} edits crates/alpha/src/render.rs, busy (1 finding)\n"), 1)
         self.assertNotIn(f"waiting {issue}: crates/alpha/src/probe.rs busy", output)
         ticket = self.ledger().ticket_open(ticket_owner_id("names"))[0]
@@ -284,7 +289,9 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.ticket_assign(ticket, "main")
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            put_back = remove_ledger_guards(connection, "guard_ticket_decision")
             _ = connection.execute("UPDATE tickets SET finding_ids='[]' WHERE id=?", (ticket,))
+            put_back()
             _ = connection.execute("UPDATE held_findings SET build_ticket=''")
         self.write(self.sources[0], "pub fn approved_change() {}\n")
         code, message = self.reference_gate(ticket)

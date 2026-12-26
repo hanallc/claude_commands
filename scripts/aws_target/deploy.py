@@ -39,7 +39,6 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
-from scripts.aws_target import gpu_trial_records
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, gate_source, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
 from scripts.aws_target.quota_amounts import REGION as REGION_NAME
@@ -1923,7 +1922,7 @@ class Deployment:
             template = ledger.mapping(cast(object, json.loads(source)))
             definitions = ledger.mapping(template['Parameters'])
             spending = read_settings(self.settings_path)
-            gpu_types = list(machines.listed('gpu', values, list_name='test_machines'))
+            gpu_types = list(machines.grant_types(machines.DeploymentGrant.GPU, values))
             wait_s = conf.read(self.settings_path).whole('stack_wait_timeout_s')
             print('plan guard: home gate stack and scaler credentials passed', flush=True)
             images = ledger.rows(api.call('describe-images', '--image-ids', settings.ami_id), 'Images')
@@ -2009,7 +2008,7 @@ class Deployment:
 
                 pending_probes[region] = plan_run.GateLaunchProbe(deployment, network.image, network.vpc,
                     ledger.text(network.subnets[0], 'id'), regional_outputs.get('GateLaunchTemplate', 'lt-00000000000000000'),
-                    regional_outputs.get('GateSecurityGroup', 'sg-00000000000000000'), tuple(gpu_types),
+                    regional_outputs.get('GateSecurityGroup', 'sg-00000000000000000'), trial_spot_policy(values).types,
                     {'GateAttempt': 'setup-probe', 'GpuSizeTrial': 'setup-probe', 'ExpiresAt': '0',
                      spending.cost_explorer_tag_key: spending.cost_explorer_tag_value},
                     gpu_size_trial.GPU_TRIAL_ARTIFACT_PREFIX + 'setup-probe.json',
@@ -2057,7 +2056,7 @@ class Deployment:
             if size not in cloud_gate.CPU_TRIAL_VCPUS:
                 raise DeploymentRefused(f'{size} is not an extra CPU gate trial type')
             _ = cloud_gate.cpu_trial_policy(values, size)
-        configured = machines.listed('cpu', values)
+        configured = machines.grant_types(machines.DeploymentGrant.STANDARD, values)
         self._require_resource_approval(approve_resources)
         with self._require_account_stack('up --trial-instance-types-only'):
             self._check_credentials()
@@ -2179,13 +2178,13 @@ class Deployment:
             with timings.measure(GateRegionOperation.NETWORK, region, position, len(additional), self.settings_path):
                 networks.append(self.regional_network(api, settings, region))
         trial_policy = trial_spot_policy(values)
-        gpu_types = list(trial_policy.types)
+        gpu_types = list(machines.grant_types(machines.DeploymentGrant.GPU, values))
         hana_caps = values.value('hana_gpu_spot_max_usd_per_hour', hana_placement_adapter.price_caps,
                                  default={}, recover_invalid=False)
-        gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
+        gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in trial_policy.types}
         deployment_id = ledger.text(saved, 'deployment_id')
         parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
-        cpu_types = machines.listed('cpu', values)
+        cpu_types = machines.grant_types(machines.DeploymentGrant.STANDARD, values)
         allow_cpu_gate_images(parameters, partition, cpu_images)
         cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
         transition = parameters.copy()
@@ -2367,7 +2366,7 @@ class Deployment:
         home = regions[0]
         candidates = set(values.words('spot_candidate_regions'))
         subnets = ledger.rows(home, 'subnets')
-        types = gpu_trial_records.string_list(manifest['gpu_instance_types'])
+        types = tuple(caps)
         bucket = ledger.text(manifest, 'bucket')
         deployment_id = ledger.text(manifest, 'deployment_id')
         now = int(self.clock())
@@ -2491,9 +2490,10 @@ class Deployment:
             regional = gate_probe.RegionalCheck
             name = gate_probe.RegionalCheckName
             yield ScalerProbe(regional(name.INSTANCES, api.region), describe_instances)
-            yield ScalerProbe(regional(name.OFFERINGS, api.region), describe_offerings)
-            yield ScalerProbe(regional(name.SPOT_PRICES, api.region), lambda api: api.call('describe-spot-price-history',
-                '--instance-types', *types, '--product-descriptions', 'Linux/UNIX', '--start-time', started))
+            if types:
+                yield ScalerProbe(regional(name.OFFERINGS, api.region), describe_offerings)
+                yield ScalerProbe(regional(name.SPOT_PRICES, api.region), lambda api: api.call('describe-spot-price-history',
+                    '--instance-types', *types, '--product-descriptions', 'Linux/UNIX', '--start-time', started))
             yield ScalerProbe(regional(name.SPOT_QUOTA, api.region), lambda api: spot_quota(api, 'L-3819A6DF'))
             yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES), account_charges)
             deadline = time.monotonic() + retry_timeout
@@ -2691,7 +2691,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
         'GateImageReadRegions': _gate_image_read_regions(candidates),
-        'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
+        'GateInstanceTypes': ','.join(machines.grant_types(machines.DeploymentGrant.STANDARD, values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateGpuBucketArns': ','.join(bucket_arns),
         'GateGpuInputArns': ','.join(arn + '/' + GPU_TRIAL_REQUEST_PREFIX + '*' for arn in bucket_arns),

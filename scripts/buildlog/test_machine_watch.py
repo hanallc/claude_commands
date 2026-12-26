@@ -91,10 +91,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.fake_run))
         _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=30.0))
-        _ = self.enterContext(mock.patch.object(hana_placement, "gpu_setup", side_effect=self.gpu_setup))
+        _ = self.enterContext(mock.patch.object(hana_placement, "open_setup", side_effect=self.open_setup))
         _ = self.enterContext(mock.patch.object(targets, "ssh_target_state", side_effect=self.read_ssh_state))
 
-    def gpu_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
+    def open_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
         return self.gpu
 
     def read_ssh_state(self, _target: object) -> targets.TargetState:
@@ -756,6 +756,22 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.mac_pass(free + notice + 120)
         self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS, "nate"])
 
+    def test_a_second_mac_that_is_away_sends_nothing(self) -> None:
+        """List 2782: another Mac leaves and returns at any time. Waiting steps count only while it answers."""
+        second = target_config.SshTarget("second", "macos", self.root / "config/mac_test.conf")
+        settings = conf.read("build_targets")
+        notice = machine_watch.notice_seconds("second", settings)
+        self.write_alert(START, "unreachable", "", 2)
+        self.ssh_state = targets.Unreachable("failed probe")
+        self.step("waiting", step_record.StepState.WAITING_MAC, ("second",))
+        for now in (START, START + notice, START + 2 * notice):
+            machine_watch.watch_machine(second, self.paths, now, settings)
+        self.assertEqual(self.commands, [])
+        self.ssh_state = targets.Free()
+        for now in (START + 3 * notice, START + 4 * notice):
+            machine_watch.watch_machine(second, self.paths, now, settings)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+
     def test_a_disk_exclusion_with_waiting_steps_is_one_outage(self) -> None:
         """A free, disk and free Mac with waiting steps is one outage and sends one message."""
         notice = self.notice("mac")
@@ -955,6 +971,53 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.mac_pass(placed + notice, "idle", "blocked", 0)
         self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-block-{int(placed)}")
+
+    def test_a_missing_mac_reading_restarts_only_unsent_idle_notices(self) -> None:
+        notice = self.notice("mac")
+        alert = self.paths.mac.state / "alert.json"
+        block = self.paths.mac.mac_state / "block.json"
+        block_notice = self.paths.state / "mac-block.json"
+        for cause, state, bad_block in (
+                ("free", "unreadable", False), ("free", "unreachable", False),
+                ("blocked", "unreadable", False), ("blocked", "unreachable", False),
+                ("blocked", "unreadable", True)):
+            receivers = [OUTAGE_ADDRESS] if cause == "free" else [QUEUE_ADDRESS, "builds"]
+            for sent in (False, True):
+                with self.subTest(cause=cause, state=state, bad_block=bad_block, sent=sent):
+                    if cause == "blocked":
+                        self.idle_block("P15 F11 L0 run", mac_test.NamedShowrunner("builds"))
+                    self.mac_pass(START, "busy", "", 0)
+                    self.commands.clear()
+                    self.mac_pass(START, "idle", cause, 3)
+                    if sent:
+                        self.mac_pass(START + notice, "idle", cause, 3)
+                    before = receivers if sent else []
+                    self.assertEqual(self.receivers(), before)
+                    if bad_block:
+                        _ = block.write_text("{")
+                    idle = mac_idle.read_record(alert)
+                    lost = START + (notice if sent else 0) + 60
+                    for now in (lost, lost + HOUR):
+                        self.write_alert(now, state, "", 0, lost)
+                        mac_idle.write_record(alert, {**mac_idle.read_record(alert), "continuing_outage": idle})
+                        self.watch("mac", now)
+                    if bad_block:
+                        self.idle_block("P15 F11 L0 run", mac_test.NamedShowrunner("builds"))
+                        if sent:
+                            self.assertEqual(mac_idle.read_record(block_notice)["since"], START)
+                    recovered = lost + HOUR + 60
+                    start = lost + HOUR if cause == "blocked" else recovered
+                    for now in (recovered, start + notice - 1):
+                        self.mac_pass(now, "idle", cause, 3)
+                    self.assertEqual(self.receivers(), before)
+                    if sent and cause == "free":
+                        self.assertEqual(machine_watch.read_notice(self.paths.state / "mac.json"),
+                                         machine_watch.SavedNotice(since=START, sent=True,
+                                                                   kind=machine_watch.NoticeKind.MESSAGE))
+                    self.mac_pass(start + notice, "idle", cause, 3)
+                    self.assertEqual(self.receivers(), receivers)
+                    if cause == "free":
+                        self.assertEqual(self.option("--key"), f"machine-watch-mac-{int(START if sent else start)}")
 
     def test_a_new_idle_block_sends_again(self) -> None:
         notice = self.notice("mac")

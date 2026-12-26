@@ -42,6 +42,8 @@ CLI = Path(__file__).with_name("cli.py")
 TESTDATA = Path(__file__).with_name("testdata")
 STAMP = "2026-10-02T12:00:00.000Z"
 FIXTURE_INDEX_SQL = "CREATE INDEX IF NOT EXISTS fixture_index ON steps (status)"
+UNHASHED_INDEX_NAMES = ["calls_first_event", "gate_modules_passing_history", "gate_runs_cloud_files",
+                        "gate_runs_passing_history", "steps_cost_window", "steps_first_event", "tests_failed"]
 SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 Record = dict[str, object]
 _TEST_LOG = tempfile.TemporaryDirectory(prefix="buildlog-tests-")
@@ -341,6 +343,11 @@ def configure_cleanup(test: unittest.TestCase, root: Path) -> Path:
     return config
 
 
+class OlderSshAttempt(recorder.SshAttempt):
+    """A saved attempt from the time when the record had a slot."""
+    slot: int
+
+
 class IndexTests(unittest.TestCase):
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     host_file: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -361,7 +368,7 @@ class IndexTests(unittest.TestCase):
         old_columns = [column for column in columns if column[0] != "vcpus"]
         with mock.patch.dict(index.TABLES, {"gate_runs": (old_columns, key, description)}), \
                 mock.patch.object(index, "SCHEMA_VERSION", index.SCHEMA_VERSION - 1), \
-                mock.patch.object(index, "GATE_HISTORY_INDEXES", ()), \
+                mock.patch.object(index, "UNHASHED_INDEXES", ()), \
                 mock.patch.object(index, "GATE_RUN_COLUMNS", old_columns):
             self.assertEqual(index.update(), 2)
             old_path = index.index_path()
@@ -641,14 +648,14 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
                          [index.index_path_in(self.root).name, "2", "2"])
 
-    def test_update_adds_gate_history_indexes_to_the_existing_file(self) -> None:
+    def test_update_adds_unhashed_indexes_to_the_existing_file(self) -> None:
         self.write(self.host_file, step("retained"))
-        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+        with mock.patch.object(index, "UNHASHED_INDEXES", ()):
             self.assertEqual(index.update(), 1)
         path = index.index_path_in(self.root)
         inode = path.stat().st_ino
         marks = self.rows("SELECT path, offset, marks FROM files")
-        self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"), [])
+        self.assertEqual(self.unhashed_indexes(), [])
 
         self.assertEqual(index.update(), 0)
 
@@ -656,12 +663,11 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(path.stat().st_ino, inode)
         self.assertEqual(self.rows("SELECT path, offset, marks FROM files"), marks)
         self.assertEqual(self.ids(), ["retained"])
-        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
-                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
+        self.assertEqual(self.unhashed_indexes(), UNHASHED_INDEX_NAMES)
 
-    def test_a_shared_refresh_from_an_old_updater_installs_gate_history_indexes(self) -> None:
+    def test_a_shared_refresh_from_an_old_updater_installs_unhashed_indexes(self) -> None:
         self.write(self.host_file, step("first"))
-        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+        with mock.patch.object(index, "UNHASHED_INDEXES", ()):
             self.assertEqual(index.update(), 1)
         path = index.index_path_in(self.root)
         inode = path.stat().st_ino
@@ -671,7 +677,7 @@ class IndexTests(unittest.TestCase):
         def lock_after_old_update(root: Path) -> Generator[None]:
             self.write(self.host_file, step("first"), step("second"))
             with (mock.patch.object(index, "update_lock_in", real_lock),
-                  mock.patch.object(index, "GATE_HISTORY_INDEXES", ())):
+                  mock.patch.object(index, "UNHASHED_INDEXES", ())):
                 self.assertEqual(index.update(), 1)
             with (real_lock(root),
                   mock.patch.object(index, "open_for_update", side_effect=AssertionError("Shared refresh reads no logs"))):
@@ -683,8 +689,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(path.stat().st_ino, inode)
         self.assertEqual(self.ids(), ["first", "second"])
         self.assertEqual(index.read_counts_in(self.root), index.ReadCounts(path.name, 2, 2))
-        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
-                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
+        self.assertEqual(self.unhashed_indexes(), UNHASHED_INDEX_NAMES)
 
     def test_a_waiting_update_reads_lines_written_after_an_earlier_update_started(self) -> None:
         self.write(self.host_file, step("first"))
@@ -1289,13 +1294,17 @@ class IndexTests(unittest.TestCase):
     def rows(self, sql: str, *parameters: object) -> list[tuple[object, ...]]:
         return rows(sql, *parameters)
 
+    def unhashed_indexes(self) -> list[object]:
+        return [row[0] for row in self.rows("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+                if row[0] in UNHASHED_INDEX_NAMES]
+
     def ids(self) -> list[object]:
         return [row[0] for row in self.rows("SELECT id FROM steps ORDER BY id")]
 
     def test_local_success_preserves_earlier_ssh_loss_and_original_queue_time(self) -> None:
         recorder.ssh_attempt({
             "call_id": "fallback", "target": "aws", "repo_identity": "github.com/team/hana",
-            "queued_at": 100.0, "departed_at": 140.0, "slot": 3, "outcome": "lost",
+            "queued_at": 100.0, "departed_at": 140.0, "outcome": "lost",
             "completion": "missing", "cleanup": "unconfirmed", "unresolved_count": None,
             "evidence_at": 145.0,
         })
@@ -1305,9 +1314,9 @@ class IndexTests(unittest.TestCase):
         _ = index.update()
 
         self.assertEqual(self.rows("SELECT target, status FROM calls WHERE id = 'fallback'"), [("natedev", 0)])
-        query = ("SELECT call_id, target, repo_identity, queued_at, departed_at, slot, outcome, "
+        query = ("SELECT call_id, target, repo_identity, queued_at, departed_at, outcome, "
                  + "completion, cleanup, unresolved_count, evidence_at FROM ssh_attempts")
-        expected = [("fallback", "aws", "github.com/team/hana", 100.0, 140.0, 3, "lost",
+        expected = [("fallback", "aws", "github.com/team/hana", 100.0, 140.0, "lost",
                      "missing", "unconfirmed", None, 145.0)]
         self.assertEqual(self.rows(query), expected)
         self.assertEqual(index.update(), 0)
@@ -1318,7 +1327,7 @@ class IndexTests(unittest.TestCase):
         for outcome, count in (("passed", None), ("failed", 2)):
             recorder.ssh_attempt({
                 "call_id": outcome, "target": "aws", "repo_identity": "github.com/team/hana",
-                "queued_at": 100.0, "departed_at": 140.0, "slot": 2, "outcome": outcome,
+                "queued_at": 100.0, "departed_at": 140.0, "outcome": outcome,
                 "completion": "confirmed", "cleanup": "unconfirmed", "unresolved_count": count,
                 "evidence_at": 151.0,
             })
@@ -1331,14 +1340,15 @@ class IndexTests(unittest.TestCase):
             [("failed", "confirmed", "unconfirmed", 2, "integer", 151.0),
              ("passed", "confirmed", "unconfirmed", None, "null", 151.0)])
 
-    def test_each_ssh_attempt_keeps_its_target_slot_and_evidence(self) -> None:
+    def test_each_ssh_attempt_keeps_its_target_older_slot_and_evidence(self) -> None:
         for target, slot, outcome in (("mac", 1, "declined"), ("aws", 4, "passed")):
-            recorder.ssh_attempt({
+            older: OlderSshAttempt = {
                 "call_id": "one-call", "target": target, "repo_identity": "github.com/team/hana",
                 "queued_at": 100.0, "departed_at": 140.0 + slot, "slot": slot, "outcome": outcome,
                 "completion": "confirmed" if outcome == "passed" else "missing",
                 "cleanup": "confirmed", "unresolved_count": 0, "evidence_at": 150.0 + slot,
-            })
+            }
+            recorder.ssh_attempt(older)
 
         _ = index.update()
 
@@ -1370,7 +1380,7 @@ class IndexTests(unittest.TestCase):
                    step("local-evidence", call_id="local-call", repo_identity=identity))
         recorder.ssh_attempt({
             "call_id": "ssh-call", "target": "mac", "repo_identity": identity,
-            "queued_at": 100.0, "departed_at": 140.0, "slot": 1, "outcome": "passed",
+            "queued_at": 100.0, "departed_at": 140.0, "outcome": "passed",
             "completion": "confirmed", "cleanup": "confirmed", "unresolved_count": 0,
             "evidence_at": 150.0,
         })

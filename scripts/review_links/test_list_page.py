@@ -1,7 +1,6 @@
 """Test The List page with private records and a real browser."""
 from __future__ import annotations
 import base64
-import hashlib
 import html
 import io
 import json
@@ -11,8 +10,11 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
-from collections.abc import Callable, Generator
+import zlib
+from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -26,7 +28,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     followers, delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
-    repeat_rule, showrunners, staff, the_list, update_registration, workflow,
+    repeat_rule, showrunners, staff, the_list, update_registration, workflow, session_pane,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -34,22 +36,197 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import session_send
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
     console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
-    change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
-    review_page,
+    change_browser, change_page, new_item_dialog, page_version, question_record, reply_proofs, review_events, review_items,
+    review_link, review_page, review_submissions, staff_names,
 )
-from scripts.review_links.browser_test_support import Chrome, firefox_probe_results
+from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, LAYOUT_PROOF_FONT, without_scripts,
-    DELIVERED_SEEN_FETCH_STUB, complete_studio_detail,
+    DELIVERED_SEEN_FETCH_STUB, complete_studio_detail, sequence_numbers, sequence_section,
 )
 from scripts.worktree import worktree_records, worktrees
+
+
+# The read of the current detail of L1 waits for release(). The page shows the kept copy until then.
+FIELD_IN_USE = r"""
+ const released=new Promise(resolve=>{window.release=resolve;});
+ const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
+ window.fetch=async(url,options)=>{
+  if(query(url).get('detail')==='1' && query(url).get('item').endsWith('/L1') && !query(url).has('copy')) await released;
+  return read(url,options);
+ };
+ window.card=()=>{
+  const open=document.querySelector('[data-list-linked-overlay] [data-list-item]') ?? row(1);
+  return recordDetails(open);
+ };
+ window.old=()=>card().querySelector('[data-old-detail]');
+ window.type=(field,text)=>{
+  if(document.activeElement!==field()) throw new Error('The field has no cursor.');
+  document.execCommand('insertText',false,text);
+ };
+ window.pause=JSON.parse(document.querySelector('[data-page-status]').dataset.statusOptions).typingQuietSeconds*1000+500;
+"""
+
+OPEN_LINKED_CARD = r"""
+ await openRow(row(2));
+ recordDetails(row(2)).querySelector('[data-sequence-number="1"] [data-list-linked-card]').click();
+"""
+LINKED_CARD_IS_READY = ("document.querySelector('[data-list-linked-overlay] [data-list-item]') && !old()"
+                        + " && card().querySelector('[data-sequence-add]')")
+# window.used gives the field in the current detail, and window.field is the element that nate uses.
+FIELD_STAYS = r"""
+ for(const end=performance.now()+pause;performance.now()<end && field.isConnected;)
+  await new Promise(resolve=>setTimeout(resolve,50));
+ if(used()!==field || document.activeElement!==field) throw new Error('The new detail replaced the field in use.');
+"""
+# The add box is open in the step of L2. It has words and does not have the cursor.
+WORDS_IN_ADD_BOX = r"""
+ card().querySelector('[data-sequence-number="2"]').closest('.sequence-step').querySelector('[data-sequence-add="related"]').click();
+ window.used=()=>card().querySelector('[data-link-add-input]');
+ window.field=used();
+ type(used,'#2');
+ field.blur();
+"""
+WORDS_MOVED = ("used() && used()!==field && used().value==='#2' && used().checkVisibility()"
+               + """ && used().closest('.sequence-step').querySelector('[data-sequence-number="2"]')"""
+               + """ && used().closest('.sequence-step').querySelector('[data-sequence-add="related"][aria-expanded="true"]')""")
+
+MESSAGE_BOX = "window.box??=()=>card()?.querySelector('[data-feedback-form] textarea[name=words]');"
+# Type words in window.box and paste a picture.
+PASTE_PICTURE = r"""
+ const field=box();
+ field.focus();
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const clipboardData=new DataTransfer();
+ clipboardData.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+ field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ field.setSelectionRange(4,4);
+"""
+# window.box gives the box with the picture, and window.caretBox gives the box with the caret. Each is the message box if the test sets no other.
+# The upload starts here and ends when the test calls savePicture().
+UPLOAD_STARTS = r"""
+ window.limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+""" + MESSAGE_BOX + r"""
+ window.caretBox??=box;
+ window.caret=()=>document.activeElement===caretBox() ? caretBox().selectionStart : 'not in the box';
+ const send=window.fetch;
+ // The attribute lets until see the start.
+ window.fetch=(path,options)=>path!=='/console/pasted-image' ? send(path,options) : new Promise(done=>{
+  window.uploadSignal=options.signal;
+  window.uploadCount=(window.uploadCount ?? 0)+1;
+  window.failPicture=status=>done(new Response(null,{status}));
+  // The result ends when the page has read the answer.
+  window.savePicture=()=>new Promise(read=>done({ok:true,json:async()=>{
+   setTimeout(read);
+   return {path:'/pictures/0123456789abcdef0123.png'};
+  }}));
+  document.body.dataset.uploadStarted='';
+ });
+""" + PASTE_PICTURE + r"""
+ await until(()=>window.savePicture,limit(()=>'The upload does not start.'));
+ check(card().querySelector('[data-upload=pending]') && !uploadSignal.aborted,'The card does not show the upload.');
+"""
+# The test starts the next try of the upload with nextTry(). The result of pictureIsMarked() ends when the page marks the picture.
+NEXT_TRY_WAITS = r"""
+ const wait=window.setTimeout.bind(window);
+ window.setTimeout=(run,delay,...rest)=>delay===5000 ? (window.nextTry=run,0) : wait(run,delay,...rest);
+ window.pictureIsMarked=tile=>new Promise(done=>new MutationObserver(done).observe(tile,{attributes:true,attributeFilter:['data-reason']}));
+"""
+# The card is in the dialog. Its row in the List is closed, so no box of the item stays on the page.
+CARD_LEAVES = r"""
+ const left=box(),returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await Promise.race([returned,limit(()=>{throw new Error('The page does not return from the dialog.');})]);
+ check(!left.isConnected,'The card stays on the page.');
+ check(!box(),'The page still has a message box for the item.');
+"""
+NEXT_CARD_OPENS = r"""
+ row(1).querySelector('.list-toggle').click();
+ await until(()=>box() && !old(),limit(()=>'The next card does not open.'));
+"""
+# window.box gives the instruction box. It is on the page only while the Later picker is open.
+INSTRUCTION_BOX = r"""
+ window.limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+ window.box=()=>card()?.querySelector('[data-schedule-words]');
+"""
+PICKER_OPENS = r"""
+ const form=card().querySelector('[data-feedback-form]');
+ form.querySelector('[data-later-toggle]').click();
+ if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ await until(box,limit(()=>'The Later picker does not open.'));
+"""
+# Item 1 has a question. The picture goes in its card.
+QUESTION_BOX = r"""
+ window.card=()=>recordDetails(row(1));
+ window.box=()=>card()?.querySelector('[data-studio-question-card] [data-review-form] textarea[name=feedback]');
+ await openRow(row(1));
+ await until(box,new Promise(done=>setTimeout(done,4500)).then(()=>'The question card does not load.'));
+"""
+QUESTION_LEAVES = r"""
+ const message=()=>card()?.querySelector('[data-feedback-form] textarea[name=words]');
+ window.postMessage('console-shown',location.origin);
+ await until(()=>message() && !box(),limit(()=>'The question leaves, but the item has no message with its draft.'));
+"""
+# NEW_CONTENT is the text that only the new detail has.
+UPLOAD_STAYS = r"""
+ const newDetail=()=>Boolean(card()?.textContent.includes(NEW_CONTENT));
+ const saw=()=>' The card shows '+JSON.stringify({newDetail:newDetail(),uploadStopped:uploadSignal.aborted,
+  pendingPictures:card()?.querySelectorAll('[data-upload=pending]').length,words:box()?.value,caret:caret()})+'.';
+ await until(()=>newDetail() && box(),limit(()=>'The card does not show the new detail during the upload.'+saw()));
+ check(!uploadSignal.aborted && card().querySelectorAll('[data-upload=pending]').length===1,'The new detail stopped the upload.'+saw());
+ check(box()?.value==='Keep the delivery note.','The new detail lost the words.'+saw());
+ check(caret()===4,'The new detail moved the caret.'+saw());
+ savePicture();
+ await until(()=>card().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),
+  limit(()=>'The card lost the picture.'+saw()));
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The box lost the picture or the words.'+saw());
+ check(!card().querySelector('[data-upload]'),'The saved picture still shows as an upload.'+saw());
+ check(newDetail(),'The save removed the new detail.'+saw());
+ check(caret()===4,'The save moved the caret.'+saw());
+"""
+
+# window.ask sends a question from a form of a row. window.line gives the reasons above the rows.
+# window.reply gives the reply to the next question with the words "Which totals?".
+ASK_FROM_A_ROW = r"""
+ window.questionCard='[data-studio-question-card] [data-review-form]';
+ window.itemForm='[data-feedback-form]';
+ window.line=()=>document.querySelector('[data-hidden-action-status]').textContent;
+ window.shown=number=>Boolean(row(number)?.getClientRects().length);
+ window.undoButton=()=>document.querySelector('[data-send-undo] button');
+ window.ask=async(number,selector,words,action='question')=>{
+  const form=()=>recordDetails(row(number))?.querySelector(selector);
+  await until(()=>{
+   if(!row(number)) return false;
+   if(!recordIsOpen(row(number))) row(number).querySelector('.list-toggle').click();
+   return form() && !form().dataset.sending && !recordDetails(row(number)).querySelector('[data-old-detail]');
+  });
+  const {elements}=form(),field=elements.feedback ?? elements.words;
+  field.value=words;field.dispatchEvent(new Event('input',{bubbles:true}));
+  form().querySelector('[value="'+action+'"]').click();
+ };
+ const send=window.fetch;
+ window.reply=null;
+ window.fetch=(url,options)=>{
+  const body=options?.method==='POST' && reply ? new URLSearchParams(options.body) : null;
+  if(!body || (body.get('feedback') || body.get('words'))!=='Which totals?') return send(url,options);
+  const answer=reply;
+  window.reply=null;
+  return answer;
+ };
+"""
+
+ADD_BOX_IS_CLOSED = ("used() && used().closest('[data-link-add]').hidden && !used().value"
+                     + """ && !card().querySelector('[data-sequence-add][aria-expanded="true"]')""")
 
 
 class ListPageTests(ListPageFixture):
@@ -176,11 +353,11 @@ class ListPageTests(ListPageFixture):
                 self.assertFalse(rows[f"{MORTY.id}/{match.id}"])
                 self.assertTrue(rows[f"{MORTY.id}/{other.id}"])
         request_detail = self.render_sequence_detail(request)
-        self.assertIn("The next item starts when all items before it are Ready.", request_detail)
+        self.assertIn("The next step starts when all items before it are Ready.", request_detail)
         self.assertIn("<dt>My turn</dt><dd>Choose a layout.</dd>", request_detail)
         saved = list_page.action_state(MORTY.id, bug, status=change_page.DeliveryStatus(root), include_detail=True,
                                        top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
-        self.assertIn("The next item starts when all items before it are Ready.", saved.get("detail_html", ""))
+        self.assertIn("The next step starts when all items before it are Ready.", saved.get("detail_html", ""))
 
         with patch.object(workflow, "read", wraps=workflow.read) as reads:
             detail = self.render_sequence_detail(question)
@@ -207,6 +384,10 @@ class ListPageTests(ListPageFixture):
             self.assertNotIn("Make it a work item", detail)
             self.assertEqual(re.findall(r'value="turn-into" data-target="(.*?)"', detail), expected)
             self.assertIn("Write the plan document first, then approve it.", detail)
+        old = replace(question, state=list_records.ItemState.CLOSED, closed=NOW, closing_words="Same request as item 156.",
+                      item_type=list_records.ItemType.QUESTION, native_question=list_records.NoQuestionItem.ORDINARY,
+                      conversation=None)
+        self.assertIn("Turn into ▾", self.render_sequence_detail(old))
         fields = self.fields(study, "turn-into", target="Plan")
         _, state = list_page.save_action(root, urlencode(fields), include_detail=True)
         assert state is not None
@@ -265,6 +446,205 @@ class ListPageTests(ListPageFixture):
   check(form.elements.words.value==='Keep this draft','draft '+target);
  }
 """, add_item=False, open_number=item.number)
+
+    def test_browser_each_action_leaves_the_list_at_the_press(self) -> None:
+        states, types, marks = list_records.ItemState, list_records.ItemType, list_records.ItemMark
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        other = self.add("Read the other item")
+        question = self.answered_list_question()
+        report = self.add("Check the menu", states.DELIVERED, item_type=types.BUG)
+        paused = self.add("Resume the work", marks=frozenset({marks.PAUSED}))
+        request = self.add("Choose the width", marks=frozenset({marks.NEEDS_ME}))
+        start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Check the time.")
+        later = the_list.add(MORTY.id, "Check the time", owner=OWNER.id, source="nate",
+                             changes={"state": states.SCHEDULED, "schedule": start})
+        bug = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate",
+                           changes={"item_type": types.BUG, "state": states.NEW}, mockup=list_design.MockupChoice.FIRST)
+        actions = [
+            ("tell", "", request, "needs-me", "Use the wide layout."),
+            ("turn-into", "Task", question, "answered", ""),
+            ("turn-into", "Bug", question, "answered", ""),
+            ("work-on-now", "", bug, "new", ""),
+            ("add-to-queue", "", bug, "new", ""),
+            ("unpause", "", paused, "paused", ""),
+            ("schedule", "", later, "scheduled", ""),
+            ("unschedule", "", later, "scheduled", ""),
+            ("start-now", "", later, "scheduled", ""),
+            ("works", "", report, "delivered", ""),
+        ]
+        cases = json.dumps([(action, target, item.number, chip, words) for action, target, item, chip, words in actions])
+        self.browser_action_sequence("const cases=" + cases + r""";
+ const numbered=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+ const count=chip=>Number(document.querySelector('#filter-show-'+chip).dataset.filterCount);
+ const status=()=>document.querySelector('[data-hidden-action-status]').textContent;
+ const open=async item=>{
+  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(item).querySelector('[data-feedback-form]'));
+  return recordDetails(item).querySelector('[data-feedback-form]');
+ };
+ // Without Undo, a schedule change and Works also wait for the save.
+ row.closest('[data-list]').dataset.undoEnabled='false';
+ for(const [action,target,number,chip,words] of cases){
+  const item=numbered(number),name=action+' '+target;
+  show(chip);
+  const box=await open(item),before=count(chip),posts=requests.length;
+  if(words){
+   box.elements.words.value=words;
+   box.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  const value={schedule:'park',unschedule:'unpark'}[action] ?? action;
+  const button=box.querySelector(target ? '[data-target="'+target+'"]' : '[value="'+value+'"]');
+  box.requestSubmit(button);
+  check(requests.length===posts+1 && requests.at(-1).get('action')===action,name+' starts one save.');
+  check(item.hidden,name+' leaves the list at the press.');
+  check(count(chip)===before-1,name+' changes the count at the press.');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  show('all');
+  await open(row);
+  check(item.hidden && count(chip)===before-1,name+' stays away during the save.');
+  const reason='Cannot save '+name;
+  finishPost({reason});
+  await waitForAction(()=>!item.hidden && !box.dataset.sending);
+  check(status().includes('Item '+number+': '+reason),name+' shows the reason with a different item open: '+status());
+  check(count(chip)===before,name+' returns the count.');
+  show(chip);
+  const back=await open(item);
+  check(!item.hidden && back.textContent.includes(reason),name+' returns the item with the reason.');
+  check(back.elements.words.value===words,name+' keeps the words.');
+ }
+ const [,,number]=cases.find(([action])=>action==='unpause'),item=numbered(number);
+ show('paused');
+ submit('unpause',await open(item));
+ show('all');
+ await open(row);
+ finishPost({status:200,applied:false,reason:'The item is not paused.'});
+ await waitForAction(()=>!item.hidden);
+ check(status().includes('Item '+number+': The item is not paused.'),'An action that did not apply shows its reason: '+status());
+""", add_item=False, open_number=other.number, reduced_motion=True)
+
+    def test_browser_action_keeps_the_item_for_its_other_work(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        paused = self.add("Resume the work", marks=frozenset({list_records.ItemMark.PAUSED}))
+        _ = the_list.ask_question(MORTY.id, paused.id, OWNER, "Which width?", waits=True, request="width")
+        self.browser_action_sequence(r"""
+ check(row.dataset.workQuestion==='true','The item has an open question.');
+ const count=chip=>document.querySelector('#filter-show-'+chip).dataset.filterCount;
+ const words=form.elements.words;
+ const fail=async()=>{
+  finishPost({reason:'Disk full.'});
+  await waitForAction(()=>!form.dataset.sending);
+ };
+ for(const [filter,stays] of [['question',true],['paused',false]]){
+  show(filter);
+  if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+  submit('unpause');
+  check(row.hidden!==stays,'Unpause in '+filter+': the question '+(stays ? 'keeps' : 'does not keep')+' the item.');
+  await fail();
+  check(!row.hidden && count(filter)==='1','The failed Unpause returns the item in '+filter+'.');
+ }
+ show('question');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ row.dataset.needsMe='true';row.dataset.replyChip='needs-me';
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell');
+ check(!row.hidden && count('question')==='1' && row.dataset.replyChip==='answering' && !words.getClientRects().length,
+  'A Tell keeps the item for its question and shows Answering.');
+ await fail();
+ check(row.dataset.replyChip!=='answering' && words.value==='Use the wide layout.' && words.getClientRects().length,
+  'The failed Tell returns the words.');
+""", add_item=False, open_number=paused.number, reduced_motion=True)
+        bug = self.add("Fix the view", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        self.browser_action_sequence(r"""
+ form.elements.words.value='Keep this draft';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ show('new');
+ submit('work-on-now');
+ check(!row.hidden && row.getClientRects().length && form.elements.words.value==='Keep this draft',
+  'The item stays for the words that are not sent.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+""", add_item=False, open_number=bug.number, reduced_motion=True)
+
+    def test_browser_mockup_choice_keeps_the_item_in_new(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        bug = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate", mockup=list_design.MockupChoice.FIRST,
+                           changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW})
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-new').dataset.filterCount;
+ show('new');
+ const chip=form.querySelector('[value="choose-mockup"]:not([aria-pressed="true"])');
+ form.requestSubmit(chip);
+ check(requests.at(-1).get('action')==='choose-mockup' && chip.getAttribute('aria-pressed')==='true','The press shows the choice.');
+ check(!row.hidden && row.getClientRects().length && count()==='1','The item and its count stay in New.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+ check(chip.getAttribute('aria-pressed')==='false' && row.textContent.includes('Disk full.'),'A failure returns the earlier choice.');
+""", add_item=False, open_number=bug.number, reduced_motion=True)
+
+    def test_browser_task_shows_working_when_the_item_stays(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        question = self.answered_list_question()
+        self.browser_action_sequence(r"""
+ const pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+ const before=[row.dataset.state,pill()];
+ form.elements.words.value='Keep this draft';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.requestSubmit(form.querySelector('[data-target="Task"]'));
+ check(!row.hidden && row.dataset.state==='Working' && pill()!==before[1],'The item stays and shows Working: '+pill());
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+ check(row.dataset.state===before[0] && pill()===before[1],'A failure returns the earlier state: '+pill());
+""", add_item=False, open_number=question.number, reduced_motion=True)
+
+    def test_browser_tell_undo_during_the_save_returns_the_item(self) -> None:
+        item = self.add("Choose the width", marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const listFetch=window.fetch;
+ let hold,undos=0;
+ window.fetch=async(path,options={})=>{
+  if(String(path).endsWith('/undo')){undos++;return Response.json({outcome:'undone'});}
+  if(options.method==='POST' && !hold) return new Promise(resolve=>{hold=()=>resolve(
+   Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));});
+  return listFetch(path,options);
+ };
+ const words=form.elements.words;
+ words.value='Use the wide layout.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ show('needs-me');
+ form.requestSubmit(form.querySelector('[value="tell"]'));
+ check(row.hidden && count()==='0','Tell leaves the list before the server holds it.');
+ hold();
+ const undo=()=>top.document.querySelector('[data-send-undo] button');
+ await waitForAction(undo);
+ check(row.hidden && count()==='0','Tell stays away during Undo.');
+ undo().click();
+ await waitForAction(()=>!row.hidden && !form.dataset.sending);
+ check(undos===1 && count()==='1' && words.value==='Use the wide layout.','Undo returns the item, its count and its words.');
+""", add_item=False, open_number=item.number, reduced_motion=True)
+
+    def test_browser_refused_answer_does_not_hold_the_next_answer(self) -> None:
+        self.browser_two_question_sequence(r"""
+ show('question');
+ answer('W1')({status:200,applied:false,words_saved:true,reason:'The question was withdrawn.',item_state:'Working',unread:'false',work_question:'true'});
+ await waitForAction(()=>reply('W1')?.textContent.includes('The question was withdrawn.'));
+ answer('W2');
+ check(row.hidden,'The item leaves after the answer to its last open question.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!row.hidden);
+ // All keeps the item, so the refused box takes a second answer while the other answer waits.
+ const count=()=>document.querySelector('#filter-show-question').dataset.filterCount;
+ show('all');
+ const failLast=answer('W2');
+ answer('W1')({status:200,applied:false,words_saved:true,reason:'The answer came late.',item_state:'Working',unread:'false',work_question:'true'});
+ await waitForAction(()=>reply('W1')?.textContent.includes('The answer came late.'));
+ const failAgain=answer('W1');
+ check(count()==='0','The second answer in the refused box takes the item out of the count.');
+ failAgain({reason:'Disk full.'});
+ await waitForAction(()=>reply('W1').textContent.includes('Disk full.'));
+ check(count()==='1','The failed second answer returns the question to the count: '+count());
+ failLast({reason:'Disk full.'});
+""")
 
     def test_queued_task_shows_the_wait_without_a_blocked_mark(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
@@ -330,7 +710,7 @@ class ListPageTests(ListPageFixture):
                     group = sequence
                     if item is one or item is follower:
                         group = sequence_section(self.render_sequence_detail(limit if item is one else plan))
-                    box = group.find(f"ol/li/ol/li[@data-sequence-number='{item.number}']")
+                    box = group.find(f".//ol[@class='sequence-line']/li/ol/li[@data-sequence-number='{item.number}']")
                     assert box is not None
                     self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), pill)
                     self.assertEqual(box.findtext("div[@class='sequence-start']/small", ""),
@@ -680,6 +1060,95 @@ class ListPageTests(ListPageFixture):
                         self.assertNotEqual(the_list.main(args), 0)
                     self.answer_studio_question(saved)
 
+    def test_a_question_goes_to_the_producer_when_its_reader_left_the_staff(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for stop in ("before the send", "retry", "between the saves"):
+            with (self.subTest(stop=stop), patch.object(session_pane, "session_place"),
+                  patch.object(change_page, "send_question", return_value=question_outcome()) as send):
+                status = change_page.DeliveryStatus(root)
+                item = self.add("Check the view", owner=OWNER.id)
+                with patch.object(staff, "authority_snapshot", return_value=staff.snapshot()):
+                    _ = the_list.move_open_producer(MORTY.id, item.id, MORTY.id, DWIGHT.id, source="morty")
+                item = list_records.load(MORTY.id, item.id)
+                body = urlencode(self.fields(item, "question", words="Which views are available?"))
+                first = list_page.submit(root, body, status)
+                assert isinstance(first, list_page.ListQuestionDelivery)
+                question, = list_records.load(MORTY.id, item.id).questions
+                reader = question.recipient_id(MORTY.id)
+                self.assertEqual(reader, DWIGHT.id)
+                left = staff.StaffSnapshot(tuple(row for row in staff.snapshot().rows if row.id != reader))
+                partial = replace(left, completeness=staff.StaffCompleteness.INCOMPLETE)
+                if stop == "retry":
+                    send.return_value = question_outcome("refused", "Offline")
+                    with patch.object(change_page, "send_to_staff"), patch.object(staff, "snapshot", return_value=partial):
+                        _ = list_page.deliver_with_outcome(first)
+                    question, = list_records.load(MORTY.id, item.id).questions
+                    self.assertEqual(question.recipient_id(MORTY.id), reader, "An incomplete staff read moves no question.")
+                    send.return_value = question_outcome()
+                    send.reset_mock()
+                with patch.object(staff, "snapshot", return_value=left):
+                    if stop == "retry":
+                        change_page.resend_questions(status)
+                    elif stop == "between the saves":
+                        with patch.object(change_page, "advance_question_attempt", side_effect=SystemExit), self.assertRaises(SystemExit):
+                            list_page.deliver(first)
+                        send.assert_not_called()
+                        change_page.recover_pending(change_page.DeliveryStatus(root))
+                    else:
+                        list_page.deliver(first)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], MORTY.id)
+                self.assertIn("Which views are available?", cast(str, send.call_args.args[1]))
+                question, = list_records.load(MORTY.id, item.id).questions
+                self.assertEqual(question.recipient_id(MORTY.id), MORTY.id)
+
+    def test_an_unconfirmed_question_back_goes_again_until_it_arrives(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\ndelivery_timeout=40\ncaller_margin_seconds=15\n")
+        stopped = subprocess.TimeoutExpired("send.py", 55)
+        unconfirmed = subprocess.CompletedProcess([], 5, "PENDING: no receipt", "")
+        sent = subprocess.CompletedProcess([], 0, "SENT: ok", "")
+        for case, first_result in (("stopped", stopped), ("unconfirmed", unconfirmed), ("server start", stopped), ("second press", stopped)):
+            with self.subTest(case=case):
+                status = change_page.DeliveryStatus(root)
+                item = self.add("Check the view")
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=True, request="view")
+                detail = self.render_sequence_detail(list_records.load(MORTY.id, item.id))
+                form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+                fields = {match[1]: html.unescape(match[2]) for match in
+                          re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                body = urlencode(dict(fields, action="question", words="Which views are available?"))
+                first = list_page.submit(root, body, status)
+                assert isinstance(first, list_page.ListQuestionDelivery)
+                assert isinstance(first.delivery, change_page.PageQuestionSend)
+                path = status.path(first.delivery.page, first.delivery.row)
+                wire = Mock(side_effect=[first_result, stopped, sent])
+                with patch.object(session_send, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+                    list_page.deliver(first)
+                    self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.UNKNOWN)
+                    if case == "server start":
+                        # A new server process has no list of unsent questions.
+                        change_page._unsent_questions.clear()  # pyright: ignore[reportPrivateUsage]
+                        status = change_page.DeliveryStatus(root)
+                        change_page.recover_pending(status)
+                        list_page.recover_pending(root)
+                    else:
+                        if case == "second press":
+                            list_page.deliver(list_page.submit(root, body, status))
+                            self.assertEqual(wire.call_count, 1)
+                        change_page.resend_questions(status)
+                    self.assertEqual(wire.call_count, 2)
+                    for _ in range(2):
+                        change_page.resend_questions(status)
+                self.assertEqual(wire.call_count, 3)
+                self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+                commands = [cast(list[str], call.args[0]) for call in wire.call_args_list]
+                self.assertEqual(commands[1:], commands[:1] * 2)
+                self.assertIn("Which views are available?", cast(str, wire.call_args_list[0].kwargs["input"]))
+                self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
+
     def test_found_work_answers_use_the_signed_page_action(self) -> None:
         root = self.root / "reviews"
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
@@ -781,6 +1250,8 @@ class ListPageTests(ListPageFixture):
  for(const action of ['answer-question','question']){
   submit(action,reply);
   check(!reply.getClientRects().length,'immediate response');
+  if(action==='question') check(!row.hidden && chip.dataset.filterCount==='1','Ask question back keeps the item.');
+  check(reply.querySelector('[role=alert]').hidden && reply.querySelector('[data-save-wait]').hidden,'A stored save shows no status.');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
   await waitForAction(()=>reply.getClientRects().length);
@@ -790,8 +1261,323 @@ class ListPageTests(ListPageFixture):
  Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
  submit('answer-question',reply);
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
+ const posts=requests.length;
+ check(field.readOnly,'The words cannot change while the save waits.');
+ const notice=reply.querySelector('[role=alert]'),wait=reply.querySelector('[data-save-wait]');
+ const closed=()=>notice.hidden && !wait.hidden && wait.textContent==='Sending your words. Keep this page open.';
+ check(closed(),'The closed box says why.');
+ const [boxPlace,linePlace,buttonPlace]=[field,wait,reply.querySelector('button[value]')].map(node=>node.getBoundingClientRect());
+ check(linePlace.top>=boxPlace.bottom && buttonPlace.top>=linePlace.bottom,'The line stands between the box and the buttons.');
+ check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
+ reply.querySelector('[value="answer-question"]').click();
+ check(requests.length===posts,'One press sends one save.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
+ check(wait.hidden && !wait.textContent,'The line goes away at a refusal.');
+ check(!field.readOnly && field.value==='Use blue.','A refusal opens the box with the same words.');
+ check([...reply.querySelectorAll('button[value]')].every(button=>!button.disabled),'A refusal gives the buttons back.');
+ field.value='Use dark blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
+ finishPost({reason:'Storage unavailable.'});
+ await waitForAction(()=>!field.readOnly);
+ submit('answer-question',reply);
+ check(closed(),'Each wait says why the box is closed.');
+ finishPost({});
+ await waitForAction(()=>!reply.isConnected);
+ check(notice.hidden && wait.hidden && !wait.textContent,'The line goes away at the reply.');
+""", add_item=False, open_number=item.number)
+
+    def browser_answer_sequence(self, steps: str) -> None:
+        """Run the steps on three items with one open question each. The test ends each save."""
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        first, *_ = items = [self.add(title) for title in ("Check the colors", "Check the width", "Check the font")]
+        for item in items:
+            _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which one?", waits=True, request="choice")
+        numbers = json.dumps([str(item.number) for item in items])
+        self.browser_action_sequence("const [first,second,third]=" + numbers + r""";
+ const rowOf=(number,page=document)=>page.querySelector('[data-list-item][data-number="'+number+'"]');
+ const replyOf=number=>recordDetails(rowOf(number)).querySelector('[data-agent-reply]');
+ const chip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="question"]').dataset.filterCount;
+ const status=()=>document.querySelector('[data-hidden-action-status]');
+ const openReply=async number=>{
+  if(!recordIsOpen(rowOf(number))) rowOf(number).querySelector('.list-toggle').click();
+  await waitForAction(()=>replyOf(number)?.getClientRects().length);
+  return replyOf(number);
+ };
+ const answer=async(number,words)=>{
+  const reply=await openReply(number);
+  reply.elements.words.value=words;
+  reply.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit('answer-question',reply);
+  return finishPost;
+ };
+ // The server page before and after the answers to these items.
+ const pageAfter=(...numbers)=>{
+  const page=new DOMParser().parseFromString(startPage,'text/html');
+  for(const number of numbers) rowOf(number,page).dataset.workQuestion='false';
+  return studioFixtureMarkup(page.documentElement);
+ };
+ const saved={item_state:'Working',unread:'false',work_question:'false'};
+ // End the save, and wait until the page shows the new server page.
+ const savePage=async(numbers,finish)=>{
+  const old=rowOf(third);
+  refreshMarkup=pageAfter(...numbers);
+  finish(saved);
+  await waitForAction(()=>rowOf(third)!==old);
+ };
+ show('question');
+ const startPage=listSnapshot();
+ refreshMarkup=startPage;
+ check(chip()==='3','Three questions wait: '+chip());
+""" + steps, add_item=False, open_number=first.number)
+
+    def test_browser_answered_question_leaves_before_the_save_ends(self) -> None:
+        self.browser_answer_sequence(r"""
+ const finish=await answer(first,'Use blue.');
+ check(rowOf(first).hidden,'The answered question must leave at the press, before the save ends.');
+ check(chip()==='2','The count must change at the press: '+chip());
+ check(!rowOf(second).hidden && rowOf(second).contains(document.activeElement),'The focus goes to the next question.');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();
+ check(rowOf(first).hidden && chip()==='2','A refresh during the save does not return the question.');
+ show('all');
+ check(!rowOf(first).hidden && chip()==='2','All keeps the item and does not count the question.');
+ show('question');
+ await savePage([first],finish);
+ check(rowOf(first).hidden && chip()==='2','The question stays away after the save.');
+""")
+
+    def test_browser_answered_question_leaves_with_a_different_item_open(self) -> None:
+        self.browser_answer_sequence(r"""
+ const finish=await answer(first,'Use blue.');
+ // Before the repair the row still shows here, so its own click cannot hide the fault.
+ rowOf(second).querySelector('.list-toggle').click();
+ await waitForAction(()=>recordIsOpen(rowOf(second)) && replyOf(second));
+ check(rowOf(first).hidden,'The answered question must leave while a different item is open.');
+ check(chip()==='2','The count must change while a different item is open: '+chip());
+ await savePage([first],finish);
+ check(rowOf(first).hidden && recordIsOpen(rowOf(second)),'The different item stays open after the save.');
+""")
+
+    def test_browser_failed_answer_returns_the_question_with_its_words(self) -> None:
+        self.browser_answer_sequence(r"""
+ const order=()=>[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.hidden).map(item=>item.dataset.number).join();
+ const place=order();
+ for(const other of [false,true]){
+  const finish=await answer(first,'Use blue.');
+  check(rowOf(first).hidden,'The question leaves at the press.');
+  if(other) await openReply(second);
+  finish({reason:'Disk full.'});
+  await waitForAction(()=>!rowOf(first).hidden);
+  check(order()===place && chip()==='3','The question returns to its place: '+order());
+  const above='Item '+rowOf(first).dataset.number+': Disk full.';
+  check(status().hidden===!other && status().textContent===(other ? above : ''),'The reason above the rows: '+status().textContent);
+  if(other) check(status().getClientRects().length && recordIsOpen(rowOf(second)),'The reason shows and the other item stays open.');
+  const reply=await openReply(first);
+  check(reply.elements.words.value==='Use blue.' && !reply.elements.words.readOnly,'The words return.');
+  check(reply.querySelector('[role=alert]').textContent==='Disk full.' && !reply.querySelector('[role=alert]').hidden,'The item shows the reason.');
+ }
+ const finish=await answer(first,'Use blue.');
+ const reads=pageReads;
+ finish({kept:true,applied:false,words_saved:false,reason:'W1 is no longer open.',status:200});
+ await waitForAction(()=>!rowOf(first).hidden);
+ check(replyOf(first).querySelector('[role=alert]').textContent==='W1 is no longer open.','An answer that did not apply shows a reason.');
+ await waitForAction(()=>pageReads>reads).catch(()=>check(false,'A refused answer must request a refresh.'));
+""")
+
+    def test_browser_failed_answer_returns_an_answered_row_with_its_words(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.answered_item("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(r"""
+ const reply=()=>recordDetails(row).querySelector('[data-agent-reply]');
+ show('answered');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(row.getClientRects().length && row.dataset.replyChip==='answered','The row with the question starts in Answered.');
+ reply().elements.words.value='Use blue.';
+ reply().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply());
+ check(!row.getClientRects().length,'The answer takes the row out at the press.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>row.getClientRects().length);
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>reply()?.getClientRects().length);
+ check(reply().elements.words.value==='Use blue.' && !reply().elements.words.readOnly,'The words return.');
+ const alert=reply().querySelector('[role=alert]');
+ check(!alert.hidden && alert.textContent==='Disk full.','The row shows the reason: '+alert.textContent);
+""", add_item=False, open_number=item.number)
+
+    def test_browser_refused_answer_with_saved_words_shows_its_reason(self) -> None:
+        self.browser_answer_sequence(r"""
+ const reason='The owner changed. Open the item again.';
+ const refuse=async(number,page)=>{
+  const finish=await answer(number,'Use blue.'),old=rowOf(third);
+  refreshMarkup=page;
+  finish({kept:true,applied:false,words_saved:true,unread:'false',reason,status:200});
+  await waitForAction(()=>rowOf(third)!==old);
+  check(status().textContent.includes('Item '+number+': '+reason),'A refused answer with saved words must show its reason: '+status().textContent);
+ };
+ await refuse(first,startPage);
+ check(!rowOf(first).hidden && chip()==='3','A question that is still open returns.');
+ const reply=await openReply(first);
+ check(!reply.elements.words.value,'The box does not offer the saved words again.');
+ check(reply.querySelector('[role=alert]').textContent===reason,'The box of the open question shows the reason.');
+ await refuse(second,pageAfter(second));
+ check(rowOf(second).hidden && chip()==='2','A question that is no longer open stays away.');
+""")
+
+    def test_browser_reply_of_an_earlier_action_does_not_return_the_question(self) -> None:
+        self.browser_answer_sequence(r"""
+ await openReply(first);
+ const composer=recordDetails(rowOf(first)).querySelector('[data-feedback-form]');
+ composer.elements.words.value='Check the logs.';
+ composer.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell',composer);
+ const finishTell=finishPost;
+ const finish=await answer(first,'Use blue.');
+ await openReply(second);
+ finishTell({item_state:'Working',unread:'false',work_question:'true'});
+ await flush();
+ check(rowOf(first).hidden && chip()==='2','The reply of an earlier action must not return the question: '+chip());
+ await savePage([first],finish);
+ check(rowOf(first).hidden && chip()==='2','The question stays away after the save.');
+""")
+
+    def test_browser_two_answers_do_not_return_a_question(self) -> None:
+        self.browser_answer_sequence(r"""
+ const finishFirst=await answer(first,'Use blue.');
+ const finishSecond=await answer(second,'Use the wide one.');
+ check(rowOf(first).hidden && rowOf(second).hidden && chip()==='1','Both questions leave: '+chip());
+ finishFirst(saved);
+ await flush();
+ check(rowOf(first).hidden && rowOf(second).hidden && chip()==='1','The first save returns no question.');
+ await savePage([first,second],finishSecond);
+ check(rowOf(first).hidden && rowOf(second).hidden && chip()==='1','The second save returns no question.');
+""")
+
+    def browser_two_question_sequence(self, steps: str) -> None:
+        """Run the steps on one item with the open questions W1 and W2."""
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        for words in ("Which color?", "Which width?"):
+            _ = the_list.ask_question(MORTY.id, item.id, OWNER, words, waits=True, request=words.split()[1])
+        self.browser_action_sequence(r"""
+ const reply=id=>recordDetails(row).querySelector('[data-agent-reply="'+id+'"]');
+ const answer=id=>{
+  reply(id).elements.words.value='Use this for '+id;
+  reply(id).elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit('answer-question',reply(id));
+  return finishPost;
+ };
+""" + steps, add_item=False, open_number=item.number)
+
+    def test_browser_answered_question_stays_for_its_other_question(self) -> None:
+        self.browser_two_question_sequence(r"""
+ show('question');
+ const finishFirst=answer('W1');
+ check(!row.hidden && !reply('W1').getClientRects().length && reply('W2').getClientRects().length,'The item stays for W2.');
+ const finishSecond=answer('W2');
+ check(row.hidden,'The item leaves after its last answer.');
+ finishFirst({item_state:'Working',unread:'false',work_question:'true'});
+ await flush();
+ check(row.hidden,'The first save does not return the item.');
+ finishSecond({reason:'Disk full.'});
+ await waitForAction(()=>!row.hidden);
+ check(reply('W2').elements.words.value==='Use this for W2' && !reply('W1'),'Only the failed answer returns.');
+""")
+
+    def test_browser_item_window_shows_the_reason_of_a_refused_answer(self) -> None:
+        self.browser_two_question_sequence(r"""
+ const link=document.createElement('a');
+ link.href='#'+new URLSearchParams({item:row.dataset.key});
+ link.dataset.listLinkedCard='';
+ recordDetails(row).append(link);
+ link.click();
+ const dialog=document.querySelector('[data-list-review-dialog]');
+ const boxOf=id=>dialog.querySelector('[data-agent-reply="'+id+'"]');
+ await waitForAction(()=>boxOf('W1')?.getClientRects().length);
+ const times=(place,reason)=>place.innerText.split(reason).length-1;
+ for(const [id,action] of [['W1','answer-question'],['W2','question']]){
+  const reason=id+' has a different owner.',box=boxOf(id);
+  box.elements.words.value='Use blue.';
+  box.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit(action,box);
+  finishPost({kept:true,applied:false,words_saved:true,unread:'false',reason,status:200});
+  await waitForAction(()=>!box.elements.words.readOnly || !box.isConnected);
+  await flush();
+  check(times(dialog,reason)===1,'The item window must show the reason one time for '+action+': '+times(dialog,reason));
+  check(!boxOf(id)?.elements.words.value,'The item window does not offer the saved words again.');
+  const list=[...recordDetails(row).querySelectorAll('[role=alert]'),document.querySelector('[data-hidden-action-status]')];
+  const shown=list.filter(place=>place.getClientRects().length && place.textContent.includes(reason)).length;
+  check(shown===1,'The List must show the reason one time for '+action+': '+shown);
+ }
+""")
+
+    def test_browser_item_from_a_link_stays_for_its_other_question(self) -> None:
+        self.browser_two_question_sequence(r"""
+ const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+ location.hash=new URLSearchParams({show:'delivered',item:row.dataset.key,reveal:'1'});
+ await changed;
+ await waitForAction(()=>reply('W1')?.getClientRects().length);
+ answer('W1');
+ check(!row.hidden,'An item from a link must stay for its other question.');
+ const finish=answer('W2');
+ check(row.hidden,'The item leaves after its last answer.');
+ finish({reason:'Disk full.'});
+ await waitForAction(()=>!row.hidden);
+""")
+
+    def test_browser_answer_releases_the_row_that_unpark_keeps(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        _ = the_list.park(MORTY.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
+        self.browser_action_sequence(r"""
+ show('question');
+ submit('unpark',await openItem());
+ check(!row.hidden,'Unpark keeps the row.');
+ const reply=recordDetails(row).querySelector('[data-agent-reply]');
+ reply.elements.words.value='Use blue.';
+ reply.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ check(row.hidden,'An answer must release the row that Unpark keeps.');
+""", add_item=False, open_number=item.number)
+
+    def test_browser_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence(outage_view_script() + r"""
+ const reply=recordDetails(row).querySelector('[data-agent-reply]'),field=reply.elements.words;
+ const buttons=()=>[...reply.querySelectorAll('button[value]')];
+ Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
+ const respond=window.fetch,sent=[];
+ window.fetch=(path,options={})=>{
+  const answer=respond(path,options);
+  if(options.method!=='POST' || String(path).endsWith('/confirm')) return answer;
+  sent.push(new Headers(options.headers).get('X-Undo-Request'));
+  return consoleDown ? Promise.reject(new TypeError('The connection broke.')) : answer;
+ };
+ field.value='Use blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ await waitForAction(shownPress);
+ check(/^Answer on “Check the colors”, with your words, at \d\d:\d\d \+07\.\s+This browser keeps it and sends it when the console is back\.$/.test(shownPress()),shownPress());
+ const waits=()=>reply.getClientRects().length && field.readOnly && field.value==='Use blue.' && buttons().every(button=>button.disabled)
+  && !recordDetails(row).textContent.includes('You answered');
+ check(waits(),'The box waits with the words, and nothing shows as saved.');
+ const before=sent.length;
+ consoleDown=false;
+ await waitForAction(()=>!document.getElementById('console-down').open && sent.length>before);
+ check(waits(),'The box waits until the server replies.');
+ check(new Set(sent).size===1 && sent[0],'Each repeat has the same request number.');
+ finishPost({reason:'Cannot save.'});
+ await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Cannot save.');
+ check(!field.readOnly && field.value==='Use blue.' && buttons().every(button=>!button.disabled),'The box opens again with the same words.');
+ check(!saveOutbox.lastPress(),'A press with a reply is no longer the last press.');
 """, add_item=False, open_number=item.number)
 
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:
@@ -1099,6 +1885,70 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(saved["item_state"], "Closed")
         self.assertEqual(update_registration.read_question_record(record.path, record.owner).status, "closed")
 
+    def test_a_refusal_close_and_an_action_of_the_same_owner_both_end(self) -> None:
+        record, closing_item = self.refusal_question_fixture()
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        parts = update_registration.QuestionParts(ask="Which date?", context="", items=[], recommend="", choices=[])
+        asked = update_registration.ask(
+            update_registration.ProducerQuestions(MORTY), "Choose a date", parts, "", update_registration.Ranking(),
+            identities=update_registration.QuestionStaff.for_record(staff.snapshot()),
+            outgoing=update_registration.KeyedStaffQuestion(reply_proofs.StaffQuestionRequestKey("choose-date")))
+        shown = the_list.make_work_item(MORTY.id, list_records.load_question_item(asked.path).id, the_list.WorkItemKind.BUG,
+                                        source=list_records.PAGE_SOURCE)
+        self.assertEqual(update_registration.read_question_metadata(shown.id, shown.question_registration).owner, record.owner)
+        _, page, status = self.linked_change_records(closing_item)
+        _ = the_list.unlink(MORTY.id, closing_item.id, ("sdlc/C5",), source="test")
+        _ = the_list.link(MORTY.id, shown.id, ("sdlc/C5",), source="test")
+        listed = page.review_list.read_text()
+        _ = page.review_list.write_text(re.sub(r"(?m)^(\| C5 .*\| )L\d+ \|$", rf"\g<1>{shown.id} |", listed))
+        change_review.record_review_log(page.review_list, "C5", "Answer: The window stays open.", page.production, OWNER.id,
+                                        event_time=NOW + timedelta(minutes=1))
+        signed = list_page.signed_tag_request(status.root, MORTY.id, shown.id)
+        self.assertTrue(signed["change_read"])
+        delivery_lock = status.root.resolve() / ".review-link-delivery.lock"
+        owner_locked, action_waits = threading.Event(), threading.Event()
+        action = threading.current_thread()
+        record_verdicts, read_lock = change_review.record_close_verdicts, change_review.linked_answer_read_lock
+        closes: list[Future[list_records.ListItem]] = []
+
+        def record_after_the_action_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
+            owner_locked.set()
+            self.assertTrue(action_waits.wait(TEST_HANG_GUARD_SECS))
+            record_verdicts(keeper, identity, reviews, closer)
+
+        @contextmanager
+        def lock_for_the_action(root: Path) -> Generator[None]:
+            if threading.current_thread() is not action:
+                with read_lock(root):
+                    yield
+                return
+            # The action saved its tag. Now the close takes the owner lock.
+            closes.append(worker.submit(close))
+            self.assertTrue(owner_locked.wait(TEST_HANG_GUARD_SECS))
+            if file_lock.probe_existing_exclusive(delivery_lock) is file_lock.LockAvailability.HELD:
+                action_waits.set()
+            with read_lock(root):
+                action_waits.set()
+                yield
+
+        def close() -> list_records.ListItem:
+            # The limit ends the wait for the delivery lock when the action holds it and waits for the owner lock.
+            with file_lock.wait_limit(2):
+                return the_list.close(MORTY.id, closing_item.id, "Stopped in Studio.", source=list_records.PAGE_SOURCE)
+
+        with (patch.object(change_review, "_commit"), patch.object(change_review, "record_close_verdicts", record_after_the_action_waits),
+              patch.object(change_review, "linked_answer_read_lock", lock_for_the_action), ThreadPoolExecutor(1) as worker):
+            _ = list_page.save_action(status.root, urlencode({**signed, "keeper": MORTY.id, "id": shown.id, "action": "add-tag",
+                                                             "words": "menu", "until": ""}), status)
+            closed, = closes
+            self.assertIs(closed.result(TEST_HANG_GUARD_SECS).state, list_records.ItemState.CLOSED)
+        rows = {row["#"]: row for row in change_review.review_rows(page.review_list)}
+        self.assertEqual({number: change_review.current_verdict(row).kind for number, row in rows.items()},
+                         {"C5": change_review.ChangeVerdictKind.NONE}
+                         | {f"C{number}": change_review.ChangeVerdictKind.WORKS for number in range(1, 5)})
+        self.assertEqual({review_events.decode(rows[f"C{number}"]["Review log"])[-1].who for number in range(1, 5)}, {"nate"})
+        self.assertFalse(list_page.signed_tag_request(status.root, MORTY.id, shown.id)["change_read"])
+
     def test_studio_can_end_a_refusal_when_its_source_is_missing_or_moved(self) -> None:
         for action, missing in product(("close", "turn into"), (True, False)):
             with self.subTest(action=action, missing=missing):
@@ -1244,11 +2094,6 @@ class ListPageTests(ListPageFixture):
                     self.assertIn(list_records.ItemMark.NEW_ANSWER, refreshed.marks)
                     self.assertIn(list_records.ItemMark.NEEDS_ME, refreshed.marks)
 
-    def render_sequence_detail(self, item: list_records.ListItem) -> str:
-        root = self.root / "reviews"
-        return list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
-                                           status=change_page.DeliveryStatus(root), review_records={}).decode()
-
     def test_replacing_a_stopped_chrome_closes_it(self) -> None:
         process = self.enterContext(launch(["sh", "-c", "exit 7"]))
         self.assertEqual(process.wait(5), 7)
@@ -1261,19 +2106,23 @@ class ListPageTests(ListPageFixture):
 
         close.assert_called_once_with()
 
-    def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
+    def team_question_with_context(self, words: str) -> list_records.ListItem:
+        """File the team question with more words in its context."""
         file_question = answer_sources.file_saved_question
 
         def file_question_with_reference(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
             assert 'parts' in record.item
             parts = record.item['parts']
-            parts['context'] += ' Compare item 2262.'
+            parts['context'] += words
             record.item['question'] = update_registration.question_text(parts)
             update_registration.write_question_record(record)
             file_question(record, members)
 
         with patch.object(answer_sources, 'file_saved_question', new=file_question_with_reference):
-            item = self.studio_team_question()
+            return self.studio_team_question()
+
+    def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
+        item = self.team_question_with_context(' Compare item 2262 and #gpuhana.')
         source, = item.filed_exchanges
         query = urlencode({'body': source.source_key, 'view': 'studio-inline', 'item': f'{MORTY.id}/{item.id}'})
         root = self.root / 'reviews'
@@ -1284,19 +2133,24 @@ class ListPageTests(ListPageFixture):
         row_revision = re.compile(rb'<tbody data-list-item[^>]* data-key="' + re.escape(studio_key.encode())
                                   + rb'"[^>]* data-list-card-version="([^"]+)"')
         versions: list[bytes] = []
-        for title in ('Original layout result', 'Renamed layout result'):
-            with self.subTest(filed_question_target=title):
-                if title != target.title:
+        tag_link = f'data-list-tag-link href="{page_frame.list_tag_fragment("gpuhana")}">#gpuhana</a>'.encode()
+        for title, tagged in (('Original layout result', False), ('Renamed layout result', False),
+                              ('Renamed layout result', True)):
+            with self.subTest(filed_question_target=title, tagged=tagged):
+                if tagged:
+                    _ = the_list.add_tag(DWIGHT.id, target.id, list_records.Tag('gpuhana'), source='test')
+                elif title != target.title:
                     _ = the_list.update(DWIGHT.id, target.id, {'title': title}, source='test')
                 snapshot = review_page.build_snapshot(root)
                 body = snapshot.body(source.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
                                      studio_item=studio_key)
                 self.assertIn(f'title="{title}">2262</a>'.encode(), body)
+                self.assertEqual(tag_link in body, tagged)
                 page = list_page.render(root, include_counts=False, review_records=snapshot.records)
                 revision = row_revision.search(page)
                 assert revision is not None
                 versions.append(revision[1])
-        self.assertEqual(len(set(versions)), 2)
+        self.assertEqual(len(set(versions)), 3)
         published = threading.Event()
 
         def report(line: str) -> None:
@@ -1384,8 +2238,12 @@ class ListPageTests(ListPageFixture):
 
     def test_closed_rows_wait_for_the_status_of_their_reviews(self) -> None:
         root = self.root / "reviews"
+        damaged = change_review.list_file("damaged")
+        damaged.parent.mkdir(parents=True, exist_ok=True)
+        _ = damaged.write_text("---\ntags: [change-review]\n")
         expected: dict[str, tuple[str, str]] = {}
         for key, status in ((f"proposal/{self.root / 'removed proposal.md'}", "Reviews done"),
+                            ("damaged/C1", list_page.REVIEW_UNAVAILABLE),
                             ("sdlc/C1", list_page.REVIEW_UNAVAILABLE)):
             item = self.add("Closed work")
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -1400,6 +2258,9 @@ class ListPageTests(ListPageFixture):
                 self.assertIn(f'data-closed-review-version="{version}"', rows)
                 self.assertIn(f'<template data-list-review-key="{key}" data-list-review-version="{version}">'
                               + f'<span data-list-review-summary>{status}</span></template>', updates)
+        with patch.object(the_list, "projected_import", return_value=True):
+            imported = list_page.render_closed_rows(root).decode()
+        self.assertEqual(imported.count(f"<small>{list_page.REVIEW_UNAVAILABLE}</small>"), 1)
 
     def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()
@@ -1790,7 +2651,7 @@ window.fetch=async (path,options={})=>{
   const launcher=document.querySelector('[data-owner-new]');
   const dialog=document.querySelector('#review-new-item');
   const words=dialog.querySelector('textarea'),send=dialog.querySelector('[type="submit"]');
-  const cancel=dialog.querySelector('[data-cancel]');
+  const cancel=dialog.querySelector('[data-cancel]'),close=dialog.querySelector('[data-close]');
   const type=value=>{
    words.value=value;
    words.dispatchEvent(new Event('input',{bubbles:true}));
@@ -1805,11 +2666,11 @@ window.fetch=async (path,options={})=>{
   let address,top;
   send.click();
   for(let attempt=1;attempt<=2;attempt++){
-   await until(dialog,()=>sends.length===attempt && dialog.open && send.textContent==='Sending…' && !cancel.disabled,
+   await until(dialog,()=>sends.length===attempt && dialog.open && send.textContent==='Sending…' && !close.disabled,
                'the wait after send '+attempt);
-   check(send.disabled && !cancel.hidden && dialog.querySelector('.new-item-error').hidden &&
+   check(send.disabled && cancel.disabled && !cancel.hidden && dialog.querySelector('.new-item-error').hidden &&
          dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
-         'A failed send shows no error, offers Cancel and locks the words.');
+         'A failed send shows no error, turns Cancel off and locks the words.');
    if(attempt===1){address=location.href;top=scrollY;}
    else check(location.href===address && scrollY===top,'A repeated Send keeps the List address and scroll position.');
   }
@@ -2008,14 +2869,8 @@ if(example.filterOn){
                    change_browser.SCRIPT, for_you_page.STOPS_SCRIPT, new_item_dialog.SCRIPT, images.SCRIPT,
                    accounts_page.SCRIPT, alerts_page.SCRIPT, settings_page.SCRIPT, setting_controls.SCRIPT,
                    pause_actions.SCRIPT, page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT)
-        # List 6217 repairs this line of a scheduled account move. That repair also removes this permit.
-        account_move = (" return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? "
-                        "'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');")
-        self.assertEqual(accounts_page.SCRIPT.splitlines().count(account_move), 1)
         for script in scripts:
             for line in script.splitlines():
-                if script is accounts_page.SCRIPT and line == account_move:
-                    continue
                 self.assertNotIn("Not saved", line)
                 self.assertNotIn("The save can still finish.", line)
 
@@ -2360,7 +3215,7 @@ const fixtureFetch=window.fetch;
 window.fetch=(path,options)=>{
  if(path!==location.pathname) return Promise.resolve(Response.json({}));
  pageReads.push(new Headers(options.headers).get('If-None-Match'));
- return Promise.resolve(new Response(null,{status:304,headers:{ETag:'W/"first"'}}));
+ return Promise.resolve(new Response(REPLY,{status:STATUS,headers:{ETag:'W/"first"'}}));
 };
 </script>"""
         probe = r"""<script>
@@ -2369,13 +3224,19 @@ addEventListener('load',async()=>{
  for(let i=0;i<50 && pageReads.length<EXPECTED;i++) await new Promise(resolve=>setTimeout(resolve,20));
  await new Promise(resolve=>setTimeout(resolve,200));
  if(JSON.stringify(pageReads)!==JSON.stringify(Array(EXPECTED).fill('W/"first"'))) failures.push('Page reads: '+JSON.stringify(pageReads));
+ for(let i=0;i<500 && document.querySelector('[data-studio-old]');i++) await new Promise(resolve=>setTimeout(resolve,20));
+ if(document.querySelector('[data-studio-old]')) failures.push('The page that the server confirms still has the old mark.');
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 });
 </script>"""
-        for state, markup, reads in (("old", old, 1), ("current", current, 0)):
+        same_page = json.dumps(current).replace("</", "<\\/")
+        for state, markup, reads, status, reply in (
+                ("old, not changed", old, 1, 304, "null"), ("old, sent again", old, 1, 200, same_page),
+                ("current", current, 0, 304, "null")):
             with self.subTest(page=state):
-                self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
+                self.browser_actions(markup, setup.replace("STATUS", str(status)).replace("REPLY", reply),
+                                     probe.replace("EXPECTED", str(reads)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_browser_studio_keeps_words_after_another_session_closes_the_item(self) -> None:
@@ -2398,6 +3259,14 @@ addEventListener('load',async()=>{
  check(current() && recordIsOpen(current()) && !current().hidden,'Keep the open card.');
  const words=()=>recordDetails(current()).querySelector('textarea[name="words"]');
  check(words().value==='Keep this note.','Keep the words.');
+ check(words().form.querySelector('[value=question]').disabled,'A closed item takes no new Ask.');
+ check(!words().form.querySelector('[value=tell]').disabled,'The open card can still tell the words.');
+ const status=words().form.querySelector('[data-send-status]'),close=words().form.querySelector('[value=remove]');
+ check(!status.hidden && status.textContent==='This item is closed.','The old card says that the item is closed.');
+ showActionFailure(status);
+ check(!close.disabled,'The old card still has Close item.');
+ close.click();
+ check(!requests.length && !status.hidden && status.textContent==='This item is closed.','The press says why it sends nothing.');
  current().querySelector('.list-toggle').click();
  await flush();
  check(current() && !current().hidden,'Keep the collapsed row.');
@@ -2441,25 +3310,347 @@ addEventListener('load',async()=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_studio_shows_a_closed_item_as_closed_while_it_keeps_the_draft(self) -> None:
         item = self.add("Keep a note when the item closes", number=2)
+        opened = self.add("Keep the open card when the item closes", number=3)
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check("""
+ const original=window.fetch;
+ // These picture uploads do not end before the test ends the first one with savePicture.
+ window.fetch=(path,options)=>path==='/console/pasted-image' ? new Promise(done=>{window.savePicture??=done;}) : original(path,options);
+ const paste=box=>{
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+  box.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ };
  const field=(await openRow(row(2))).querySelector('textarea[name=words]');
  field.value='Keep the delivery note.';
  field.dispatchEvent(new Event('input',{bubbles:true}));
+ paste(field);
  row(2).querySelector('.list-toggle').click();
+ const open=(await openRow(row(3))).querySelector('textarea[name=words]');
+ open.value='Keep the open note.';
+ open.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!open.form.querySelector('[value=question]').disabled,'An open item takes a question.');
+ paste(open);
+ open.focus();
+ open.setSelectionRange(4,4);
 """)
-            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            for closed in (item, opened):
+                _ = the_list.close(MORTY.id, closed.id, "The work is complete.", source="morty")
             self.studio_review_check("""
+ // The three limits together stay below the 20 s limit of a browser command.
+ const limit=message=>new Promise(done=>setTimeout(done,4500)).then(message);
+ const old=recordDetails(row(3)).querySelector('[data-feedback-form]'),picture=old.querySelector('[data-upload=pending]');
  window.postMessage('console-shown',location.origin);
- await until(()=>row(2)?.dataset.state==='Closed');
+ const notes=()=>recordDetails(row(3)).querySelectorAll('[data-closed-note]');
+ await until(()=>notes().length,limit(()=>'The open card does not say that the item is closed.'));
+ check(notes().length===1 && notes()[0].textContent.startsWith('This item is closed. '),'Say once that the item is closed.');
+ check(recordIsOpen(row(3)) && !row(3).hidden,'Keep the card open.');
+ check(recordDetails(row(3)).contains(picture),'The closed card shows the picture that is not saved.');
+ picture?.querySelector('button').click();
+ const kept=recordDetails(row(3)).querySelector('[data-feedback-form]');
+ check(kept.elements.words.value==='Keep the open note.','Keep the words in the open card.');
+ check(kept!==old && document.activeElement===kept.elements.words && kept.elements.words.selectionStart===4,'Keep the caret in the words.');
+ check(kept.querySelector('[data-send-status]').hidden,'The note is the only text about the close.');
+ check(kept.querySelector('[value=question]').disabled,'A closed item takes no new Ask.');
+ check(!kept.querySelector('[value=tell]').disabled,'The words in the open card can go.');
+ await until(()=>row(2)?.dataset.state==='Closed',limit(()=>'The collapsed row does not become Closed during the upload.'));
+ const words='Keep the delivery note.\\nImage: /pictures/0123456789abcdef0123.png\\n';
+ savePicture({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
+ await new Promise(done=>setTimeout(done));
  check(document.querySelectorAll('[data-list-item][data-number="2"]').length===1,'Show the item once.');
- const form=(await openRow(row(2))).querySelector('[data-feedback-form]');
- check(form.elements.words.value==='Keep the delivery note.','Keep the words.');
+ row(2).querySelector('.list-toggle').click();
+ const closedForm=()=>recordDetails(row(2))?.querySelector('[data-feedback-form]');
+ await until(closedForm,limit(()=>'The closed card does not open with its words.'));
+ const form=closedForm();
+ check(form.elements.words.value===words,'Keep the words and the picture.');
+ check(form.querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),'Show the picture.');
  check(!form.querySelector('[value=remove]'),'A closed item has no Close item button.');
  check(!form.querySelector('[value=tell]').disabled,'The words can go.');
 """)
+
+    def upload_picture_in_collapsed_card(self) -> None:
+        """Leave a picture upload in the collapsed card of item 2. The test ends it with savePicture."""
+        self.studio_review_check(r"""
+ window.within=(work,message)=>Promise.race([work,
+  new Promise((_,fail)=>setTimeout(()=>fail(new Error(message())),4500))]);
+ const field=(await within(openRow(row(2)),()=>'The card of item 2 does not open.')).querySelector('textarea[name=words]');
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const original=window.fetch;
+ window.fetch=(path,options)=>path!=='/console/pasted-image' ? original(path,options) : new Promise(done=>uploadStarted(done));
+ // Paste a picture, and return the function that ends its upload.
+ window.pastePicture=async(box,path='/pictures/0123456789abcdef0123.png')=>{
+  const started=new Promise(ready=>{window.uploadStarted=ready;});
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+  box.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+  const end=await within(started,()=>'The upload does not start.');
+  return ()=>end({ok:true,json:async()=>({path})});
+ };
+ window.savePicture=await pastePicture(field);
+ window.picture=recordDetails(row(2)).querySelector('[data-upload=pending]');
+ row(2).querySelector('.list-toggle').click();
+ await within(until(()=>!recordIsOpen(row(2)) && picture.isConnected),
+  ()=>'The collapsed card does not keep the upload. Open: '+recordIsOpen(row(2))+'. Picture: '+picture?.isConnected);
+ window.pictureIsInTheOpenCard=()=>{
+  row(2).querySelector('.list-toggle').click();
+  return within(until(()=>recordIsOpen(row(2)) && recordDetails(row(2)).contains(picture)),()=>'The new card does not show the upload.');
+ };
+ // Open the card again as a user does, and compare the draft with the words and the saved picture.
+ // A refresh can replace the row, so each step reads the row again.
+ window.savedPictureFailure=async(expected='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n')=>{
+  if(!recordIsOpen(row(2))) row(2).querySelector('.list-toggle').click();
+  const box=()=>recordDetails(row(2))?.querySelector('textarea[name=words]');
+  await within(until(()=>recordIsOpen(row(2)) && box() && !recordDetails(row(2)).querySelector('[data-old-detail]')),
+   ()=>'The card of item 2 does not open again with its current detail.');
+  const words=box().value;
+  return words===expected ? '' :
+   'The draft lost the picture. The draft is '+JSON.stringify(words)+'.';
+ };
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_studio_keeps_an_upload_when_the_row_of_its_collapsed_card_changes(self) -> None:
+        item = self.add("Keep the picture", number=2)
+        # The kept parts of the page name the refresh path. Focus in the row stops the short path, and a new row stops both patches.
+        for path, focus, adds_row, kept in (("the short path", False, False, "list and header"),
+                                            ("patchStudioList", True, False, "list"),
+                                            ("the full replacement", False, True, "nothing")):
+            with self.subTest(path=path), self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin)
+                self.upload_picture_in_collapsed_card()
+                self.studio_review_check("""
+ window.shownList=document.querySelector('[data-list]');
+ window.shownHeader=shownList.querySelector('table[aria-label="The List"]').tHead;
+ document.activeElement.blur();
+ if(FOCUS) row(2).querySelector('.list-toggle').focus();
+""".replace("FOCUS", json.dumps(focus)))
+                title = f"Changed by {path}"
+                _ = the_list.update(MORTY.id, item.id, {"title": title}, source="morty")
+                if adds_row:
+                    _ = self.add("Change the row order", number=3)
+                self.studio_review_check("""
+ window.postMessage('console-shown',location.origin);
+ const title=()=>row(2)?.querySelector('[data-label="Item"] strong').textContent;
+ await within(until(()=>title()===TITLE),()=>'The row does not change. Its title is '+title()+'.');
+ const kept=!shownList.isConnected ? 'nothing' : shownHeader.isConnected ? 'list and header' : 'list';
+ check(kept===KEPT,'The refresh used another path. It kept '+kept+'.');
+ if(kept==='nothing') await pictureIsInTheOpenCard();
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ const failure=await savedPictureFailure();
+ check(!failure,failure);
+""".replace("TITLE", json.dumps(title)).replace("KEPT", json.dumps(kept)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_open_card_keeps_an_upload_when_its_item_closes_with_an_unread_reply(self) -> None:
+        item = self.add("Keep the picture", number=2)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("window.card=()=>recordDetails(row(2));await openRow(row(2));" + UPLOAD_STARTS)
+            _ = self.close_with_unread_reply(item)
+            self.studio_review_check("window.postMessage('console-shown',location.origin);"
+                                     + UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps('Reply 1.')))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_question_card_keeps_an_upload_when_a_refresh_brings_a_new_detail(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("""
+ window.card=()=>recordDetails(row(1));
+ window.box=()=>card()?.querySelector('[data-studio-question-card] [data-review-form] textarea[name=feedback]');
+ await openRow(row(1));
+ await until(box,new Promise(done=>setTimeout(done,4500)).then(()=>'The question card does not load.'));
+""" + UPLOAD_STARTS + """
+ // A refresh waits while the focus is in the question card, so nate moves to the search box. The item has no message box.
+ window.caretBox=()=>document.querySelector('#list-search');
+ const search=caretBox();
+ search.focus();
+ search.value='Which layout';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ search.setSelectionRange(4,4);
+""")
+            status = "Another session changed the status."
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": status}, source="morty")
+            self.studio_review_check("window.postMessage('console-shown',location.origin);"
+                                     + UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps(status)))
+
+    def file_unread_reply(self, item: list_records.ListItem, number: int, answered: datetime) -> None:
+        """File an unread reply. It keeps the Closed row in the normal rows of the List."""
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/closed-picture",
+            f"followup:{number}", list_exchange.Direction.ANSWER_TO_NATE, "Which height?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer(f"Reply {number}.", answered, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            _ = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                        linked=list_destination.ListDestination(MORTY.id, item.number),
+                                        owner=OWNER.id, members=staff.snapshot())
+
+    def close_with_unread_reply(self, item: list_records.ListItem) -> datetime:
+        closed = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+        assert isinstance(closed.updated, datetime)
+        self.file_unread_reply(item, 1, closed.updated + timedelta(minutes=1))
+        return closed.updated
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_studio_keeps_an_upload_when_a_closed_row_arrives(self) -> None:
+        item = self.add("Keep the picture", number=2)
+
+        remember = """
+ document.activeElement.blur();
+ window.shownRow=row(2);
+ window.shownVersion=document.querySelector('[data-list]').dataset.rowSearchVersion;
+"""
+        arrive = """
+ window.postMessage('console-shown',location.origin);
+ await within(until(()=>document.querySelector('[data-list]').dataset.rowSearchVersion!==shownVersion),
+  ()=>'The changed item does not arrive.');
+"""
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.upload_picture_in_collapsed_card()
+            self.studio_review_check(remember)
+            closed = self.close_with_unread_reply(item)
+            self.studio_review_check(arrive + """
+ check(row(2)!==shownRow && row(2).dataset.state==='Closed','The Closed row does not show during the upload.');
+ await pictureIsInTheOpenCard();
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ const failure=await savedPictureFailure();
+ check(!failure,failure);
+ // The words keep the message box in the Closed card, so it can take one more picture.
+ window.savePicture=await pastePicture(recordDetails(row(2)).querySelector('textarea[name=words]'),'/pictures/1123456789abcdef0123.png');
+ window.picture=recordDetails(row(2)).querySelector('[data-upload=pending]');
+ row(2).querySelector('.list-toggle').click();
+ await within(until(()=>!recordIsOpen(row(2)) && picture?.isConnected),()=>'The Closed card does not keep the upload.');
+""" + remember)
+            self.file_unread_reply(item, 2, closed + timedelta(minutes=2))
+            self.studio_review_check(arrive + r"""
+ check(row(2)!==shownRow && row(2).dataset.state==='Closed','The new Closed row does not show.');
+ await pictureIsInTheOpenCard();
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ const failure=await savedPictureFailure('Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\nImage: /pictures/1123456789abcdef0123.png\n');
+ check(!failure,failure);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_a_paste_in_the_dialog_keeps_the_picture_of_the_card(self) -> None:
+        source = self.add("Open the linked item", number=1)
+        _ = self.add("Keep the picture", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.upload_picture_in_collapsed_card()
+            self.studio_review_check(r"""
+ const detail=await within(openRow(row(1)),()=>'The card of item 1 does not open.');
+ detail.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const shown=recordDetails(dialog.querySelector('[data-list-item]')),card=recordDetails(row(2));
+ const words=shown.querySelector('textarea[name=words]');
+ const uploads=place=>place.querySelectorAll('[data-upload=pending]').length;
+ const names=place=>[...place.querySelectorAll('[data-paste-image-name]')].map(tile=>tile.dataset.pasteImageName[0]).join();
+ const saw=()=>JSON.stringify({dialog:[uploads(shown),names(shown),words.value],card:[uploads(card),names(card)]});
+ const saveSecond=await pastePicture(words,'/pictures/1123456789abcdef0123.png');
+ check(uploads(shown)===2 && !uploads(card) && shown.contains(picture),'The two uploads are not in the dialog only. '+saw());
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ check(uploads(shown)===1 && !uploads(card) && names(shown)==='0' && names(card)==='0' &&
+  words.value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The first picture is not saved one time. '+saw());
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await within(returned,()=>'The page does not return from the dialog.');
+ await paint();
+ check(uploads(card)===1 && names(card)==='0','The card does not take the second upload. '+saw());
+ saveSecond();
+ await new Promise(done=>setTimeout(done));
+ check(!uploads(card) && names(card)==='0,1','The card does not show each picture one time. '+saw());
+ const failure=await savedPictureFailure('Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\nImage: /pictures/1123456789abcdef0123.png\n');
+ check(!failure,failure);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_item_dialog_shows_no_dead_picture_while_the_card_uploads_it(self) -> None:
+        source = self.add("Open the linked item", number=1)
+        _ = self.add("Keep the picture", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        note = "Keep the delivery note."
+        for action, words in (("close", note), ("later", note), ("tell", note), ("tell", ""), ("remove", note)):
+            with (self.subTest(action=action, words=words), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_studio_review_fixture(origin)
+                self.upload_picture_in_collapsed_card()
+                self.studio_review_check("""
+ const field=recordDetails(row(2)).querySelector('textarea[name=words]');
+ field.value+='\\nImage: /pictures/aaaaaaaaaaaaaaaaaaaa.png';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const detail=await within(openRow(row(1)),()=>'The card of item 1 does not open.');
+ detail.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const shown=dialog.querySelector('[data-list-item]');
+ check(dialog.open && shown?.dataset.number==='2' &&
+  recordDetails(shown).querySelector('textarea[name=words]')?.value.startsWith('Keep the delivery note.'),
+  'The dialog does not show the draft of item 2. It shows item '+shown?.dataset.number+'.');
+ const buttons=[...shown.querySelectorAll('button[aria-label="Delete image"]')];
+ check(buttons.length===1,'The dialog shows '+buttons.length+' picture tiles, not only the saved picture.');
+ for(const button of buttons) button.click();
+ const dead=buttons.filter(button=>button.isConnected).length;
+ check(!dead,'The dialog shows '+dead+' picture tiles with a delete button that does nothing.');
+ check(recordDetails(shown).querySelector('textarea[name=words]').value==='Keep the delivery note.',
+  'The dialog does not keep only the words after the delete.');
+ const words=recordDetails(shown).querySelector('textarea[name=words]');
+ const type=text=>{words.value=text;words.dispatchEvent(new Event('input',{bubbles:true}));};
+ type('');
+ check(!field.textLength && picture.isConnected,'The card did not delete only the words. It shows '+JSON.stringify(field.value)+'.');
+ type(WORDS);
+ check(field.value===(WORDS || 'Image:') && picture.isConnected,'The card lost its upload while the dialog was open.');
+ const action=ACTION,image='Image: /pictures/0123456789abcdef0123.png\\n';
+ if(action==='later'){
+  const form=words.form;
+  form.querySelector('[data-later-toggle]').click();
+  if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+  const instruction=form.querySelector('[data-schedule-words]');
+  // The first words hide the calendar. The picker closes if the focus is still there.
+  instruction.focus();
+  const saveInstruction=await pastePicture(instruction);
+  const tile=form.querySelector('[data-upload=pending]');
+  savePicture();
+  await new Promise(done=>setTimeout(done));
+  check(!picture.isConnected && words.value==='Keep the delivery note.\\n'+image,'The dialog does not show the picture of the card.');
+  check(tile?.isConnected,'The end of the card upload deleted the picture in the instruction box.');
+  saveInstruction();
+  await new Promise(done=>setTimeout(done));
+  check(instruction.value===image,'The instruction box does not keep its picture. It has '+JSON.stringify(instruction.value)+'.');
+  return failures;
+ }
+ if(action==='tell' || action==='remove'){
+  let sentPictures;
+  const send=window.fetch;
+  window.fetch=(url,options)=>{sentPictures ??= new Headers(options?.headers).get('X-Save-Pictures');return send(url,options);};
+  words.form.querySelector('[value='+action+']').click();
+  const cardTell=field.form.querySelector('[value=tell]');
+  // A picture alone leaves no words that show the start of the Tell.
+  const ended=()=>!field.textLength && sentPictures && (action==='remove' || cardTell.disabled);
+  const deadline=performance.now()+10000;
+  while(!ended() && performance.now()<deadline) await paint();
+  if(action==='remove'){
+   check(!field.textLength,'Close item did not clear the words in the card. The card shows '+JSON.stringify(field.value)+'.');
+   check(sentPictures==='1','Close item in the dialog did not send the picture of the card.');
+   check(!document.hasUnresolvedImagePaste(),'Close item in the dialog did not end the picture of the card.');
+   return failures;
+  }
+  check(sentPictures==='1','The Tell in the dialog did not take the picture that uploads in the card.');
+  check(!picture.isConnected && !field.value,'The Tell did not clear the draft. The card shows '+JSON.stringify(field.value)+'.');
+  check(cardTell.disabled,'The Tell of the card stays on after the dialog sent its draft.');
+ }
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await within(returned,()=>'The page does not return from the dialog. The dialog is open: '+dialog.open+'.');
+ const failure=await savedPictureFailure(action==='tell' ? '' : undefined);
+ check(!failure,failure);
+""".replace("ACTION", json.dumps(action)).replace("WORDS", json.dumps(words)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_studio_sends_the_draft_after_a_closed_item_reload(self) -> None:
@@ -2799,42 +3990,248 @@ addEventListener('load',async()=>{
  check(field.textContent==='a' && document.activeElement===field,'The refresh keeps the editable text and focus.');
 ''', reduced_motion=True)
 
-    def test_studio_detail_lists_its_linked_items_with_titles(self) -> None:
-        missing = self.add("Remove this fixture record", number=406)
-        closed = self.add("Close this check", number=512, item_type=list_records.ItemType.ENHANCEMENT)
-        _ = self.add("Check the notice", number=713, item_type=list_records.NoItemType.ABSENT)
-        shown = self.add("Close works after a feedback button", number=716)
-        shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
-        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
-        (list_records.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        parsed = sequence_section(self.render_sequence_detail(shown))
-        self.assertEqual(sequence_numbers(parsed), [[406, 512, 713, 716]])
-        missing_box, typed, untyped, _ = parsed.findall("ol/li/ol/li")
-        self.assertEqual(missing_box.findtext("span/a"), "#406 not found")
-        self.assertEqual(typed.findtext("span[@class='sequence-title']"), "Close this check")
-        self.assertEqual(untyped.findtext("span[@class='sequence-title']"), "Check the notice")
-        icon = typed.find("span/span[@class='list-type']")
-        assert icon is not None
-        self.assertEqual(icon.attrib["aria-description"], "Enhancement")
-        self.assertEqual(icon.attrib["tabindex"], "0")
-        self.assertEqual(icon.attrib["style"], "color:#efbd63")
-        self.assertNotIn("title", icon.attrib)
-        # The number follows the icon. The title has its own line in the box.
-        self.assertIsNone(icon.tail)
-        top = typed.find("span[@class='sequence-top']")
-        assert top is not None
-        self.assertIs(top[0], icon)
-        self.assertEqual(top[1].text, "#512")
-        self.assertIsNotNone(icon.find("{*}svg/{*}path"))
-        self.assertIsNone(untyped.find("span/span[@class='list-type']"))
-        self.assertEqual([box.findtext("div/span[@class='sequence-state']/span") for box in (missing_box, typed, untyped)],
-                         [None, "Closed", "Working"])
-        self.assertEqual([box.findtext("div/span[@class='sequence-eta']") for box in (missing_box, typed, untyped)],
-                         [None, "ETA —", self.sequence_fixture_eta()])
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_failed_question_keeps_its_reason_after_an_action_on_another_item(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        _ = self.studio_team_question()
+        for number, title in ((2, "Check the chart"), (3, "Check the report"), (4, "Check the label")):
+            _ = self.add(title, number=number)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW)
+            for number, form, other in ((1, "questionCard", 3), (2, "itemForm", 4)):
+                with self.subTest(form=form):
+                    self.studio_review_check(r"""
+ window.reply=new Promise(resolve=>{window.refuse=()=>resolve(Response.json({reason:'Disk full.'},{status:400}));});
+ await ask(NUMBER,FORM,'Which totals?');
+ await ask(OTHER,itemForm,'Which date?');
+ refuse();
+""".replace("NUMBER", str(number)).replace("FORM", form).replace("OTHER", str(other)))
+                    self.studio_wait("line().includes('Disk full.') && !document.sendActive()")
+                    self.assertEqual(self.studio_evaluate("[line().startsWith('Item NUMBER: Disk full.'),line().split('Disk full.').length-1]"
+                                                          .replace("NUMBER", str(number))), [True, 1])
+                    # The last action of the page is now the failed question.
+                    self.studio_review_check(r"""
+ window.reply=Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
+ await ask(NUMBER,FORM,'Which totals?');
+ check(!line(),'A new question of the item ends its old reason.');
+""".replace("NUMBER", str(number)).replace("FORM", form))
+                    self.studio_wait("line().includes('Disk full.') && !document.sendActive()")
+                    self.assertEqual(self.studio_evaluate("line().split('Disk full.').length-1"), 1)
+                    self.studio_review_check("await ask(NUMBER,FORM,'Which totals?');"
+                                             .replace("NUMBER", str(number)).replace("FORM", form))
+                    self.studio_wait("!document.sendActive()")
+                    self.assertEqual(self.studio_evaluate("line()"), "")
 
-    def sequence_fixture_eta(self) -> str:
-        times = [list_page.short_list_time(NOW + timedelta(hours=hour), user_zone()) for hour in (1, 2)]
-        return "ETA " + " – ".join(times)
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_with_a_lost_reply_says_that_the_save_is_not_confirmed(self) -> None:
+        # Only the check of the save can refresh the page during this test.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=async(url,options)=>{
+  if(String(url)===reviewSaveFailurePath) return outcome;
+  const response=await request(url,options);
+  if(options?.method!=='POST' && !String(url).includes('/send-hold/')) return response;
+  // The server saves the question, but its reply does not say so.
+  const result=await response.clone().json().catch(()=>null);
+  return result?.words_saved===true ? Response.json({}) : response;
+ };
+ await ask(1,questionCard,'Which totals?');
+""")
+            self.studio_wait("line()==='Item 1: The server did not confirm the save.'")
+            self.studio_wait("shown(1)")
+            self.studio_review_check("settle();")
+            self.studio_wait("!line()")
+            self.studio_wait("!shown(1)")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_answer_with_a_lost_reply_loses_its_reason_after_the_check(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=(url,options)=>String(url)===reviewSaveFailurePath ? outcome : request(url,options);
+ window.reason=()=>recordDetails(row(1))?.querySelector('[data-studio-question-card] [data-send-status]')?.textContent;
+ window.reply=Promise.resolve(Response.json({}));
+ await ask(1,questionCard,'Which totals?','answer');
+""")
+            self.studio_wait("reason()==='The server did not confirm the save.'")
+            self.studio_review_check("settle();")
+            self.studio_wait("reason()===''")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_confirmed_answer_leaves_the_box_only_with_proof(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.studio_team_question()
+        script = list_page.SCRIPT.replace('const savedStudioTop=', 'window.testTable=tableView;\nconst savedStudioTop=', 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ const outcome=new Promise(resolve=>{window.settle=()=>resolve(Response.json({outcome:'saved',words_saved:true}));});
+ window.fetch=(url,options)=>String(url)===reviewSaveFailurePath ? outcome : request(url,options);
+ // An answer closes the row at the press. Each call opens the closed row.
+ window.card=()=>{
+  if(!row(1)) return;
+  if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+  const detail=recordDetails(row(1));
+  return detail?.querySelector('[data-old-detail]') ? undefined : detail?.querySelector('[data-studio-question-card]');
+ };
+ window.reason=()=>card()?.querySelector('[data-send-status]')?.textContent;
+ window.box=()=>card()?.querySelector('[name=feedback]')?.value;
+ window.confirmed=reply=>Promise.resolve(Response.json({hold_state:'confirmed',...(reply && {reply})},
+  {headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ // The facts of the first reply prove the save.
+ window.reply=confirmed({answer:'',delivery_pending:false,words_saved:true});
+ await ask(1,questionCard,'Which totals?','answer');
+""")
+            self.studio_wait("!document.sendActive() && box()==='' && reason()===''")
+            # An old line of the save log has no facts.
+            self.studio_review_check("window.reply=confirmed();await ask(1,questionCard,'Which totals?','answer');")
+            self.studio_wait(f"reason()==={json.dumps(page_frame.UNCONFIRMED_SAVE)} && box()==='Which totals?'")
+            # A failed read of the item adds these words to the reason.
+            self.studio_review_check("""
+ testTable.showActionResult(row(1),undefined,'Item 1',{kind:'failure',questionKey:card().dataset.studioQuestionCard,
+  message:reason()+' The item could not refresh.'});
+ settle();
+""")
+            self.studio_wait("reason()==='' && box()===''")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_unproved_tell_does_not_say_that_its_words_were_not_sent(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        _ = self.add("Check the chart", number=1)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ window.words=()=>recordDetails(row(1))?.querySelector(itemForm)?.elements.words.value;
+ window.notes=()=>[...(recordDetails(row(1))?.querySelectorAll('[data-send-status]') ?? [])].map(status=>status.textContent);
+ window.reply=Promise.resolve(Response.json({hold_state:'confirmed'},{headers:{'X-Send-Hold-Outcome':'confirmed'}}));
+ await ask(1,itemForm,'Which totals?','tell');
+""")
+            self.studio_wait(f"!document.sendActive() && notes().includes({json.dumps(page_frame.UNCONFIRMED_SAVE)}) && "
+                             + "words()==='Which totals?'")
+            self.assertIs(self.studio_evaluate("document.body.innerText.includes('Your words were not sent.')"), False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_action_removes_only_its_words_from_the_box(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        actions = ("read", "park-until-delivered", "unpark", "top")
+        items: dict[str, list[int]] = {}
+        for action in actions:
+            rows = [(self.answered_item if action == "read" else self.add)(f"{action} {reply}")
+                    for reply in ("saved", "typed", "lost")]
+            for item in rows if action == "unpark" else ():
+                _ = the_list.park(MORTY.id, item.id, datetime.now(UTC) + timedelta(days=7), source="nate")
+            items[action] = [item.number for item in rows]
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ // Each call opens the closed row. The words are undefined until the current detail shows.
+ window.box=number=>{
+  if(!row(number)) return;
+  if(!recordIsOpen(row(number))) row(number).querySelector('.list-toggle').click();
+  const detail=recordDetails(row(number));
+  return detail?.querySelector('[data-old-detail]') ? undefined : detail?.querySelector(itemForm)?.elements.words;
+ };
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method!=='POST' || new URLSearchParams(options.body).get('words')!=='Which totals?') return response;
+  if(typed){
+   while(!box(typed)) await new Promise(resolve=>setTimeout(resolve,25));
+   box(typed).value='Newer words.';box(typed).dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  if(!lost) return response;
+  // Another page reads and confirms the result before this page can read it.
+  const id=new Headers(options.headers).get('X-Undo-Request'),address='/send-hold/'+id;
+  while((await request(address,{cache:'no-store'})).status===202);
+  await request(address+'/confirm',{method:'POST',headers:{'X-Undo-Request':id}});
+  return request(address,{cache:'no-store'});
+ };
+""")
+
+            def press(number: int, action: str, reply: str, words: str) -> None:
+                self.studio_review_check(f"window.typed=window.lost=0;{reply};await ask({number},itemForm,'Which totals?','{action}');")
+                self.studio_wait(f"!document.sendActive() && box({number})?.value==={json.dumps(words)}")
+
+            for action, (saved, typed, lost) in items.items():
+                with self.subTest(action=action):
+                    press(saved, action, "reply=Promise.resolve(Response.json({reason:'Disk full.'},{status:400}))", "Which totals?")
+                    press(saved, action, "", "")
+                    press(typed, action, f"typed={typed}", "Newer words.")
+                    press(lost, action, "lost=1", "")
+            self.reload_studio()
+            self.studio_review_check("""
+ const words=async number=>(await openRow(row(number))).querySelector('[data-feedback-form]').elements.words.value;
+ for(const [saved,typed] of ROWS){
+  check(await words(saved)==='','A reload does not return the sent words of item '+saved+'.');
+  check(await words(typed)==='Newer words.','A reload keeps the unsent words of item '+typed+'.');
+ }
+""".replace("ROWS", json.dumps(list(items.values()))))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_action_in_the_linked_card_ends_the_reason_of_a_failed_question(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        target = self.add("Check the chart", number=1)
+        source = self.add("Check the report", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ window.refused=()=>Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
+ window.reply=refused();
+ await ask(1,itemForm,'Which totals?');
+""")
+            self.studio_wait("line().includes('Disk full.') && !document.sendActive()")
+            self.studio_review_check(r"""
+ (await openRow(row(2))).querySelector('[data-list-linked-card]').click();
+ const linked=()=>dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const form=()=>linked() && recordDetails(linked())?.querySelector('[data-feedback-form]');
+ await until(()=>form() && !recordDetails(linked()).querySelector('[data-old-detail]'));
+ check(line().includes('Disk full.'),'The reason stays while the linked card opens.');
+ const words=form().elements.words;
+ words.value='Which totals?';words.dispatchEvent(new Event('input',{bubbles:true}));
+ window.reply=refused();
+ form().querySelector('[value="tell"]').click();
+ check(!line(),'The action in the linked card ends the old reason of its item.');
+""")
+            self.studio_wait("!document.sendActive()")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_from_its_card_keeps_the_row_in_all(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW)
+            for show, stays in (("all", True), ("question", False)):
+                with self.subTest(show=show):
+                    self.studio_review_check(r"""
+ document.querySelector('#filter-show-SHOW').click();
+ await until(()=>shown(1));
+ await ask(1,questionCard,'Which totals?');
+ check(!recordIsOpen(row(1)),'The press closes the item.');
+ check(shown(1)===STAYS,'The press keeps the row only in All.');
+ await until(undoButton);
+ await paint();
+ check(shown(1)===STAYS,'The row keeps its place during Undo.');
+ undoButton().click();
+""".replace("SHOW", show).replace("STAYS", json.dumps(stays)))
+                    self.studio_wait("shown(1) && !document.querySelector('[data-send-undo]')")
+            self.assertEqual(list_records.load(MORTY.id, item.id).questions, ())
 
     def test_open_item_follows_the_approved_studio_design(self) -> None:
         """Show tags below the item title, the Sequence, and the folded log."""
@@ -2869,63 +4266,6 @@ addEventListener('load',async()=>{
         self.assertIn('data-link-add hidden', links)
         unlink = links.split('data-unlink-item="1"', 1)[1].split('</button>', 1)[0]
         self.assertIn('<svg viewBox="0 0 24 24" aria-hidden="true">', unlink)
-
-    def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
-        closed = self.add("Close this check", number=210)
-        missing = self.add("Remove this fixture record", number=406)
-        _ = self.add("Check <this> & that", number=413)
-        _ = self.add("Check the dependency", list_records.ItemState.NEW, marks=frozenset({list_records.ItemMark.BLOCKED}),
-                     number=414)
-        _ = self.add("Ask for a decision", marks=frozenset({list_records.ItemMark.NEEDS_ME}), number=464)
-        _ = self.add("Publish the result", list_records.ItemState.DELIVERED, number=467)
-        umbrella = self.add("The workflow is consistent and simple", number=494)
-        umbrella = the_list.update(MORTY.id, umbrella.id, {"related_to": (467, 413, 406, 210, 464, 414)}, source="morty")
-        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
-        (list_records.folder(MORTY.id) / f"{missing.id}.md").unlink()
-        with patch.object(list_page, "records", wraps=list_page.records) as read_records:
-            snapshot = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        read_records.assert_called_once()
-        self.assertIs(cast(object, read_records.call_args.kwargs["include_closed"]), True)
-        markup = snapshot.split(f'data-number="{umbrella.number}"', 1)[1].split('</tbody>', 1)[0]
-        self.assertEqual(markup.count(' data-linked-items '), 1)
-        self.assertNotIn('class="link-table"', markup)
-        parsed = sequence_section(markup)
-        numbers = (210, 406, 413, 414, 464, 467, 494)
-        self.assertEqual(sequence_numbers(parsed), [list(numbers)])
-        boxes = parsed.findall("ol/li/ol/li")
-        self.assertEqual([[badge.text for badge in box.findall("div/span[@class='sequence-state']/span")]
-                          for box in boxes], [["Closed"], [], ["Working"], ["Blocked"],
-                                              ["Working", "Needs me"], ["Delivered"], ["Working"]])
-        self.assertEqual(boxes[2].findtext("span[@class='sequence-title']"), "Check <this> & that")
-        self.assertEqual(boxes[2].findtext("div/span[@class='sequence-owner']"),
-                         list_page.owner_name(staff.snapshot(), OWNER.id))
-        eta = self.sequence_fixture_eta()
-        self.assertEqual([box.findtext("div/span[@class='sequence-eta']") for box in boxes],
-                         ["ETA —", None, eta, eta, eta, "ETA —", eta])
-        self.assertEqual([button.attrib["aria-label"] for button in parsed.findall("ol/li/ol/li/span/button")],
-                         [f"Unlink #{number}" for number in numbers])
-        anchors = parsed.findall("ol/li/ol/li/span/a")
-        self.assertEqual([anchor.attrib["href"] for anchor in anchors], [
-            list_page.item_link(MORTY.id, number) + ("&reveal=1" if number == 210 else "") for number in numbers])
-        self.assertTrue(all(anchor.attrib.get("aria-haspopup") == "dialog" for anchor in anchors[:-1]))
-
-    def test_sequence_card_shows_only_its_own_link_into_a_related_web(self) -> None:
-        hub = self.add("Connect the related items", number=1)
-        source = self.add("Open this item", number=2)
-        source = the_list.update(MORTY.id, source.id, {"related_to": (hub.number,)}, source="morty")
-        for number in range(3, 35):
-            item = self.add(f"Related item {number}", number=number)
-            _ = the_list.update(MORTY.id, item.id, {"related_to": (hub.number,)}, source="morty")
-        snapshot = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        markup = snapshot.split(f'data-number="{source.number}"', 1)[1].split('</tbody>', 1)[0]
-        sequence = sequence_section(markup)
-        self.assertEqual(sequence_numbers(sequence), [[hub.number, source.number]])
-        self.assertEqual(json.loads(sequence.attrib["data-sequence-links"]),
-                         [[source.number, hub.number, "related"]])
-        hub_markup = snapshot.split(f'data-number="{hub.number}"', 1)[1].split('</tbody>', 1)[0]
-        hub_sequence = sequence_section(hub_markup)
-        self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
-        self.assertNotIn("data-linked-items", hub_sequence.attrib)
 
     def test_moved_investigations_keep_their_sources_and_use_the_studio_form(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
@@ -3026,6 +4366,11 @@ addEventListener('load',async()=>{
             self.assertEqual(results[0], results[1])
             self.assertIs(results[0].item_type, list_records.ItemType.PLAN)
             self.assertEqual(results[0].record_details, study.record_details)
+        # The page counts the state of an approved Plan. The history of the study stays in its detail.
+        _ = the_list.record_plan_approval(MORTY.id, study.id, list_records.PlanApproved("a" * 64, "Add to queue"))
+        detail = self.render_sequence_detail(list_records.load(MORTY.id, study.id))
+        self.assertIn("Check the position.", detail)
+        self.assertIn("Use the top button.", detail)
         other = list_records.load(MORTY.id, other.id)
         self.assertIn('value="add-to-queue"', self.render_sequence_detail(other))
         queue = urlencode(self.fields(other, "add-to-queue"))
@@ -3087,31 +4432,39 @@ addEventListener('load',async()=>{
         with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail scanned the folder")):
             markup = self.render_sequence_detail(base)
         self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
-        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+        self.assertIn(page_frame.list_tag_fragment(tag.text), markup)
 
         _ = the_list.remove_tag(MORTY.id, other.id, tag, source="morty")
         self.add_after(later, other.number)
         changed = self.render_sequence_detail(base)
-        self.assertNotIn(list_page.list_tag_fragment(tag.text), changed)
+        self.assertNotIn(page_frame.list_tag_fragment(tag.text), changed)
         self.assertEqual(sequence_numbers(sequence_section(changed)), [[71]])
-        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail rescanned the folder")):
+        with patch.object(the_list, "_folder_rows", side_effect=AssertionError("detail rescanned the folder")):
             self.assertEqual(sequence_numbers(sequence_section(self.render_sequence_detail(other))), [[73], [72]])
 
-    def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
-        base = self.add("Check the first item")
-        linked = self.add("Check the second item")
-        self.add_after(linked, base.number)
-        linked = list_records.load(MORTY.id, linked.id)
-        path = list_records.list_folder_identity(MORTY.id)
-        links = list_page.ListLinks.of_records([list_page.ListRecord(MORTY.id, item) for item in (base, linked)])[path]
-        with (patch.object(links.sequence, "steps", wraps=links.sequence.steps) as steps,
-              patch.object(hashlib, "sha256", wraps=hashlib.sha256) as version):
-            model = list_settings.Model.OLD
-            first = links.group(base, NOW, model=model)
-            self.assertEqual(first.version, links.group(linked, NOW, model=model).version)
-            self.assertIs(first, links.group(linked, NOW, model=model))
-        steps.assert_called_once_with(base.number)
-        version.assert_called_once()
+    def test_the_first_detail_of_a_process_reads_only_the_items_that_it_shows(self) -> None:
+        base = self.add("First step", number=71)
+        later = self.add("Next step", number=72)
+        tagged = self.add("Unrelated", number=73)
+        self.add_after(later, base.number)
+        tag = list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, tagged.id, tag, source="morty")
+        base = the_list.update(MORTY.id, base.id, {"description": "Read #gpuhana."}, source="morty")
+        _ = the_list.refresh_list_projections()
+        for name in ("_decoded_projections", "_after_indexes"):
+            cast(dict[object, object], getattr(the_list, name)).clear()
+        cast(dict[object, object], getattr(list_page, "_published_links")).clear()
+        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+        _ = self.enterContext(patch.object(form_nonce, "take", return_value="a" * 32))
+        with patch.object(the_list, "_read_list_projection", side_effect=read) as reads:
+            markup = self.render_sequence_detail(base)
+        self.assertEqual({cast(Path, call.args[1]).stem for call in reads.call_args_list}, {base.id, later.id})
+        self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
+        self.assertIn(page_frame.list_tag_fragment(tag.text), markup)
+        _ = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+        published = self.render_sequence_detail(base)
+        first, second = (ElementTree.tostring(sequence_section(text), encoding="unicode") for text in (markup, published))
+        self.assertEqual(first, second)
 
     def test_only_the_new_model_counts_the_plans(self) -> None:
         root = self.root / "reviews"
@@ -3140,56 +4493,6 @@ addEventListener('load',async()=>{
         card = page.split(f'data-number="{waiting.number}"', 1)[1].split("</tbody>", 1)[0]
         self.assertIn("data-sequence-number", card)
         self.assertNotIn(f"After item {plan.number}", card)
-
-    def test_sequence_version_changes_when_a_check_becomes_overdue(self) -> None:
-        before = self.add("Check the first item")
-        check = NOW + timedelta(minutes=10)
-        waiting = self.add("Check the second item", next_check=check, marks=frozenset({list_records.ItemMark.BLOCKED}))
-        self.add_after(waiting, before.number)
-        with patch.object(the_list, "now", return_value=check):
-            due = sequence_section(self.render_sequence_detail(before))
-        with patch.object(the_list, "now", return_value=check + timedelta(seconds=1)):
-            overdue = sequence_section(self.render_sequence_detail(before))
-        self.assertIsNotNone(due.find(".//small[@data-list-check]"))
-        self.assertIsNone(due.find(".//small[@data-list-check]/span"))
-        self.assertIn("Check overdue", overdue.findtext(".//small[@data-list-check]/span", ""))
-        self.assertNotEqual(due.attrib["data-sequence-version"], overdue.attrib["data-sequence-version"])
-
-    def test_sequence_closed_box_omits_the_start_delay(self) -> None:
-        before = self.add("Do the first check")
-        closing = self.add("Close the second check")
-        self.add_after(closing, before.number)
-        _ = the_list.update(MORTY.id, closing.id, {"start_delay_hours": 24}, source="morty")
-        closed = the_list.close(MORTY.id, closing.id, "The check passed.", source="morty")
-        self.assertEqual(closed.start_delay_hours, 24)
-        for item in (before, closed):
-            with self.subTest(item=item.number):
-                sequence = sequence_section(self.render_sequence_detail(item))
-                box = sequence.find(f"ol/li/ol/li[@data-sequence-number='{closed.number}']")
-                assert box is not None
-                self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), "Closed")
-                self.assertIsNone(box.find("div[@class='sequence-start']"))
-
-    def test_sequence_boxes_with_blocked_or_paused_keep_their_wait_and_check_lines(self) -> None:
-        before = self.add("Check the first item")
-        overdue = NOW - timedelta(hours=2)
-        waiting = self.add("Check the second item", next_check=overdue)
-        self.add_after(waiting, before.number)
-        _ = the_list.update(MORTY.id, waiting.id, {"marks": frozenset({list_records.ItemMark.BLOCKED})}, source="morty")
-        paused = self.add("Check the third item", next_check=overdue, marks=frozenset({list_records.ItemMark.PAUSED}))
-        before = the_list.update(MORTY.id, before.id, {"related_to": (paused.number,)}, source="morty")
-        new = self.add("Check the fourth item", list_records.ItemState.NEW, next_check=overdue)
-        self.add_after(new, before.number)
-        self.assertIs(list_records.load(MORTY.id, new.id).state, list_records.ItemState.NEW)
-        sequence = sequence_section(self.render_sequence_detail(before))
-        for item, mark in ((waiting, "Blocked"), (paused, "Paused"), (new, "Blocked")):
-            with self.subTest(item=item.number, mark=mark):
-                box = sequence.find(f"ol/li/ol/li[@data-sequence-number='{item.number}']")
-                assert box is not None
-                self.assertEqual([pill.text for pill in box.findall("div/span[@class='sequence-state']/span")], [mark])
-                self.assertIn("Check overdue", box.findtext("small[@data-list-check]/span", ""))
-                if mark == "Blocked":
-                    self.assertEqual(box.findtext("div[@class='sequence-start']/small"), f"Waits for item {before.number}")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_resolves_saved_alias_keys_in_filters_and_across_refresh(self) -> None:
@@ -3291,6 +4594,10 @@ addEventListener('load',async()=>{
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if "detail=1" not in self.path:
+                    # The fixture reads the full page before the test starts.
+                    super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+                    return
                 write = self.wfile.write
 
                 def disconnect(data: bytes) -> int:
@@ -3336,22 +4643,887 @@ addEventListener('load',async()=>{
  };
  const item=row(1),toggle=item.querySelector('.list-toggle');
  const detail=()=>recordDetails(item);
- const notice=()=>detail().querySelector('p[data-list-loading].record-row-status');
- const inlineNotice=()=>document.querySelector('[data-record-inline-view] [data-record-error]:not([hidden])');
  toggle.click();
- await until(()=>notice() || detail().querySelector('.list-panel'));
- check(notice()?.textContent==='The item could not load. Close and open it to try again.' &&
-   inlineNotice()?.textContent===notice().textContent && inlineNotice().getClientRects().length &&
+ while(!reads) await paint();
+ await paint();
+ check(detail().querySelector('[role=status]')?.textContent==='Loading the item…' &&
+   !document.querySelector('[data-record-inline-view] [data-record-error]:not([hidden])') &&
    !detail().querySelector('.list-panel') && reads===1,
-   'A cut 200 response shows the existing error and installs no detail.');
+   'A cut 200 response keeps the loading line and installs no detail.');
  cut=false;
- toggle.click();
- toggle.click();
  await readyDetail(item);
- check(!notice() && detail().querySelector('.item-links a')?.href==='https://example.invalid/failure' &&
-   detail().querySelector('[data-feedback-form]') && reads===2,
-   'A complete response installs the evidence and the form.');
+ check(detail().querySelector('.item-links a')?.href==='https://example.invalid/failure' &&
+   detail().querySelector('[data-feedback-form]') && reads>1,
+   'The page reads again by itself and installs the evidence and the form.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_shows_the_last_detail_while_the_server_reads_the_current_one(self) -> None:
+        item = self.add("Read the first step", number=1)
+        _ = the_list.update(MORTY.id, item.id, {"next_step": "The first step."}, source="morty")
+        held = r"""
+ let release;
+ const released=new Promise(resolve=>{release=resolve;});
+ const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
+ window.fetch=async(url,options)=>{
+  if(query(url).get('detail')==='1' && !query(url).has('copy')) await released;
+  return read(url,options);
+ };
+ const old=()=>recordDetails(row(1)).querySelector('[data-old-detail]');
+ const words=()=>recordDetails(row(1)).querySelector('textarea[name="words"]');
+ async function checkOldDetail(before,after){
+  if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+  await until(old);
+  check(recordDetails(row(1)).textContent.includes(before),'The last detail shows before the read ends.');
+  words().value='My draft.';words().dispatchEvent(new Event('input',{bubbles:true}));
+  release();
+  await until(()=>!old());
+  check(recordDetails(row(1)).textContent.includes(after) && words().value==='My draft.',
+   'The current detail replaces the old one and keeps the typed words.');
+ }
+"""
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ await openRow(row(1));
+ row(1).querySelector('.list-toggle').click();
+""")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "The second step."}, source="morty")
+            with self.subTest(copy="page"):
+                self.studio_review_check(held + r"""
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(1).textContent.includes('The second step.'));
+ await checkOldDetail('The first step.','The second step.');
+""")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "The third step."}, source="morty")
+            with self.subTest(copy="server"):
+                self.open_studio_review_fixture(origin)
+                self.studio_review_check(held + "await checkOldDetail('The second step.','The third step.');")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "The fourth step."}, source="morty")
+            with self.subTest(press="Ask"):
+                self.open_studio_review_fixture(origin)
+                self.studio_review_check(held + r"""
+ let posts=0;
+ const send=window.fetch;
+ window.fetch=(url,options)=>{if(options?.method==='POST' && url===location.pathname) posts++;return send(url,options);};
+ row(1).querySelector('.list-toggle').click();
+ await until(old);
+ const ask=recordDetails(row(1)).querySelector('[value="question"]'),shown=words();
+ shown.focus();shown.value='Which step is next?';
+ shown.dispatchEvent(new InputEvent('input',{bubbles:true,data:'?',inputType:'insertText'}));
+ release();
+ await new Promise(resolve=>setTimeout(resolve,300));
+ // The press starts while the page waits for the end of typing.
+ const pointer=type=>ask.dispatchEvent(new PointerEvent(type,{bubbles:true,isPrimary:true,button:0,pointerId:1}));
+ pointer('pointerdown');ask.focus();
+ const quiet=JSON.parse(document.querySelector('[data-page-status]').dataset.statusOptions).typingQuietSeconds*1000;
+ await new Promise(resolve=>setTimeout(resolve,quiet+500));
+ if(!ask.isConnected || !old()) throw new Error('The kept copy must stay while the button is down.');
+ pointer('pointerup');ask.click();
+ await until(()=>!old() && recordDetails(row(1)).textContent.includes('The fourth step.'));
+ await until(()=>recordDetails(row(1)).querySelector('[data-waiting-questions]'));
+ check(posts===1 && words().value==='' &&
+  recordDetails(row(1)).querySelector('[data-waiting-questions]').textContent.includes('Which step is next?'),
+  'The press in the kept copy saves the question one time and shows it.');
+""")
+
+    def item_with_a_linked_card(self) -> list_records.ListItem:
+        """Add L1 with a Starts menu, and L2 with a link to the card of L1."""
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add('Check the window')
+        linked = self.add('Check the linked card')
+        self.add_after(item, linked.number)
+        _ = the_list.update(MORTY.id, linked.id, {'related_to': (item.number,)}, source='morty')
+        return item
+
+    def open_linked_card(self, origin: str) -> None:
+        self.open_studio_review_fixture(origin)
+        self.studio_review_check(FIELD_IN_USE + "release();" + OPEN_LINKED_CARD)
+        self.studio_wait(LINKED_CARD_IS_READY)
+
+    def open_table_row(self, origin: str) -> None:
+        self.open_studio_review_fixture(origin)
+        self.studio_review_check(FIELD_IN_USE + "release();if(!recordIsOpen(row(1))) await openRow(row(1));")
+        self.studio_wait("!old() && card().querySelector('[data-sequence-add]')")
+
+    def refresh_after_agent_change(self, item: list_records.ListItem, number: int) -> str:
+        """Change the item as an agent, wait until the page reads the change, and give the new next step."""
+        step = f'The agent step {number}.'
+        # A new link in the description makes the card take the new detail.
+        note = self.add(f'Write note {number}')
+        _ = the_list.update(MORTY.id, item.id, {'description': f'Read item {note.number}.', 'next_step': step}, source='morty')
+        self.studio_review_check(r"""
+ const readPage=window.fetch;
+ window.pageIsRead=false;
+ window.fetch=async(url,options)=>{
+  const response=await readPage(url,options);
+  if(url===location.pathname && response.ok && (await response.clone().text()).includes(STEP)) window.pageIsRead=true;
+  return response;
+ };
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+""".replace('STEP', json.dumps(step)))
+        self.studio_wait("window.pageIsRead")
+        return step
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_field_in_use_keeps_its_cursor_when_the_current_detail_arrives(self) -> None:
+        item = self.item_with_a_linked_card()
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
+        table = "row(1).querySelector('.list-toggle').click();"
+        leave = """
+ for(const item of [row(1),row(2)]) if(recordIsOpen(item)) item.querySelector('.list-toggle').click();
+"""
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("await openRow(row(1));" + leave)
+            for step, view in enumerate(('table', 'linked card')):
+                with self.subTest(view=view):
+                    if view == 'linked card':
+                        self.open_studio_review_fixture(origin)
+                        self.studio_review_check("await openRow(row(2));" + leave)
+                    _ = the_list.update(MORTY.id, item.id, {'next_step': f'The current step {step}.'}, source='morty')
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(FIELD_IN_USE + (table if view == 'table' else OPEN_LINKED_CARD))
+                    self.studio_wait("old() && card().querySelector('[data-agent-reply] textarea')")
+                    self.studio_review_check(r"""
+ window.reply=()=>card().querySelector('[data-agent-reply] textarea');
+ window.first=reply();
+ first.focus();type(reply,'The wide.');first.setSelectionRange(8,8);
+ release();
+""")
+                    self.studio_wait("!old() && reply() && reply()!==first")
+                    self.studio_review_check(r"""
+ type(reply,' one');
+ check(reply().value==='The wide one.','The letters and the cursor place stay: '+reply().value);
+ const ids=[...document.querySelectorAll('[id]')].map(field=>field.id);
+ check(ids.filter(id=>id===reply().id).length===1,'The id of the field is unique on the page.');
+ reply().value='';reply().dispatchEvent(new Event('input',{bubbles:true}));
+ document.querySelector('[data-list-linked-overlay] [data-close]')?.click();
+""" + leave)
+            fields = {
+                'add box': ("card().querySelector('[data-sequence-add]').click();", '[data-link-add-input]', "'#'", "'2'", '#2'),
+                'custom wait': (r"""
+ const choice=card().querySelector('[data-start-delay-choice]');
+ choice.value='custom';choice.dispatchEvent(new Event('change',{bubbles:true}));
+""", '[data-start-delay-count]', "'1'", "'2'", '12'),
+            }
+            for step, (name, (start, field, before, after, words)) in enumerate(fields.items(), start=2):
+                with self.subTest(field=name):
+                    _ = the_list.update(MORTY.id, item.id, {'next_step': f'The current step {step}.'}, source='morty')
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(FIELD_IN_USE + table)
+                    self.studio_wait("old() && card().querySelector('[data-sequence]')")
+                    self.studio_review_check(start + f"""
+ window.used=()=>card().querySelector({json.dumps(field)});
+ type(used,{before});
+ release();
+ await new Promise(resolve=>setTimeout(resolve,pause));
+ type(used,{after});
+ check(old() && used().value==='{words}','The old detail stays while the field is in use: '+used().value);
+ used().value='';used().blur();
+""")
+                    self.studio_wait(f"!old() && card().textContent.includes('The current step {step}.')")
+                    self.studio_review_check(leave)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_row_and_the_linked_card_show_the_newest_answer_draft(self) -> None:
+        item = self.item_with_a_linked_card()
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
+        reply_is_ready = LINKED_CARD_IS_READY + " && reply()"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(FIELD_IN_USE + r"""
+ window.reply=()=>card().querySelector('[data-agent-reply] textarea');
+ release();
+ await openRow(row(1));
+ check(reply().value==='','The row starts with an empty field.');
+ row(1).querySelector('.list-toggle').click();
+""" + OPEN_LINKED_CARD)
+            self.studio_wait(reply_is_ready)
+            self.studio_review_check(r"""
+ reply().focus();type(reply,'The wide.');
+ reply().setSelectionRange(4,4);type(reply,'very ');
+ check(reply().value==='The very wide.' && reply().selectionStart===9,'The cursor of the copy in use does not move.');
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+ close();
+ await returned;
+ await openRow(row(1));
+ check(reply().value==='The very wide.','The row shows the draft of the card: '+reply().value);
+ reply().focus();reply().setSelectionRange(reply().value.length,reply().value.length);
+ type(reply,' one');
+ check(reply().value==='The very wide. one','The next letters extend the newest draft: '+reply().value);
+""" + OPEN_LINKED_CARD)
+            self.studio_wait(reply_is_ready)
+            self.studio_review_check(r"""
+ check(reply().value==='The very wide. one','The card shows the draft of the row: '+reply().value);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_sequence_field_in_a_linked_card_keeps_its_words_when_an_agent_changes_the_item(self) -> None:
+        item = self.item_with_a_linked_card()
+        fields = {
+            'add box': ("card().querySelector('[data-sequence-add]').click();", '[data-link-add-input]', '#', '2',
+                        "field.value='';field.blur();", '[data-start-delay="0"]'),
+            # The default unit is days, so 12 saves 288 hours.
+            'custom wait': (r"""
+ const choice=card().querySelector('[data-start-delay-choice]');
+ choice.value='custom';choice.dispatchEvent(new Event('change',{bubbles:true}));
+""", '[data-start-delay-count]', '1', '2',
+                            "field.dispatchEvent(new Event('change',{bubbles:true}));", '[data-start-delay="288"]'),
+        }
+        with self.studio_review_server() as origin:
+            for number, (name, (start, selector, before, after, finish, delay)) in enumerate(fields.items()):
+                with self.subTest(field=name):
+                    self.open_linked_card(origin)
+                    self.studio_review_check(start + f"""
+ window.used=()=>card().querySelector({json.dumps(selector)});
+ window.field=used();
+ type(used,{json.dumps(before)});
+""")
+                    step = self.refresh_after_agent_change(item, number)
+                    self.studio_review_check(FIELD_STAYS + f"""
+ type(used,{json.dumps(after)});
+ check(field.value==={json.dumps(before + after)},'The words and the cursor stay: '+field.value);
+""" + finish)
+                    self.studio_wait(f"card().textContent.includes({json.dumps(step)}) && card().querySelector({json.dumps(delay)})")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_linked_card_keeps_an_upload_when_an_agent_changes_the_item(self) -> None:
+        item = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_linked_card(origin)
+            self.studio_review_check(UPLOAD_STARTS)
+            step = self.refresh_after_agent_change(item, 0)
+            self.studio_review_check(UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps(step)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_picture_saved_without_a_card_is_in_the_next_card(self) -> None:
+        _ = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_linked_card(origin)
+            self.studio_review_check(UPLOAD_STARTS + CARD_LEAVES + r"""
+ check(!uploadSignal.aborted,'The upload stopped when the card left the page.');
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+""" + NEXT_CARD_OPENS + r"""
+ check(box()?.value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The next card does not have the words and the picture. It has '+JSON.stringify(box()?.value)+'.');
+ check(card().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]') && !card().querySelector('[data-upload]'),
+  'The next card does not show the saved picture.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_words_that_return_without_a_card_stay_when_the_upload_ends(self) -> None:
+        _ = self.item_with_a_linked_card()
+        browser = self.chrome()
+        # The test ends each send with refuse().
+        hook = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+ const read=window.fetch;
+ window.fetch=(url,options)=>options?.method==='POST' && String(url).includes('/studio') ?
+  new Promise(done=>{window.refuse=()=>done(Response.json({reason:'The request changed.'},{status:400}));}) : read(url,options);
+"""}, browser.session)
+        self.addCleanup(browser.command, "Page.removeScriptToEvaluateOnNewDocument", hook, browser.session)
+        for words, expected in (("Keep the delivery note.", "Keep the delivery note.\n\nSend this first."), ("", "Send this first.")):
+            with self.subTest(words=words), self.studio_review_server() as origin:
+                self.open_linked_card(origin)
+                self.studio_review_check(MESSAGE_BOX + r"""
+ box().value='Send this first.';
+ box().dispatchEvent(new Event('input',{bubbles:true}));
+ box().form.querySelector('[value=tell]').click();
+""")
+                browser.navigate("about:blank")
+                # The page follows the first send after the reload, and nate starts a new message.
+                self.open_linked_card(origin)
+                self.studio_review_check(UPLOAD_STARTS.replace("'Keep the delivery note.'", json.dumps(words)) + CARD_LEAVES + r"""
+ const unsettled=()=>Object.keys(localStorage).some(key=>key.startsWith('console-save:'));
+ check(unsettled(),'The first send is not open after the reload.');
+ refuse();
+ for(const end=performance.now()+4500;unsettled() && performance.now()<end;) await paint();
+ check(!unsettled(),'The page does not read the refusal.');
+ await paint();
+ savePicture();
+ await new Promise(done=>setTimeout(done));
+""" + NEXT_CARD_OPENS + r"""
+ check(box().value===WORDS+'\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The next card does not have only the words and the picture. It has '+JSON.stringify(box().value)+'.');
+""".replace('WORDS', json.dumps(expected)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_picture_goes_with_the_words_of_a_question_that_leaves(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(QUESTION_BOX + NEXT_TRY_WAITS + UPLOAD_STARTS + "document.querySelector('#list-search').focus();")
+            self.withdraw_question(item)
+            self.studio_review_check(QUESTION_LEAVES + r"""
+ const tile=()=>message().form.querySelector('[data-upload]'),line=()=>message().form.querySelector('.paste-image-status');
+ check(tile(),'The item message does not have the picture of the question. It has '+JSON.stringify(message().value)+'.');
+ if(!tile()) return failures;
+ await until(()=>uploadCount===2,limit(()=>'The item message does not upload the picture.'));
+ const marked=pictureIsMarked(tile());
+ failPicture(503);
+ await marked;
+ check(line().checkVisibility() && line().textContent==='The picture is not saved yet, because of a fault in the Studio. Keep this page open until it is saved.',
+  'The item message does not say that the picture is not saved. It says '+line().textContent);
+ nextTry();
+ await new Promise(done=>setTimeout(done));
+ await savePicture();
+ check(message().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n' && !tile(),
+  'The item message does not have the words and the picture one time. It has '+JSON.stringify(message().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_draft_keeps_its_words_and_its_item_without_a_card(self) -> None:
+        item = self.studio_team_question()
+        browser = self.chrome()
+        # The test ends each send with refuse(). It ends each read of the question card with loadQuestion() after holdQuestion=true.
+        hook = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+ const read=window.fetch;
+ window.fetch=async(url,options)=>{
+  if(!String(url).includes(STUDIO)) return read(url,options);
+  if(options?.method==='POST')
+   return new Promise(done=>{window.refuse=()=>done(Response.json({reason:'The request changed.'},{status:400}));});
+  if(window.holdQuestion) await new Promise(done=>{window.loadQuestion=done;});
+  return read(url,options);
+ };
+""".replace("STUDIO", json.dumps(list_page.STUDIO_CARD_PATH))}, browser.session)
+        self.addCleanup(browser.command, "Page.removeScriptToEvaluateOnNewDocument", hook, browser.session)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(QUESTION_BOX + r"""
+ box().value='Send this first.';
+ box().dispatchEvent(new Event('input',{bubbles:true}));
+ box().form.querySelector('[value=answer]').click();
+""")
+            browser.navigate("about:blank")
+            # The page follows the first send after the reload, and nate starts a new answer.
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(QUESTION_BOX + UPLOAD_STARTS + """
+ window.holdQuestion=true;
+ document.querySelector('#list-search').focus();
+""")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "Read the new step."}, source="morty")
+            self.studio_review_check(r"""
+ window.postMessage('console-shown',location.origin);
+ await until(()=>window.loadQuestion && !box(),limit(()=>'The new card does not wait for the question.'));
+ const unsettled=()=>Object.keys(localStorage).some(key=>key.startsWith('console-save:'));
+ check(unsettled(),'The first send is not open after the reload.');
+ refuse();
+ for(const end=performance.now()+4500;unsettled() && performance.now()<end;) await paint();
+ check(!unsettled(),'The page does not read the refusal.');
+ await paint();
+ await savePicture();
+ window.holdQuestion=false;
+ loadQuestion();
+ await until(box,limit(()=>'The new question card does not load.'));
+ window.answer='Keep the delivery note.\n\nSend this first.\nImage: /pictures/0123456789abcdef0123.png\n';
+ check(box().value===answer,'The new question card lost words or the picture. It has '+JSON.stringify(box().value)+'.');
+ document.querySelector('#list-search').focus();
+""")
+            self.withdraw_question(item)
+            self.studio_review_check(QUESTION_LEAVES + r"""
+ check(message().value===answer,'The item message does not have the draft of the question. It has '+JSON.stringify(message().value)+'.');
+""")
+
+    def withdraw_question(self, item: list_records.ListItem) -> None:
+        _ = the_list.close(MORTY.id, item.id, "Withdraw the question.", source=DWIGHT.name,
+                           assigned_to=the_list.ListCloseCaller(DWIGHT, True))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_next_try_starts_when_the_later_picker_opens_again(self) -> None:
+        _ = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check(NEXT_TRY_WAITS + r"""
+ const form=card().querySelector('[data-feedback-form]'),toggle=form.querySelector('[data-later-toggle]');
+ window.box=()=>form.querySelector('[data-schedule-words]');
+ const openPicker=()=>{
+  toggle.click();
+  if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ };
+ openPicker();
+""" + UPLOAD_STARTS + r"""
+ const marked=pictureIsMarked(form.querySelector('[data-upload]'));
+ toggle.click();
+ await until(()=>!box(),limit(()=>'The picker does not close.'));
+ failPicture(503);
+ await marked;
+ nextTry();
+ await new Promise(done=>setTimeout(done));
+ check(uploadCount===1,'The page sent the picture again without a box.');
+ openPicker();
+ await until(box,limit(()=>'The picker does not open again.'));
+ await new Promise(done=>setTimeout(done));
+ check(uploadCount===2,'The next try does not start when the picker opens again. The page sent the picture '+uploadCount+' times.');
+ if(uploadCount!==2) return failures;
+ await savePicture();
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The instruction does not have the picture. It has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_card_that_closes_during_schedule_keeps_the_picture(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        item = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check(UPLOAD_STARTS + r"""
+ const form=box().form,request=window.fetch;
+ const held=new Promise(resolve=>{window.answerSchedule=resolve;});
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method==='POST' && url===location.pathname){window.scheduleIsSaved=true;await held;}
+  return response;
+ };
+ const edit=(field,value)=>{field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
+ form.querySelector('[data-later-toggle]').click();
+ if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ edit(form.elements.until,'2030-11-30T09:00');
+ edit(form.querySelector('[data-schedule-words]'),'Check tomorrow.');
+ form.querySelector('[value=park]').click();
+""")
+            self.studio_wait("window.scheduleIsSaved")
+            self.studio_review_check(r"""
+ await until(()=>row(1).hidden,limit(()=>'The row does not leave at the press.'));
+ check(!uploadSignal.aborted,'The upload stopped when the row left.');
+ answerSchedule();
+ await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
+""")
+            self.studio_wait("!document.sendActive()")
+            self.studio_review_check("await savePicture();window.earlierRow=row(1);")
+            _ = the_list.update(MORTY.id, item.id, {"title": "Check the new window"}, source="morty")
+            self.studio_review_check(r"""
+ const title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
+ window.postMessage('console-shown',location.origin);
+ await until(()=>title()==='Check the new window' && row(1)!==earlierRow,limit(()=>'The row does not change. Its title is '+title()+'.'));
+""" + NEXT_CARD_OPENS + r"""
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'The card lost the picture after Schedule. It has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_start_now_and_unpark_end_the_picture_of_the_instruction(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        # The item keeps its instruction until the work starts. Unpark removes the schedule.
+        for action, schedule in (("start-now", replace(run, start=NOW)), ("unpark", list_records.NoSchedule.UNSET)):
+            _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.SCHEDULED, "schedule": run}, source="nate")
+            with (self.subTest(action=action), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_table_row(origin)
+                self.studio_review_check(INSTRUCTION_BOX + PICKER_OPENS + UPLOAD_STARTS + r"""
+ card().querySelector('[value=ACTION]').click();
+ await until(()=>document.sendActive(),limit(()=>'The save does not start.'));
+""".replace("ACTION", action))
+                self.studio_wait("!document.sendActive()")
+                self.assertEqual(list_records.load(MORTY.id, item.id).schedule, schedule)
+                self.studio_review_check(r"""
+ await savePicture();
+ if(!recordIsOpen(row(1))) await openRow(row(1));
+""" + PICKER_OPENS + r"""
+ check(box().value===WORDS,'The old instruction came back as a draft. The box has '+JSON.stringify(box().value)+'.');
+""".replace("WORDS", json.dumps(schedule.words if isinstance(schedule, list_records.ScheduledRun) else "")))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_upload_that_ends_during_the_undo_time_leaves_no_draft(self) -> None:
+        # The test ends the Undo time.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nundo_seconds.remove=60\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        for action, saved in (("start-now", run.words), ("unpark", ""), ("remove", "")):
+            _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.SCHEDULED, "schedule": run}, source="nate")
+            instruction = action != "remove"
+            with (self.subTest(action=action), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_table_row(origin)
+                self.studio_review_check((INSTRUCTION_BOX + PICKER_OPENS if instruction else "") + UPLOAD_STARTS + r"""
+ window.pressed=box();
+ const undoTime=()=>document.querySelector('[data-send-undo]')?.getAnimations()[0],request=window.fetch;
+ let hold;
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(response.status===202) ({hold}=await response.clone().json());
+  return response;
+ };
+ card().querySelector('[data-feedback-form] [value=ACTION]').click();
+ await until(undoTime,limit(()=>'The page does not show Undo.'));
+ await savePicture();
+ undoTime().finish();
+ check((await request('/send-hold/'+hold+'/send',{method:'POST'})).ok,'The server did not end the Undo time.');
+""".replace("ACTION", action))
+                self.studio_wait("!document.sendActive()")
+                self.studio_review_check((r"""
+ if(!recordIsOpen(row(1))) await openRow(row(1));
+""" + PICKER_OPENS if instruction else " const box=()=>pressed;") + r"""
+ check(box().value===SAVED,'The upload in the Undo time left a draft. The box has '+JSON.stringify(box().value)+'.');
+""".replace("SAVED", json.dumps(saved)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_undo_returns_the_words_and_the_picture(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nundo_seconds.remove=60\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.SCHEDULED, "schedule": run}, source="nate")
+        for action in ("start-now", "unpark", "remove"):
+            instruction = action != "remove"
+            with self.subTest(action=action), self.studio_review_server() as origin:
+                self.open_table_row(origin)
+                self.studio_review_check((INSTRUCTION_BOX + PICKER_OPENS if instruction else "") + UPLOAD_STARTS + r"""
+ const undoButton=()=>document.querySelector('[data-send-undo] button');
+ card().querySelector('[data-feedback-form] [value=ACTION]').click();
+ await until(undoButton,limit(()=>'The page does not show Undo.'));
+ check(uploadSignal.aborted,'The press did not take the picture. The upload continues during the Undo time.');
+ undoButton().click();
+""".replace("ACTION", action))
+                self.studio_wait("!document.sendActive()")
+                self.studio_review_check(r"""
+ if(!recordIsOpen(row(1))) await openRow(row(1));
+""" + (PICKER_OPENS if instruction else "") + r"""
+ await until(()=>uploadCount===2,limit(()=>'Undo did not return the picture. The page sent it '+uploadCount+' times.'));
+ await savePicture();
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
+  'Undo did not return the words and the picture. The box has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_close_item_sends_the_picture_that_uploads(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=0\npage_refresh_seconds=300\n")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the window")
+        _ = the_list.update(MORTY.id, self.add("Check the linked card").id, {"related_to": (item.number,)}, source="morty")
+        run = list_records.ScheduledRun(NOW + timedelta(days=7), "Check the build.")
+        series = list_records.ScheduledSeries(run, repeat_rule.parse("FREQ=DAILY;COUNT=3"), 730)
+        cases: tuple[tuple[str, Callable[[str], None], the_list.ItemChanges], ...] = (
+            ("dialog", self.open_linked_card, {}), ("card", self.open_table_row, {}),
+            ("repeat", self.open_table_row, {"state": list_records.ItemState.SCHEDULED, "schedule": series}))
+        for case, open_card, changes in cases:
+            _ = the_list.reopen(MORTY.id, item.id, source="nate")
+            if changes:
+                _ = the_list.update(MORTY.id, item.id, changes, source="nate")
+            before = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
+            with (self.subTest(case=case), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                open_card(origin)
+                self.studio_review_check(UPLOAD_STARTS.replace("['picture']", f"[Uint8Array.from(atob('{PNG}'),c=>c.charCodeAt(0))]") + r"""
+ window.pressed=box();
+ const request=window.fetch;
+ window.pictureSaves=0;
+ window.fetch=async(url,options)=>{
+  if(new URLSearchParams(options?.body).get('action')==='remove') window.sentPictures=new Headers(options.headers).get('X-Save-Pictures') ?? 'no';
+  const response=await request(url,options);
+  if(String(url).startsWith('/console/save-picture?')) window.pictureSaves++;
+  return response;
+ };
+ card().querySelector('[data-feedback-form] [value=remove]').click();
+ if(REPEATS) document.querySelector('.schedule-dialog[open] [data-done]').click();
+""".replace("REPEATS", json.dumps(case == "repeat")))
+                self.studio_wait("window.sentPictures")
+                self.studio_review_check(" check(sentPictures==='1','Close item sent '+sentPictures+' picture with the words.');")
+                self.studio_wait("pictureSaves && !document.sendActive()")
+                self.studio_review_check(r"""
+ await savePicture();
+ check(!pressed.value && pictureSaves===1,'Close item left a draft or repeated the picture. '+JSON.stringify([pressed.value,pictureSaves]));
+""")
+                saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
+                words = [entry.words for request, entry in saved.items() if request not in before]
+                self.assertEqual(sum("Keep the delivery note." in entry for entry in words), 1, words)
+                picture, = (entry for entry in words if "Picture 1 (screen.png) " in entry)
+                self.assertEqual(Path(picture.split("(screen.png) ")[1]).read_bytes(), base64.b64decode(PNG))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_next_card_shows_that_a_picture_is_not_saved(self) -> None:
+        _ = self.item_with_a_linked_card()
+        for status, line in ((503, "The picture is not saved yet, because of a fault in the Studio. Keep this page open until it is saved."),
+                             (400, "The picture is not saved yet, because the Studio refused it. "
+                                   + "It stays here and goes with your words when you press Send.")):
+            with self.subTest(status=status), self.studio_review_server() as origin:
+                self.open_linked_card(origin)
+                self.studio_review_check(NEXT_TRY_WAITS + UPLOAD_STARTS + r"""
+ const marked=pictureIsMarked(card().querySelector('[data-upload]'));
+""" + CARD_LEAVES + r"""
+ failPicture(STATUS);
+ await marked;
+ if(STATUS===503) nextTry();
+ await new Promise(done=>setTimeout(done));
+ check(uploadCount===1,'The page sent the picture again without a card.');
+""".replace("STATUS", str(status)) + NEXT_CARD_OPENS + r"""
+ const tile=()=>card().querySelector('[data-upload]'),line=()=>card().querySelector('.paste-image-status');
+ check(tile()?.dataset.reason===LINE,'The next card does not mark the picture. It shows '+tile()?.dataset.reason+'.');
+ check(line()?.checkVisibility() && line().textContent===LINE,'The next card does not say that the picture is not saved. It says '+line()?.textContent);
+ check(box().value==='Keep the delivery note.','The next card changed the words. It has '+JSON.stringify(box().value)+'.');
+ if(STATUS===400){
+  tile().querySelector('button').click();
+ }else{
+  check(uploadCount===2,'The next card does not start the next try. The page sent the picture '+uploadCount+' times.');
+  savePicture();
+  await until(()=>card().querySelector('[data-paste-image-name]'),limit(()=>'The next try did not save the picture.'));
+ }
+ check(!tile() && !line().textContent,'The line about the picture stays. It says '+line().textContent);
+""".replace("STATUS", str(status)).replace("LINE", json.dumps(line)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_late_answer_does_not_put_a_stopped_picture_back(self) -> None:
+        _ = self.item_with_a_linked_card()
+        for stop, act, words in (
+                ("delete", "card().querySelector('[data-upload=pending] button').click();", "Keep the delivery note."),
+                ("clear", "box().value='';box().dispatchEvent(new Event('input',{bubbles:true}));", ""),
+                ("send", "card().querySelector('[data-feedback-form] [value=tell]').click();", "")):
+            with (self.subTest(stop=stop), patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  self.studio_review_server() as origin):
+                self.open_linked_card(origin)
+                # The picture is in its second card when it stops.
+                self.studio_review_check(UPLOAD_STARTS + CARD_LEAVES + NEXT_CARD_OPENS + r"""
+ check(card().querySelector('[data-upload=pending]') && !uploadSignal.aborted,'The next card does not have the upload.');
+""" + act + r"""
+ await until(()=>uploadSignal.aborted && box()?.value===WORDS,limit(()=>'The upload does not stop. The card has '+JSON.stringify(box()?.value)+'.'));
+ await savePicture();
+ check(box()?.value===WORDS && !card().querySelector('[data-upload],[data-paste-image-name]'),
+  'The late answer put the picture back. The card has '+JSON.stringify(box()?.value)+'.');
+""".replace("WORDS", json.dumps(words)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_late_answer_does_not_put_a_picture_back_after_a_reload(self) -> None:
+        _ = self.item_with_a_linked_card()
+        started, answer, ended = threading.Event(), threading.Event(), threading.Event()
+
+        def save(_media_type: str, _data: str) -> Path:
+            started.set()
+            _ = answer.wait(TEST_HANG_GUARD_SECS)
+            ended.set()
+            return Path("/pictures/0123456789abcdef0123.png")
+
+        with patch.object(review_submissions, "save_pasted_image", side_effect=save), self.studio_review_server() as origin:
+            self.addCleanup(answer.set)
+            self.open_table_row(origin)
+            self.studio_review_check(UPLOAD_STARTS.replace("window.fetch=(path", "window.heldFetch=(path")
+                                     .replace(" await until(()=>window.savePicture", " return failures;\n await until(()=>window.savePicture"))
+            self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+            self.reload_studio()
+            self.studio_review_check(FIELD_IN_USE + "release();" + MESSAGE_BOX
+                                     + "if(!recordIsOpen(row(1))) await openRow(row(1));await until(box);")
+            answer.set()
+            self.assertTrue(ended.wait(TEST_HANG_GUARD_SECS))
+            # This answer comes after the held answer.
+            self.studio_review_check(r"""
+ await (await fetch(location.pathname,{cache:'no-store'})).text();
+ check(box().value==='Keep the delivery note.' && !card().querySelector('[data-upload],[data-paste-image-name]'),
+  'The card shows a picture after the reload. It has '+JSON.stringify(box().value)+'.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_card_keeps_an_upload_when_nate_answers_a_question(self) -> None:
+        item = self.item_with_a_linked_card()
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check(UPLOAD_STARTS)
+            step = 'The step after the question.'
+            _ = the_list.update(MORTY.id, item.id, {'next_step': step}, source='morty')
+            self.studio_review_check(r"""
+ const reply=card().querySelector('[data-agent-reply] textarea');
+ reply.value='The wide one.';
+ reply.dispatchEvent(new Event('input',{bubbles:true}));
+ card().querySelector('[data-agent-reply] [value="answer-question"]').click();
+ box().focus();
+ box().setSelectionRange(4,4);
+""" + UPLOAD_STAYS.replace('NEW_CONTENT', json.dumps(step)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_new_sequence_section_takes_the_words_of_the_add_box(self) -> None:
+        item = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            for number, (place, open_place) in enumerate((('linked card', self.open_linked_card), ('row', self.open_table_row))):
+                with self.subTest(place=place):
+                    added = self.add(f'Add this item {number}')
+                    open_place(origin)
+                    self.studio_review_check(WORDS_IN_ADD_BOX)
+                    title = f'The agent title {number}'
+                    _ = the_list.update(MORTY.id, 'L2', {'title': title}, source='morty')
+                    step = self.refresh_after_agent_change(item, number)
+                    self.studio_wait(f"card().textContent.includes({json.dumps(step)}) && " + WORDS_MOVED)
+                    if place == 'row':
+                        self.studio_wait("document.querySelector('[data-list-item][data-number=\"2\"] .list-row')"
+                                         + f".textContent.includes({json.dumps(title)})")
+                    self.studio_review_check(f"""
+ check(used().getAttribute('aria-expanded')==='false','The match list stays closed.');
+ used().focus();used().select();type(used,'#{added.number}');
+ used().dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',bubbles:true}}));
+""")
+                    self.studio_wait("!used().value")
+                    self.studio_wait(ADD_BOX_IS_CLOSED)
+                    # The parallel link is on L2, so the Sequence of L1 does not show the added item.
+                    self.assertIn(added.number, list_records.load(MORTY.id, 'L2').related_to)
+            for delay, place, open_place in ((24, 'linked card', self.open_linked_card), (48, 'row', self.open_table_row)):
+                with self.subTest(change='Starts save', place=place):
+                    open_place(origin)
+                    self.studio_review_check(WORDS_IN_ADD_BOX + f"""
+ field.focus();field.select();type(used,'note');field.setSelectionRange(1,1);
+ window.selected=()=>card().querySelector('[data-link-add-number][aria-selected="true"]')?.dataset.linkAddNumber;
+ window.second=card().querySelectorAll('[data-link-add-number]')[1].dataset.linkAddNumber;
+ field.dispatchEvent(new KeyboardEvent('keydown',{{key:'ArrowDown',bubbles:true}}));
+ check(selected()===second,'ArrowDown selects the second match.');
+ const choice=card().querySelector('[data-start-delay-choice]');
+ choice.value='{delay}';choice.dispatchEvent(new Event('change',{{bubbles:true}}));
+""")
+                    self.studio_wait(f"card().querySelector('[data-start-delay=\"{delay}\"]') && "
+                                     + WORDS_MOVED.replace('#2', 'note'))
+                    self.studio_review_check(r"""
+ check(used().getAttribute('aria-expanded')==='true' && selected()===second,'The open list keeps the second match: '+selected());
+ type(used,'1');
+ check(used().value==='n1ote','The next letter goes in at the cursor: '+used().value);
+""")
+            with self.subTest(change='other item'):
+                self.open_table_row(origin)
+                self.studio_review_check(WORDS_IN_ADD_BOX + r"""
+ await openRow(row(2));
+ window.card=()=>recordDetails(row(2));
+""" + f"check({ADD_BOX_IS_CLOSED},'The add box of the other item is closed and empty.');")
+            with self.subTest(change='card of the open row'):
+                self.open_table_row(origin)
+                self.studio_review_check(WORDS_IN_ADD_BOX + r"""
+ window.link=number=>card().querySelector('[data-sequence-number="'+number+'"] [data-list-linked-card]');
+ window.cardOf=number=>document.querySelector('[data-list-linked-overlay] [data-list-item][data-number="'+number+'"]');
+ link(2).click();
+""")
+                self.studio_wait("cardOf(2) && link(1)")
+                self.studio_review_check("link(1).click();")
+                self.studio_wait(f"cardOf(1) && {ADD_BOX_IS_CLOSED}"
+                                 + " && field.isConnected && field.value==='#2' && field.checkVisibility()")
+            with self.subTest(change='sent answer'):
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, 'Which width?', waits=False, request='width')
+                self.open_table_row(origin)
+                self.studio_review_check(WORDS_IN_ADD_BOX + r"""
+ window.reply=()=>card().querySelector('[data-agent-reply] textarea');
+ reply().focus();type(reply,'The wide one.');
+ card().querySelector('[data-agent-reply] [value="answer-question"]').click();
+""")
+                self.studio_wait("!reply() && " + WORDS_MOVED)
+            with self.subTest(change='place removed'):
+                self.open_table_row(origin)
+                self.studio_review_check(WORDS_IN_ADD_BOX.replace('"related"', '"after"'))
+                for identity in ('L2', item.id):
+                    _ = the_list.update(MORTY.id, identity, {'related_to': (), 'marks': frozenset[list_records.ItemMark](),
+                                                             'blocked_by': ()}, source='morty')
+                step = self.refresh_after_agent_change(item, 2)
+                self.studio_wait(f"card().textContent.includes({json.dumps(step)})"
+                                 + " && !card().querySelector('[data-sequence-number=\"2\"]') && used()!==field"
+                                 + " && used().value==='#2' && used().checkVisibility()"
+                                 + """ && card().querySelector('[data-sequence-add="after"][aria-expanded="true"]')""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_add_does_not_return_its_words_to_a_row_that_nate_opened_again(self) -> None:
+        _ = self.item_with_a_linked_card()
+        added = self.add('Add this item')
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check(WORDS_IN_ADD_BOX + f"""
+ const send=window.fetch,answered=new Promise(resolve=>{{window.answer=resolve;}});
+ window.fetch=async(url,options)=>{{
+  const response=await send(url,options);
+  if(options?.method==='POST' && url===location.pathname){{window.addIsSaved=true;await answered;}}
+  return response;
+ }};
+ field.focus();field.select();type(used,'#{added.number}');
+ field.dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',bubbles:true}}));
+""")
+            self.studio_wait("window.addIsSaved")
+            self.assertIn(added.number, list_records.load(MORTY.id, 'L2').related_to)
+            self.studio_review_check(r"""
+ const toggle=row(1).querySelector('.list-toggle');
+ toggle.click();await paint();toggle.click();await paint();
+ answer();
+""")
+            self.studio_wait("used() && !used().value")
+            self.studio_wait(ADD_BOX_IS_CLOSED)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_refusal_text_stays_until_the_next_sequence_action(self) -> None:
+        item = self.item_with_a_linked_card()
+        select = r"""
+ used().value='DELAY';used().dispatchEvent(new Event('change',{bubbles:true}));
+"""
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.open_start_menu()
+            _ = the_list.update(MORTY.id, item.id, {'start_delay_hours': 1}, source='morty')
+            step = self.refresh_after_agent_change(item, 0)
+            self.studio_review_check(FIELD_STAYS + select.replace('DELAY', '24'))
+            error = "card().querySelector('[data-unlink-error]')"
+            self.studio_wait(f"used()!==field && card().textContent.includes({json.dumps(step)})"
+                             + f" && !{error}.hidden && {error}.textContent.includes('The wait changed.')")
+            self.studio_review_check(select.replace('DELAY', '48'))
+            self.studio_wait(f"""card().querySelector('[data-start-delay="48"]') && {error}.hidden""")
+            self.studio_review_check(f"""
+ const button=card().querySelector('[data-sequence-add]'),error={error};
+ button.click();
+ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',bubbles:true}}));
+ check(error.textContent.startsWith('Type an item number'),'An empty add box asks for a number.');
+ button.click();
+ check(error.hidden,'The text goes away with the add box.');
+""")
+
+    def open_start_menu(self) -> None:
+        self.studio_review_check(r"""
+ window.used=()=>card().querySelector('[data-start-delay-choice]');
+ window.field=used();
+""")
+        self.studio_click("used()")
+        self.assertIs(self.studio_evaluate("field.matches(':open')"), True, 'The mouse press must open the "Starts" menu.')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_start_menu_stays_until_nate_selects_a_value_or_closes_it(self) -> None:
+        item = self.item_with_a_linked_card()
+        cases = (('old detail', 'close', 0), ('old detail', 'select', 1),
+                 ('linked card', 'close', 0), ('linked card', 'select', 24),
+                 ('row', 'close', 0), ('row', 'select', 48))
+        with self.studio_review_server() as origin:
+            # The server keeps a copy of the detail that it read.
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("await openRow(row(1));")
+            for number, (place, end, delay) in enumerate(cases):
+                with self.subTest(place=place, end=end):
+                    step = f'The current step {number}.'
+                    _ = the_list.update(MORTY.id, item.id, {'next_step': step, 'start_delay_hours': 0}, source='morty')
+                    if place == 'old detail':
+                        self.open_studio_review_fixture(origin)
+                        self.studio_review_check(FIELD_IN_USE + r"""
+ if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+""")
+                        self.studio_wait("old() && card().querySelector('[data-start-delay-choice]')")
+                        self.open_start_menu()
+                        self.studio_review_check("release();")
+                    else:
+                        open_place = self.open_linked_card if place == 'linked card' else self.open_table_row
+                        open_place(origin)
+                        self.open_start_menu()
+                        step = self.refresh_after_agent_change(item, number)
+                    self.studio_review_check(FIELD_STAYS)
+                    if end == 'close':
+                        # Escape closes the menu, and the menu keeps the focus.
+                        self.title_key(self.chrome(), 'Escape')
+                    else:
+                        self.studio_review_check(
+                            f"field.value='{delay}';field.dispatchEvent(new Event('change',{{bubbles:true}}));")
+                    self.studio_wait(f"!old() && card().textContent.includes({json.dumps(step)})"
+                                     + f""" && card().querySelector('[data-start-delay="{delay}"]')""")
+            with self.subTest(change='page script'):
+                self.open_table_row(origin)
+                self.open_start_menu()
+                self.studio_review_check("document.querySelector('[data-page-status]').dataset.scriptVersion='older-script';")
+                _ = self.refresh_after_agent_change(item, len(cases))
+                self.studio_review_check(FIELD_STAYS)
+                browser = self.chrome()
+                browser.loaded.clear()
+                self.title_key(browser, 'Escape')
+                deadline = time.monotonic() + 20
+                while not browser.loaded:
+                    _ = browser.read(deadline)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
@@ -3397,13 +5569,11 @@ addEventListener('load',async()=>{
  await Promise.resolve();
  check(reads===1 && release,'Reopening shares the pending read.');
  rejectFirst();
- await wait(()=>detail().textContent.includes('try again'));
- toggle();toggle();
  await wait(()=>detail().querySelector('[data-feedback-form]'));
  check(reads===2 && detail().querySelector('.list-field-done_when') &&
   detail().querySelector('.list-log') && row(1).querySelector('.list-row [data-tag-editor]') &&
   !detail().querySelector('[data-tag-editor]'),
-  'Retry shows fields, log and the form; the tag field stays in the row.');
+  'The page reads again by itself and shows fields, log and the form; the tag field stays in the row.');
  const draft=detail().querySelector('textarea[name="words"]');
  draft.focus();draft.value='My unsent draft.';draft.dispatchEvent(new Event('input',{bubbles:true}));
  const initial=document.querySelector('[data-list]');
@@ -3512,7 +5682,7 @@ addEventListener('load',async()=>{
  const states=()=>[...links().querySelectorAll('.list-state')].map(badge=>badge.textContent).join(',');
  const heading=()=>links().querySelector('.sequence-parallel').innerText;
  check(states()==='Working,Working,Working,Needs me,Working','The boxes show the states from the first page.');
- check(heading()==='STEP 1 · IN PARALLEL','The step shows the parallel heading.');
+ check(heading()==='STEP 1 · NOW','The label marks the first open step.');
  const [longTitle,shortTitle]=links().querySelectorAll('.sequence-title');
  check(longTitle.offsetHeight>shortTitle.offsetHeight,'The long title wraps.');
  const longLink=longTitle.closest('li').querySelector('a');
@@ -3532,7 +5702,7 @@ addEventListener('load',async()=>{
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
  check(states()==='Closed,Working,Working,Needs me,Working' && pageReads===1,'One refresh updates the state badges.');
- check(heading()==='STEP 1 · IN PARALLEL','The Closed item stays in the same step after refresh.');
+ check(heading()==='STEP 1 · NOW','The Closed item stays in the same step after refresh.');
  check(typeIcon(210)?.dataset.itemType==='bug','The earlier item gains an icon.');
  check(!focusedIcon.isConnected && document.activeElement===typeIcon(413),
   'Focus stays on the same linked item after the refresh replaces its icon.');
@@ -3542,7 +5712,8 @@ addEventListener('load',async()=>{
  check(stateBadges.every(badge=>badge.getBoundingClientRect().left===badges[0].left),
   'State badges start in the same column.');
  check(badges.every(badge=>sectionRight-badge.right>=8),'Each badge has at least 8 px to the section edge.');
- check(getComputedStyle(links().querySelector('.sequence-step')).borderLeftWidth==='2px','The step has a line.');
+ check([...links().querySelectorAll('.sequence-item')].every(card=>getComputedStyle(card).borderLeftWidth==='3px'),
+  'Each card has a colored edge.');
  const openLink=links().querySelectorAll('a')[1];
  openLink.click();
  const dialog=document.querySelector('[data-list-review-dialog]');
@@ -3557,15 +5728,18 @@ addEventListener('load',async()=>{
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_a_tag_word_in_the_description_filters_the_list(self) -> None:
+    def test_browser_a_tag_word_in_a_text_filters_the_list(self) -> None:
         source = self.add("Use the GPU", number=2517)
         other = self.add("Another GPU item", number=2518)
-        _ = self.add("GPU without a tag", number=2519)
+        untagged = self.add("GPU without a tag", number=2519)
         for item in (source, other):
             _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
         _ = the_list.update(MORTY.id, source.id, {
             "description": "Same GPU work as #gpuhana and #2518. Keep #unknown as text.\n\n```\nGPU\n```",
         }, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {
+            "latest_status": "The status names #gpuhana.", "next_step": "Test #gpuhana."}, source="morty")
+        _ = the_list.update(MORTY.id, untagged.id, {"next_step": "Test #gpuhana."}, source="morty")
         self.browser_action_sequence(r'''
  const description=recordDetails(row).querySelector('[data-description-text]');
  const links=[...description.querySelectorAll('a')];
@@ -3594,6 +5768,385 @@ addEventListener('load',async()=>{
  check(shown==='2517,2518','The tag link shows only the items with that tag.');
  check(document.querySelector('[data-picker="tag"] [data-value-pill="gpuhana"]'),'The Tag filter shows the tag.');
 ''', reduced_motion=True, add_item=False, open_number=source.number)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const shown=()=>[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.hidden && item.getClientRects().length)
+  .map(item=>item.dataset.number).sort().join(',');
+ const press=async(link,message)=>{
+  const filtered=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  link.click();
+  await filtered;
+  await until(()=>shown()==='2517,2518');
+  check(document.querySelector('[data-picker="tag"] [data-value-pill="gpuhana"]'),message+' filters the List for the tag.');
+ };
+ const back=async()=>{history.back();await until(()=>shown()==='2517,2518,2519');};
+ const step=number=>row(number).querySelector('[data-label="Next step"] a');
+ await press(step(2517),'The tag in the next step');
+ check(!recordIsOpen(row(2517)),'The tag in the next step leaves the row closed.');
+ await back();
+ await press(step(2519),'The tag in the next step of an item without the tag');
+ await back();
+ const status=[...(await openRow(row(2517))).querySelectorAll('a[data-list-tag-link]')]
+  .find(link=>link.parentElement.textContent==='The status names #gpuhana.');
+ await press(status,'The tag in the status');
+ check(recordIsOpen(row(2517)),'The tag in the status leaves the row open.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_a_mouse_press_on_a_link_in_the_item_dialog_goes_to_its_place(self) -> None:
+        for number, status in ((2517, "Read item 2518."), (2518, "The status names #gpuhana."), (2519, "Read item 2517.")):
+            item = self.add(f"GPU item {number}", number=number)
+            if number != 2519:
+                _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": status, "next_step": "Test #gpuhana."}, source="morty")
+        dialog = "document.querySelector('[data-list-review-dialog]')"
+        row = "document.querySelector('[data-list-item][data-number=\"%d\"]')"
+        # The scripted click() of a test follows a link before the dialog takes its Back step. A mouse press does not.
+        link = "[...(%s?.querySelectorAll('a.list-number-reference') ?? [])].find(link=>link.textContent==='%s' && %s)"
+        in_status = "link.parentElement.textContent.startsWith('%s')"
+        shows = ("[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.closest('dialog') && !item.hidden"
+                 " && item.getClientRects().length).map(item=>item.dataset.number).sort().join(',')==='%s'")
+
+        def shows_in_dialog(number: int) -> str:
+            return f"{dialog}.open && {dialog}.querySelector('[data-list-item]')?.dataset.number==='{number}'"
+
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("await openRow(row(2519));")
+            self.studio_click(link % (f"recordDetails({row % 2519})", "2517", in_status % "Read item"))
+            item_link = link % (dialog, "2518", in_status % "Read item")
+            self.studio_wait(f"{shows_in_dialog(2517)} && {item_link}")
+            self.studio_click(item_link)
+            tag_link = link % (dialog, "#gpuhana", in_status % "The status names")
+            self.studio_wait(f"{shows_in_dialog(2518)} && {tag_link}")
+            self.studio_click(tag_link)
+            # The dialog sets 'manual' while its history entry is open.
+            self.studio_wait(f"!{dialog}.open && history.scrollRestoration==='auto' && {shows % '2517,2518'}")
+            self.studio_review_check(f"await paint();check({shows % '2517,2518'},'The List keeps the filter.');")
+            _ = self.studio_evaluate("history.back()")
+            self.studio_wait(f"!{dialog}.open && {shows % '2517,2518,2519'}")
+            # A second press on the same tag must not keep a row open at a later Back.
+            next_step = link % (row % 2517, "#gpuhana", "link.closest('[data-label=\"Next step\"]')")
+            self.studio_click(next_step)
+            self.studio_wait(shows % "2517,2518")
+            self.studio_click(next_step)
+            self.studio_wait("location.hash==='#'+new URLSearchParams({tag:JSON.stringify(['gpuhana'])})")
+            self.studio_click(next_step)
+            self.studio_click("document.querySelector('[data-picker=\"tag\"] [data-value-pill] button')")
+            self.studio_wait(shows % "2517,2518,2519")
+            self.studio_review_check("await openRow(row(2517));")
+            _ = self.studio_evaluate("history.back()")
+            self.studio_wait(shows % "2517,2518")
+            self.studio_review_check("await paint();check(!recordIsOpen(row(2517)),'Back closes the row again.');")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_the_loaded_question_card_links_a_tag(self) -> None:
+        question = self.team_question_with_context(" Compare #gpuhana, not #other.")
+        tagged = self.add("Use the GPU", number=2518)
+        _ = the_list.add_tag(MORTY.id, tagged.id, list_records.Tag("gpuhana"), source="morty")
+        card = f"document.querySelector('[data-list-item][data-number=\"{question.number}\"]')"
+        links = f"[...recordDetails({card}).querySelectorAll('[data-studio-question-card][data-loaded=ready] a[data-list-tag-link]')]"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(f"""
+ await openRow({card});
+ await until(()=>recordDetails({card}).querySelector('[data-studio-question-card][data-loaded=ready]'));
+ check({links}.map(link=>link.textContent).join()==='#gpuhana','The loaded card links only the known tag.');
+""")
+            self.studio_click(links + "[0]")
+            self.studio_wait(f"{card}.hidden && !document.querySelector('[data-list-item][data-number=\"2518\"]').hidden")
+
+    def test_each_text_of_an_item_links_existing_items_and_tags(self) -> None:
+        """List 2268 and List 2517: a missing item or tag, code and a URL get no link."""
+        named = self.add("The named item", number=62)
+        _ = the_list.add_tag(MORTY.id, named.id, list_records.Tag("gpuhana"), source="morty")
+        words = ("reads item 62, item 9999, `item 62`, #gpuhana, #other, `#gpuhana`, #1, #90fe42, https://x.test/a#gpuhana"
+                 " and https://x.test/62#62.")
+        linked = (r' reads item <a class="list-number-reference" data-list-linked-card aria-haspopup="dialog"'
+                  rf' href="#item={MORTY.id}%2FL62" title="The named item">62</a>, item 9999,'
+                  r' (<code>item 62</code>|`item 62`),'
+                  rf' <a class="list-number-reference" data-list-tag-link href="{page_frame.list_tag_fragment("gpuhana")}">#gpuhana</a>,'
+                  r' #other, (<code>#gpuhana</code>|`#gpuhana`), #1, #90fe42,'
+                  r' <a (class="item-url" )?href="https://x.test/a#gpuhana" [^>]*>https://x.test/a#gpuhana</a>'
+                  r' and <a (class="item-url" )?href="https://x.test/62#62"'
+                  r' [^>]*>https://x.test/62#62</a>\.')
+        item = self.add("Name an item in each text", number=71)
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": f"The log row {words}"}, source="morty")
+        item = the_list.update(MORTY.id, item.id, {
+            "latest_status": f"The status {words}", "next_step": f"The next step {words}",
+            "done_when": f"The done text {words}", "description": f"The description {words}"}, source="morty")
+        question = question_record.Question("Q1", NOW.isoformat(), f"The question {words}",
+                                            question_record.Answer(f"The answer {words}", NOW.isoformat()))
+        asked = replace(item, questions=(question,))
+        delivered = replace(item, state=list_records.ItemState.DELIVERED)
+        moved = self.add("Move a study", number=72, item_type=list_records.ItemType.BUG)
+        study = replace(investigation.write_record(OWNER.id, "First study", f"The moved question {words}", waiting_why="Wait."),
+                        answer=f"The moved answer {words}")
+        key = investigation.investigation_record_key(study)
+        bug = the_list.report_from_investigation(study, list_records.ReportKind.BUG, key)
+        the_list.save_moved_investigations(MORTY.id, moved.id, the_list.MovedInvestigations(
+            (bug,), {key: investigation.history_fields(study, bug)}, ()))
+        closed = self.add("Close an item", number=73)
+        closed = the_list.close(MORTY.id, closed.id, f"The closing words {words}", source="morty")
+        old_study = investigation.write_record(OWNER.id, "Old study", f"The old question {words}", waiting_why="Wait.")
+        _ = investigation.answer(OWNER.id, old_study.id, f"The old answer {words}")
+        imported = self.add("Import an item", number=84)
+        imported = the_list.close(MORTY.id, imported.id, "Done.", source="morty")
+        imported = replace(imported, reviews=(investigation.investigation_record_key(old_study),),
+                           log=(replace(imported.log[0], source=the_list.CLOSED_IMPORT_SOURCE), *imported.log[1:]))
+        self.assertTrue(the_list.closed_import(imported))
+        entry = list_page.ListRecord(MORTY.id, imported)
+        numbers, tags = list_page.prose_references(entry, list_page.facts_log(entry))
+        self.assertIn(62, numbers)
+        self.assertEqual(tags, ["gpuhana", "other"])
+        import_detail = self.render_sequence_detail(imported)
+        links = list_page.AnswerLinks(MORTY.id, list_page.ListLinks.loaded(MORTY.id), 85)
+        reviewed = list_records.with_report(self.add("Read a review", number=85), list_records.ListReport(
+            list_records.ReportKind.BUG, "proposal/sdlc/P1", "The page is slow."))
+        reviews = {"proposal/sdlc/P1": review_items.ReviewItem(
+            "proposal/sdlc/P1", "sdlc/P1", review_items.ReviewType.PROPOSAL, OWNER.id, OWNER.id, "A proposal",
+            review_items.ReviewState.OPEN, review_items.ReviewTimes(NOW, NOW),
+            (review_items.ReviewLog(NOW, "sdlc", f"Answer: The review answer {words}"),), (), review_items.ProposalLedgerSource(self.root / "proposals.md"))}
+        self.assertEqual(list_page.review_answer_targets(list_page.ListRecord(MORTY.id, reviewed), reviews, links, frozenset()),
+                         (links.target(62), "gpuhana"))
+        review = list_page.review_links(reviewed, reviews, NOW, links)
+        waiting = {key: replace(found, state=review_items.ReviewState.WAITING, waiting_why=f"The reason {words}", log=())
+                   for key, found in reviews.items()}
+        self.assertEqual(list_page.review_answer_targets(list_page.ListRecord(MORTY.id, reviewed), waiting, links, frozenset()),
+                         (links.target(62), "gpuhana"))
+        reason = list_page.review_links(reviewed, waiting, NOW, links)
+        reported = list_records.with_report(self.add("Read a report", number=87), list_records.ListReport(
+            list_records.ReportKind.BUG, investigation.investigation_record_key(old_study), f"The report {words}"))
+        asks = self.add("Ask nate", number=88)
+        _ = the_list.add_ask(MORTY.id, asks.id, kind=list_records.AskKind.CHOICE, target=OWNER.id, what=f"The what {words}",
+                             why=f"The why {words}", config=False, requester=OWNER.id, source=OWNER.name,
+                             details=list_records.ChoiceDetails(("Keep", "Undo"), f"The result {words}"))
+        needed = self.add("Decide", number=89)
+        _ = the_list.update(MORTY.id, needed.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                            "needs_me_sentence": f"The sentence {words}"}, source=OTHER.name)
+        command = self.add("Run a command", number=90)
+        command = the_list.update(MORTY.id, command.id, {"next_step": "Run this command: `check item 62 #gpuhana`"}, source="morty")
+        step = list_page.item_progress(command, staff_names.read(), list_records.NoSchedule.UNSET).next_step_cell(command, lambda: links)
+        self.assertIn("check item 62 #gpuhana", step)
+        self.assertNotIn("<a ", step)
+        detail = self.render_sequence_detail(asked)
+        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('<tr class="list-row">', 1)[1].split("</tr>", 1)[0]
+        cell = row.split('<td data-label="Next step">', 1)[1].split("</td>", 1)[0]
+        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(),
+                                       links=lambda: list_page.ListLinks.loaded(MORTY.id), definition=workflow.FIXED)
+        moved_detail = self.render_sequence_detail(list_records.load(MORTY.id, moved.id))
+        reported_detail = self.render_sequence_detail(reported)
+        asks_detail = self.render_sequence_detail(list_records.load(MORTY.id, asks.id))
+
+        def waiting_row(number: int) -> str:
+            return body.split(f'data-key="{MORTY.id}/L{number}"', 1)[1].split(' data-wait-cell>', 1)[1].split('</td>', 1)[0]
+
+        for place, markup in (
+            ("The status", detail), ("The done text", detail), ("The question", detail), ("The answer", detail),
+            ("The log row", detail), ("The description", detail), ("The next step", cell),
+            ("The next step", self.render_sequence_detail(delivered)),
+            ("The closing words", self.render_sequence_detail(closed)),
+            ("The moved question", moved_detail), ("The moved answer", moved_detail),
+            ("The old question", import_detail), ("The old answer", import_detail), ("The review answer", review),
+            ("The report", reported_detail), ("The old answer", reported_detail),
+            ("The what", asks_detail), ("The why", asks_detail), ("The what", waiting_row(88)), ("The why", waiting_row(88)),
+            ("The result", waiting_row(88)), ("The sentence", waiting_row(89)),
+        ):
+            with self.subTest(place=place):
+                self.assertRegex(markup, place + linked)
+                shown = re.sub(r'="[^"]*"', "", re.sub(r"<textarea.*?</textarea>", "", markup, flags=re.DOTALL))
+                self.assertNotIn(f"{place} reads item 62", shown)
+        # A waiting reason shows a URL as plain text.
+        self.assertRegex(reason, "The reason" + linked.partition(" <a (class")[0])
+        # A number in the band goes to the item. It opens no dialog.
+        self.assertRegex(band, "The next step" + linked.replace(' data-list-linked-card aria-haspopup="dialog"', ""))
+        saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertEqual(saved.get("next_step_html"), cell)
+
+    def test_an_agent_question_links_an_item(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        target, item = self.add("The named item", number=62), self.add("Check the view", number=71)
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Does item 62 end item 71?", waits=True, request="view")
+        box = self.render_sequence_detail(list_records.load(MORTY.id, item.id)).split("Question to you", 1)[1].split("</dl>", 1)[0]
+        self.assertRegex(box, rf'Does item <a [^>]*href="#item={MORTY.id}%2F{target.id}"[^>]*>62</a> end item 71\?')
+
+    def test_an_item_has_no_link_to_itself(self) -> None:
+        _ = self.add("The named item", number=62)
+        item = self.add("Name this item", number=71)
+        words = "waits: item 71, #71, L71 and item 62."
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": f"The log row {words}"}, source="morty")
+        item = the_list.update(MORTY.id, item.id, {"latest_status": f"The status {words}", "next_step": f"The next step {words}"},
+                               source="morty")
+        markup = self.render_sequence_detail(item) + (list_page.saved_action_state(MORTY.id, item.id).get("next_step_html") or "")
+        for place in ("The log row", "The status", "The next step"):
+            with self.subTest(place=place):
+                self.assertRegex(markup, place + " waits: item 71, #71, L71 and item <a [^>]*>62</a>")
+
+    def test_an_open_reads_a_named_item_and_the_config_one_time(self) -> None:
+        """List 2268: a save of a different item removes the published links. The next open reads each item one time."""
+        named = [self.add(f"Item {number}", number=number) for number in (62, 63)]
+        item, other = self.add("Name items", number=71), self.add("Change an item", number=72)
+        _ = self.enterContext(patch.object(form_nonce, "take", return_value="a" * 32))
+        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+        read_config = cast(Callable[..., object], getattr(conf, "_read_now"))
+
+        def reads(open_item: Callable[[list_records.ListItem], object]) -> tuple[list[str], int]:
+            _ = the_list.update(MORTY.id, other.id, {"latest_status": f"Change {next(changes)}"}, source="morty")
+            _ = the_list.refresh_list_projections()
+            _ = the_list.folder_tags(MORTY.id)
+            saved = list_records.load(MORTY.id, item.id)
+            with (patch.object(the_list, "_read_list_projection", side_effect=read) as rows,
+                  patch.object(conf, "_read_now", side_effect=read_config) as configs):
+                _ = open_item(saved)
+            identities = [cast(Path, call.args[1]).stem for call in rows.call_args_list]
+            files = [cast(str | Path, call.args[0]) for call in configs.call_args_list]
+            return [identity for identity in identities if identity in {row.id for row in named}], files.count("the_list")
+
+        def reply(saved: list_records.ListItem) -> object:
+            return list_page.action_state(MORTY.id, saved, include_detail=True)
+
+        changes = iter(range(9))
+        for name, open_item in (("open", self.render_sequence_detail),
+                                ("save reply", reply)):
+            with self.subTest(name=name):
+                for _ in range(3):
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": "Wait for item 62, item 63 and item 62."}, source="morty")
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": "Then item 63 and item 62."}, source="morty")
+                found, config_reads = reads(open_item)
+                self.assertEqual(sorted(found), [row.id for row in named])
+                self.assertEqual(config_reads, 1)
+
+    def test_an_open_shows_the_message_of_a_damaged_investigation(self) -> None:
+        study = investigation.write_record(OWNER.id, "Old study", "The old question", waiting_why="Wait.")
+        imported = the_list.close(MORTY.id, self.add("Import an item", number=84).id, "Done.", source="morty")
+        imported = replace(imported, reviews=(investigation.investigation_record_key(study),),
+                           log=(replace(imported.log[0], source=the_list.CLOSED_IMPORT_SOURCE), *imported.log[1:]))
+        entry = list_page.ListRecord(MORTY.id, imported)
+        with patch.object(investigation, "list_evidence_record", side_effect=ValueError("The record is damaged.")):
+            self.assertTrue(list(list_page.field_markups(entry, list_page.facts_log(entry))))
+            with self.assertRaisesRegex(ValueError, "The record is damaged."):
+                _ = self.render_sequence_detail(imported)
+
+    def test_a_card_changes_when_an_item_or_a_tag_that_its_status_names_changes(self) -> None:
+        target = self.add("The named item", number=62)
+        source = self.add("Wait for an item", number=71)
+        other = self.add("Name no item", number=72)
+        _ = the_list.update(MORTY.id, source.id, {"latest_status": "Wait for item 62 and #gpuhana."}, source="morty")
+
+        def versions() -> dict[str, str]:
+            _ = the_list.refresh_list_projections()
+            page = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED).decode()
+            return {found[1]: found[2] for found in re.finditer(
+                r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"', page)}
+
+        tagged, tag = self.add("Use the GPU", number=73), list_records.Tag("gpuhana")
+        choice = self.add("Choose", number=74)
+        _ = the_list.add_ask(MORTY.id, choice.id, kind=list_records.AskKind.CHOICE, target=OWNER.id, what="Which one?", why="Two fit.",
+                             config=False, requester=OWNER.id, source=OWNER.name,
+                             details=list_records.ChoiceDetails(("Keep", "Undo"), "Start item 62 and #gpuhana."))
+        before = versions()
+        for change in (lambda: the_list.close(MORTY.id, target.id, "Done.", source="morty"),
+                       lambda: the_list.add_tag(MORTY.id, tagged.id, tag, source="morty"),
+                       lambda: the_list.remove_tag(MORTY.id, tagged.id, tag, source="morty")):
+            _ = change()
+            after = versions()
+            for named in (source, choice):
+                self.assertNotEqual(before[named.id], after[named.id])
+            self.assertEqual(before[other.id], after[other.id])
+            before = after
+
+    def test_an_open_card_reads_its_detail_again_after_the_repair_of_its_old_row(self) -> None:
+        """List 2268: an old row can miss a tag of the card. The last use of the tag can end before the repair."""
+        named, tag = self.add("Use the GPU", number=71), list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, named.id, tag, source="morty")
+        source, closed = self.add("Name a tag", number=72), self.add("Name a tag", number=73)
+        for item in (source, closed):
+            _ = the_list.update(MORTY.id, item.id, {"latest_status": "See #gpuhana."}, source="morty")
+        _ = the_list.close(MORTY.id, closed.id, "Done.", source="morty")
+        _ = the_list.refresh_list_projections()
+        for item in (source, closed):
+            path = the_list._projection_path(list_records.folder(MORTY.id), item.id)  # pyright: ignore[reportPrivateUsage]
+            row = cast(dict[str, object], json.loads(zlib.decompress(path.read_bytes())))
+            for facts in (row["studio_facts"], row["closed"]):
+                if facts:
+                    cast(dict[str, object], facts)["prose_tags"] = []
+            _ = path.write_bytes(zlib.compress(json.dumps(row | {"version": 15}).encode()))
+        the_list._decoded_projections.clear()  # pyright: ignore[reportPrivateUsage]
+
+        def versions() -> dict[str, dict[str, str]]:
+            root = self.root / "reviews"
+            page = (list_page.render(root, include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+                    + list_page.render_closed_rows(root)).decode()
+            return {found[1]: {"card": found[2], "prose": found[3]} for found in re.finditer(
+                r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"[^>]* data-list-prose-version="([^"]*)"', page)}
+
+        before = versions()
+        _ = the_list.remove_tag(MORTY.id, named.id, tag, source="morty")
+        _ = the_list.refresh_list_projections()
+        after = versions()
+        for item in (source, closed):
+            # The page reads the detail again for a new card version, and it shows the detail for a new prose version.
+            for version in ("card", "prose"):
+                with self.subTest(item=item.id, version=version):
+                    self.assertNotEqual(before[item.id][version], after[item.id][version])
+
+    def test_item_links_in_the_rows_add_no_store_read(self) -> None:
+        target = self.add("The named item", number=62)
+        items = [self.add(f"Item {number}", number=number) for number in (71, 72, 73)]
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
+        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+
+        def reads() -> tuple[int, int]:
+            _ = the_list.refresh_list_projections()
+            with (patch.object(the_list, "_read_list_projection", side_effect=read) as rows,
+                  patch.object(list_records, "load", wraps=list_records.load) as records):
+                page = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+                reply = list_page.saved_action_state(MORTY.id, items[1].id, include_detail=True)
+            self.assertEqual("<a " in reply.get("next_step_html", ""), bool(named))
+            self.assertEqual(page.count(b'<td data-label="Next step"><p>After item <a '), named)
+            self.assertEqual(page.count(b'data-list-tag-link href='), named)
+            return rows.call_count, records.call_count
+
+        named = 0
+        plain = reads()
+        for item in items:
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "After item 62 and #gpuhana."}, source="morty")
+        named = len(items)
+        self.assertEqual(reads(), plain)
+
+    def test_a_save_reply_reads_the_links_one_time(self) -> None:
+        """List 2268: only a text that names an item or a tag needs the links."""
+        root = self.root / "reviews"
+        _ = self.add("The named item", number=62)
+        item = self.add("Name an item", number=71)
+        item = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+        loaded, model = list_page.ListLinks.loaded, list_settings.read_model
+        reported = list_records.with_report(item, list_records.ListReport(
+            list_records.ReportKind.BUG, f"investigation/{OWNER.id}/I1", "The page is slow."))
+
+        def reads(next_step: str, include_detail: bool) -> tuple[int, int]:
+            saved = replace(reported, next_step=next_step)
+            with (patch.object(list_page.ListLinks, "loaded", side_effect=loaded) as links,
+                  patch.object(list_settings, "read_model", side_effect=model) as models):
+                state = list_page.action_state(MORTY.id, saved, include_detail=include_detail, include_top_band=True,
+                                               top_priority=list_page.TopPriority.SHOWN)
+            self.assertEqual("<a " in state.get("next_step_html", ""), next_step != "Read the page.")
+            return links.call_count, models.call_count
+
+        for include_detail, plain_reads in ((False, 0), (True, 1)):
+            with self.subTest(include_detail=include_detail):
+                plain = reads("Read the page.", include_detail)
+                self.assertEqual(plain[0], plain_reads)
+                for next_step in ("After item 62.", "See #gpuhana."):
+                    self.assertEqual(reads(next_step, include_detail), (1, plain[1]))
+        words = json.dumps([the_list.item_description(item), "Read item 62."])
+        with patch.object(list_page.ListLinks, "loaded", side_effect=loaded) as links:
+            _, state = list_page.save_action(root, urlencode(self.fields(item, "edit-description", words=words)), include_detail=True)
+        assert state is not None
+        self.assertIn("<a ", state.get("description_html", ""))
+        self.assertEqual(links.call_count, 1)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_opens_an_item_number_in_the_description(self) -> None:
@@ -3614,6 +6167,8 @@ addEventListener('load',async()=>{
  const linkedStyle=getComputedStyle(detail.querySelector('[data-linked-items] a'));
  check(inlineStyle.color===linkedStyle.color && inlineStyle.fontWeight===linkedStyle.fontWeight &&
   inlineStyle.textDecorationLine===linkedStyle.textDecorationLine,'The inline number uses the Linked items style.');
+ check(inlineStyle.fontSize===getComputedStyle(description).fontSize,'The inline number has the size of its text.');
+ check(getComputedStyle(detail.querySelector('[data-sequence-number] a')).fontSize==='12px','The Sequence number keeps its size.');
  links[0].click();
  const dialog=document.querySelector('[data-list-review-dialog]');
  check(dialog.open && dialog.querySelector('[data-list-item]').dataset.number==='2262',
@@ -3624,10 +6179,26 @@ addEventListener('load',async()=>{
         prose_source = self.add("Compare numbers in prose", number=2269)
         _ = the_list.update(MORTY.id, prose_source.id, {
             "description": "Compare item 2262 with item 2270.",
+            "latest_status": "Item 2262 is ready.", "next_step": "Read item 2262.",
         }, source="morty")
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
+ const shown=()=>dialog.open && dialog.querySelector('[data-list-item]')?.dataset.number==='2262';
+ // The close goes back in the history. That event sets which row is open.
+ const closeCard=()=>new Promise(resolve=>{addEventListener('popstate',resolve,{once:true});close();});
+ const step=row(2269).querySelector('[data-label="Next step"] a');
+ check(getComputedStyle(step).fontSize===getComputedStyle(step.parentElement).fontSize,'The number in the next step has the size of its text.');
+ step.click();
+ await until(shown);
+ check(!recordIsOpen(row(2269)),'The number in the next step opens its item and leaves the row closed.');
+ await closeCard();
+ const status=[...(await openRow(row(2269))).querySelectorAll('a[data-list-linked-card]')]
+  .find(link=>link.parentElement.textContent==='Item 2262 is ready.');
+ status.click();
+ await until(shown);
+ check(recordIsOpen(row(2269)),'The number in the status opens its item and leaves the row open.');
+ await closeCard();
  const description=(await openRow(row(2269))).querySelector('[data-description-text]');
  const links=description.querySelectorAll('a');
  check(links.length===1 && links[0].title==='The title of the linked item',
@@ -3889,8 +6460,10 @@ addEventListener('load',async()=>{
 """), ["list-tag-notices", "fixed", True, "0"])
                     saved = list_records.load(MORTY.id, item.id)
                     self.assertEqual(saved.title, revised)
-                    self.assertEqual(saved.log[-1].source, "nate")
-                    self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
+                    edited = [change for change in saved.log
+                              if not isinstance(change.what, list_records.MarkedRead)][-1]
+                    self.assertEqual(edited.source, "nate")
+                    self.assertEqual(edited.what, list_records.FieldChange("Updated", {"title": revised}))
                     if submit == "Enter":
                         self.assertEqual(self.title_eval(browser, f"""
 (async () => {{
@@ -3987,49 +6560,6 @@ addEventListener('load',async()=>{
  return [fresh.querySelector('[data-'+field+'-editor]').hidden,
          field==='title' ? titleText(1) : fresh.querySelector('[data-description]').dataset.description];
 })(""" + json.dumps(field) + ")"), [True, "Original " + field])
-
-    def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
-        first = self.add("Ship the store", list_records.ItemState.DELIVERED, number=1)
-        _ = self.add("Write the reader", number=2)
-        middle = self.add("Show the sequence", list_records.ItemState.NEW, number=3)
-        last = self.add("Check the phone layout", list_records.ItemState.NEW, number=4)
-        _ = self.add("Keep a note", number=5)
-        self.add_after(middle, 1, 2, related=(5,))
-        self.add_after(last, 1, 2)
-        middle = the_list.update(MORTY.id, middle.id, {"start_delay_hours": 1}, source="morty")
-        _ = the_list.update(MORTY.id, last.id, {"start_delay_hours": 1}, source="morty")
-        for entry, current in ((first, 1), (middle, 2)):
-            with self.subTest(current=entry.number):
-                sequence = sequence_section(self.render_sequence_detail(entry))
-                self.assertEqual(sequence_numbers(sequence), [[1, 2], [3, 4] if current == 1 else [3, 4, 5]])
-                heading = sequence.find("h3")
-                assert heading is not None
-                self.assertEqual("".join(heading.itertext()), f"Sequence · step {current} of 2")
-                self.assertEqual(sequence.findtext("p"), list_page.SEQUENCE_NOTE)
-                self.assertEqual([step.text for step in sequence.findall("ol/li/span/span[@data-step-number]")], ["1", "2"])
-                self.assertEqual([item.get("data-sequence-number") for item in sequence.findall(
-                    "ol/li/ol/li[@aria-current='true']")], [str(entry.number)])
-                self.assertEqual([line.text for line in sequence.findall(
-                    "ol/li/ol/li/div[@class='sequence-start']/small[@data-list-waits]")],
-                    ["Starts 1 hour after item 2 is complete"] * (2 if current == 1 else 1))
-                control = sequence.find("ol/li/ol/li/div[@data-start-delay]")
-                if current == 2:
-                    assert control is not None
-                    self.assertEqual(control.findtext("span"), "Starts")
-                    self.assertEqual(control.findall("span")[-1].text, "after item 2")
-                    self.assertEqual(control.findtext("select/option[@selected]"), "1 hour later")
-                    self.assertEqual([(option.get("value"), option.text, option.get("selected"))
-                                      for option in control.findall("select/option")], [
-                        ("0", "At once", None), ("1", "1 hour later", "selected"), ("24", "1 day later", None),
-                        ("48", "2 days later", None), ("168", "1 week later", None), ("custom", "Custom", None)])
-                    custom = control.find("span[@data-start-delay-custom]")
-                    assert custom is not None
-                    self.assertIn("hidden", custom.attrib)
-                    self.assertIsNotNone(custom.find("input[@data-start-delay-count]"))
-                    self.assertEqual([option.text for option in custom.findall("select/option")],
-                                     ["hours", "days", "weeks"])
-                else:
-                    self.assertIsNone(control)
 
     def test_a_start_delay_shows_its_wait_before_and_after_the_clock_starts(self) -> None:
         """List 1126: the row names the wait while the item is Blocked, and where the start time comes from after."""
@@ -4447,18 +6977,19 @@ function refreshAfterNewItem""", 1)
  const prose=recordDetails(row(2)).querySelector('[data-description-text] a');
  const overlay=dialog.querySelector('[data-list-linked-overlay]');
  const read=window.fetch.bind(window);
+ let cutReads=0;
  window.fetch=async(url,options)=>{
   const response=await read(url,options);
   if(new URL(url,location.href).searchParams.get('reveal')!=='1') return response;
+  cutReads++;
   return new Response((await response.text()).slice(0,-1),{status:response.status});
  };
  prose.click();
- await until(()=>overlay.querySelector('[role=status]')?.textContent==='The List item is unavailable.' || opened());
- check(!opened() && overlay.querySelector('[role=status]')?.textContent==='The List item is unavailable.',
-  'A cut row response shows the existing error and installs no row.');
- close();
+ while(!cutReads) await paint();
+ await paint();
+ check(!opened() && overlay.querySelector('[role=status]')?.textContent==='Loading the item…',
+  'A cut row response keeps the loading line and installs no row.');
  window.fetch=read;
- prose.click();
  await until(()=>opened()?.dataset.number==='3' || overlay.querySelector('[role=status]')?.textContent!=='Loading the item…');
  check(opened()?.dataset.number==='3','The prose link opens the closed item in the dialog.');
  if(opened()){
@@ -4582,9 +7113,14 @@ function refreshAfterNewItem""", 1)
     def test_browser_studio_card_host_opens_the_studio_item_overlay_on_another_page(self) -> None:
         """dwight 12-10 (List 2626): another page shows a List item in the Studio's own overlay, and Esc closes one level."""
         item = self.add("Show the item from the Builds page", number=2626)
+        _ = self.add("An item without the tag", number=2627)
+        _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "The status names #gpuhana."}, source="morty")
         style, script = (re.search(f"<{tag}>(.*?)</{tag}>", page_frame.STUDIO_CARD_HOST, re.S) for tag in ("style", "script"))
         assert style is not None and script is not None
-        with self.studio_review_server() as origin:
+        pages = tuple(console.ConsolePage(name, title, "clapperboard", title, console.AvailablePage(path)) for name, title, path in (
+            ("studio", "Studio", studio_page.PAGE_PATH), ("builds", "Builds", "/studio-card-host")))
+        with patch.object(console, "read_pages", return_value=pages), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
             self.chrome().navigate(origin + "/studio-card-host")
             self.studio_review_check(r"""
@@ -4624,6 +7160,29 @@ function refreshAfterNewItem""", 1)
  check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
 """.replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
                 .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            # List 2517: in the console, a tag in the item opens the filtered List. The console does not load again.
+            self.chrome().navigate(origin + "/console/?page=builds")
+            page = "document.querySelector('iframe[data-console-page=\"%s\"]')"
+            builds = page % "builds"
+            self.studio_wait(f"{builds}?.contentWindow.location.pathname==='/studio-card-host' && {builds}.contentDocument.readyState==='complete'")
+            _ = self.studio_evaluate(r"""(()=>{
+ window.sameConsole=true;
+ const child=__PAGE__.contentWindow;
+ child.document.head.insertAdjacentHTML('beforeend','<style>'+__STYLE__+'</style>');
+ child.eval(__SCRIPT__);
+ child.studioCard.open(__KEY__);
+})()""".replace("__PAGE__", builds).replace("__STYLE__", json.dumps(style.group(1)))
+                .replace("__SCRIPT__", json.dumps(script.group(1)))
+                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            tag_link = (f"{builds}.contentDocument.querySelector('iframe[data-studio-card-host][data-open]')"
+                        + "?.contentDocument.querySelector('[data-list-linked-overlay] [data-list-tag-link]')")
+            self.studio_wait(f"Boolean({tag_link})")
+            _ = self.studio_evaluate(f"{tag_link}.click()")
+            studio = page % "studio"
+            self.studio_wait(f"{studio} && !{studio}.hidden && {builds}.hidden && "
+                             + f"[...{studio}.contentDocument.querySelectorAll('[data-list-item]')]"
+                             + ".filter(row=>row.getClientRects().length).map(row=>row.dataset.number).join(',')==='2626'")
+            self.assertIs(self.studio_evaluate("window.sameConsole===true"), True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_close_handles_missing_item_and_returns_focus(self) -> None:
@@ -5787,30 +8346,142 @@ window.fetch=()=>new Promise(resolve=>{
         pending = change_review.review_snapshot(page.review_list).pending
         self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
 
-    def test_change_picture_sweep_needs_the_whole_list(self) -> None:
+    def picture_repository(self, main_message: str) -> Path:
+        repo = self.root / "pictures-repo"
+        repo.mkdir()
+        _ = cast(object, self.enterContext(patch.dict(os.environ, fixture_git_environment(self.root), clear=True)))
+        _ = self.enterContext(patch.object(worktree_records, "main_checkout_for_word", return_value=repo))
+        for arguments in (("init", "-q", "-b", "main"), ("commit", "--allow-empty", "-qm", main_message),
+                          ("update-ref", "refs/remotes/origin/main", "HEAD")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        return repo
+
+    def test_unclaimed_change_images(self) -> None:
+        from scripts.review_links import images
+
         root = self.root / "reviews"
-        kept, unused = registered_fixture_image(root), registered_fixture_image(root)
-        for image in (kept, unused):
-            os.utime(root / image_store.CHANGE_FOLDER / image, (1, 1))
-        item = self.add("Check the picture")
+        pictures = root / image_store.CHANGE_FOLDER
+        detail, closed, text, pending, linked, reviewed, outside, unused, recent = (
+            registered_fixture_image(root) for _ in range(9))
+        repo = self.picture_repository(f"Change-Review: Main | Open | Read | item L1 | image {unused}")
+        for identity in (detail, closed, text, pending, linked, reviewed, outside, unused):
+            os.utime(pictures / identity, (1, 1))
+        os.utime(pictures / recent, (NOW.timestamp(), NOW.timestamp()))
+        (pictures / "aaaaaaaaaaaa").symlink_to(pictures / unused)
+        (pictures / "other").mkdir()
+        item = self.add(f"Read the picture {text}")
+        done = self.add("Check the closed picture")
+        _ = the_list.close(MORTY.id, done.id, "Done.", source="nate")
         store = list_records.item_store(MORTY.id)
-        fields, body = store.read(item.id)
-        fields["record_details"] = json.dumps({"sdlc/C1": {"image": kept}})
-        store.write(item.id, fields, body)
-        broken = store.path(self.add("Read the second item").id)
-        original = broken.read_bytes()
-        for fault, state in (("missing root", self.root / "missing"), ("broken item", self.root / "state")):
-            with self.subTest(fault=fault), patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)}):
-                if fault == "broken item":
-                    _ = broken.write_text("Incomplete item")
-                with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 0)
-                self.assertIn("review-links sweep:", errors.getvalue())
-                self.assertTrue(image_store.change_image(root, unused))
-        _ = broken.write_bytes(original)
-        self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 1)
-        self.assertTrue(image_store.change_image(root, kept))
-        self.assertFalse(image_store.change_image(root, unused))
+        for entry, image in ((item, detail), (done, closed)):
+            fields, body = store.read(entry.id)
+            fields["record_details"] = json.dumps({"sdlc/C1": {"image": image}})
+            store.write(entry.id, fields, body)
+        listing = change_review.lists_directory() / (change_review.PREFIX + "test.md")
+        listing.parent.mkdir(exist_ok=True)
+        _ = listing.write_text(
+            f"## To review\n\n| # | Image |\n| --- | --- |\n| C1 | {pending} |\n\n"
+            + f"## Reviewed\n\n| # | Image | Item |\n| --- | --- | --- |\n"
+            + f"| C2 | {linked} | {item.id} |\n| C3 | {reviewed} | |\n")
+        outside_list, doc = self.root / "outside.md", self.root / "production.md"
+        _ = outside_list.write_text(f"## To review\n\n| # | Image |\n| --- | --- |\n| C4 | {outside} |\n")
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{outside_list}`\n")
+        future = self.root / "future.md"
+        _ = future.write_text(f"{change_review.LIST_HEADER} `{listing.with_name('no row yet.md')}`\n")
+        owners = (replace(OWNER, doc=staff.LiveDoc(local_machine(), doc)),
+                  replace(OWNER, id=staff.StaffId("7d1c4f0a-52be-4f0e-9a36-1b2f6c8e9d10"), name="future", doc=staff.LiveDoc(local_machine(), future)))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "1 of 9 picture folders have no name and are older than 14 days", str(pictures / unused)])
+        for selection in ((unused,), (text, unused), (pending, outside, unused)):
+            with self.subTest(selection=selection):
+                found = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=selection)
+                self.assertEqual(found.folders, (pictures / unused,))
+        _ = self.add(f"Use picture {unused}")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "0 of 9 picture folders have no name and are older than 14 days"])
+
+        first, second, planned = (registered_fixture_image(root) for _ in range(3))
+        for identity in (first, second, planned):
+            os.utime(pictures / identity, (1, 1))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(text, planned))
+        self.assertEqual(selected.folders, (pictures / planned,))
+        message = (f"Work in progress\n\nChange-Review: First | Open | Read | item L1 | image {first}\n"
+                   f"Change-Review: Second | Open | Read | item L2 | image {second}")
+        for arguments in (("checkout", "-qb", "topic"), ("commit", "--allow-empty", "-qm", message),
+                          ("checkout", "-q", "main")):
+            _ = subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+        plans = root / ".change-publication"
+        plans.mkdir()
+        _ = (plans / "pending.json").write_text(json.dumps({"image": planned}))
+        selected = images.unclaimed_change_images(root, NOW.timestamp(), folder_names=(first, second, planned))
+        self.assertEqual(selected.folders, ())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(images.main(["unclaimed"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "0 of 12 picture folders have no name and are older than 14 days"])
+
+    def test_unclaimed_change_images_requires_all_sources_even_without_candidates(self) -> None:
+        from scripts.review_links import images
+
+        item = list_records.item_store(MORTY.id).path(self.add("Check the picture").id)
+        listing = change_review.lists_directory() / (change_review.PREFIX + "test.md")
+        listing.parent.mkdir(exist_ok=True)
+        _ = listing.write_text(change_review.BODY)
+        pictures = self.root / "reviews" / image_store.CHANGE_FOLDER
+        pictures.mkdir()
+        repo = self.picture_repository("Start")
+        main = repo / ".git/refs/remotes/origin/main"
+        plan = pictures.parent / ".change-publication/pending.json"
+        plan.parent.mkdir()
+        _ = plan.write_text("{}")
+        doc = self.root / "production.md"
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{listing}`\n")
+        owner = replace(OWNER, doc=staff.WrappedDoc(local_machine(), doc))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
+        state = self.root / "state"
+        for fault, path, replacement in (
+                ("unreadable repository", main, "none"), ("missing production document", doc, "none"),
+                ("unreadable saved plan", plan, "broken"),
+                ("missing List root", state, "none"), ("empty List", state, "folder"),
+                ("unreadable item", item, "broken"), ("missing review folder", listing.parent, "none"),
+                ("no review list", listing, "none"), ("unreadable review list", listing, "broken"),
+                ("missing staff record", self.root / "staff.json", "none"),
+                ("missing picture folder", pictures, "none"), ("picture symlink", pictures, "link")):
+            with self.subTest(fault=fault):
+                saved = path.rename(self.root / "saved")
+                if replacement == "folder":
+                    path.mkdir()
+                elif replacement == "broken":
+                    _ = path.write_bytes(b"\xff")
+                elif replacement == "link":
+                    path.symlink_to(saved)
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                    code = images.main(["unclaimed"])
+                with self.assertRaises((OSError, ValueError, change_review.ChangeReviewError)):
+                    _ = images.unclaimed_change_images(pictures.parent, NOW.timestamp(), folder_names=("abcd01234567",))
+                if replacement == "folder":
+                    path.rmdir()
+                elif replacement != "none":
+                    path.unlink()
+                _ = saved.rename(path)
+                self.assertEqual(code, 1)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                if path in (main, doc, plan):
+                    self.assertIn(str(repo if path == main else path), errors.getvalue())
+
+    def test_stop_interrupts_the_list_scan(self) -> None:
+        _ = self.add("Read the first item")
+        with self.assertRaises(list_records.IncompleteListScan):
+            _ = list_records.scan_list_records(stopping=lambda: True)
 
     def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
         item, page, _ = self.linked_change_records(self.studio_team_question())
@@ -5848,11 +8519,6 @@ window.fetch=()=>new Promise(resolve=>{
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The check passed.', page.production,
                                                 validation_id=validation.attempt)
             self.assertIsInstance(result, change_review.VerdictSaved)
-            folder = status.root / image_store.CHANGE_FOLDER / image
-            if folder.is_dir():
-                expired = (NOW - timedelta(days=20)).timestamp()
-                os.utime(folder, (expired, expired))
-            _ = serve.sweep_change_images(status.root, NOW.timestamp())
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>thumb(1,'works').getAttribute('aria-pressed')==='true','Works');
@@ -6373,7 +9039,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_linked_change_second_question_keeps_the_previous_answer_unread(self) -> None:
+    def test_linked_change_second_question_reads_the_previous_answer(self) -> None:
         with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
             self.reply_to_work_question(item, 'C1', 'The window stays open.')
@@ -6383,8 +9049,8 @@ window.fetch=()=>new Promise(resolve=>{
  press(1,'question','Does this also work on Images?');
  await ready(()=>change(1).querySelector('[data-change-exchange]')?.textContent.includes('Does this also work on Images?'),
              'the second question');
- check(change(1).querySelector('summary [data-new-answer]'),'The change keeps its New answer mark.');
- check(row(1).querySelector('.list-row [data-new-answer]'),'The item keeps its New answer mark.');
+ check(!change(1).querySelector('summary [data-new-answer]'),'The change has no New answer mark.');
+ check(!row(1).querySelector('.list-row [data-new-answer]'),'The item has no New answer mark.');
  check(document.getElementById('filter-show-answered').dataset.filterCount==='0' &&
        document.getElementById('filter-show-answering').dataset.filterCount==='1',
        'Only Answering includes the open follow-up.');
@@ -6404,6 +9070,74 @@ window.fetch=()=>new Promise(resolve=>{
  const positions=parts.map(words=>exchange().indexOf(words));
  check(positions.every((position,index)=>position>(positions[index-1] ?? -1)),
        'Both answers appear under their questions.');
+ check(change(1).querySelector('summary [data-new-answer]'),'The change shows the second answer as new.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_question_keeps_a_later_answer_unread(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
+            self.ask_first_linked_change_question()
+            self.check_studio_linked_changes(r"""
+ await openChange(2);
+ press(2,'question','Does the recipient stay selected?');
+ await ready(()=>change(2).querySelector('[data-change-exchange]'),'the question on C2');
+""")
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
+            self.check_studio_linked_changes(r"""
+ turn();
+ await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
+ await openChange(1);
+ // The request waits, so the answer on C2 comes after the press and before the save.
+ const post=window.fetch.bind(window);
+ const waiting=new Promise(resolve=>{
+  window.fetch=(url,options)=>{
+   if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
+   window.fetch=post;
+   return new Promise(reply=>{
+    window.sendHeldQuestion=()=>reply(post(url,options));
+    resolve();
+   });
+  };
+ });
+ press(1,'question','Does this also work on Images?');
+ await waiting;
+""")
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=1)):
+                self.reply_to_work_question(item, 'C2', 'The recipient stays selected.')
+            self.check_studio_linked_changes(r"""
+ window.sendHeldQuestion();
+ await ready(()=>change(1).querySelector('[data-change-exchange]')?.textContent.includes('Does this also work on Images?'),
+             'the second question on C1');
+ check(!change(1).querySelector('summary [data-new-answer]'),'The question reads the shown answer.');
+ check(change(2).querySelector('summary [data-new-answer]'),'The later answer stays unread.');
+ check(row(1).querySelector('.list-row [data-new-answer]'),'The item shows the later answer as new.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_failed_answer_read_shows_its_reason_until_a_read_succeeds(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
+            self.ask_first_linked_change_question()
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
+            with (patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked.")),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.check_studio_linked_changes(r"""
+ turn();
+ await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
+ await openChange(1);
+ press(1,'question','Does this also work on Images?');
+ const status=document.querySelector('[data-hidden-action-status]');
+ await ready(()=>!status.hidden && status.textContent.includes('Item 1: The answer is still unread.'),'the reason of the failed read');
+ check(!document.body.textContent.includes('The item is locked.'),'The page shows no system error.');
+ await ready(()=>change(1)?.querySelector('[data-change-exchange]')?.textContent.includes('Does this also work on Images?'),'the saved question',null);
+ check(row(1).querySelector('.list-row [data-new-answer]'),'The item keeps its New answer mark.');
+""")
+            self.assertIn("The item is locked.", errors.getvalue())
+            self.check_studio_linked_changes(r"""
+ await openChange(2);
+ press(2,'question','Does the recipient stay selected?');
+ const status=document.querySelector('[data-hidden-action-status]');
+ await ready(()=>!status.textContent.includes('The answer is still unread.'),'the end of the reason');
+ await ready(()=>!row(1).querySelector('.list-row [data-new-answer]'),'the read answer',null);
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -6436,7 +9170,7 @@ window.fetch=()=>new Promise(resolve=>{
  const words=[...exchange().querySelectorAll('p')].map(p=>p.textContent);
  check(words.join('|')==='Which layout fits?|The wide layout fits.|Which view uses it?|The Images view uses it.',
        'The exchange keeps both questions and answers in order. Found: '+words.join('|'));
- check(exchange().querySelectorAll('.question-unread').length===2,'Both answers stay unread.');
+ check(exchange().querySelectorAll('.question-unread').length===1,'The follow-up reads the first answer. The second answer stays unread.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -6955,15 +9689,6 @@ checkCache();
         result = subprocess.run([node, '--max-old-space-size=32', '--no-concurrent-recompilation', '-e', probe],
                                 cwd=self.root, capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
-
-
-def sequence_section(markup: str) -> ElementTree.Element:
-    body = markup.split('<section class="item-sequence"', 1)[1].split('</section>', 1)[0]
-    return ElementTree.fromstring(re.sub(r' (data-[a-z-]+|hidden)(?=[ >])', r' \1=""', f'<section{body}</section>'))
-
-
-def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
-    return [[int(box.attrib["data-sequence-number"]) for box in column.findall("ol/li")] for column in section.findall("ol/li")]
 
 
 if __name__ == '__main__':

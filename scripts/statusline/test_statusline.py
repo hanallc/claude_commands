@@ -22,6 +22,7 @@ from unittest.mock import patch
 from scripts.accounts import new_account
 from scripts.for_you.action import ActionStore
 from scripts.lib import conf, conf_reads, file_lock, peer_reach
+from scripts.lib.session_footer import ScreenModel, current_claude_model
 from scripts.production import staff
 from scripts.rebuild import need
 from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row
@@ -496,6 +497,29 @@ class StoredReadingTests(unittest.TestCase):
                    "context_window": ContextWindow(total_input_tokens=12_640, context_window_size=100_000)}
         path = self.labels({"claude7": {"weekly_fable": reading}})
         return status_lines(payload, labels=path, account=account, colors=colors)[1]
+
+    def test_read_fable_line(self) -> None:
+        colors = fixture_colors(self.directory / "statusline.conf")
+        for left in (91, None):
+            with self.subTest(left=left):
+                reading: dict[str, object] = {} if left is None else {"left": left, "resets_at": self.reset}
+                line = ANSI.sub("", self.fable_line(reading, colors=colors))
+                self.assertEqual("91.0%" in line, left is not None)
+                self.assertEqual(current_claude_model((line,)), ScreenModel("fable-5-2", "high"))
+
+    def test_read_cut_claude_footer(self) -> None:
+        high = ScreenModel("fable-5-2", "high")
+        for field, expected in (
+            ("Fable 5.2 high…", high),
+            ("Fable 5.2 high 9…", high),
+            ("Fable 5.2 high 91.…", high),
+            ("Fable 5.2 high 91.0…", high),
+            ("Fable 5.2 high 91.0% …", high),
+            ("Fable 5.2 87%…", ScreenModel("fable-5-2")),
+            ("Opus 5.5 h…", ScreenModel()),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(current_claude_model((f"claude1 | {field}",)), expected)
 
     def test_a_fable_session_shows_its_fable_percent_after_the_effort(self) -> None:
         colors = fixture_colors(self.directory / "statusline.conf")

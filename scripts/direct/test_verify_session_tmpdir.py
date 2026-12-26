@@ -74,7 +74,8 @@ if arguments[:2] == ["nextest", "run"]:
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         output = (self.fixture.root / "target").resolve(strict=True)
         self.assert_temp_released(Path(observed.read_text()), output / "test-runs")
-        self.assertEqual(list(output.parent.iterdir()), [output])
+        # Verify refreshes the use mark under the folder lock, and the lock file stays beside the output.
+        self.assertCountEqual(output.parent.iterdir(), [output, output.with_name(output.name + ".lock")])
         self.assertFalse((run / "tmp").exists())
         self.assertEqual(list(run.rglob("fixture-output")), [])
         self.assertEqual((run / "test-prompt.txt").read_text(), "Test the sample package.\n")
@@ -189,7 +190,100 @@ wait() {
         self.assert_temp_released(temporary, (self.fixture.root / "target").resolve(strict=True) / "test-runs")
         self.fixture.assert_nothing_outlives()
 
+    def test_a_killed_verify_leaves_its_files_in_the_folder_of_the_run(self) -> None:
+        temporary = self.fixture.root / "tmp"
+        # The claims keep a lock and an owner record beside the folder. The next claim removes all three.
+        # The helper lock and the exit diagnostics are state files: Verify needs them before and after it has the folder.
+        state = ("verify-helper.", "verify-exit.")
+        claims = {entry for name in ("verify", "verify-tree") for folder in (temporary / name,)
+                  for entry in (folder, folder.with_suffix(".lock"), build_folders.lease_path(folder))}
+        before = set(temporary.iterdir())
+        self.check_killed_verify(temporary)
+        made = set(temporary.iterdir()) - before - claims
+        self.assertEqual([path for path in made if not path.name.startswith(state)], [])
+        self.check_next_call_removes_the_files(temporary)
+
+    def test_a_killed_verify_without_tmpdir_leaves_its_files_in_the_cargo_target_folder(self) -> None:
+        self.fixture.environment["TMPDIR"] = ""
+        target = self.fixture.root / "target"
+        self.check_killed_verify(target)
+        self.assertTrue((target / "verify-tree").is_dir())
+        self.assertEqual(len(list(target.glob("verify-exit.*"))), 1)
+        self.check_next_call_removes_the_files(target)
+
+    def test_a_call_that_detaches_leaves_no_file(self) -> None:
+        self.check_detached_call(0)
+
+    def test_a_refused_detach_keeps_its_status_and_leaves_no_file(self) -> None:
+        self.check_detached_call(125)
+
+    def check_detached_call(self, status: int) -> None:
+        _ = self.prepare_session_test(assigned=False)
+        started = self.fixture.root / "detached"
+        script = self.fixture.root / "detached_runs.py"
+        _ = script.write_text(f"from pathlib import Path\nPath({str(started)!r}).touch()\nraise SystemExit({status})\n")
+        self.fixture.environment.update({"CLAUDE_CODE_SESSION_ID": "fixture", "VERIFY_DETACHED_RUNS_SCRIPT": str(script)})
+        _ = self.fixture.environment.pop("UNIT_DETACHED_RUN", None)
+        result = self.run_verify("test", "sample")
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertTrue(started.exists())
+        self.assertEqual(self.verify_files(self.fixture.root / "tmp"), [])
+
+    def test_verify_without_tmpdir_makes_only_the_target_folder_in_the_checkout(self) -> None:
+        run, _ = self.prepare_session_test(assigned=False)
+        self.fixture.environment["TMPDIR"] = ""
+        target = self.fixture.root / "target"
+        shutil.rmtree(target)
+        before = set(self.fixture.root.iterdir())
+        result = self.run_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally", "--no-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        made = {path.name for path in set(self.fixture.root.iterdir()) - before}
+        self.assertIn("target", made)
+        self.assertEqual({name for name in made if name.startswith("target.")}, set())
+        self.assertEqual([path.name for path in target.iterdir() if path.name.startswith(("verify-result.", "verify-exit."))], [])
+
+    def verify_files(self, parent: Path) -> list[str]:
+        return sorted(path.name for path in parent.glob("verify-*") if path.is_file() and path.suffix not in (".lock", ".json"))
+
+    def check_next_call_removes_the_files(self, parent: Path) -> None:
+        """The next call removes the files of the killed run. A file of a live run and a file of a person stay."""
+        self.assertNotEqual(self.verify_files(parent), [])
+        live = parent / f"verify-helper.{os.getpid()}.live01"
+        live.touch()
+        person = parent / "verify-result.999999999.txt"
+        person.touch()
+        refused = self.run_verify("test", "sample", "--unknown")
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertEqual(self.verify_files(parent), [live.name, person.name])
+
+    def check_killed_verify(self, temporary: Path) -> None:
+        run, observed = self.prepare_session_test()
+        self.instrument_cargo("""
+    import signal
+    observation = observed.with_suffix(".tmp")
+    observation.write_text(str(temporary))
+    os.replace(observation, observed)
+    while True:
+        signal.pause()
+""")
+        process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally")
+        self.addCleanup(self.fixture.stop_verify, process)
+        self.fixture.wait_for_path(observed, (process,))
+        process.kill()
+        # The step has its own group, so the test ends it after Verify.
+        self.fixture.stop_verify(process)
+        folder = temporary / "verify"
+        self.assertTrue([path for path in folder.iterdir() if path.name.startswith("token-waits.")])
+        self.assertTrue([path for path in folder.iterdir() if path.name.startswith("lint_invoke.")])
+
     def test_removed_build_folder_is_made_again_from_the_record(self) -> None:
+        self.check_removed_build_folder()
+
+    def test_removed_build_folder_is_made_again_without_tmpdir(self) -> None:
+        self.fixture.environment["TMPDIR"] = ""
+        self.check_removed_build_folder()
+
+    def check_removed_build_folder(self) -> None:
         run, observed = self.prepare_session_test()
         checkout = self.fixture.root.resolve()
         output = (checkout / "target").resolve(strict=True)

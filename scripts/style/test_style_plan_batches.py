@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.style import approved_renames
 from scripts.style.ledger_test_support import ticket_owner_id
 
+import json
 import subprocess
 import unittest
 from dataclasses import replace
@@ -19,8 +20,8 @@ from scripts.style import style_proposals
 
 from scripts.lib import berth_board
 from scripts.style import rules
-from scripts.style import style_config
 from scripts.style import style_ledger
+from scripts.production import staff
 from scripts.production.issues import Issue, frontmatter
 
 from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
@@ -47,7 +48,7 @@ class StylePlanTests(StylePlanFixture):
             ledger.file_held(finding.finding_id, issue)
         _ = issue.write_text(f"---\nstatus: open\ntags: [proposal, style]\nunit: {unit_staff_id('names')}\nplan: approved\nstyle_rule: {rule}\nstyle_crate: crates/alpha\nstyle_rule_blob: {blob}\n---\n")
         self.proposals_field(folder)
-        first_slice = style_plan.read_slices(self.repo, self.tip, files, style_plan.BatchLimits(6, 3000, 5))[0]
+        first_slice = files[:6]
         with (mock.patch.object(berth_board, "read_board", return_value=self.board(*first_slice)),
               mock.patch.object(style_proposals, "proposal_command")):
             code, _, errors = self.run_next()
@@ -90,13 +91,8 @@ class StylePlanTests(StylePlanFixture):
             ledger.ticket_assign("1", "main")
         read_tip = style_ledger._tip  # pyright: ignore[reportPrivateUsage]
 
-        def tree(repo: Path, commit: str, *, reader_source: style_config.ReaderSource) -> style_ledger.RepositoryTip:
-            self.assertEqual(reader_source, style_config.ReaderSource.RUST)
-            return read_tip(repo, commit, reader_source=style_config.ReaderSource.PYTHON)
-
-        with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
-              self.ledger() as ledger,
-              mock.patch.object(style_ledger, "_tip", side_effect=tree),
+        with (self.ledger() as ledger,
+              mock.patch.object(style_ledger, "_tip", wraps=read_tip),
               mock.patch.object(ledger, "prepare_blob_facts", side_effect=AssertionError("cells need the tree only"))):
             self.assertEqual(ledger.proposal_cells("1"), (style_ledger.ProposalCell(rule, finding.path),))
 
@@ -243,9 +239,23 @@ class StylePlanTests(StylePlanFixture):
             origin = ledger.ticket_origin(ticket["id"])
             assert isinstance(origin, style_ledger.ApprovedProposal)
             self.assertEqual(len(style_plan.approved_ticket(ledger, ticket["id"], origin).findings), 3)
+            decisions = {staff.owner_path(path): frontmatter(path) for path in (first, second)}
+            requests: list[set[str]] = []
+
+            def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                requests.append(set(arguments[1:]))
+                fields = {path: decisions[path] for path in arguments[1:]}
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(fields), "")
+
             _ = second.write_text(second.read_text().replace("plan: approved", "style_answer: declined\nstyle_answer_words: rejected"))
             with self.assertRaisesRegex(style_ledger.LedgerError, "approval"):
                 _ = style_plan.approved_ticket(ledger, ticket["id"], origin)
+            # The local file says declined. The owner still approves both decisions.
+            with (mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "owner_read", new=natedev)):
+                approved = style_plan.approved_ticket(ledger, ticket["id"], origin)
+                self.assertEqual(tuple(item.finding_id for item in approved.findings), origin.finding_ids)
+                self.assertEqual(requests, [set(decisions)])
 
     def test_mechanical_restructure_uses_the_read_cap_and_respects_busy_and_declined_sites(self) -> None:
         rule = self.rule("module-structure")

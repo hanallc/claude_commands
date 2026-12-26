@@ -12,8 +12,8 @@ For a console page change, name `docs/console_pages.md` in the prompt.
 
 1. Role: instruct the worker to write code directly without questions.
    Name its slot and Work Order role under <PhaseTeam/>.
-   For a retained conversation, state its slot, current phase, and assigned role.
-   Use opening wording for a replacement conversation.
+   The first prompt of each phase is an opening prompt. The worker knows nothing of the earlier phase.
+   In a later prompt of the same phase, state the slot, the current phase, and the assigned role.
 2. Boundaries: prohibit commits, branches, and unrelated edits.
    State both file sets under <TeamFilePartition/>. Block changes to a peer's files.
    Require the summary in the final reply, because the launcher saves that reply as the summary.
@@ -53,7 +53,8 @@ For a console page change, name `docs/console_pages.md` in the prompt.
    (verdict, exit code or memory limit, log path, last lines) arrives as your next
    message, also after an account move or a stop. Never poll, sleep, call
    `wait`, loop on a status file, or post a waiting status.
-   The run's record and log stay until your pass ends; then they are deleted.
+   The run's record and log stay for 24 hours after the run ends, also after your pass ends.
+   A later cleanup then deletes them.
    A gate result stays in buildlog `gate_runs`, found by the commit.
    Status 77 means cancelled because the tree changed: resubmit after your
    edits are done; it is not a test failure.
@@ -81,6 +82,7 @@ For a console page change, name `docs/console_pages.md` in the prompt.
    Send questions by message. Record decisions on the board. State each source when passing information.
    Label the user's words only when the unit director relays them.
    Include each worker address and its concrete contact command under <CoordinationBoard/>.
+   With a contact command, include verbatim: "Apply <TurnTraffic/> in `~/.claude/commands/message.md` before each message you send."
    If a member has no message route, require it to read the board.
    For repairs, list the file set, other workers' files as read-only, and the token prohibition under <FixDispatch/>.
 5. `## Project Context`: include the current context. Omit plan **Style** metadata.
@@ -161,8 +163,8 @@ Keep those copies independent of the director's movable checkout until their com
 Every phase's implementation dispatch assigns **two workers at once**; a
 repair assigns one per disjoint file set under <FixDispatch/>. They share
 `${SESSION_DIR}` and `${WORKING_DIR}`, and each occupies a fixed **slot** that
-names its artifacts and board identity. Under <LongLivedWorkers/>, later phases reuse each retained worker and native conversation.
-A replacement receives an opening prompt. The **default
+names its artifacts and board identity. Under <LongLivedWorkers/>, later phases reuse each worker, and each phase starts an empty conversation.
+The first prompt of each phase is an opening prompt: the worker knows nothing of the earlier phase. The **default
 assignment**:
 
 | Slot | Opens as | Owns |
@@ -187,7 +189,7 @@ A slot is an identity and never changes. What a slot is *doing* is its **role**,
 and roles move during a phase per <RoleReassignment/>. Everything downstream —
 the board, the progress table, every artifact name — reads the slot for identity
 and the role for activity, so keep the two distinct: `test` doing
-implementation work is still slot `test`. Keep its native conversation across phase boundaries.
+implementation work is still slot `test`. Its native conversation continues only in the same phase.
 Keep its role when the next Work Order fits; otherwise apply <RoleReassignment/>.
 Open another worker only when no retained worker can take the assignment.
 Name its slot for its work (`review`, `fix2`) and keep it for reuse.
@@ -211,7 +213,7 @@ Apply <DispatchContract/> once for the team.
 See <LaunchImplementation/> for the command format.
 
 Complete the phase only when every dispatch has a terminal status at its returned path.
-Completion ends the turns and retains the worker conversations.
+Completion ends the turns. The conversations stay available for repairs in the same phase.
 </PhaseTeam>
 
 <CoordinationBoard>
@@ -320,6 +322,6 @@ abandon unwritten tests: assign them to an open worker or open one.
 A writer with no remaining task posts `done` and ends its turn.
 Apply <ReviewPromptContract/> to a reviewer's completion.
 Never poll while idle.
-Keep the native conversation for the director's next assignment under <LongLivedWorkers/>.
+The native conversation stays available for repairs in this phase under <LongLivedWorkers/>.
 Use <PhaseCleanup/> for permanent removal.
 </RoleReassignment>

@@ -188,8 +188,8 @@ The build report is too long for the user and is not used for analysis. Retire i
 
 **Files:** `scripts/buildlog/moments.py`, `scripts/buildlog/report.py`, `scripts/buildlog/test_moments.py`.
 
-### Phase 6 — Dylib A/B timing for hana  · status: todo
-**Depends on:** the user lifts the hana pause (paused 2026-11-04).
+### Phase 6 — Dylib A/B timing for hana  · status: moved to a builds item
+**Moved:** nate, Dec 2 19:2x: natedev is never quiet. builds files this timing as an item for when hana builds run cheaply on AWS. This plan does not run it.
 **Workers:** 1 writer (the benchmark runner).
 
 2026-11-03 (the user approved, through the builds showrunner): real-use data cannot isolate the Bevy dylib's effect. Time the same hana commit on the same machine with the dylib on and off. Run each side through verify.sh:
@@ -912,15 +912,13 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 
 #### As-built
 
-- `memory_page_proof.mjs` removes its `memory-page-proof-*` output folder and its `memory-proof-chrome-*` profile when the proof ends, on pass and on failure.
+- `memory_page_proof.mjs` puts its output folder and its Chrome profile in one test run folder. It removes that folder when the proof ends, on pass, on failure and after a kill.
+- `hold_proof_chrome` in `test_memory_feed_render.py` holds the run folder and Chrome. The next test run removes the folder if that process is killed.
 - A folder given as `argv[2]` belongs to the caller and stays. The success line names `output` only for that folder.
-- The script has no folder scan and no signal handler.
+- The script has no folder scan. Its one signal handler, for SIGTERM, prints the open step and ends the proof.
 
 **Files:**
 - `scripts/build_queue/memory_page_proof.mjs` — the build page proof.
-
-**Gotchas:**
-- Chrome refuses a long temporary socket path. Run the proof under a short `$TMPDIR` when the default path is long.
 
 ### Phase 44 — A vault stop files a question only when the next hourly try also stops · status: done
 
@@ -1959,11 +1957,11 @@ As built:
 - `build_steps.command_job` finds the script after a python or shell interpreter, then reads its arguments. `merge_gate.py` gives integrate, test all, test modules, test nightly or promote; `--tests-only` tests every module. `targeted_test.py` gives test affected, test all with `--full` or test modules with `--module`. `verify.sh [--session-dir <dir>] <step>` gives that step. `--promote` gives integrate. Any other command is `OtherCommand`.
 - `config/build_steps.conf` holds the step names, the `[about]` sentences and the `[changes]` text. `StepNames.about` and `StepNames.changes` fill them. An unknown unit gives no sentence.
 - The feed reads `/proc/<pid>/cmdline` for a gate or test-affected row (`memory_feed.step_job`). The result is a job or a named state: not a gate step, pid not recorded, command unreadable, or another command. The row name and the tooltip title use the job step; the row carries `about` and `changes`. The queue is unchanged.
-- The tooltip shows the description as a caption under the title, then a Changes row, then the rows it showed before.
+- The tooltip of a gate job that changes a branch shows a Changes row under the title. The rows it showed before follow. It shows no description (List 557).
 - Slot lease: `copies.standing` takes a `step` key. It writes `work=<step>` and `purpose=<shown step name>`. `copies.run` passes the job of its command, else the program name. Every other caller names its work: `merge_gate.py --nightly` test-nightly, `bump_gate.py` integrate, `fast_track.py` promote and fast-track, `ci_points` ci, `waiting.scratch_test` test, `rust_release` toolchain-trial, the style checks style, lint or test, and `copies.py hold` hold. Only test fixtures use the default step run. `gate_purpose` and the base commit subject are gone.
 - Disks Used by: `slots.slot_use` names the staff id from the staff record and builds "`<unit>` `<step>`" with the same owner template as the Builds page, then shows the showrunner.
 - Director calls: the names use the unit that runs the job ("natemerge integrate"), as the mockup shows. "test affected" has no module count; the Testing row shows it. An unknown command uses its program name as the step.
-- Tests: `test_memory_feed` (each gate command gives its job, description and changes; the feed puts them on running and waiting rows), `test_memory_hover` (the caption and Changes rows follow the title), `test_copies` (the lease names the step), `test_slots` and `test_disks_page` (Used by). `memory_page_proof.mjs` checks the gate tooltip and saves `gate-tooltip-dark-desktop.png`.
+- Tests: `test_memory_feed` (each gate command gives its job, description and changes; the feed puts them on running and waiting rows), `test_memory_hover` (the Changes row follows the title), `test_copies` (the lease names the step), `test_slots` and `test_disks_page` (Used by). `memory_page_proof.mjs` checks the gate tooltip and saves `gate-tooltip-dark-desktop.png`.
 
 #### diskpanels — Slots and Sessions get definitions and row tooltips; Sessions gets a size filter · status: done
 
@@ -2059,7 +2057,7 @@ As built:
 - Labels and titles wrap only at spaces in the shared tooltip rules (Builds and Disks pages). Labels use `overflow-wrap: break-word`, so a word breaks only when it cannot fit alone.
 - On a viewport 900 px or wider, a step tooltip with a Folder or program memory charts is up to 36rem wide. Each label and the title use one line: 576 x 784 px at 1440 px. At 390 px the tooltip is 374 x 861 px.
 - A tooltip that scrolls as a whole keeps its full card height, so its lower charts are not clipped.
-- Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory.json` for the proof.
+- Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory/running-tip.json` for the proof.
 - This phase moves the two List 599 commits (44afcc70ee, 355087649f) off the joint tip, without the Build limits table (List 603).
 
 ### L913 — A row with no memory sample shows its Stage word · status: in progress
@@ -2114,9 +2112,9 @@ As built:
 From nate (List 898, producer bob), via builds 12-01 09:40 EST: "what i want is for this to not include the changes no branch if there are no changes and it is just testing / if a run - such as a merge - does change a branch then you can include this row".
 
 - `StepNames.changes` returns empty text for a job with no `changes.<step>` key. The key `changes.default=no branch` is removed from `config/build_steps.conf`.
-- The row tooltip shows the Changes line only when the text is not empty. A gate job keeps its Work line, because each gate job still carries a `changes` value.
+- The row tooltip shows the Changes line only when the text is not empty. Each gate job still carries a `changes` value, so its tooltip shows no description (List 557).
 - integrate and promote keep their branch line.
-- Tests: `test_memory_feed` (test-only jobs have empty changes text), `test_memory_hover` (a test-only gate row shows Work and no Changes line; an integrate row shows its branch). `builds_page_real_rows.json` has the empty text.
+- Tests: `test_memory_feed` (test-only jobs have empty changes text), `test_memory_hover` (a test-only gate row shows no description and no Changes line; an integrate row shows its branch). `builds_page_real_rows.json` has the empty text.
 
 ### L1010c — A test run on natedev shows Kill · status: done
 From builds (10:11 EST, a bug in List 1010 route c): "natedev gate rows take the gate-run Kill check (route c)." nate approved Kill for test run rows in route c.

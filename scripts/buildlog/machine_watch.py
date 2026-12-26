@@ -121,6 +121,14 @@ NO_CHANGE = NoChange()
 
 
 @dataclass(frozen=True)
+class MacReadingLost:
+    """The watch cannot count idle time until it gets a good Mac reading."""
+
+
+MAC_READING_LOST = MacReadingLost()
+
+
+@dataclass(frozen=True)
 class DailyLimitReading:
     """The daily limit and any other outage need separate notices."""
 
@@ -128,7 +136,7 @@ class DailyLimitReading:
     other: Outage | NoOutage
 
 
-Reading = Outage | NoOutage | NoChange | DailyLimitReading
+Reading = Outage | NoOutage | NoChange | MacReadingLost | DailyLimitReading
 
 
 @dataclass(frozen=True)
@@ -430,7 +438,7 @@ def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
 
 
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
-    """Only a fixed cause counts: a refused GPU setup, a refused key, or an unreachable SSH target."""
+    """Only a fixed cause counts: a refused setup, a refused key, or an unreachable SSH target."""
     from scripts.aws_target import hana_placement
     from scripts.build_targets import targets
     from scripts.build_targets.execution_transport import HanaGpuNextestTransport
@@ -440,7 +448,7 @@ def unusable(target: Target, transport: Transport) -> Outage | Usable:
     if not isinstance(target, SshTarget):
         return USABLE
     if isinstance(transport, HanaGpuNextestTransport):
-        setup = hana_placement.gpu_setup(transport)
+        setup = hana_placement.open_setup(transport)
         if isinstance(setup, hana_placement.HanaStepRefused):
             return Outage(Unusable(setup.reason), FIRST_SEEN)
         refused = refused_credential()
@@ -494,14 +502,26 @@ def fresh_alert(paths: WatchPaths, now: float) -> mac_idle_alert.SavedAlert | No
 
 def mac_reading(paths: WatchPaths, now: float) -> Reading:
     """Read the Mac idle watch result of this pass. It knows Mac claims, CI jobs and disk exclusions."""
+    from scripts.build_queue import mac_install_hold
+
     saved = fresh_alert(paths, now)
-    if isinstance(saved, NoFreshAlert) or saved["state"] == "unreadable":
+    if isinstance(saved, NoFreshAlert):
         return NO_CHANGE
+    if saved["state"] == "unreadable":
+        return MAC_READING_LOST
     if saved["state"] == "unreachable":
         # The Mac reads unreachable only after a failed probe. While no step waits, its clear check ends the push.
-        return Outage(UnreachableMacAlert(saved), saved["since"]) if saved["waiting"] else NO_CHANGE
-    if saved["state"] == "idle" and saved["cause"] in ("free", "claim_idle", "disk") and saved["waiting"]:
-        return Outage(StepsWait(saved["waiting"]), FIRST_SEEN)
+        return Outage(UnreachableMacAlert(saved), saved["since"]) if saved["waiting"] else MAC_READING_LOST
+    if mac_install_hold.alerted_install_holds_mac(paths.mac.admission):
+        return NO_OUTAGE
+    if "continuing_outage" in saved:
+        return NO_CHANGE
+    if saved["state"] == "idle" and saved["cause"] in ("free", "claim_idle", "disk"):
+        if saved["waiting"]:
+            return Outage(StepsWait(saved["waiting"]), FIRST_SEEN)
+        # A younger step waits, so the outage continues.
+        if saved.get("all_waiting"):
+            return NO_CHANGE
     return NO_OUTAGE
 
 
@@ -626,17 +646,18 @@ def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[s
 
 
 def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPaths, now: float) -> Reading:
-    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import MAC_TARGET, ScalerTarget
 
     if isinstance(target, ScalerTarget):
         saved = mac_idle.read_record(paths.state / f"{target.name}-daily-limit.json")
         day = saved.get("day")
         return scaler_reading(target, now, notified_day=day if isinstance(day, str) else "")
-    if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
+    if target.name == MAC_TARGET:
         return mac_reading(paths, now)
     broken = unusable(target, transport)
     if isinstance(broken, Outage):
-        return broken
+        # Another Mac can leave and return at any time, so its absence is no outage (List 2782).
+        return NO_OUTAGE if target.platform == "macos" else broken
     count = waiting_steps(target)
     return Outage(StepsWait(count), FIRST_SEEN) if count else NO_OUTAGE
 
@@ -659,9 +680,8 @@ def send_session(to: str, text: str, key: str, *, once_per_key: bool = False) ->
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(to, sender=SENDER, urgent=False, once_key=key if once_per_key else "")
-    if not once_per_key:
-        command.extend(["--key", key])
+    options = () if once_per_key else ("--key", key)
+    command = session_send_argv(to, *options, sender=SENDER, urgent=False, once_key=key if once_per_key else "")
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
                                 timeout=send_budget.seconds(), check=False)
@@ -771,23 +791,39 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
         return
     path = paths.state / f"{machine}-block.json"
     saved = fresh_alert(paths, now)
-    if isinstance(saved, NoFreshAlert) or (saved["state"], saved["cause"]) != ("idle", "blocked"):
+    if isinstance(saved, NoFreshAlert) or (
+            "continuing_outage" not in saved and (saved["state"], saved["cause"]) != ("idle", "blocked")):
         path.unlink(missing_ok=True)
         return
+    restart_wait = "continuing_outage" in saved and saved["state"] in ("busy", "unreachable", "unreadable")
     try:
         block = mac_test.read_block(paths.mac.mac_state / "block.json")
     except mac_test.StateReadError:
+        if restart_wait:
+            previous = read_block_notice(path)
+            # Without the block start, the watch cannot tell which block a receiver heard about.
+            if isinstance(previous, NoSavedNotice) or not previous["sent"]:
+                mac_idle.write_record(path, SavedBlockNotice(since=now, sent=[]))
         return
     if isinstance(block, mac_test.NoMacBlock) or nate_ordered(block, machine):
         path.unlink(missing_ok=True)
         return
-    since = max(saved["since"], block.since.timestamp())
-    if now - since < notice:
-        return
     previous = read_block_notice(path)
-    notice_row: SavedBlockNotice = {"since": since, "sent": []}
-    if not isinstance(previous, NoSavedNotice) and int(previous["since"]) == int(since):
-        notice_row["sent"] = previous["sent"]
+    notice_row: SavedBlockNotice = {"since": max(saved["since"], block.since.timestamp()), "sent": []}
+    if "continuing_outage" in saved:
+        if restart_wait:
+            # A GitHub job or a lost reading restarts the wait for each remaining receiver.
+            notice_row["since"] = now
+            if not isinstance(previous, NoSavedNotice) and previous["since"] >= block.since.timestamp():
+                notice_row["sent"] = previous["sent"]
+            mac_idle.write_record(path, notice_row)
+        return
+    if not isinstance(previous, NoSavedNotice) and int(notice_row["since"]) <= previous["since"] <= now:
+        notice_row = previous
+    since = notice_row["since"]
+    # A failed install that holds the Mac has its own alert. The wait starts again when that hold ends.
+    if now - max(since, mac_idle_alert.message_wait_start(saved)) < notice:
+        return
     showrunner = holder_showrunner(block)
     holder = display_field(block.holder)
     text = (f"Machine watch: {holder} has blocked the Mac for {int((now - since) // 60)} min, and the Mac ran no "
@@ -811,11 +847,12 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the notice rule to one machine."""
-    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import MAC_TARGET, ScalerTarget
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
-    if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
+    # The idle file and the block file hold the facts of MAC_TARGET only.
+    if target.name == MAC_TARGET:
         try:
             watch_idle_block(target.name, paths, now, notice)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -852,6 +889,10 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         reading = reading.other
     if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
         reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
+    if isinstance(reading, MacReadingLost):
+        if not isinstance(saved, NoSavedNotice) and saved["kind"] is NoticeKind.MESSAGE and not saved["sent"]:
+            path.unlink(missing_ok=True)
+        return
     if isinstance(reading, NoChange):
         return
     if isinstance(reading, NoOutage):

@@ -35,7 +35,7 @@ Claude's `Edit|MultiEdit|Write` PostToolUse group runs basedpyright and fn-lengt
 
 ### Codex registration and trust
 
-`scripts/hooks/codex_hooks.py install|check` manages sixteen handlers.
+`scripts/hooks/codex_hooks.py install|check` manages twenty-two handlers.
 The `berth-shell` handler runs `post-tool-use-berth.py` at `PostToolUse` on `Bash`, with a 30-second timeout.
 The `queue-start` and `queue-tools` handlers run `codex-queue-drain.py` at `SessionStart` and `PostToolUse`.
 Both use matcher `*` and 10-second timeouts.
@@ -69,6 +69,17 @@ The handler never exits 2, which would request another Codex turn.
 The installer lists this event as `stop`, with a null matcher.
 See [worker completion](long-lived-workers.md#pane-submission-and-completion) for the completion rule and deployment steps.
 
+Five handlers run `hook_dispatch.py` and give a unit or a showrunner its role help:
+
+- `shell-checks` at `PreToolUse` on `Bash`
+- `role-start` at `SessionStart`
+- `role-prompt` at `UserPromptSubmit`
+- `role-stop` at `Stop`
+- `role-end` at `SessionEnd`
+
+See [hook dispatch](hook-dispatch.md#what-it-does) for the sessions that they act for.
+`install --private-continuing-home PATH` removes the live form of the five and adds the private form.
+
 The `ste` and `ste-subagent` handlers run `session-start-ste.py` through the shared Python launcher, with 10-second timeouts. They use `SessionStart` and `SubagentStart`, respectively. Both use `matcher: "*"`. For `SessionStart`, the matcher filters the session source, including startup, resume, clear and compact. For `SubagentStart`, it filters the subagent type. The wildcard covers every source and type. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
 
 `session-start-ste.py` reads `config/simplified-technical-english.md` from its own checkout on each call. It prints the full text as `hookSpecificOutput.additionalContext`, with `hookEventName` set to the input event. Claude Code can use the same script for both events. A missing or unreadable file produces no output and exits 0. Invalid input also exits silently. The rule file is the single source; the hook does not copy its text into code.
@@ -82,7 +93,7 @@ Claude registration in `settings.json` and Codex installation are separate deplo
 Claude's `SessionStart` registration runs `session-start-ste.py` with matcher `startup|resume|clear|compact`.
 Its `SubagentStart` registration runs the same script.
 On natedev and the Mac, `~/.codex`, `~/.codex1`, and `~/.codex2` share one `hooks.json`.
-Each home must trust its sixteen handlers separately.
+Each home must trust its twenty-two handlers separately.
 
 Codex 0.167.0 requires integer `timeout` values in `hooks.json`. A floating value such as `10.0` rejects the whole file, including fn-length, STE, and queue handlers. The installer rounds configured timeouts up to whole seconds. It also rounds existing floating timeouts up to integers in every handler, including user handlers. It keeps every other field of a user handler unchanged. This preserves their groups and indexes. The listed `timeoutSec` is then an integer. No older-version matching rule is used.
 
@@ -145,7 +156,7 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
 
 - **Why.** A session's large tool results are saved under `~/.claude*/projects/**/tool-results/`, and `settings.json` already allows the Read tool there. Claude Code asks before it runs `awk`, or a sed script with a `$` or `/re/` address, and that prompt waits on the user. Probes in default mode on 2026-10-18 found these prompt: `sed -n '5,$p'`, `sed -n '$p'`, `sed -n '/a/,$p'`, `sed -n '/a/,/b/p'` and `awk 'NR>=5'`. These do not: `sed -n '1,5p'`, `grep -n`, `grep -n -A3`, `head -5`, `head -40 | tail -5`, `tail -n +5`, `cat` and `wc -l`.
 - **Check.** It acts only on a Bash command that names a path matching `\.claude\d*/projects/\S*tool-results/`. `segments` splits the command with `shlex` (punctuation `();<>|&` and newline) into simple commands. A simple command whose program is `awk`, `gawk`, `mawk` or `nawk`, or `sed` with any script other than `N` or `N,M` then `p` (each `-e` value, else the first operand), is refused with a `deny` that names the Read tool, `grep -n`, `tail -n +N`, `head -N | tail -M` and `sed -n 'N,Mp'`. A command `shlex` cannot split, a non-Bash call and input that is not JSON pass.
-- **Changes and copies.** `changes_output` refuses a simple command whose program is `rm`, `cp`, `mv` or `tee` with an argument matching the same pattern, and a redirect operator (`>`, `>>`, `&>`, `>|`) whose target matches it. These also prompt, and units waited hours on an `rm` of the saved `cargo-berth board --json` output (2026-10-21). The `deny` says to leave saved output alone and names `cat <file> > /tmp/claude/<name>` to keep a copy. `commands/unit/direct.md` now reads only `.status` from the board through `jq`, so that output is not saved.
+- **Changes and copies.** `changes_output` refuses a simple command whose program is `rm`, `cp`, `mv` or `tee` with an argument matching the same pattern, and a redirect operator (`>`, `>>`, `&>`, `>|`) whose target matches it. These also prompt, and units waited hours on an `rm` of the saved `cargo-berth board --json` output (2026-10-21). The `deny` says to leave saved output alone and names `cat <file> > $TMPDIR/<name>` to keep a copy. `commands/unit/direct.md` now reads only `.status` from the board through `jq`, so that output is not saved.
 - **Not an allow rule.** A `Bash(sed -n …)` or `Bash(awk …)` allow rule would also allow `sed -n 'w <file>'` and `awk 'BEGIN{system(…)}'`, so the guard sends the session to the forms that already run with no prompt.
 
 ### Account usage rate
@@ -162,7 +173,7 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
 - `config/showrunners.conf` defines `threshold_percent`, `stall_minutes`, `faults_to`, and `always`.
   `quota_alert.py` sends Claude five-hour notices, Claude no-room notices, and blocked account move notices to running showrunners and `always` recipients.
 
-- `scripts/production/stall_watch.py` runs each minute as the run-only notifier instance `stall-watch`. Per tick, under a non-blocking `flock` on `~/.local/state/stall-watch/lock` (a held lock exits 0 at once): for each running showrunner (`registered_showrunners()` with a `socket`), for each unit that `unit_lookup.labeled_sessions(<showrunner name>)` finds with a `LiveClaude`, take its pane and that Claude's pid, session id and socket, and track a stretch. A showrunner that is not running has no one to report to, so its units are not watched.
+- `scripts/production/stall_watch.py` runs each minute as the run-only notifier instance `stall-watch`. Per tick, under a non-blocking `flock` on `~/.local/state/stall-watch/lock` (a held lock exits 0 at once): for each running showrunner (`registered_showrunners()` with a `socket` or an `address`), for each unit that `unit_lookup.labeled_sessions(<showrunner name>)` finds with a live Claude or Codex session, take its pane, pid, session id and message address, and track a stretch. A showrunner that is not running has no one to report to, so its units are not watched.
 
 - Every unit with a live Claude is watched.
   - A stretch is `Stretch(pane_hash, since, bump_sent, tell_sent, reported_status)` in `~/.local/state/stall-watch/<sha256(showrunner staff name NUL unit id)>.json`. The hash covers `session_pane.read_place(place, 400, joined=True)` on the unit's herdr pane. A changed pane resets it unless something was sent; transcript activity (the session's `.jsonl` and its `subagents/` files) moves `since` forward before a report is sent.
@@ -196,7 +207,9 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
   - **Retire the alert when its prompt is gone (2026-10-23).** The alert is an emergency push: Pushover repeats it every 300 s for 3 h until the user taps Acknowledge, so on 2026-10-23 an alert sent at 09:04 AST went on after the user answered the prompt at 09:22. It is sent with the per-unit key `stall-watch:prompt:<showrunner name>:<unit>` (`prompt_key`), which pushover.py tags it with. When the prompt is gone after its alert went out (`alerted` true), `end_prompt` marks `<stretch>.prompt.json` `retiring` and queues `send.py retire --to user --from stall-watch --key <key>` (`push_texts.user_retire_argv`) in the `send_all` batch, kind `retire`, under the same 90 s deadline. The prompt is gone when the unit is no longer blocked, when its prompt shows the auto-deny banner, when its run is no longer running (`forget`), and when its Claude is not running. A different pending call while the unit stays blocked also retires the old alert first, since both alerts have the one key; the new prompt can alert after the retire, independently of case creation. Exit 0 ("cancelled" or "nothing to cancel") removes the prompt state or, if its case is still pending, atomically moves the saved snapshot to `<report hash>.case.json` in the same state directory for case retries. Exit 3, a timeout or a failure to start keeps it with `retiring` true and prints to stderr: the next tick sends the retire again and no new alert, also when the unit is blocked again. A prompt that never alerted sends no retire; its state is removed. The alert's rca.py case keeps the wait's start, the sender `stall-watch` and this key (`prompt_report`), so `rca.py fixed` retires the alert too.
   - **Request and wait start from the transcript (2026-10-21).** `pending_tool(session_id)` reads the newest tool call with no `tool_result` yet, from the end of the session's transcript and of each helper (subagent) transcript, `projects/*/<session id>/subagents/agent-*.jsonl`, since a helper's prompt shows in the session's pane (2026-10-23). `prompt_request(pane, pending)` words it: a Bash call is "run <command>", with whitespace collapsed to single spaces and each path with a folder shown as its file name, cut at `COMMAND_LENGTH` (90: 89 characters and "…"), as send.py cuts a refused command (2026-10-23). The description is never used, since the user decides on the command that runs. Edit, MultiEdit, NotebookEdit and Write are "edit <file>" or "write <file>". Without a pending call the screen is read: the Bash prompt's description is its sentence line plus its wrapped lowercase lines, and the warning paragraph is never the description. When that prompt shows Claude Code's warning "<path>, which is outside the allowed working directories", the request names what the command does to that file instead ("delete its saved tool output b1e4yc8b9.txt, which is outside its allowed folders"; `rm`, `cp`, `mv` give delete, copy, move, any other program "use"; a file in the `tool-results` folder is "its saved tool output"). `<stretch>.prompt.json` also keeps the call's id as `tool`: the wait starts at the call's transcript time, not at herdr's first `blocked` reading, and a different call is a new prompt with its own alert. On 2026-10-21 herdr reported cargo-liner-style-types idle from its 10:54 prompt until 16:21 (herdr owns that), so the alert said "since 16:21" and cut the request at 200 characters.
   - Staff supplies the unit's identity, parent, current session, and retirement state.
-    The watcher inspects the director's held unfinished run.
+    The watcher finds the history of the director's open run by its saved run ID or, for older runs, its folder name.
+    Idle time starts again when the age of the saved state exceeds `idle.restart_age_seconds` in `config/stall_watch.conf`.
+    The watcher requests at most `idle.bumps_per_pass` idle bumps per pass. Other idle units keep their idle time until the next pass.
     The [stall-watch contract](showrunner-automation.md#invariants) defines waiting statuses, outside parties, and compaction wakes.
     The watcher leaves an outside wait quiet and resets the idle stretch when work resumes.
   - `context_near_compaction` uses the shared context hook's bounded transcript read and model-specific threshold.
@@ -214,7 +227,7 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
   Linux uses a transient `systemd-run --user --collect --quiet --no-block` service named `session-notifier-<name>-<pid>-<random>`.
   macOS uses a `launchctl submit` job that runs `run-due-and-remove <name> <label>` and removes its own label.
   Without either launcher, the notifier logs `run launcher unavailable: <name>; waiting after tick` and runs the job after it releases the tick lock.
-  The job claims its slot and replaces `<instance>/run.log` with its command output.
+  The job claims its slot and writes its command output to its own file. When the run ends, that file replaces `<instance>/run.log`.
   A `zselect` watchdog sends TERM at the timeout.
   The job appends `run result timeout` or `run result exit <rc>` to `fire.log`. Exit `0` records success.
   Other jobs run inside the tick.

@@ -28,6 +28,7 @@ from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, WordDecision
 from scripts.lib import conf
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -40,6 +41,7 @@ from scripts.review_links import (
 from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters, requester_chain
 from scripts.review_links.browser_test_support import MarionetteFirefox
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
+from scripts.review_links.test_page_question import question_outcome
 from scripts.statusline import rebuild_row
 
 
@@ -143,6 +145,18 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn('<ul><li><strong>Approve the move</strong>. The draft moves to the archive.</li>'
                       + '<li><strong>Keep the draft</strong>. The draft stays in its current folder.</li></ul>', markup)
 
+    def test_question_card_shows_the_picture_of_its_words(self) -> None:
+        for reason, words, picture in (("Image:", "", '<span class="saved-pictures">Picture</span>'),
+                                       (f"Which side?\nImage: /old/pasted/{'0' * 20}.png", "Which side?", "Picture not found")):
+            for key in ("question/fixture", "action/fixture"):
+                with self.subTest(reason=reason, key=key):
+                    markup = for_you_page.card(for_you.ForYouRow(key, "action", "Choose the side", "", "", "",
+                                                                "fixture", reason, "", "", "open", "automatic"))
+                    self.assertIn(picture, markup)
+                    self.assertIn(words, markup)
+                    self.assertNotIn("Image:", markup)
+                    self.assertNotIn("/pasted/", markup)
+
     def test_refusal_cards_copy_a_command_in_a_long_fence(self) -> None:
         command = "cat > example.md <<'END'\n```\nAnswers\n<example> & text\n```\nEND"
         for length in (4, 6):
@@ -185,15 +199,24 @@ class ForYouPageTests(unittest.TestCase):
                          dedupe_key="hana-word-release")
         legacy = for_you_page.card(for_you.action_row(word, "fixture"), zone=zone)
         manual = for_you_page.card(replace(row, title="Release waits for your Go", command="Go", tab="Release"))
-        for markup, message in ((auto, "Closes by itself when GitHub access works on the Mac."),
+        cleanup = for_you_page.card(replace(row, title="End the guest", completion="automatic",
+                                            command="end-guest", reason="See https://example.org/report\n\n```\ncheck-guest\n```"))
+        self.assertIn('<a href="https://example.org/report" target="_top">', cleanup)
+        self.assertIn(page_frame.copy_code_block("check-guest"), cleanup)
+        for markup, message in ((cleanup, "Automatic"),
+                                (auto, "Closes by itself when GitHub access works on the Mac."),
                                 (legacy, "You clear this card when it is done."),
                                 (manual, "You clear this card when it is done.")):
             self.assertIn(f"<dt>Then</dt><dd>{message}</dd>", markup)
+            self.assertNotIn("<dt>Completion</dt>", markup)
             self.assertLess(markup.index("data-for-you-clear"), markup.index(message))
             self.assertIn("data-for-you-clear>Clear</button>", markup)
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
+        self.assertIn("<dt>Machine</dt><dd>natedev</dd>", legacy)
+        self.assertIn("<dt>Working directory</dt><dd>/fixture/repo</dd>", legacy)
+        self.assertIn("Nov 18, 2026, 20:00 EST</time>", auto)
         self.assertIn('data-stop-at="1795050000.0"', auto)
         self.assertIn('<span class="stop-pill stop-command">Command for you</span>', auto)
 
@@ -291,6 +314,7 @@ class ForYouStudioTests(ListPageFixture):
         refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
         action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
         target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
+        links = item_links.LinkTargets({3184: target}, frozenset())
         ask = list_records.Ask("A2", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
         go = list_page.go_request_row(list_page.ListRecord(MORTY.id, item), ask, requesters)
         for kind, row in (
@@ -303,7 +327,7 @@ class ForYouStudioTests(ListPageFixture):
             ("Go", go),
         ):
             with self.subTest(kind=kind):
-                card = for_you_page.card(row, names=names, requesters=requesters, targets={3184: target})
+                card = for_you_page.card(row, names=names, requesters=requesters, targets=links)
                 chain = chain_of(card)
                 for role, member in (("Unit", unit), ("Showrunner", OWNER), ("Producer", MORTY)):
                     self.assertIn(f"{role} ", chain)
@@ -313,12 +337,62 @@ class ForYouStudioTests(ListPageFixture):
                 self.assertIn(f"Producer {names.html(MORTY.id, MORTY.name)}", chain)
                 self.assertEqual(card.count('class="stop-chain"'), 1)
                 self.assertIn(">#3184</a>", facts)
+                if kind in ("manual", "GitHub", "word"):
+                    self.assertIn("data-action-roles", card)
                 if kind == "refusal":
                     self.assertIn("<dt>Then</dt><dd>Workshop continues its work</dd>", facts)
                 self.assertIn(href.replace("&", "&amp;"), card)
+        tagged = replace(links, tags=frozenset({"gpuhana"}))
+        words = "See #3184 and #gpuhana, not #other."
+        linked = item_links.link_html(words, tagged, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        self.assertEqual(linked.count("<a "), 2)
+        decision = WordDecision(words, words, words)
+        request = RebuildRequest("mac", words, unit.name, "2026-11-19T01:00:00+00:00", "", unit.id)
+        effect = update_registration.RefusalAnswer("Keep #3184", words)
+        for kind, row, fields, texts in (
+            ("manual", action, "", 3),
+            ("word", replace(action, tab="Release", decision=decision), "", 5),
+            ("rebuild", replace(action, key="rebuild/mac", kind="rebuild", requests=(request,)), "", 4),
+            ("legacy", question, "", 3),
+            ("refusal", replace(question, refusal=replace(refusal, context=words, answers=(effect,))), "", 4),
+            ("Go", go, "<input>", 3),
+        ):
+            with self.subTest(kind=kind, check="links"):
+                named = replace(row, title=words, reason=words, waits=words, command="echo #3184 #gpuhana")
+                card = for_you_page.card(named, names=names, requesters=requesters, targets=tagged, go_fields=fields)
+                self.assertEqual(card.count(linked), texts)
+                self.assertEqual(card.count("#gpuhana</a>"), texts)
+                if kind in ("manual", "word", "rebuild"):
+                    self.assertIn("echo #3184 #gpuhana</code>", card)
+        _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
+        plain = (action.title, action.waits)
+        for (title, waits), reasons, reads, numbers, tags in (
+            (plain, (words,) * 4, 1, 4, 4),
+            (plain, ("See #3184.",) * 4, 0, 4, 0),
+            (plain, ("Open fence ``` text", words, "Other ``` text", "Check the totals."), 1, 1, 1),
+            (("Open fence ``` text", words), (*("Other ``` text",) * 3, "Check the totals."), 1, 3, 3),
+            (plain, ("The key is ` here.\n\nSee #3184 and #gpuhana.\n\nPress ` again.", *("Check the totals.",) * 3), 1, 1, 1),
+            (plain, (*("Check the totals.",) * 3, "The key is ` here. Press ` then see #3184 and #gpuhana or press ` again."), 1, 1, 1),
+        ):
+            with (self.subTest(title=title, reasons=reasons), patch.object(the_list, "known_tags", wraps=the_list.known_tags) as read_tags,
+                  patch.object(the_list, "display_list_references", wraps=the_list.display_list_references) as read_items):
+                rows = tuple(replace(action, key=f"action/{index}", title=title, waits=waits, reason=reason, item=NoActionListItem.ABSENT)
+                             for index, reason in enumerate(reasons[:3]))
+                markup = for_you_page.render(snapshot=for_you.ForYouSnapshot(rows, (), members=names.members),
+                                             go_rows=(for_you_page.GoRow(replace(go, reason=reasons[3]), "<input>"),)).decode()
+                self.assertEqual((read_tags.call_count, read_items.call_count), (reads, 1))
+                # The Item field of the Go row has one more link.
+                self.assertEqual(markup.count(">#3184</a>"), numbers + 1)
+                self.assertEqual(markup.count("#gpuhana</a>"), tags)
+        with self.subTest(check="a second page read"):
+            _ = the_list.refresh_list_projections()
+            with patch.object(the_list, "_load", side_effect=AssertionError("read an unchanged record")):
+                for _ in range(2):
+                    markup = for_you_page.render(snapshot=for_you.ForYouSnapshot((action,), (), members=names.members), go_rows=()).decode()
+                    self.assertIn(">#3184</a>", markup)
         with self.subTest(kind="Go controls"):
             def go_card() -> str:
-                return for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
+                return for_you_page.card(go, names=names, requesters=requesters, targets=links,
                                          go_fields='<input type="hidden" name="ask" value="A2">')
 
             card = go_card()
@@ -347,21 +421,48 @@ class ForYouStudioTests(ListPageFixture):
             card = for_you_page.card(service, names=names)
             self.assertIn('<span class="stop-owner">price-service</span>', card)
             self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
-            self.assertIn("no List item", chain_of(card))
+            self.assertEqual(card.casefold().count("no list item"), 1)
         with self.subTest(kind="rebuild"):
-            request = RebuildRequest("mac", "", unit.name, "", "", unit.id)
-            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
+            request = RebuildRequest("mac", "Install <tools>.", unit.name, "2026-11-19T01:00:00+00:00", "", unit.id)
+            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id,
+                            reason="", created_at="2026-11-19T02:15:00+00:00")
             rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
                                        "", "open", "automatic", requests=(request, request, other))
-            comparison = replace(rebuild, requests=())
+            rebuild = replace(rebuild, reason="Two changes since the last rebuild.", created_at=request.created_at)
+            comparison = replace(rebuild, requests=(), reason="", running_revision="abc")
             self.assertIn("Found by the system check", chain_of(for_you_page.card(comparison)))
-            card = for_you_page.card(rebuild, names=names, requesters=requesters)
+            system = for_you_page.card(comparison)
+            self.assertIn("<dt>Working directory</dt><dd>Not recorded</dd>", system)
+            self.assertIn("Changes not read yet", system)
+            self.assertNotIn("The running revision is unknown.", system)
+            card = for_you_page.card(rebuild, names=names, requesters=requesters, zone=ZoneInfo("America/New_York"))
+            history = card.split("<h3>Why</h3>")[1].split("</section>")[0]
+            self.assertEqual(history.count("Install &lt;tools&gt;."), 2)
+            for entry, who, reason, when in zip(history.split("<li>")[1:], (unit, unit, MORTY),
+                                               ("Install &lt;tools&gt;.", "Install &lt;tools&gt;.", "No reason given"),
+                                               ("20:00", "20:00", "21:15"), strict=True):
+                self.assertIn(reason, entry)
+                self.assertIn(names.html(who.id, who.name), entry)
+                self.assertIn(f"Nov 18, {when} EST</time>", entry)
+            self.assertIn("Two changes since the last rebuild.", history)
+            self.assertIn("The running revision is unknown.", card)
+            self.assertIn('href="/console/?page=rebuilds" target="_top">Rebuild details</a>', card)
+            self.assertNotIn("<dt>Completion</dt>", card)
             chain = chain_of(card)
             self.assertEqual(chain.count("Workshop"), 1)
             self.assertIn(OWNER.name, chain)
             self.assertEqual(chain.count(MORTY.name), 2)
             self.assertIn("<dt>Then</dt><dd>The row closes by itself</dd>", card)
             self.assertIn('<span class="stop-pill stop-rebuild">Rebuild</span>', card)
+            for stamp in ("", "9999-12-31T23:59:59-23:59"):
+                with self.subTest(created_at=stamp):
+                    unnamed = replace(request, requested_by="", requester_reference="", created_at=stamp)
+                    mixed = replace(rebuild, requests=(unnamed, other), requested_by=MORTY.name)
+                    card = for_you_page.card(mixed, names=names, requesters=requesters, zone=ZoneInfo("America/New_York"))
+                    self.assertIn(f'<span class="stop-owner">{names.html(MORTY.id, MORTY.name)}</span>', card)
+                    first, second = card.split("<li>")[1:]
+                    self.assertIn("Not recorded · Not recorded</small>", first)
+                    self.assertIn("Nov 18, 21:15 EST</time>", second)
 
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()
@@ -905,6 +1006,62 @@ section.querySelector('[data-go-box-form="go"] button').click();
 """}))
                         self.assertEqual(result["value"], [True, True, "1"])
                         unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id, "A1")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the row of a question.")
+    def test_a_question_keeps_its_go_row_away_until_a_complete_read(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions")}))
+        _ = self.enterContext(fsync_skipped())
+        item = self.add("Start the report", number=1)
+
+        def ask_nate(kind: list_records.AskKind) -> None:
+            _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Start the report.",
+                                 why="The meeting needs it.", config=False, requester=MORTY.id, source=MORTY.name)
+
+        with patch.object(the_list, "now", return_value=NOW - timedelta(days=1)):
+            ask_nate(list_records.AskKind.GO)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(r"""
+ window.goRow=()=>document.querySelector('[data-stops-now] article:has([data-go-box-form])');
+ window.shown=node=>Boolean(node?.getClientRects().length);
+ window.words=()=>dialog.querySelector('textarea:is([name=words],[name=feedback])');
+ window.partial=true;window.partialReads=0;
+ const send=window.fetch,rows=document.querySelector('[data-stops-now]').dataset.stopsPath;
+ window.fetch=async(url,options)=>{
+  const response=await send(url,options);
+  if(url!==rows || !partial) return response;
+  // This read has no Go rows, because their source failed.
+  let page=(await response.text()).replace('<div data-for-you-cards','<div data-for-you-cards data-keep-rows="list-go"');
+  // After the save, a different source has a new request of the same item.
+  if(window.savedAt!==undefined) page=page.replace(/<div data-for-you-cards[^>]*>/,cards=>cards+
+   '<article data-action="question/new" data-card-revision="new" data-list-key="'+goRow().dataset.listKey+'">Which date?</article>');
+  partialReads++;
+  return new Response(page);
+ };
+""")
+            self.studio_wait("shown(goRow())")
+            self.studio_review_check(r"""
+ [...goRow().querySelectorAll('a')].find(link=>link.textContent==='Ask a question').click();
+""")
+            self.studio_wait("dialog.open && shown(words())".replace("dialog", "document.querySelector('[data-list-review-dialog]')"))
+            self.studio_review_check(r"""
+ words().value='Which totals?';words().dispatchEvent(new Event('input',{bubbles:true}));
+ [...dialog.querySelectorAll('button')].find(button=>shown(button) && button.textContent==='Ask question').click();
+ check(!shown(goRow()),'The press takes the row away.');
+""")
+            self.studio_wait("!document.sendActive()")
+            self.studio_review_check("window.savedAt=partialReads;setInterval(()=>dispatchEvent(new Event('focus')),200);")
+            # The third read starts after the page applied a read that has the saved question.
+            self.studio_wait("partialReads>=savedAt+3")
+            self.assertEqual(self.studio_evaluate("[Boolean(goRow()),shown(goRow()),"
+                                                  + "shown(document.querySelector('[data-stops-now] [data-action=\"question/new\"]'))]"),
+                             [True, False, True])
+            self.studio_review_check("window.partial=false;")
+            self.studio_wait("!goRow()")
+            ask_nate(list_records.AskKind.APPROVAL)
+            self.studio_wait("shown(goRow())")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:

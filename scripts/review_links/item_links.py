@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 from urllib.parse import SplitResult, urlencode, urlsplit
 
 from scripts.lib import conf
@@ -24,7 +24,11 @@ _MARKUP = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _LINE_TAGS = frozenset({"br", "div", "li", "p", "pre", "section", "h1", "h2", "h3", "h4", "h5", "h6"})
+# A backtick in one of these blocks does not pair with a backtick in the next block.
+_BLOCK_TAGS = _LINE_TAGS - {"br", "pre"} | {"dd", "dt", "summary", "td"}
 _BACKTICK_RUN = re.compile(r"`+")
+# A run of this length or more is a fence.
+_FENCE_LENGTH = 3
 _ADDRESS_TOKEN = re.compile(r"""[^\s<>"'`]+""")
 _ADDRESS_MARKER = re.compile(
     r"""
@@ -41,7 +45,7 @@ _TAG_REFERENCE = re.compile(r"(?<![\w#&])#(?P<tag>[^\W\d_][\w-]*)")
 _INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
 _FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
 _NON_ITEM_HASH = re.compile(
-    r"(?<![\w#&])(?:color|pr|attempt|bug|step|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
+    r"(?<![\w#&])(?:color|pr|attempt|bug|step|runs?|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
     + r"|(?:github|[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
     + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
     re.IGNORECASE,
@@ -68,20 +72,30 @@ _CSS_DECLARATION = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _CSS_HASH = re.compile(r"#[0-9]+(?!\w)")
+# The first alternatives match numbers that name no item. They have no group, so they give no link.
 _REFERENCE = re.compile(
     r"""
     ^[ \t]*item[ \t]+(?P<heading>[0-9]+):
     | (?<![\w#&])(?:
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
+        | item[ \t]+[0-9]{1,2}[ \t]+of[ \t]+(?:the[ \t]+)?plan\b
+        | (?:review|adhoc|queue)[ \t]+item[ \t]+[0-9]{1,2}(?!\w)
+        | (?:review|adhoc|queue)[ \t]+items[ \t]+[0-9]{1,2}(?!\w)
+            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{1,2}(?!\w))*+
+            (?!(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{3})
+        | (?-i:list)[ \t]+[0-9]{1,2}(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
+        | lines?[ \t]+l[0-9]+(?:(?:[ \t]*[-–][ \t]*|[ \t]+to[ \t]+)l?[0-9]+(?!\w)
+            |(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)l?[0-9]{1,3}(?!\w))*(?!\w)
+        | l[0-9]{1,3}[-–]l?[0-9]{1,3}(?!\w)
         | issue[ \t]+\#[0-9]+(?!\w)(?=[ \t]+and[ \t]+(?:pr|pull[ \t]+request)[ \t]+\#)
         | [\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
-        | l[0-9]+[ \t]+cache\b
+        | l[0-9]+[ \t]+caches?\b
         | items[ \t]+(?P<sequence>[0-9]+(?!\w)
-            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+(?!\w))+)
-        | (?P<label>[#l][0-9]+)(?!\w)
-        | (?:item|list)[ \t]+(?P<number>[0-9]+)(?!\w)
+            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+(?!\w|\.[0-9]))+)
+        | (?P<label>[#l][0-9]{2,})(?!\w|\.[0-9])
+        | (?:item|list)[ \t]+(?P<number>[0-9]+)(?!\w|\.[0-9])
     )
     """,
     re.IGNORECASE | re.MULTILINE | re.VERBOSE,
@@ -90,12 +104,14 @@ _REFERENCE = re.compile(
 NUMBER_STYLE = """
 a.list-number-reference,.link-table .link-item>a{
  color:var(--accent);font-weight:600;text-decoration:none;font-variant-numeric:tabular-nums}
+a.list-number-reference{font-size:inherit}
 a.list-number-reference:is(:hover,:focus-visible){text-decoration:underline}
 """
 
 
 class ItemLinkLocation(Enum):
     STUDIO_DIALOG = "open a card in Studio"
+    STUDIO_ROW = "go to the item on the Studio page"
     REVIEW_DIALOG = "open a Studio card from Review or For you"
     STUDIO_PAGE = "go to the item in Studio"
 
@@ -119,24 +135,51 @@ class ItemLinkTarget:
         return studio_dialog_link(href, label, title=self.title, style=style, review_overlay=True)
 
 
+def item_target(keeper: staff.StaffId, item: list_records.ListItem | list_records.ListSummary) -> ItemLinkTarget:
+    return ItemLinkTarget(keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
+
+
 def row_target(row: list_records.ScannedListRow) -> ItemLinkTarget:
-    item = row.item
-    return ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
+    return item_target(row.keeper, row.item)
 
 
 def change_link(key: str) -> str:
     """Return the item that holds a moved change. A change on no item has no address here."""
     if item_changes.moved():
-        index = item_changes.index()
-        if identity := index.holders.get(key):
-            return row_target(index.items[identity]).studio_url()
+        with item_changes.named((key,)):
+            holder = item_changes.holder(key)
+        if holder is not item_changes.NoChangeHolder.ABSENT:
+            return row_target(holder).studio_url()
     return ""
 
 
-type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
-# Give the href that filters the List by a tag, or None when no item has that tag.
-type TagLinkLookup = Callable[[str], str | None]
-NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
+class TextLinks(Protocol):
+    """Give the items and the tags that a text can link."""
+
+    @property
+    def tags(self) -> frozenset[str]: ...
+
+    def target(self, number: int) -> ItemLinkTarget | None: ...
+
+
+@dataclass(frozen=True)
+class LinkTargets:
+    """Keep the items and the tags for texts that a page renders without a List read."""
+
+    items: Mapping[int, ItemLinkTarget]
+    tags: frozenset[str]
+
+    def target(self, number: int) -> ItemLinkTarget | None:
+        return self.items.get(number)
+
+
+NO_ITEM_TARGETS = LinkTargets(MappingProxyType({}), frozenset())
+
+
+def named_targets(links: TextLinks, numbers: Iterable[int], tags: Iterable[str]) -> tuple[ItemLinkTarget | str, ...]:
+    """Select the items and the tags that get a link."""
+    return (*(target for number in numbers if (target := links.target(number)) is not None),
+            *(tag for tag in tags if tag in links.tags))
 
 
 def select_old_item[Row: list_records.ScannedListRow](keys: frozenset[str], candidates: Iterable[Row]) -> Row:
@@ -206,7 +249,7 @@ def old_item_targets(rows: Iterable[list_records.ScannedListRow],
     return result
 
 
-def item_link_targets(rows: Iterable[list_records.ScannedListRow], members: staff.StaffSnapshot, *,
+def item_link_targets(found: Iterable[ItemLinkTarget], members: staff.StaffSnapshot, *,
                       folder_aliases: Mapping[Path, Sequence[staff.StaffId]]) -> dict[int, ItemLinkTarget]:
     """Prefer the main List. Link a number from another folder only when it is unique."""
     keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
@@ -220,15 +263,13 @@ def item_link_targets(rows: Iterable[list_records.ScannedListRow], members: staf
     main: dict[int, ItemLinkTarget] = {}
     other: dict[int, ItemLinkTarget] = {}
     ambiguous: set[int] = set()
-    for row in rows:
-        item = row.item
-        target = ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
-        if row.keeper in main_keepers:
-            main[item.number] = target
-        elif item.number in other:
-            ambiguous.add(item.number)
+    for target in found:
+        if target.keeper in main_keepers:
+            main[target.number] = target
+        elif target.number in other:
+            ambiguous.add(target.number)
         else:
-            other[item.number] = target
+            other[target.number] = target
     return {**{number: target for number, target in other.items() if number not in ambiguous}, **main}
 
 
@@ -253,17 +294,21 @@ class BacktickSpan:
     end: int
 
 
-def _code_spans(runs: list[re.Match[str]]) -> Iterator[BacktickSpan]:
-    # Match each run with the next complete run of the same length.
-    next_run: dict[int, re.Match[str]] = {}
+def _code_spans(runs: list[tuple[int, re.Match[str]]]) -> Iterator[BacktickSpan]:
+    """Match each run with the next complete run of the same length. The number of a run names its block.
+
+    A fence can continue into other blocks. A shorter run pairs only in its block.
+    """
+    next_run: dict[tuple[int, int], re.Match[str]] = {}
     closing_run: dict[int, re.Match[str]] = {}
-    for run in reversed(runs):
+    for block, run in reversed(runs):
         length = run.end() - run.start()
-        if length in next_run:
-            closing_run[run.start()] = next_run[length]
-        next_run[length] = run
+        pair = (length, block if length < _FENCE_LENGTH else 0)
+        if pair in next_run:
+            closing_run[run.start()] = next_run[pair]
+        next_run[pair] = run
     end = 0
-    for run in runs:
+    for _, run in runs:
         if run.start() >= end and (closing := closing_run.get(run.start())) is not None:
             end = closing.end()
             yield BacktickSpan(run.start(), closing.start(), end)
@@ -271,7 +316,7 @@ def _code_spans(runs: list[re.Match[str]]) -> Iterator[BacktickSpan]:
 
 def code_closing_offsets(text: str) -> Iterator[int]:
     """Find the closing code delimiters in plain text."""
-    for span in _code_spans(list(_BACKTICK_RUN.finditer(text))):
+    for span in _code_spans([(0, run) for run in _BACKTICK_RUN.finditer(text)]):
         yield span.closing_start
 
 
@@ -304,6 +349,7 @@ class TextSegment:
     start: int
     end: int
     starts_line: bool
+    block: int
 
 
 def _text_references(text: str, segment: TextSegment, start: int, end: int) -> Iterator[ItemReference]:
@@ -322,11 +368,11 @@ def _text_tags(text: str, segment: TextSegment, start: int, end: int) -> Iterato
 
 
 def _text_segments(markup: str) -> Iterator[TextSegment]:
-    start, starts_line = 0, True
+    start, starts_line, block = 0, True, 0
     for tag in _MARKUP.finditer(markup):
         text = markup[start:tag.start()]
         if text:
-            yield TextSegment(start, tag.start(), starts_line)
+            yield TextSegment(start, tag.start(), starts_line, block)
         if "\n" in text:
             starts_line = not text.rsplit("\n", 1)[1].strip()
         elif text.strip():
@@ -335,14 +381,15 @@ def _text_segments(markup: str) -> Iterator[TextSegment]:
             starts_line = True
         elif tag["skip"]:
             starts_line = False
+        block += (tag["tag"] or "").lower() in _BLOCK_TAGS
         start = tag.end()
     if start < len(markup):
-        yield TextSegment(start, len(markup), starts_line)
+        yield TextSegment(start, len(markup), starts_line, block)
 
 
 def _references[R](markup: str, find: Callable[[str, TextSegment, int, int], Iterator[R]]) -> Iterator[R]:
     segments = list(_text_segments(markup))
-    spans = _code_spans([run for segment in segments
+    spans = _code_spans([(segment.block, run) for segment in segments
                          for run in _BACKTICK_RUN.finditer(markup, segment.start, segment.end)])
     code = next(spans, None)
     for segment in segments:
@@ -369,6 +416,11 @@ def _item_references(markup: str) -> Iterator[ItemReference]:
     return (reference for reference in _references(markup, _text_references) if reference.start not in excluded)
 
 
+def _tag_references(markup: str) -> Iterator[TagReference]:
+    # Most texts name no tag. This search is much faster than the read of the text nodes.
+    return _references(markup, _text_tags) if _TAG_REFERENCE.search(markup) else iter(())
+
+
 def reference_numbers(markup: str) -> Iterator[int]:
     """Read item numbers from the same text nodes that can contain links."""
     for reference in _item_references(markup):
@@ -377,8 +429,12 @@ def reference_numbers(markup: str) -> Iterator[int]:
 
 def reference_tags(markup: str) -> Iterator[str]:
     """Read the '#word' tag names from the same text nodes that can contain links."""
-    for reference in _references(markup, _text_tags):
+    for reference in _tag_references(markup):
         yield reference.tag
+
+
+# A link with this attribute opens only the question box of its item.
+ASK_LINK = " data-list-ask"
 
 
 def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:
@@ -388,23 +444,34 @@ def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "
             + (f' title="{html.escape(title, quote=True)}"' if title else '') + f'>{label}</a>')
 
 
-def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
-              tag_lookup: TagLinkLookup | None = None) -> str:
+def _console_href(fragment: str) -> str:
+    return "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + fragment})
+
+
+def _tag_link(tag: str, label: str, location: ItemLinkLocation) -> str:
+    # Only a page that shows the List can filter it in place.
+    href, attributes = page_frame.list_tag_fragment(tag), " data-list-tag-link"
+    if location not in (ItemLinkLocation.STUDIO_DIALOG, ItemLinkLocation.STUDIO_ROW):
+        href, attributes = _console_href(href), ' target="_top"'
+    return f'<a class="list-number-reference"{attributes} href="{html.escape(href, quote=True)}">{label}</a>'
+
+
+def link_html(markup: str, links: TextLinks, location: ItemLinkLocation) -> str:
     """Link references in text nodes. Keep tags, links and code as they are."""
+    if links is NO_ITEM_TARGETS:
+        return markup
     parts: list[str] = []
     end = 0
-    tags = _references(markup, _text_tags) if tag_lookup is not None else iter(())
+    tags = _tag_references(markup) if links.tags else iter(())
     references = heapq.merge(_item_references(markup), tags, key=lambda reference: reference.start)
     for reference in references:
         label = markup[reference.start:reference.end]
         if isinstance(reference, TagReference):
-            tag_href = tag_lookup(reference.tag) if tag_lookup is not None else None
-            if tag_href is not None:
-                parts.extend((markup[end:reference.start], '<a class="list-number-reference" data-list-tag-link'
-                              + f' href="{html.escape(tag_href, quote=True)}">{label}</a>'))
+            if reference.tag in links.tags:
+                parts.extend((markup[end:reference.start], _tag_link(reference.tag, label, location)))
                 end = reference.end
             continue
-        target = lookup(reference.number)
+        target = links.target(reference.number)
         if target is None:
             continue
         href = target.fragment()
@@ -414,8 +481,11 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
         elif location is ItemLinkLocation.REVIEW_DIALOG:
             parts.append(target.review_dialog(label, style=' class="list-number-reference"'))
         else:
-            href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
-            parts.append(f'<a class="list-number-reference" target="_top" href="{html.escape(href, quote=True)}"'
+            frame = ""
+            if location is ItemLinkLocation.STUDIO_PAGE:
+                href = _console_href(href)
+                frame = ' target="_top"'
+            parts.append(f'<a class="list-number-reference"{frame} href="{html.escape(href, quote=True)}"'
                          + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
         end = reference.end
     parts.append(markup[end:])

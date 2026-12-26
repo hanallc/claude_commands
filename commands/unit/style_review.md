@@ -25,7 +25,8 @@ then run `~/.claude/scripts/lib/py ~/.claude/scripts/lint/style_review.py prepar
 add `--until <ref>` for a committed range, excluding working-tree changes.
 No active run is needed. Read the printed result and generated `prompt.md`
 in the returned input directory. If it contains an assignment, apply it in
-this session, return the marked table and result, and capture that response
+this session. In no-worker mode outside the Hana repository, give it to one subagent that did not write the code
+(`docs/direct/no_worker_mode.md` step 5). Return the marked table and result, and capture that response
 with `style_review.py finish --input-dir <returned directory> --result
 <saved response> --dispatch-code 0`. Off, No changes and preparation errors
 are saved by preparation itself. Never treat an error as a passing review.

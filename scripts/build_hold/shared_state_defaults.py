@@ -51,6 +51,13 @@ def holder_directory() -> Path:
     return Path(os.environ.get("BUILD_HOLD_DIR", str(Path.home() / DEFAULT_HOLDER_DIRECTORY)))
 
 
+def has_holder_file(directory: Path) -> bool:
+    try:
+        return any(path.is_file() for path in directory.iterdir())
+    except FileNotFoundError:
+        return False
+
+
 def release_directory() -> Path:
     if name := hold_target():
         return target_directory(name) / "release"

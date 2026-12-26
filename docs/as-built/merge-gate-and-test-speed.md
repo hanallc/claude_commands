@@ -51,7 +51,7 @@ Older records have NULL module times because they did not record them.
 Results from older cloud boxes can omit these times.
 A cloud row with only one of the two times records neither.
 Jobs that never start also omit them.
-Index schema 40 rebuilds from the JSON lines without changing them.
+A new index schema rebuilds from the JSON lines without changing them.
 
 Order the latest run's module attempts with this query:
 
@@ -421,7 +421,12 @@ This covers relative paths, `..` paths, symlinks, and real account folders that 
 At import, the helper redirects real `CLAUDE_CONFIG_DIR` and `CODEX_HOME` values into one private temporary folder.
 It keeps other folder values unchanged.
 Child processes inherit the selected folders.
-The temporary folder keeps each matched account folder's name and is removed at exit.
+The private folder keeps each matched account folder's name.
+The import makes no folder: the first fixture that writes makes it.
+A gate, `module_run.py` and `-m unittest` start the run before the import, so the private folder is below the run folder.
+The helper removes it at exit. After a stop, the cleanup of the run folder removes it.
+A test file that starts as a script imports the helper first, so its private folder is in the temporary folder of the caller.
+A stop after a write leaves that folder.
 
 `_fixture_session_path` applies the same rule at call time, including an explicit Codex home.
 It only computes a path.
@@ -595,7 +600,8 @@ The supervisor uses the caller's staff ID to send the result message to the curr
 The log is beside the run record in `<run folder>/detached_runs/`.
 When a detached run ends, cleanup restores missing owner permissions on the user’s folders in its private `TMPDIR` before removal.
 Cleanup stops before removal if it finds another mount inside that folder.
-Pass close and the next start in that folder delete each delivered run's record and log.
+The record and the log of a finished run stay for `finished_director_run_keep_seconds` (24 hours) after the run ends, also for a run of a worker.
+After that time, pass close or the next start in that folder deletes each delivered run's record and log.
 The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
@@ -665,6 +671,19 @@ A CPU-slot wait that reaches the deadline uses the same stop.
 For AWS, the controller on natedev records the stop when it accepts the box result or creates a deadline result.
 A request that expires before launch uses the cloud request lifetime limit.
 The build queue client writes one line when its configured `unreachable_limit_seconds` stops or refuses work.
+
+### Indexes outside the schema hash
+
+`UNHASHED_INDEXES` in `scripts/buildlog/index.py` lists the indexes that are not in the schema hash.
+The next index update adds a missing one to the current file, so the file is not built again.
+That update holds the update lock until the index is complete. Other updates wait for the lock.
+A reader gives the same rows without these indexes, but it reads more data.
+
+- `gate_modules_passing_history` and `gate_runs_passing_history` serve the gate time limits.
+- `steps_cost_window` holds each field in `COST_STEP_COLUMNS`. The cost query selects the same list, so the search does not read the large step rows.
+- `tests_failed` holds only the failed and timed out tests.
+- `gate_runs_cloud_files` names the log files that hold cloud gate runs.
+- `steps_first_event` and `calls_first_event` give the first event of each monthly log.
 
 ### The gate script
 
@@ -754,6 +773,9 @@ Productions served by the same merge unit reuse the gate when their checkouts sh
 The gate records the Git common directory and merge unit name as its owner.
 A production without a serving merge unit keeps its own gate under the production name.
 Each production keeps its own green records in a shared gate.
+When the gate opens its checkout and finds no [worktree record](worktrees.md), it writes one with the build folder of the gate. The branch field is empty.
+A readable record with other values stays, and the gate prints one line. The gate writes an unreadable record again. A problem with the record does not stop the open step.
+Each cleanup keeps the checkout, because its Git directory has the owner file.
 The gate starts from the showrunner's committed merge branch tip and fast-forwards if origin is ahead.
 The command fetches the merge branch, then resolves checkpoint revisions in the invocation checkout.
 The command saves a creation intent before the shared checkout service registers the detached gate with a Git worktree lock.
@@ -1162,6 +1184,9 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
 
   The direct test limit covers loading and running tests. Unittest checks each direct selection before it runs.
   If a direct selection contains more than one case from gate discovery, it exits before the first case.
+  A direct test holds the one lock of its session, so a session runs one direct test at a time.
+  The lock is `direct-test/lock` in the session folder. The cleanup of ended sessions removes it with that folder.
+  An agent without a session folder has its own `direct-test-<agent address>` folder in its `TMPDIR`.
   A direct run gives its folder to children after the selection passes the case limit.
   A child skips the case-count check while the inherited folder lease is held.
   A Linux child that has no enforced deadline starts its own runtime limit.
@@ -1508,6 +1533,12 @@ A fix for an open blocking item still goes to the front. Its kept place ends.
 Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
 Builds reads a preview of the group claims and queue.
 `resume-group` schedules the same group for rows that reach a search limit.
+A Kill of a merge test on the Builds page saves a hold in `groups/killed/` of the gate state folder (List 1010).
+Each run and recovery of that group or urgent claim refuses or skips it, and `list` shows **Killed from the Builds page**.
+The hold keeps the rows of the group. It holds back no other row.
+A killed urgent claim refuses `withdraw` and a replacement until `resume-group`.
+`resume-group <id>` ends the hold and wakes the merge unit. A line pass removes the hold of a group or claim that ended.
+The units of the group get no stop notice for a Kill.
 The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 
 ### Queued checkpoint batches
@@ -1520,7 +1551,11 @@ A batch can contain one checkpoint.
 A merge uses the phase item first, then the commit trailers and subjects.
 An item-named phase refuses a delivered commit whose own trailer names another item, also when that commit is a merge.
 The trailers of carried ancestors do not count for that check.
-A merge of a group row uses the saved items of the row.
+A merge of a group row uses the saved items of the row, and keeps only the items that the own work of the row names.
+A joined commit that main has, or that has its own row in the line, gives its items to its own delivery.
+The `--list-item` of the row always stays, and so does each saved item that the merge message names, for example in a `--trailer`.
+The `--item` of a row that has no `--list-item` does not have this protection.
+All saved items stay only when the row has no `--list-item`, and neither its own work nor its merge message names a saved item.
 A group start resolves only a member that has no saved items, against the real base.
 A member whose items are not clear stays pending. Its merge refuses it, and the group returns that row alone.
 The other rows continue.
@@ -1532,11 +1567,15 @@ A machine or tool failure holds the group.
 It writes one `Change-Review-Item:` trailer for each item, also for an item-named phase.
 The gate jobs of a row use its request item, else the first item that the queue row saved.
 The delivery writer records these items and does not resolve again.
+The record of an item holds all commits of the merge.
+Its No visible change reason comes from the commits that its row names.
+A row that a record writes names the commits of that item, else the commits that name no item, else all commits.
 A commit of another item that comes in through a row gets its change from the merge run scan, in the same run.
 A `checkpoint(...)` commit replaces only the review lines of ancestors on its own items.
 A carried ancestor that names another item, in a trailer or an item cell, keeps its line, and the line goes on the entry of that item.
 A checkpoint line with the same change title replaces the ancestor line.
 The scan checks each (commit, item) pair of a merge. Trailers, item cells and saved row items name the items.
+A merge commit counts only when it joined work of this merge. A merge commit of main gives no entry.
 A pair with no ready entry gets a text entry in the same run. A line that waits for a step does not count.
 The text entry uses the line of the commit, or "No visible change: <why>", or the delivery record words.
 The scan reads the merges of its own run first, then the older merges.
@@ -1545,8 +1584,10 @@ It reports the number of older merges that it left for the next merge run.
 After the merges of its own run, the scan commits the lists and saves its record, then tells the merge run so.
 A deadline after that point is a warning, not a failure: the merge run finishes, and the next merge run reads the older merges.
 A review list that was not written, a failed fetch of main or an item link that was not saved fails the publication. The merge run does not finish.
-Before the push, the group stops when a saved item has no delivery record.
-A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
+Before the push, the group stops when an item of the merge has no delivery record.
+The merge message names the items of the merge. If it names none, the own work of the row does.
+A row that main got through another delivery completes only after each item of its own work has a delivery record and an entry.
+A row that main got through a direct push keeps all its saved items.
 The completion writes the missing records and entries.
 A started group refuses a resend that changes the List item or the merge message of a row.
 The check compares each resent row that the group holds, in any order and in a part of the group.
@@ -1597,11 +1638,25 @@ A group run stops at its first red command (fail fast). Its result holds only th
 Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
 
 The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
-A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`), one run at a time.
+A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`, or the first free number when that path exists), one run at a time.
 When its first command is a verify command, the run then waits in the build queue for that first step.
-Only after the queue admits the step does the run take a numbered retained checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
+Only after the queue admits the step does the run take a numbered checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
 So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant and runs its step under it. A local grant stays held until the verify step adopts it: verify reads the shell grant, uses the sidecar of the held request and sends no new request. If no verify step adopts the grant, the run ends it at close. When the first command returns and its attempt is still current (the verify process died before its finish), the run ends the grant with status 1. When the queue service does not answer for the whole run, the reservation stays until the search process ends. So no other run takes the memory in the gap, and the numbered checkouts are not more than the steps that run at one time.
 A run whose first command is not a verify command takes its numbered checkout at once.
+
+A search uses and removes only checkouts that it made (`search_checkouts.py`). A number whose path exists before the search is not free.
+
+- Each search has its own random mark, also when two searches belong to one group. The mark is the Git lock reason of its checkouts: `checkpoint-gate-level:<random hex>`.
+- At its end, also after a fault, a search removes the exact paths that it made, with their build output. So each search builds all again.
+- A checkout of a killed search stays. No later search uses or removes it.
+- An absent path gives no line, because nothing stays there. A link stays, and so does the checkout that it names.
+- A checkout stays when its Git record does not show the mark, a process works in it, or a lock of it or of its build output is held. It also stays when it has an untracked file, an ignored file that no build or tool makes again, or a commit of HEAD that no ref holds. A `validation` ref does not count, because a later run deletes it.
+- Before the removal, `git reset --hard` discards the changes of tracked files in the checkout.
+- A temporary merge needs no ref: its second parent is a row of the group, and the mark names the search. The form of a merge does not prove its content. This is acceptable because only the search commits there.
+- One line on stderr names each checkout that stays. It does not change the result of the group.
+- Only the end after a normal search waits for a worktree move, at most `disk_cleanup.lock_wait_seconds`. A stop ends the wait.
+- A stop during the end gives no line for the checkouts that remain.
+
 A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
 At a publication, only second runs of red rows can be live. The longest wait is one gate run.
 
@@ -1817,7 +1872,7 @@ The `ci_points` fake `gh` uses the `GH_STUB` shell and jq fixture in `test_ci_po
 
 **`scripts/production/test_add_showrunner.py`** keeps its launch, account, trust and registry cases in one module, sharing `add_showrunner_test_support.py`. Each class builds an account/tool seed once and restores private files and symlinks at the same paths before each case. Synchronous commands run the real parser and handlers through `invoke_cli`; the fixture's herdr/systemd, registry and message scripts run in process with their recorded arguments and file effects intact. Git and the fake herdr agent-start command remain subprocesses. One complete launch case and the unset poll-default check retain their Python subprocess boundaries. Registry retries use a controlled clock, recording the requested interval; dummy session processes block on a pipe until cleanup, instead of expiring after 60 seconds.
 
-Doc verification runs in `test_verify_doc.py` (workspace flags and judged trees), `test_verify_doc_checkout.py` (checkout and target reuse), `test_verify_doc_recovery.py` (missing or damaged indexes), `test_verify_doc_records.py` (edit detection and durable records), and `test_verify_doc_mac.py` (held-Mac routing). `verify_doc_test_support.py` builds one Git/tool seed per class and restores private copies at the same paths; standalone dev-feature consumers keep their own temporary fixture. The seed copies only the programs in `verify_doc_helper_files.txt` and the files that they import. A test that reads or runs another helper file fails with the name of the file. The real Python shim uses a seeded interpreter cache, and trivial rustc/refusal tools use shell stubs. The real Bash verification and Cargo-recording processes remain because these cases prove their environment, exit status and file effects across process boundaries. There are no fixture sleeps or admission-budget waits; explicit mtimes prove checkout reuse, and the named 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs. All original test bodies and assertions are retained.
+Doc verification runs in `test_verify_doc.py` (workspace flags and judged trees), `test_verify_doc_checkout.py` (checkout and target reuse), `test_verify_doc_recovery.py` (missing or damaged indexes), `test_verify_doc_records.py` (edit detection and durable records), and `test_verify_doc_mac.py` (held-Mac routing). `verify_doc_test_support.py` builds one Git/tool seed per class and restores private copies at the same paths; standalone dev-feature consumers keep their own temporary fixture. The seed copies only the programs in `verify_doc_helper_files.txt` and the files that they import. A test that reads or runs another helper file fails with the name of the file. The list also names a file that these tests open by path and that another program imports, so the copy keeps the file when the import goes away. `test_left_out_files.py` checks this for the programs that the copied shell programs open and for the files of the admission code version. The real Python shim uses a seeded interpreter cache, and trivial rustc/refusal tools use shell stubs. The real Bash verification and Cargo-recording processes remain because these cases prove their environment, exit status and file effects across process boundaries. There are no fixture sleeps or admission-budget waits; explicit mtimes prove checkout reuse, and the named 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs. All original test bodies and assertions are retained.
 
 Final gate records run in `test_verify_final_pass.py` and its compiler, script, unstaged, staged, untracked, failure, edit, commit, and record subject modules. `verify_final_pass_test_support.py` builds one real Git fixture per class and restores each case at the same path, with the real Python shim's interpreter cache seeded. The tests retain Bash verification, Git, Cargo stand-ins, and read-only queries across their process boundaries. They cover clean proofs, changed compilers/scripts, dirty trees, tool failures, concurrent edits, and record pruning; all original assertions remain. Fixture memory admits immediately, there are no fixed sleeps, and command completion uses a named 600-second hang guard in `scripts/lib/test_hang_guard.py`.
 
@@ -1834,11 +1889,11 @@ Quota reminders run in `scripts/whoami/test_quota_alert.py` and nine subject mod
 
 **`scripts/lib/release_waiter.py`**
 - `local_release_waiter(holders, release) -> LocalReleaseEvents | IntervalReleasePolling`. `LocalReleaseEvents` watches the directories and their existing parents through inotify via ctypes, re-arms replaced directories, and treats queue overflow as a change. `IntervalReleasePolling` sleeps the caller's interval; it is used where libc has no inotify (macOS) or the call returns ENOSYS/ENOTSUP.
-- `queue_place.py`, `gate.py`, `wait_for_test_state.py`, `copy_watch.py`, `build_targets.py` and `local_release_wait.py` import it.
+- `gate.py`, `wait_for_test_state.py`, `copy_watch.py`, `build_targets.py`, `scripts/build_queue/memory_feed.py` and `scripts/build_queue/memory_files.py` import it.
 
 **`scripts/direct/local_release_wait.py`**
-- `wait_for_local_release(seconds, call_id)` arms the watch before reading target state.
-  It returns when the hold ends or the deadline is reached.
+- `check_local_release(call_id, episode)` makes one check and does not wait. It returns None when the run must ask the queue again.
+  If not, it prints the paths to watch (the holder directory and its files, and queue files where the wait needs them), their stamps, and `refresh <seconds>`: half of `estimate_refresh_seconds`. The shell loop of `verify.sh` waits.
   `verify.sh` calls its script; `VERIFY_LOCAL_RELEASE_WAIT_SCRIPT` overrides the path.
 
 **`scripts/direct/wait_for_test_state.py`**
@@ -2040,7 +2095,7 @@ The unit-transfer tests use `transfer_unit_test_support.py` with private staff, 
 They check parent changes, retained worktrees, unchanged configuration bytes, tab reconciliation, and repeated transfers.
 The tests also retain staff-keyed stall files across the transfer.
 
-Lint cache checks run by subject in `test_verify_lint_cache.py` (fixed and formatted trees), `test_verify_lint_cache_fix_limit.py` (a passing judgment at the repair limit), and `test_verify_lint_cache_mend.py` (mend rewrites). `verify_lint_cache_test_support.py` reuses the committed lint-scope fixture, including its one seed per class and private copies at the same paths. It enables pass records through `UNIT_RUN_DIR` with no team role, so cache checks do not also open a director Cargo token or progress window. The real Bash verification, cache keys, invocation policy and existing fake tools still run as processes. Every original assertion remains; waits use the one 600-second hang guard in `scripts/lib/test_hang_guard.py`.
+Lint cache checks run by subject in `test_verify_lint_cache.py` (record scope, fixed and formatted trees), `test_verify_lint_cache_fix_limit.py` (a passing judgment at the repair limit), and `test_verify_lint_cache_mend.py` (mend rewrites). `verify_lint_cache_test_support.py` reuses the committed lint-scope fixture, including its one seed per class and private copies at the same paths. It enables pass records through `UNIT_RUN_DIR` with no team role, so cache checks do not also open a director Cargo token or progress window. The real Bash verification, cache keys, invocation policy and existing fake tools still run as processes. Every original assertion remains; waits use the one 600-second hang guard in `scripts/lib/test_hang_guard.py`.
 
 `collect_test_support.py` builds one source fixture per class and restores private copies for each test.
 `test_collect.py` checks local collection, the pass lock and the SSH guard.
@@ -2227,15 +2282,26 @@ Memory-growth reproductions use a bounded scope, such as `MemoryMax=3G` with swa
 The gate owns each module folder through a `tool_folder` context.
 The gate passes the absolute path of the module folder in `MERGE_GATE_MODULE_DIR`.
 The runner puts its config-read log, scratch root, and review root inside that folder.
-Before test discovery, the runner guards the real home’s `.claude/config` against Python writes.
+Before test discovery, the runner guards the real home’s `.claude/config` against Python reads and writes.
 Python child processes inherit the guard through a temporary startup hook.
 The runner removes the hook at the end of the run. A child checks that the hook still exists before it records a violation.
 The guard records a violation in the module folder even when a test catches the error.
 The gate reads that record as a tripwire and fails the module without a rerun.
 For directory entry changes, the guard resolves symlinks in the parent path.
 For file content writes, it also resolves the final symlink.
+For a read, the guard checks only the open of a file. A list or a stat of the live folder passes.
+It compares the path as the program gives it, without extra slashes and dot parts, and resolves no symlink.
+The error for a read says to set `CONF_DIR` or to give the test its own settings.
+In a run of `module_run.py` by hand with no `CONF_DIR` or an empty one, the tests read the settings of the checkout that holds the runner.
+This is true for the launcher of the worktree and for the installed launcher in `~/.claude`.
+The startup hook of the installed launcher reads its own live settings, so the runner prepares the test process before it starts the guard.
+The runner removes `CONF_DIR` again after the tests, because the removal of its folders on the live build root fails while a test has `CONF_DIR` set.
+With a `CONF_DIR` from the caller, such a run ends with this removal error and exit 1, also when each test passes.
+If the checkout that holds the runner is the live folder, the guard refuses the read. Use the runner of a worktree.
+On an AWS test machine, the live folder is a link to the settings of the tested checkout, so a resolved path cannot show a live read.
 
-The guard covers Python file operations that emit audit events. Non-Python programs run outside the guard.
+The guard covers the opens and the changes of files that Python reports as audit events. Non-Python programs, such as shell scripts, run outside the guard.
+All modules of one run share the settings folder of the tested checkout. The guard does not protect that folder.
 Python children can bypass the hook by replacing `PYTHONPATH` or disabling Python startup hooks.
 Writes through an already open file descriptor also fall outside the guard.
 The Python open audit event omits the directory descriptor. The guard skips relative paths in this event.

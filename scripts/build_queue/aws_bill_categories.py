@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import re
 from typing import Literal, NotRequired, TypedDict
 
@@ -126,9 +126,9 @@ def category_day(bill: ledger.ChargeRead) -> BilledCategoryDay:
 
 
 def history_amount(amount: Decimal) -> str:
-    """Round a saved bill for History. Round half a cent away from zero."""
-    cents = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return format(cents or Decimal("0.00"), "f")
+    """Keep the exact bill amount with two or more decimals. The page rounds each sum one time."""
+    whole, _, fraction = format(amount, "f").partition(".")
+    return f"{whole}.{fraction.ljust(2, '0')}"
 
 
 class CostReport(aws_costs.AwsCosts):
@@ -183,11 +183,11 @@ def build_report(book: ledger.CostLedger, instant: int, configuration: conf.Conf
             raise ledger.LedgerUnavailable(str(error)) from error
         state = ledger.LedgerEvidence()
     try:
-        launches = book.report_launch_rows(state.charge_refresh_at)
+        launches, journal = book.report_launch_rows(state.charge_refresh_at, with_history=True)
     except aws_costs.SPEND_READ_ERRORS as error:
         if inputs is not None:
             raise ledger.LedgerUnavailable(str(error)) from error
-        launches = ()
+        launches, journal = (), ledger.ReportDaysNeedFullRead()
     try:
         names = aws_costs.job_names()
     except aws_costs.SPEND_READ_ERRORS:
@@ -210,7 +210,7 @@ def build_report(book: ledger.CostLedger, instant: int, configuration: conf.Conf
     cached: dict[str, aws_costs.Day] | ledger.ReportDaysNeedFullRead = ledger.ReportDaysNeedFullRead()
     if inputs is not None and state.inventories:
         try:
-            cached = book.kept_build_report(inputs, extra=(names, home), launches=launches,
+            cached = book.kept_build_report(inputs, extra=(names, home), launches=launches, journal=journal,
                 decode=aws_costs._decode_kept_day,  # pyright: ignore[reportPrivateUsage]
                 day_of=lambda day: day["day"], render=render)
         except ledger.SpendingInputsChanged:
@@ -223,8 +223,7 @@ def build_report(book: ledger.CostLedger, instant: int, configuration: conf.Conf
         try:
             evidence = book.read_snapshot() if book.path.exists() else state
             if settings and state.inventories:
-                _ = book.reconcile_gpu_closure_copies(evidence, instant)
-                book.price_gates(evidence, readings, instant)
+                book.price_build_report(evidence, readings, instant, journal)
             rows = render(evidence, {}, frozenset())
         except aws_costs.SPEND_READ_ERRORS as error:
             if inputs is not None:

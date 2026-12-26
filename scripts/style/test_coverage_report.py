@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.lib.git_test_support import copy_fixture_file, make_fixture_repository, pack_fixture_repository
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import json
@@ -21,17 +23,12 @@ from zoneinfo import ZoneInfo
 
 from scripts.style import coverage_report, style_config
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style import rules
 from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, recorded_showrunner, unit_membership
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 @dataclass(frozen=True)
@@ -89,6 +86,7 @@ class CoverageReportTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.repository_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         builder = cls(methodName="runTest")
         builder.repo = cls.repository_seed
@@ -100,7 +98,7 @@ class CoverageReportTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = self.root / "sample"
         self.rule_dir = self.root / "nate_style/rust"
-        _ = shutil.copytree(self.repository_seed, self.repo, symlinks=True)
+        _ = shutil.copytree(self.repository_seed, self.repo, symlinks=True, copy_function=copy_fixture_file)
         self.tip = self.repository_tip
         _ = self.git("update-index", "--refresh")
         self.rule_dir.mkdir(parents=True)
@@ -110,21 +108,19 @@ class CoverageReportTests(unittest.TestCase):
             "USER_ZONE": "America/New_York",
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(private_ticket_reader())
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="report")
 
     def build_repository(self) -> None:
-        self.repo.mkdir()
-        _ = self.git("init", "-q", "--initial-branch=main")
-        _ = self.git("config", "user.name", "Coverage report tests")
-        _ = self.git("config", "user.email", "coverage@example.invalid")
-        _ = self.git("config", "commit.gpgsign", "false")
+        make_fixture_repository(self.repo, "Coverage report tests", "coverage@example.invalid")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')
         for crate in ("alpha", "beta"):
             self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')
         for source in self.sources:
             self.write(source, "pub fn value() -> u32 { 1 }\n")
         self.tip = self.commit("Create report workspace")
+        pack_fixture_repository(self.repo)
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(
@@ -536,7 +532,7 @@ class CoverageReportTests(unittest.TestCase):
             for crate, passes in (("", 1), ("crates/alpha", 2)):
                 with self.subTest(crate=crate):
                     with (
-                        mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage,
+                        mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage,
                         mock.patch.object(ledger, "status", side_effect=AssertionError("report parsed status text")),
                     ):
                         output = coverage_report.render_report(ledger, crate=crate)

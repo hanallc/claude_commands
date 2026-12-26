@@ -615,6 +615,9 @@ class SweepStartupTests(unittest.TestCase):
             os.mkfifo(ready)
             read_fd = os.open(ready, os.O_RDWR)
             self.addCleanup(os.close, read_fd)
+            # Only the sweep keeps the writer after the step, so its close shows the end of the sweep.
+            sweep_end, writer = os.pipe()
+            self.addCleanup(os.close, sweep_end)
             command = """
 source "$1"
 planning_fd=$2
@@ -625,7 +628,7 @@ invoke_sweep() {
     if [[ /dev/fd/$planning_fd -ef planning || /dev/fd/$validation_fd -ef validation ]]; then
         printf 'inherited\n' > ready
     else
-        printf 'closed\n' > ready
+        printf 'closed %s\n' "$LINT_RUN_DIR" > ready
     fi
 }
 sweep_after_step test-step
@@ -638,11 +641,15 @@ sweep_after_step test-step
                 environment = {**os.environ, "COPIES_COMMAND_LEASE_FDS": ",".join(map(str, leases))}
                 result = subprocess.run(("bash", "-c", command, "sweep-test", str(INVOKE), *map(str, leases)),
                                         cwd=root, capture_output=True, text=True, check=False,
-                                        pass_fds=leases, env=environment)
+                                        pass_fds=(*leases, writer), env=environment)
+            os.close(writer)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             readable, _, _ = select.select([read_fd], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)
             self.assertTrue(readable, "the sweep did not report its descriptors")
-            self.assertEqual(os.read(read_fd, 4096), b"closed\n")
+            folder = runtime / "lint-sweep/lint-run"
+            self.assertEqual(os.read(read_fd, 4096).decode(), f"closed {folder}\n")
+            _ = self.read_until_closed(sweep_end, time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(list(folder.parent.glob(f"{folder.name}*")), [])
 
     def sweep_run(self, switch: str, systemd_cat: str = JOURNAL_WRITER, *,
                   stale_lease_variables: tuple[str, ...] = ()) -> SweepRun:
@@ -960,33 +967,6 @@ run_once fixture-step
                 self.assertFalse((root / "python-called").exists())
                 self.assertEqual((root / "peak.cpu.stat").read_text(), "usage_usec 99\n")
                 self.assertEqual((root / "peak.io.stat").read_text(), "")
-
-    def test_linux_target_runs_without_natedev_admission_or_hold(self) -> None:
-        shell = r'''
-buildlog_begin() { BUILDLOG_START="" BUILDLOG_MEM_RESERVATION=""; }
-buildlog_exec() { "$@"; }
-buildlog_end() { :; }
-sweep_after_step() { :; }
-cargo() { printf 'target command ran\n'; }
-buildlog_memory_python() { echo unexpected-admission >&2; return 93; }
-run_once cargo check --workspace
-'''
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            holders = root / "holders"
-            holders.mkdir()
-            _ = (holders / "holder.json").write_text('{"holder":"natedev-owner"}')
-            reader = root / "lint_config.sh"
-            _ = reader.write_text("lint_config_enabled() { return 0; }\n")
-            result = self.run_invoke(root, shell, [], environment={
-                "LINT_CONFIG_READER": str(reader),
-                "BUILDLOG_CALLER": "verify-linux", "BUILDLOG_CALL_ID": "remote-step",
-                "BUILD_TARGETS_SCRIPT": "/nonexistent/build_targets.py", "OSTYPE": "linux-gnu",
-            })
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("target command ran\n", result.stdout)
-            self.assertEqual(result.stderr, "")
-            self.assertFalse((root / "buildlog").exists())
 
     def test_taplo_does_not_compile_and_existing_command_classification_is_preserved(self) -> None:
         cases = [

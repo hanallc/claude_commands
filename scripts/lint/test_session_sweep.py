@@ -17,11 +17,12 @@ from typing import final, override
 from unittest import mock
 
 from scripts.lib import build_folder_lock, build_folders, cargo_output, copy_record, finished_output, removal_guard, scratch, session_folder
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
+from scripts.lib.python_startup import sitecustomize as startup
+from scripts.lib.removal_bwrap_test_support import HOLD, LINUX_CHECKOUT, RemovalSandbox, set_removal_mode
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
+from scripts.lint.test_sweep_finished import output
 from scripts.mac_test import floor_claims
-from scripts.lint.test_sweep_finished import HOLD, set_removal_mode
 
 LOCK = """
 import fcntl
@@ -41,7 +42,11 @@ import subprocess
 import sys
 import time
 
-checkout, tools, hold, lock, proved = sys.argv[1:]
+checkout, tools, hold, lock, records = sys.argv[1:]
+sys.path.insert(0, checkout)
+from scripts.lib.removal_approval import RemovalKind
+from scripts.lib.removal_bwrap_test_support import check_kept_without_approval
+
 # The sweep cannot read the fd folder of one process of this user, as it cannot read pid 1 on natedev.
 DENY = '''
 import errno
@@ -133,6 +138,19 @@ staff_path = home / "staff.json"
 rows = json.loads(staff_path.read_text())
 next(row for row in rows["rows"] if row["id"] == member)["current_session"] = launched
 staff_path.write_text(json.dumps(rows))
+if records == "order":
+    from scripts.lib import build_copies, build_folders
+
+    source = home / "rust/proof"
+    git(source, "commit", "-q", "--allow-empty", "-m", "Start")
+    git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
+    commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    with build_copies.take_copy(source, commit, showrunner="proof", unit="unit", work="sweep", purpose="test",
+                                selection=build_copies.ExactCopyRequest(7)) as copy:
+        # A folder with this name makes the removal look for Git borrowers of the copy.
+        (copy.path / "objects").mkdir()
+        used = copy.path / build_folders.COPY_USE_STAMP
+    os.utime(used, (old, old))
 holders = []
 for script, path in ((lock, holds / "live.lock"), (hold, root / "busy/clone"),
                      (lock, root / "building/clone/target/debug/.cargo-lock")):
@@ -151,17 +169,55 @@ def run(*arguments):
     return subprocess.run([python, *arguments], capture_output=True, text=True)
 
 
+# Print each step of the session and copy removal, and tell whether the published list names the folder before it goes.
+ORDER = '''
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv.pop(1))
+from scripts.lib import finished_output, removal_guard, scratch
+from scripts.lint import session_sweep
+
+
+def announce(module, name):
+    call = getattr(module, name)
+
+    def announced(*arguments, **options):
+        listed = ""
+        if name == "remove_ended_folder":
+            lists = (Path.home() / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+            newest = max(lists, key=lambda path: path.stat().st_mtime_ns)
+            listed = " listed" if str(arguments[0]) in newest.read_text() else " not listed"
+        print(f"order: {name}{listed}", flush=True)
+        return call(*arguments, **options)
+
+    setattr(module, name, announced)
+
+
+announce(removal_guard, "remove_list")
+announce(session_sweep, "session_rows")
+announce(session_sweep, "remove_ended_folder")
+announce(finished_output, "remove_finished_numbered_copy")
+announce(scratch, "_walk_repositories")
+'''
+
+
 def sweep():
+    if records == "order":
+        return run("-c", ORDER + DENY, checkout, str(unreadable.pid), str(Path(checkout) / "scripts/lint/sweep.py"),
+                   "--unused-folders")
     return run("-c", DENY, str(unreadable.pid), str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders")
 
 
-if proved == "proved":
+if records in ("proved", "approved"):
     # Three report runs, then the proof record that names their removal lists.
     runs = [sweep() for _ in range(3)]
     lists = [line.removeprefix("removal list: ") for found in runs for line in found.stdout.splitlines()
              if line.startswith("removal list: ")]
     prove = run(str(Path(checkout) / "scripts/lint/sweep.py"), "prove", "session", *lists)
     assert prove.returncode == 0, [found.stdout + found.stderr for found in (*runs, prove)]
+if records == "approved":
+    check_kept_without_approval(RemovalKind.SESSION, sweep, root)
 result = sweep()
 for child in holders:
     child.stdin.close()
@@ -189,15 +245,24 @@ def target(folder: str) -> Path:
 class SessionSweepProofTests(unittest.TestCase):
     """Rule A removes an ended folder whole; rule B removes only old clone targets elsewhere."""
 
-    def sweep(self, mode: str, proved: str) -> tuple[RemovalSandbox, str]:
+    def sweep(self, mode: str, records: str) -> tuple[RemovalSandbox, str]:
+        """Run the sweep in the sandbox. With "approved", one run without the approval comes first and removes nothing.
+
+        With "order", the sweep prints its steps, and the build root has a finished output and an idle copy.
+        """
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-session-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        if records == "order":
+            for rule in (session_sweep.SESSION_RULE, sweep.IDLE_COPY_RULE):
+                sandbox.write_proof(rule.record)
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
+            _ = output(sandbox.host_path(Path("/build")), "gone")
         outside = sandbox.outside.read_bytes()
         git = shutil.which("git")
         assert git is not None
-        result = sandbox.python("-c", SESSION_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD, LOCK, proved)
+        result = sandbox.python("-c", SESSION_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD, LOCK, records)
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         self.assertNotIn("kept every session folder", printed)
@@ -234,7 +299,7 @@ class SessionSweepProofTests(unittest.TestCase):
         self.assert_nothing_removed(sandbox, printed)
 
     def test_remove_mode_removes_the_ended_folder_and_old_targets_with_the_proof_record(self) -> None:
-        sandbox, printed = self.sweep("remove", "proved")
+        sandbox, printed = self.sweep("remove", "approved")
         self.assertNotIn("session proof record is missing", printed)
         self.assertIn(f"removed ended session folder {str(ENDED)!r}", printed)
         self.assertFalse(sandbox.host_path(ENDED).exists())
@@ -242,6 +307,16 @@ class SessionSweepProofTests(unittest.TestCase):
             self.assertIn(f"removed session clone target {str(target(folder))!r}", printed)
             self.assertFalse(sandbox.host_path(target(folder)).exists())
         self.assertEqual(printed.count("removed "), 1 + len(LISTED_TARGETS), printed)
+
+    def test_one_search_serves_the_session_judgment_and_the_removals_after_it(self) -> None:
+        sandbox, printed = self.sweep("remove", "order")
+        steps = [line.removeprefix("order: ") for line in printed.splitlines() if line.startswith("order: ")]
+        self.assertEqual(steps, ["remove_list", "session_rows", "_walk_repositories", "remove_ended_folder listed",
+                                 "remove_finished_numbered_copy"], printed)
+        for path in (Path("/build/proof/unit/gone"), ENDED, Path("/build/proof/unit/7")):
+            self.assertFalse(sandbox.host_path(path).exists(), printed)
+        folder = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY)
+        self.assertIn(json.dumps(str(ENDED)), (folder / (folder / sweep.FULL_SWEEP_REPORT).read_text().strip()).read_text())
 
 
 @final
@@ -452,6 +527,24 @@ class EndedFolderTests(unittest.TestCase):
         _ = self.write("cache/CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE + "\nThe cache tag\n")
         _ = self.write("cache/objects/output")
         self.assertIsInstance(self.ended(), int)
+
+    def test_the_lock_of_the_direct_tests_goes_with_the_folder_after_the_test(self) -> None:
+        lock_folder = self.folder / "direct-test"
+        with mock.patch.object(startup, "_agent_command", return_value=None):
+            held = startup._claim_direct_test(str(lock_folder))  # pyright: ignore[reportPrivateUsage]
+        try:
+            uses = finished_output.user_process_uses(str(self.root) + os.sep)
+            assert isinstance(uses, tmp_sweep.ProcessUsesKnown), uses
+            self.uses = uses
+            # The cleanup is another process than the test.
+            with mock.patch.object(os, "getpid", return_value=1):
+                self.assertIn(REASON.IN_USE.value, str(self.ended()))
+        finally:
+            os.close(held)
+        self.uses = tmp_sweep.ProcessUsesKnown([])
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertFalse(self.folder.exists())
 
     def test_two_clones_that_only_name_each_other_keep_the_session(self) -> None:
         first, second = self.folder / "first", self.folder / "second"

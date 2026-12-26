@@ -1,7 +1,7 @@
 """Placement decisions keep submitting owners separate from remote executions."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import json
@@ -215,6 +215,7 @@ class AttemptLost:
 
 
 MAC_OUTAGE_WAIT = "the Mac must answer before the run can start"
+RETRY_DEADLINE_WAIT = "retry deadline has not passed"
 
 
 TerminalAttemptOutcome = (AttemptCompleted | PrelaunchRefused | AttemptDeclined
@@ -250,6 +251,10 @@ class UnknownAssignedSettingsGeneration:
 
 SETTINGS_REFUSAL_REASONS = frozenset({"off", "repo"})
 LANE_CLOSED = "repository lane is closed"
+# List 2521 uses this reason for AWS-first waits.
+AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
+# The reason of the Mac for a run whose Mac permission cannot apply, in the run log, on the page and to the producer (List 6427).
+MAC_PERMISSION_WITHOUT_PLACE = "This repository has no place on the Mac, so the permission has no effect."
 # The live settings give the machine no place for new work.
 CLOSED_MACHINE_REASONS = frozenset({"off", "mac_linux_off", LANE_CLOSED})
 # The claim failure reason when the assigned Mac Linux guest took no run.
@@ -366,24 +371,22 @@ PlacementProvider = Literal["local", "mac", "ssh", "scaler"]
 
 @dataclass(frozen=True)
 class PlacementDestination:
-    """The destination holds its provider, target, host, claim scope, and slot."""
+    """The destination holds its provider, target, host, and claim scope."""
     provider: PlacementProvider
     target: str
     host: str
     scope: ClaimScope
-    slot: int = 0
 
 
 def is_gate_guest_destination(destination: PlacementDestination) -> bool:
-    """Recognize the fixed Claude guest slot in an SSH assignment."""
-    return destination.provider == "ssh" and destination.scope == RepositoryScope("claude") and destination.slot == 1
+    """Recognize the Claude guest scope in an SSH assignment. A Hana GPU or Cargo scope has a repository key."""
+    return destination.provider == "ssh" and destination.scope == RepositoryScope("claude")
 
 
 def is_saved_gate_guest_destination(destination: PlacementDestination) -> bool:
     """Recognize the guest scope and the older unscoped guest assignment."""
     return (is_gate_guest_destination(destination)
-            or (destination.provider == "ssh" and destination.slot == 0
-                and is_legacy_gate_guest_target(destination.target)))
+            or (destination.provider == "ssh" and is_legacy_gate_guest_target(destination.target)))
 
 
 def is_legacy_gate_guest_target(name: str) -> bool:
@@ -679,6 +682,19 @@ class CandidateEligibility:
     eligibility: HostEligibility
 
 
+def candidate_runs_on(candidates: Sequence[CandidateEligibility]) -> tuple[str, ...]:
+    """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
+    names = (candidate.destination.target for candidate in candidates
+             if not isinstance(candidate.eligibility, FixedExclusion))
+    return tuple(dict.fromkeys(names))
+
+
+def closed_by_settings(eligibility: HostEligibility) -> bool:
+    """AWS comes first for this gate, or the machine has no lane for its repository. An error text can follow the lane reason."""
+    return isinstance(eligibility, TemporaryExclusion) and (
+        eligibility.reason == AWS_FIRST_REASON or eligibility.reason.startswith(LANE_CLOSED))
+
+
 @dataclass(frozen=True)
 class UnknownAssignment:
     """The episode and attempt have no known assignment."""
@@ -718,6 +734,16 @@ PLACEMENT_REASON_TEXT = {
 }
 GATE_SPENDING_REASONS = {"daily_limit": "the daily spending limit has no room for this gate now",
                          "monthly_limit": "the monthly spending limit has no room for this gate now"}
+
+
+# An absent Mac changes between the first four reasons, and the run log names that wait one time.
+_MAC_WAIT_TEXT = {**dict.fromkeys(("unreachable", "backoff", RETRY_DEADLINE_WAIT, MAC_OUTAGE_WAIT), "the Mac does not answer"),
+                  "blocked": "the Mac is blocked"}
+
+
+def machine_wait_text(target: str, reason: str) -> str:
+    """Give the run log words for a wait on one machine, or an empty text when the reason has no words."""
+    return _MAC_WAIT_TEXT.get(reason, "") if target == "mac" else ""
 
 
 def candidate_reason_words(reason: str) -> str:

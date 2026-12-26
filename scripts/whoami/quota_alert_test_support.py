@@ -43,7 +43,7 @@ from scripts.whoami import account
 from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import read_note
-from scripts.accounts import accounts, moves, next_moves, role_map, worker_names
+from scripts.accounts import accounts, move_faults, moves, next_moves, role_map, worker_names
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
@@ -348,10 +348,13 @@ class QuotaReminderFixture(unittest.TestCase):
         self.noted: list[RenderedPush] = []
         self.broadcasts: WorkerModeRequests = WorkerModeRequests()
         self.credits: set[str] = set()
+        self.move_fault: mock.Mock = mock.Mock()
 
     @override
     def setUp(self) -> None:
         self.root = self.fixture_root()
+        self.move_fault = mock.Mock(return_value=True)
+        _ = self.enterContext(mock.patch.object(move_faults, "send", self.move_fault))
         self.credits = hold_credit_accounts(self)
         _ = self.enterContext(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
         self.broadcasts = self.enterContext(worker_mode_broadcasts())
@@ -465,6 +468,10 @@ always=quota-notices
                 self.assertEqual(parse_user_action(options.action.text, no_action=False), options.action)
             sends[options.summary] = (options.need, options.action)
         return sends
+
+    def move_fault_sends(self) -> list[tuple[move_faults.MoveFault, str]]:
+        """Each alert 82 of the test, with its send key."""
+        return [cast(tuple[move_faults.MoveFault, str], call.args) for call in self.move_fault.call_args_list]
 
     def recipients(self) -> list[str]:
         found = sorted(recipient for recipient, _ in self.sent)

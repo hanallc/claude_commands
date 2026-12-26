@@ -52,6 +52,7 @@ from scripts.production.issues import Issue
 from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, duty_alert, next_item, showrunners, staff
 from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.unrouted_alert import retry_saved_words as retry_saved_words
 from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
     QuestionSendOwner, QuestionSendReceipt, QuestionSendState, QuestionSource,
@@ -66,7 +67,7 @@ from scripts.production.production_doc import Refusal as Refusal, read_productio
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
 from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
-from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
+from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, pasted_image, picture_links,
                                   question_record, refusal_answer_index, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.message.review_hold import REVIEW_ASK_LEAD as REVIEW_ASK_LEAD
@@ -421,6 +422,8 @@ class LinkedChange:
     questions: tuple[question_record.Question, ...] = ()
     unread_questions: tuple[str, ...] = ()
     answerers: tuple[tuple[str, staff.StaffId], ...] = ()
+    # The questions with the lines of their later pictures. The signed revision of the card uses the repr, so it has no part of these.
+    shown_questions: tuple[question_record.Question, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def fault_recipients(self) -> tuple[staff.StaffId, ...]:
@@ -976,7 +979,7 @@ def send_question(recipient: staff.StaffId, message: str, message_id: str) -> tu
         return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "No staff record.", "")), "No staff record."
     owner = page_frame.console_owner(members, recipient)
     if isinstance(owner, staff.LegacyOwner):
-        return console_words_outcome(f"session:{owner.row.current_session}", SENDER, message, message_id, recipient)
+        return console_words_outcome(f"{STAFF_PREFIX}{owner.row.id}", SENDER, message, message_id, recipient)
     return owned_words_outcome(owner, SENDER, message, message_id)
 
 
@@ -984,7 +987,9 @@ def _send_result(delivery: VerifiedQuestionAttempt) -> QuestionAttempt:
     record, saved = delivery.record, delivery.saved
     result = replace(record, owner=NoQuestionSendOwner())
     try:
-        outcome, error = send_question(saved.recipient, record.message, saved.source.message_id(saved.recipient))
+        # A stopped send stays unconfirmed. The question thread sends it again with the same message ID.
+        with unrouted_alert.limited_list_sends():
+            outcome, error = send_question(saved.recipient, record.message, saved.source.message_id(saved.recipient))
     except Exception as failure:
         return replace(result, state=QuestionSendState.FAILED, error=str(failure))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -1045,8 +1050,8 @@ def _legacy_list_question_store(listing: record_store.NumberedRecords,
     return configured
 
 
-def _open_list_question(listing: record_store.NumberedRecords,
-                        record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
+def _saved_list_question(listing: record_store.NumberedRecords,
+                         record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
     source = record.source
     path = listing.path(source.item_id)
     if path.resolve() != Path(source.path):
@@ -1065,7 +1070,12 @@ def _open_list_question(listing: record_store.NumberedRecords,
         raise ClosedQuestionSource("The List question source is Closed.")
     questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")),
                                                 list_exchange.decode_conversation(fields.get("conversation", "")))
-    question = _verify_open_question(record, questions)
+    return fields, _verify_open_question(record, questions)
+
+
+def _open_list_question(listing: record_store.NumberedRecords,
+                        record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
+    fields, question = _saved_list_question(listing, record)
     if question.recipient_id(listing.owner) != record.recipient_id:
         raise StaleQuestionAttempt("The List question has a different recipient.")
     return fields, question
@@ -1099,15 +1109,26 @@ def _lock_open_question_source(status: DeliveryStatus, delivery: VerifiedQuestio
     listing = _list_question_store(record)
     with listing.locked():
         fields, question = _open_list_question(listing, record)
+        moved: staff.StaffId | None = None
         if fields.get("owner") != record.recipient_id and not record.earlier_unconfirmed:
             item = _question_back_item(listing, fields, question.question_id)
             if item is not None:
                 from scripts.production import the_list
 
                 _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
-                owner = the_list.move_question_back(listing, item, question.question_id)
-                delivery = VerifiedQuestionAttempt(replace(record, recipient_id=owner),
-                                                   replace(delivery.saved, recipient=owner, alert_owner=owner))
+                moved = the_list.move_question_back(listing, item, question.question_id)
+        members = staff.snapshot()
+        reader = record.recipient_id if moved is None else moved
+        if members.completeness is staff.StaffCompleteness.COMPLETE and members.by_id(reader) is None:
+            # The reader left the staff, so the item's producer gets the question.
+            from scripts.production import list_records, the_list
+
+            _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
+            item = list_records.load(listing.owner, fields["id"])
+            moved = the_list.move_left_question(listing, item, question.question_id, members) or moved
+        if moved is not None:
+            delivery = VerifiedQuestionAttempt(replace(record, recipient_id=moved),
+                                               replace(delivery.saved, recipient=moved, alert_owner=moved))
         yield delivery
 
 
@@ -1155,16 +1176,18 @@ def _alert_question_failure(status: DeliveryStatus, delivery: MessageDelivery, f
     """Alert the team before the result write can fail."""
     reason = failures[-1].error
     try:
-        if studio:
-            _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner, question=True)
-        else:
-            page = delivery.page
-            if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
-                owner = staff.StaffId(page.saved["owner"])
-            recipients = review_alert_showrunners(owner) if owner is not None else delivery.alert_recipients
-            _ = alert_delivery_failures(failures, 1, source=page.review_list, row=delivery.row,
-                                        message=delivery.message, recipients=recipients, attempt=delivery.attempt,
-                                        question=True)
+        # The alert has the limit of the question, so one slow alert does not hold the other questions.
+        with unrouted_alert.limited_list_sends():
+            if studio:
+                _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner, question=True)
+            else:
+                page = delivery.page
+                if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
+                    owner = staff.StaffId(page.saved["owner"])
+                recipients = review_alert_showrunners(owner) if owner is not None else delivery.alert_recipients
+                _ = alert_delivery_failures(failures, 1, source=page.review_list, row=delivery.row,
+                                            message=delivery.message, recipients=recipients, attempt=delivery.attempt,
+                                            question=True)
     except StudioAlertWriteError as error:
         reason += f" (alert write failed: {error})"
     except Exception as error:
@@ -1248,6 +1271,22 @@ def _read_image_question_source(status: DeliveryStatus, record: QuestionAttempt)
     return image
 
 
+def _follow_moved_question(path: Path, record: QuestionAttempt) -> QuestionAttempt:
+    """Finish a move that stopped after the List save: the first reader left, and the List names the new reader."""
+    if not record.source.row.startswith("List item "):
+        return record
+    members = staff.snapshot()
+    if members.completeness is not staff.StaffCompleteness.COMPLETE or members.by_id(record.recipient_id) is not None:
+        return record
+    listing = _list_question_store(record)
+    with listing.locked():
+        reader = _saved_list_question(listing, record)[1].recipient_id(listing.owner)
+    if reader == record.recipient_id:
+        return record
+    advance_question_attempt(path, record, replace(record, recipient_id=reader))
+    return read_question_attempt(path)
+
+
 def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAttempt) -> None:
     """Send a question until its recipient has it. The saved message ID prevents a second copy."""
     if record.state in (QuestionSendState.SENT, QuestionSendState.QUEUED):
@@ -1264,7 +1303,7 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
             with ExitStack() as locks:
                 if _take_question_recovery_locks(locks, path, record) is LockResult.BUSY:
                     return
-                record = _repair_question_job_id(path, record)
+                record = _follow_moved_question(path, _repair_question_job_id(path, record))
             saved = _unsent_question_source(status, record, source_path)
             if saved is None:
                 _unsent_questions.discard(path)
@@ -1364,9 +1403,6 @@ def _unsent_question_source(status: DeliveryStatus, record: QuestionAttempt,
         listing = _list_question_store(record)
         with status.locked(), listing.locked():
             fields, question = _open_list_question(listing, record)
-            # List recovery claims these questions after the server releases the recovery locks.
-            if _question_back_item(listing, fields, question.question_id) is not None:
-                return None
             number = int(fields["number"])
             alert_owner = staff.StaffId(fields["owner"])
             if isinstance(source.keeper, NoSavedListKeeper):
@@ -1456,6 +1492,12 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
         tag = question["question_id"]
         events = tuple(event for event in log if event.feedback_request_id in (tag, answer_log_id(tag)))
         pairs = change_move.exchanges(key, path, cells, data, events, item, staff.snapshot())
+        if not question.get("delivery"):
+            # Only a send opens a closed exchange again.
+            closed = {pair.exchange_id for pair in item.filed_exchanges
+                      if pair.source_key == key and pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED}
+            pairs = tuple(pair for pair in pairs
+                          if pair.exchange_id not in closed or pair.answer is not list_exchange.QuestionWithoutAnswer.OPEN)
         return change_move.conversation(item, pairs)
 
     item_changes.edit_change(path, row, edit)
@@ -1515,6 +1557,8 @@ class DeliveryStatus:
 
     def keep_unsent_question(self, delivery: MessageDelivery) -> None:
         """Keep a Review question for the next resend. Its saved intent keeps it across a restart."""
+        # The resend can start at once, and it skips a question that a claim still owns.
+        self.release_owned_claims((delivery.attempt,))
         with self.deferred_delivery_lock:
             self.unsent_review_questions[self.path(delivery.page, delivery.row)] = delivery
 
@@ -2260,7 +2304,7 @@ class DeliveryStatus:
             if isinstance(question, AnsweredQuestion):
                 return NO_ANSWER_TIME
             record = answer_row(page, row)
-            if not change_accepts_question_answer(record):
+            if not change_accepts_question_answer(record, question):
                 raise question_record.AnswerRefused("this row already has a saved answer")
             production = row_production(page, record)
             completed = AnsweredQuestion
@@ -2629,7 +2673,7 @@ def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, fai
     if isinstance(question, NoQuestion):
         return ""
     feedback = isinstance(question, (OpenFeedback, CompletedFeedback))
-    content = ('<h2>Feedback</h2>' if feedback else '<h2>Question</h2>') + review_html(question.text)
+    content = ('<h2>Feedback</h2>' if feedback else '<h2>Question</h2>') + pasted_image.render_words(question.text, review_html)
     if isinstance(question, AnsweredQuestion):
         if feedback:
             names = names if names is not None else staff_names.StaffNames(staff.StaffSnapshot(()))
@@ -2640,7 +2684,7 @@ def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, fai
                 answer = '<p>' + names.role_label(showrunner, label) + answer[len(prefix):]
             content += answer
         else:
-            content += '<h2>Answer</h2>' + review_html(question.answer)
+            content += '<h2>Answer</h2>' + pasted_image.render_words(question.answer, review_html)
     elif not failed:
         action = "act on" if feedback else "answer"
         content += f'<p>The {showrunner} will {action} this</p>'
@@ -2827,17 +2871,20 @@ def showrunner(page: ReviewPage) -> str:
 def row_production(page: ReviewPage, row: dict[str, str]) -> Path:
     """Resolve the row's Production cell for the existing feature-log closeout rule."""
     record = staff.snapshot()
-    if not row.get("Verdict"):
-        assignment = change_routing.StaffRouting(record, {}).owner_and_production(page.review_list, row)
-        if isinstance(assignment.production, Path):
-            return assignment.production
-        raise question_record.AnswerRefused(assignment.production.reason)
-    root = change_review.showrunner_of(page.production, record=record)
-    owner = row.get(change_review.PRODUCTION) or root
-    found = showrunners.owner_for(owner, record)
-    if isinstance(found.doc, (staff.LiveDoc, staff.WrappedDoc)):
-        return found.doc.path
-    raise question_record.AnswerRefused(f"unknown production {owner} for {row['#']}")
+    if row.get("Verdict") and (owner := row.get(change_review.PRODUCTION)):
+        try:
+            found = showrunners.owner_for(owner, record)
+        except ValueError:
+            # The cell can contain a unit ID or an old showrunner name.
+            pass
+        else:
+            if isinstance(found.doc, (staff.LiveDoc, staff.WrappedDoc)):
+                return found.doc.path
+            raise question_record.AnswerRefused(f"unknown production {owner} for {row['#']}")
+    assignment = change_routing.StaffRouting(record, {}).owner_and_production(page.review_list, row)
+    if isinstance(assignment.production, Path):
+        return assignment.production
+    raise question_record.AnswerRefused(assignment.production.reason)
 
 
 def route_owner(page: ReviewPage, row: dict[str, str]) -> change_routing.ChangeOwner:
@@ -2864,13 +2911,13 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, identity)
     evidence = unrouted_alert.timer_round.get()
-    if (evidence and purpose == "console words" and not _retry_words.get()
+    if (evidence and purpose == "console words" and not unrouted_alert.retry_requested()
             and isinstance(owner, staff.LegacyOwner)):
         wait = evidence.waiting(key, owner.row, message)
         if wait and unrouted_alert.status_unchanged(identity, wait.reason):
             return DeliveryUnconfirmed(held=True, kept=bool(wait.digest), not_arrived=wait.reason)
     if isinstance(owner, staff.LegacyOwner):
-        address = f"session:{owner.row.current_session}"
+        address = f"{STAFF_PREFIX}{owner.row.id}"
         if not key:
             _ = send_message(address, sender, message)
             return DeliveryConfirmed()
@@ -2906,26 +2953,10 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     return DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
 
 
-_retry_words = ContextVar("retry_words", default=False)
-
-
-def retry_requested() -> bool:
-    return _retry_words.get()
-
-
-@contextmanager
-def retry_saved_words() -> Generator[None]:
-    token = _retry_words.set(True)
-    try:
-        yield
-    finally:
-        _retry_words.reset(token)
-
-
 def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000", *(("--retry-words",) if _retry_words.get() else ()),
+            "--repeat-minutes", "52560000", *(("--retry-words",) if unrouted_alert.retry_requested() else ()),
             *(("--urgent",) if urgent else ()))
 
 
@@ -2964,6 +2995,8 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
             if not staff_delivery or wait is not send_result.HandoffWait.QUEUED or header.outcome == "skipped":
                 kept = not staff_delivery or header.outcome == "kept"
                 return UnprovedDelivery("The message is still held.", held=True, kept=kept, not_arrived=header.not_arrived), error
+        if send_result.accepted_without_proof(header):
+            return UnprovedDelivery("The message has no proof of arrival.", held=True, kept=True, not_arrived=header.not_arrived), error
         detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
         if header.outcome == "failed" and relay_failed(detail):
             raise FinalSendFailure(detail)
@@ -3026,7 +3059,8 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
             return DeliveryUnconfirmed(held=True, kept=outcome.header.outcome == "queued",
                                        not_arrived=outcome.header.not_arrived)
     if isinstance(outcome, UnprovedDelivery) and outcome.kept:
-        return "kept"
+        # A caller that records each handoff treats only "pending" as a delivery without proof.
+        return "kept" if on_handoff is None else "pending"
     # No result header can follow a delivery, and another sender of the key can still deliver it.
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):
@@ -3181,8 +3215,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             current = answer_row(page, row_id)
             if linked is None and change_on_list(current):
                 raise ChangeHandoffRefused("Open the report on the List.")
-            reviewed_fault = linked is not None and change_review.linked_reviewed_fault(current)
-            if current.get("Verdict") and not reviewed_fault:
+            reviewed_without_works = linked is not None and change_review.linked_reviewed_without_works(current)
+            if current.get("Verdict") and not reviewed_without_works:
                 raise ChangeHandoffRefused("this row already has a saved answer")
             slots = status.slots(page, row_id)
             retry = outcome == "question" and review_question_failed(status, page, row_id, slots.question)
@@ -3207,7 +3241,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
             if linked is not None and outcome in ("question", "validate"):
-                if reviewed_fault:
+                if reviewed_without_works:
                     change_review.reopen_linked_fault(page.review_list, current, message_page.production)
                 # TEMPORARY: removed in List 2973 phase 4
                 retain_linked_exchange(status, page, current, slots, message_page.production)
@@ -3755,7 +3789,9 @@ def review_open_question(page: ReviewPage, slots: DeliverySlots, intent: Deliver
     return NoQuestion()
 
 
-def change_accepts_question_answer(row: dict[str, str]) -> bool:
+def change_accepts_question_answer(row: dict[str, str], question: OpenQuestion) -> bool:
+    if isinstance(question, OpenFeedback):
+        return True
     verdict = row.get("Verdict")
     return not verdict or (bool(row.get(change_review.ITEM)) and change_review.lands(verdict))
 
@@ -3798,7 +3834,7 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                     if (not isinstance(submission, new_item_dialog.ReviewSubmission)
                             or new_item_dialog.matches_reply_reference(submission, question.question_id)):
                         return
-        elif any(record["#"] == row and change_accepts_question_answer(record)
+        elif any(record["#"] == row and change_accepts_question_answer(record, question)
                  for record in change_review.review_rows(path)):
             return
     except FileNotFoundError:
@@ -3879,7 +3915,11 @@ def restore_review_ask_save(delivery: MessageDelivery, status: DeliveryStatus, i
 
 
 def scoped_reply_message(key: str, proof: reply_tokens.ReplyTokenProof, prefix: str = "") -> OutboundReviewMessage:
-    """Build the reply command from a native proof."""
+    """Build the answer command. A question on the List needs no reply code (List 5816)."""
+    from scripts.review_links import review_submissions
+
+    if (question := review_submissions.list_question_reply(key)) is not None:
+        return OutboundReviewMessage(prefix + question.command)
     token = reply_tokens.derive(proof)
     return OutboundReviewMessage(prefix + reply_command(key, token), token)
 
@@ -4080,11 +4120,14 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         if isinstance(recipient, MissingRecipient):
             return DeliveryFailure(recipient, "no showrunner to send to")
         try:
-            outcome = outbound.send(recipient, SENDER, key)
+            with unrouted_alert.limited_list_sends():
+                outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
-        if isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt:
-            _ = _watch_message(status, delivery, (recipient,))
+        if (isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt
+                and _watch_message(status, delivery, (recipient,)) and outcome.kept):
+            # The sender keeps the words for this person, and the watch alerts if no receipt arrives.
+            return QuestionSendState.QUEUED
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
 
     try:
@@ -4093,7 +4136,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         page = delivery.page
         recipients: tuple[staff.StaffId | MissingRecipient, ...] = delivery.recipients or (MissingRecipient(),)
         failures: list[DeliveryFailure] = []
-        unknown = False
+        states: set[QuestionSendState] = set()
         error: Exception | None = None
         try:
             with exclusive(question_record.lock_path(page.review_list, question.question_id)):
@@ -4102,8 +4145,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                     outcome = send(recipient)
                     if isinstance(outcome, DeliveryFailure):
                         failures.append(outcome)
-                    elif outcome is QuestionSendState.UNKNOWN:
-                        unknown = True
+                    else:
+                        states.add(outcome)
         except Exception as failure:
             error = failure
         if isinstance(error, StaleQuestionAttempt):
@@ -4138,12 +4181,17 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             slots = status.slots(page, row)
             if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
                 return DeliveryUnconfirmed()
-            if not unknown:
+            if QuestionSendState.UNKNOWN in states:
+                # The person can have the words. The question thread sends the same key again until a receipt arrives.
+                status.keep_unsent_question(delivery)
+                return DeliveryUnconfirmed()
+            queued = QuestionSendState.QUEUED in states
+            if not queued:
                 if intent.kind == "question":
                     status.write_save_receipt(page, row, intent)
                 status.record_result_locked(delivery, NoFailedDelivery(), question_id=question.question_id)
             status.finish_intent_locked(delivery, slots, intent)
-        return DeliveryUnconfirmed() if unknown else DeliveryConfirmed()
+        return DeliveryUnconfirmed() if queued else DeliveryConfirmed()
     except (OSError, ValueError) as failure:
         _question_error(row, failure)
         status.keep_unsent_question(delivery)
@@ -4686,7 +4734,8 @@ def recover_pending(status: DeliveryStatus, *,
                             decoded = decoded.updated("verdict", NoDelivery())
                     intents = tuple(intent for intent in decoded.intents()
                                     if not row.get("Verdict") or intent.kind == "verdict"
-                                    or intent.kind == "question" and change_accepts_question_answer(row))
+                                    or intent.kind == "question" and isinstance(decoded.question, OpenQuestion)
+                                    and change_accepts_question_answer(row, decoded.question))
                     recovered_attempts = tuple(intent.attempt for intent in intents)
                     for attempt in recovered_attempts:
                         status.request_attempts[attempt] = AttemptOwnership(path, "claimed")
@@ -4964,9 +5013,35 @@ class ReplyCommandPending:
     item: str
 
 
+@dataclass(frozen=True)
+class WaitingReply:
+    """The reply command of a waiting item and the owner that can use it."""
+
+    owner: staff.StaffId
+    shown: str
+    command: OutboundReviewMessage
+
+
+@contextmanager
+def waiting_submission_reply(key: str) -> Generator[WaitingReply]:
+    """Build the reply command of a waiting item and hold its owner locks until the send ends."""
+    from scripts.review_links import review_submissions
+
+    with review_submissions.scoped_submission(new_item_dialog.read_submission_key(key)) as located:
+        saved = review_submissions.renew_legacy_reply(located)
+        if not saved.awaiting_reply:
+            raise question_record.AnswerRefused("The item is not waiting for a reply.")
+        if isinstance(saved.record, investigation.Investigation):
+            _ = require_report_list_item(saved.record)
+        shown = saved.record.value(proposal_issue.NUMBER_FIELD) if isinstance(saved.record, Issue) else saved.id
+        question = review_submissions.list_question_reply(saved.key)
+        yield WaitingReply(question.receiver if question is not None else saved.owner, shown,
+                           scoped_reply_message(saved.key, review_submissions.current_reply_proof(saved.key)))
+
+
 def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
     """Send the reply command to the current owner of a waiting item."""
-    from scripts.review_links import review_items, review_submissions
+    from scripts.review_links import review_items
 
     key = reference
     if not reference.startswith(new_item_dialog.KEY_PREFIX):
@@ -4990,19 +5065,11 @@ def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
         if len(matches) > 1:
             raise question_record.AnswerRefused("More than one sent item has that ID. Use its full key.")
         key, = matches
-    scoped = new_item_dialog.read_submission_key(key)
-    with review_submissions.scoped_submission(scoped) as located:
-        saved = review_submissions.renew_legacy_reply(located)
-        if not saved.awaiting_reply:
-            raise question_record.AnswerRefused("The item is not waiting for a reply.")
-        if isinstance(saved.record, investigation.Investigation):
-            _ = require_report_list_item(saved.record)
-        proof = review_submissions.current_reply_proof(saved.key)
-        command = scoped_reply_message(saved.key, proof)
-        shown = saved.record.value(proposal_issue.NUMBER_FIELD) if isinstance(saved.record, Issue) else saved.id
+    with waiting_submission_reply(key) as reply:
+        shown, command = reply.shown, reply.command
         key = "console:resend-reply:" + secrets.token_hex(16)
         try:
-            outcome = send_to_staff(saved.owner, SENDER, f"Reply command for {shown}.\n\n{command.text}", action_key=key)
+            outcome = send_to_staff(reply.owner, SENDER, f"Reply command for {shown}.\n\n{command.text}", action_key=key)
             if isinstance(outcome, DeliveryUnconfirmed):
                 return ReplyCommandPending(shown)
         except SEND_ERRORS as error:
@@ -5447,20 +5514,37 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
 
 
 def _forward_reply(machine: str, key: str, words: str, token: str) -> int:
+    """Send the reply to its machine. SSH to the Mac ends with 0 also after a refusal, so the machine prints the exit code."""
+    from scripts.mac_test import mac_transport
     from scripts.notify.review import review_timeout_seconds
     arguments = shlex.join(["answer-question", "--item=" + key, "--question=" + token, "--text=" + words])
     command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" ' + arguments
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", machine, command], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=30 + review_timeout_seconds(), check=False)
-    if result.stdout:
-        print(result.stdout, end="")
-    if result.stderr:
-        print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
+    result = mac_transport.run_mac_command(
+        ["ssh", "-o", "BatchMode=yes", machine], command,
+        lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=30 + review_timeout_seconds(), check=False), final_marker=True)
+    print(result.stderr, end="", file=sys.stderr)
+    if isinstance(result, mac_transport.MacCommandUnconfirmed):
+        print(f"change page: {machine} gave no exit code. The result is not known. "
+              + "Read the item before you send the answer again.", file=sys.stderr)
+        return result.ssh_status or 1
+    print(result.output.removesuffix("\n"), end="")
+    return result.status
+
+
+def main(arguments: list[str]) -> int:
+    """Run on natedev. A New item that the Mac sent keeps its reply there, and the console link needs no record."""
+    if arguments[:1] == ["answer-question"]:
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        _ = parser.add_argument("--item", default="")
+        options, _ = parser.parse_known_args(arguments[1:])
+        if cast(str, options.item).startswith(new_item_dialog.KEY_PREFIX):
+            return _local_main(arguments)
+    return staff.record_command(__file__, arguments, _local_main) if arguments else _local_main(arguments)
 
 
 @admitted
-def main(arguments: list[str]) -> int:
+def _local_main(arguments: list[str]) -> int:
     if arguments and arguments[0] == "answer-question":
         parser = argparse.ArgumentParser(description="Answer an Ask question action on a Review item.")
         _ = parser.add_argument("--item", default="")

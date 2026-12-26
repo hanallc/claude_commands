@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 
@@ -21,10 +22,9 @@ class StopFields(TypedDict, total=False):
     stop_reason: str
     scope_error: str
     hold_stop_requests: list[str]
-    # Older supervisors read only stop_pass_requested. The next commit changes
-    # the write to run_stop_committed after those supervisors exit.
-    stop_pass_requested: Literal[True]
+    # Writers set run_stop_committed. Saved records of older runs have stop_pass_requested.
     run_stop_committed: Literal[True]
+    stop_pass_requested: Literal[True]
 
 
 def stop_committed(record: Mapping[str, object]) -> bool:
@@ -179,3 +179,25 @@ def read_detached_record(path: Path) -> RunRecord:
     if record is None:
         raise SystemExit(f"detached_runs: {path} is not a run record")
     return record
+
+
+@dataclass(frozen=True)
+class CompletedCommand:
+    code: int
+
+
+@dataclass(frozen=True)
+class SupervisorLost:
+    """The supervisor disappeared before it reported an exit status."""
+
+
+CommandResult = CompletedCommand | SupervisorLost
+
+
+def command_result(record: RunRecord) -> CommandResult:
+    code = record.get("exit_code")
+    return CompletedCommand(code) if isinstance(code, int) else SupervisorLost()
+
+
+def exit_words(result: CommandResult) -> str:
+    return f"exit {result.code}" if isinstance(result, CompletedCommand) else "no exit status"

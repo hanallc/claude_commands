@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 from scripts.production.investigation import InvestigationKind
 from scripts.review_links import (
     change_browser, change_page, console, record_table, review_items, review_page, image_store,
-    page_version, question_path, reply_proofs, serve, studio_cache, review_later,
+    page_version, pasted_image, question_path, reply_proofs, serve, studio_cache, review_later,
 )
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, shared_firefox
 from scripts.statusline import counts_row
@@ -545,6 +545,125 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertIs(kept, before)
         self.assertTrue(cache.check_pending(kept))
         self.assertEqual(limits, [5])
+
+    def test_a_save_releases_its_lock_while_a_new_list_view_is_built(self) -> None:
+        view = record_store.ListView()
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        key = self.question()
+        saver, released = threading.current_thread(), threading.Event()
+        views: list[record_store.ListView] = []
+
+        class SlowBuildCache(review_page.ReviewSnapshotCache):
+            @override
+            def _build_from_stores(self) -> review_page.ReviewSnapshot:
+                if view != record_store.ListView():
+                    _ = released.wait(TEST_HANG_GUARD_SECS)
+                    views.append(view)
+                return super()._build_from_stores()
+
+        class ChangingLock:
+            """Change the List view when the save first gets the lock. Hold the build back until the save releases it."""
+
+            def __init__(self) -> None:
+                self.lock: threading.Lock = threading.Lock()
+
+            def __enter__(self) -> None:
+                nonlocal view
+                _ = self.lock.acquire()
+                if threading.current_thread() is saver and not released.is_set():
+                    view = record_store.ListView(released=Path('/stop'))
+
+            def __exit__(self, *_error: object) -> None:
+                self.lock.release()
+                if threading.current_thread() is saver:
+                    released.set()
+
+        cache = SlowBuildCache(self.root, start_worker=False, interval=30)
+        self.addCleanup(cache.close)
+        body = self.card_body(cache.get(), key, 'answer', 'Use the wide layout.')
+        with patch.object(cache, '_save_lock', ChangingLock()):
+            cache.start()
+            saved = cache.save(body, self.status)
+            cache.synchronize()
+        self.assertTrue(saved.words_saved)
+        self.assertEqual(views[0], view)
+        self.assertEqual(cache.retained().list_view, view)
+
+    def test_all_snapshot_waits_of_one_save_share_one_limit(self) -> None:
+        view, now = record_store.ListView(), 0.0
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        key = self.question()
+        limits: list[float] = []
+
+        class SlowCache(review_page.ReviewSnapshotCache):
+            def expire(self, _ready: Callable[[], bool], timeout: float) -> bool:
+                """Publish the snapshot of the first wait only."""
+                nonlocal now
+                limits.append(timeout)
+                now += 10
+                if len(limits) == 1:
+                    assert isinstance(self._snapshot, review_page.ReviewSnapshot)
+                    self._snapshot: review_page.ReviewSnapshot | review_page.SnapshotUnavailable = replace(
+                        self._snapshot, list_view=view)
+                    return True
+                return False
+
+            def save_during_changes(self, body: str, status: change_page.DeliveryStatus) -> None:
+                # The present thread is alive, so the save waits as it does for the worker.
+                with (patch.object(self, '_thread', threading.current_thread()),
+                      patch.object(self._condition, 'wait_for', side_effect=self.expire),
+                      patch.object(time, 'monotonic', side_effect=lambda: now)):
+                    _ = self.save(body, status)
+
+        def change_view(body: str) -> dict[str, list[str]]:
+            nonlocal view
+            view = record_store.ListView(released=Path('/second'))
+            return read_fields(body)
+
+        cache = SlowCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = self.card_body(cache.get(), key, 'answer', 'Use the wide layout.')
+        view, read_fields = record_store.ListView(released=Path('/first')), review_page.review_fields
+        with (patch.object(review_page, 'review_fields', change_view), patch.object(review_page, 'submit_snapshot') as submit,
+              self.assertRaises(review_page.SnapshotNotReady)):
+            cache.save_during_changes(body, self.status)
+        self.assertEqual(limits, [review_page.SNAPSHOT_WAIT_SECONDS, review_page.SNAPSHOT_WAIT_SECONDS - 10])
+        submit.assert_not_called()
+
+    def test_the_wait_after_the_list_filing_uses_the_limit_of_the_save(self) -> None:
+        view, now = record_store.ListView(), 0.0
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        key = self.question()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        body = self.card_body(before, key, 'answer', 'Use the wide layout.')
+        limits: list[float] = []
+
+        def file_answer() -> review_items.ReviewItem:
+            nonlocal view, now
+            now += 10
+            view = record_store.ListView(released=Path('/stop'))
+            return before.records[key]
+
+        def expire(_ready: Callable[[], bool], timeout: float) -> bool:
+            nonlocal now
+            limits.append(timeout)
+            now += timeout
+            return False
+
+        action = review_page.ReviewActionSave(change_page.NoMessageDelivery(), 'answer sent', words_saved=True,
+                                              file_answer=file_answer)
+        condition = cast(threading.Condition, vars(cache)['_condition'])
+        # The present thread is alive, so the save waits as it does for the worker.
+        with (patch.object(cache, '_thread', threading.current_thread()),
+              patch.object(condition, 'wait_for', side_effect=expire),
+              patch.object(time, 'monotonic', side_effect=lambda: now),
+              patch.object(review_page, 'submit_snapshot', return_value=action),
+              self.assertLogs(review_page.__name__, level='WARNING')):
+            saved = cache.save(body, self.status)
+        self.assertTrue(saved.words_saved)
+        self.assertEqual(limits, [review_page.SNAPSHOT_WAIT_SECONDS - 10])
 
     def test_review_checks_sources_after_a_save_before_serving_the_next_read(self) -> None:
         # Establish the Question registry and List stores before the four saves.
@@ -1432,7 +1551,9 @@ class ReviewPageTests(ReviewPageFixture):
             for number in range(1,401)]
         with patch_snapshot_records(records):
             initial = review_page.build_snapshot(self.root)
-        changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1))) for item in records]
+        changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1)))
+                   for item in records if isinstance(item.times.updated, datetime)]
+        self.assertEqual(len(changed), len(records))
         with patch_snapshot_records(changed):
             fresh = review_page.build_snapshot(self.root)
         fresh = replace(fresh,browser=change_page.ReviewBrowser('fresh-browser-token',''))
@@ -1943,6 +2064,41 @@ frame.src=PLACE;
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_keeps_an_upload_when_a_refresh_brings_a_new_card(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ let uploadSignal,savePicture;
+ // The test ends the upload with savePicture.
+ win.fetch=(path,options)=>path!=='/console/pasted-image' ? Promise.resolve(fresh()) : new Promise(done=>{
+  uploadSignal=options.signal;
+  savePicture=()=>done({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
+  doc.body.dataset.uploadStarted='';
+ });
+ const box=()=>form().elements.feedback,pending=()=>doc.querySelectorAll('[data-upload=pending]').length;
+ const saw=()=>' The card shows '+JSON.stringify({uploadStopped:uploadSignal?.aborted,pendingPictures:pending(),words:box().value})+'.';
+ field.focus();
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new win.Event('input',{bubbles:true}));
+ const clipboard=new win.DataTransfer();
+ clipboard.items.add(new win.File(['picture'],'screen.png',{type:'image/png'}));
+ const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
+ Object.defineProperty(paste,'clipboardData',{value:clipboard});
+ field.dispatchEvent(paste);
+ await until(()=>savePicture,'the upload',doc.body);
+ check(pending()===1 && !uploadSignal.aborted,'The card does not show the upload.'+saw());
+ refresh();
+ await until(()=>revision()==='fresh-revision' && !form().dataset.sending,'the fresh card',doc.body);
+ await frames();
+ check(form()!==original,'The refresh kept the old card.');
+ check(!uploadSignal.aborted && pending()===1,'The new card stopped the upload.'+saw());
+ check(box().value==='Keep the delivery note.','The new card lost the words.'+saw());
+ savePicture();
+ await until(()=>!pending(),'the end of the upload',doc.body);
+ await frames();
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The card lost the picture or the words.'+saw());
+ check(doc.querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),'The card does not show the saved picture.'+saw());
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_defers_refresh_until_the_later_picker_closes(self) -> None:
         self.studio_card_refresh_probe(r"""
  const reply=Promise.withResolvers(),url=win.location.href,realFetch=win.fetch.bind(win);
@@ -2038,8 +2194,10 @@ frame.src=PLACE;
         question = next(item for item in review_items.read(self.root) if item.key == key)
         question = replace(question, key='change-1')
         page, initial = self.browser_snapshot([question])
-        older = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
-        current = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=2)))
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        older = replace(question, times=replace(question.times, updated=updated + timedelta(seconds=1)))
+        current = replace(question, times=replace(question.times, updated=updated + timedelta(seconds=2)))
         _, stale = self.browser_snapshot([older])
         _, card = self.browser_snapshot([current])
         _, fresh = self.browser_snapshot([])
@@ -2080,6 +2238,110 @@ frame.src=PLACE;
 """
         self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'stale': stale, 'card': card, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_open_question_keeps_an_upload_when_a_refresh_brings_a_new_body(self) -> None:
+        key = self.question()
+        question = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
+        assert isinstance(question.source, review_items.QuestionSource)
+        parts = update_registration.QuestionParts(ask='Which layout?', context='The first context.', items=[],
+                                                  recommend='', choices=['Compact', 'Wide'])
+        question.source.record.item['parts'] = parts
+        page, initial = self.browser_snapshot([question])
+        question.source.record.item['parts'] = update_registration.QuestionParts(
+            ask=parts['ask'], context='Another session changed the context.', items=[], recommend='', choices=parts['choices'])
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        changed = replace(question, times=replace(question.times, updated=updated + timedelta(seconds=1)))
+        _, fresh = self.browser_snapshot([changed])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const original=window.fetch;
+ let uploadSignal,savePicture;
+ // The test ends the upload with savePicture.
+ window.fetch=(path,options)=>path!=='/console/pasted-image' ? original(path,options) : new Promise(done=>{
+  uploadSignal=options.signal;
+  savePicture=()=>done({ok:true,json:async()=>({path:'/pictures/0123456789abcdef0123.png'})});
+ });
+ row(1).querySelector('.list-toggle').click();
+ const field=(await readyReviewCard(row(1))).elements.feedback;
+ const detail=()=>recordDetails(row(1)),box=()=>detail()?.querySelector('textarea[name=feedback]');
+ const newBody=()=>Boolean(detail()?.textContent.includes('Another session changed the context.'));
+ const caret=()=>document.activeElement===box() ? box().selectionStart : 'not in the box';
+ const saw=()=>' The page shows '+JSON.stringify({open:recordIsOpen(row(1)),newBody:newBody(),
+  uploadStopped:uploadSignal?.aborted,pendingPictures:detail()?.querySelectorAll('[data-upload=pending]').length,
+  words:box()?.value,caret:caret()})+'.';
+ const wait=async(predicate,message)=>{
+  try{await until(predicate,'the page');}catch(_){throw new Error(message+saw());}
+ };
+ check(!newBody(),'The first body has the new context.'+saw());
+ field.focus();
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const clipboard=new DataTransfer();
+ clipboard.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+ const paste=new ClipboardEvent('paste',{bubbles:true,cancelable:true});
+ Object.defineProperty(paste,'clipboardData',{value:clipboard});
+ field.dispatchEvent(paste);
+ field.setSelectionRange(4,4);
+ await wait(()=>savePicture,'The upload does not start.');
+ check(detail().querySelector('[data-upload=pending]') && !uploadSignal.aborted,'The open question does not show the upload.'+saw());
+ refresh();
+ await wait(newBody,'The open question does not show the new body during the upload.');
+ await nextFrame(2);
+ check(recordIsOpen(row(1)),'The refresh closed the question.'+saw());
+ check(!uploadSignal.aborted && detail().querySelectorAll('[data-upload=pending]').length===1,'The new body stopped the upload.'+saw());
+ check(box()?.value==='Keep the delivery note.','The new body lost the words.'+saw());
+ check(caret()===4,'The new body moved the caret.'+saw());
+ savePicture();
+ await wait(()=>detail().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]'),'The open question lost the picture.');
+ check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n','The box lost the picture or the words.'+saw());
+ check(!detail().querySelector('[data-upload]'),'The saved picture still shows as an upload.'+saw());
+ check(newBody(),'The save removed the new body.'+saw());
+ check(caret()===4,'The save moved the caret.'+saw());
+"""
+        self.assertEqual(self.firefox_probe_results(pasted_image.with_assets(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps))), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_a_picture_saved_without_a_review_form_is_in_the_next_form(self) -> None:
+        key = self.question()
+        question = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
+        page, initial = self.browser_snapshot([question])
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        later = [replace(question, times=replace(question.times, updated=updated + timedelta(seconds=second)))
+                 for second in (1, 2)]
+        (_, fresh), (_, again) = (self.browser_snapshot([record]) for record in later)
+        bodies = cast(dict[str, str], fresh['bodies'])
+        bodies['change-1'], removed = re.subn(r'<form\b.*?</form>', '<p>No form.</p>', bodies['change-1'], flags=re.DOTALL)
+        self.assertEqual(removed, 1)
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const errors=[];
+ addEventListener('error',event=>errors.push(event.message));
+ row(1).querySelector('.list-toggle').click();
+ const old=(await readyReviewCard(row(1))).elements.feedback;
+ const detail=()=>recordDetails(row(1)),box=()=>detail()?.querySelector('textarea[name=feedback]');
+ old.focus();
+ old.value='Keep the delivery note.';
+ old.dispatchEvent(new Event('input',{bubbles:true}));
+ refresh();
+ await until(()=>!old.isConnected && detail()?.textContent.includes('No form.'),'the body without a form');
+ const text='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n';
+ old.value=text;
+ old.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!errors.length,'The old form threw: '+errors.join('; '));
+ shown='again';
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(box,'the next form');
+ await nextFrame(2);
+ check(box().value===text,'The next form does not have the words and the picture. It has '+JSON.stringify(box().value)+'.');
+ check(detail().querySelector('[data-paste-image-name="0123456789abcdef0123.png"]') && !detail().querySelector('[data-upload]'),
+  'The next form does not show the saved picture.');
+"""
+        self.assertEqual(self.firefox_probe_results(pasted_image.with_assets(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh, 'again': again}, steps))), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:

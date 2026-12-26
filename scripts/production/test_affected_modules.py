@@ -27,6 +27,7 @@ from weakref import ref
 from scripts.buildlog import index as buildlog_index
 from scripts.lib import conf, conf_reads
 from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES, TEST_STARTUP_FILES
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -137,6 +138,10 @@ class ModuleInputKeyTests(unittest.TestCase):
         _ = source.write_text("value=live\n")
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"CONF_DIR", conf.RECOVERY_REPOSITORY_FALLBACK_ENV}}
+        # Without CONF_DIR the lookup uses the home folder, so the test gives a private home.
+        home = self.config_dir.parent / "home"
+        _ = write_config_fixture(home / ".claude/config/machines.conf")
+        environment["HOME"] = str(home)
         with mock.patch.dict(os.environ, environment, clear=True):
             default = self.key(configs=self.config_evidence(source))
         with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir)}, clear=True):
@@ -2274,9 +2279,34 @@ def shadow(root):
         with mock.patch.object(affected, "graph_for_files", side_effect=without_base_imports):
             self.assertEqual(self.selection().modules, ())
 
+    def test_null_in_absolute_scan_paths_preserves_selection(self) -> None:
+        source = "scripts/component/subject.py"
+        self.add_test("checks/test_reader.py", "import scripts.component.subject\n")
+        self.add_test("checks/test_other.py", "pass\n")
+        for expression in (r'ignored(Path("/wrong\0folder"))', r'Path("/wrong\0folder").glob("*.txt")',
+                           r'(Path("/wrong") / "a\0b").glob("*.txt")'):
+            self.certify()
+            for historical in (False, True):
+                with self.subTest(expression=expression, historical=historical):
+                    if historical:
+                        self.certify()
+                        (self.repo / source).unlink()
+                    else:
+                        self.write(source, f"from pathlib import Path\n{expression}\n")
+                    _ = self.commit()
+                    self.assertEqual(self.selection().modules, (self.repo / "scripts/checks/test_reader.py",))
+
+        self.write("assets/subject.txt", "before\n")
+        invalid_path = str(self.repo / "assets/a") + "\0b"
+        self.add_test("checks/test_scan.py", f"from pathlib import Path\nFILES = Path({invalid_path!r}).parent.glob('*.txt')\n")
+        self.certify()
+        self.write("assets/subject.txt", "after\n")
+        _ = self.commit()
+        self.assertEqual(self.selection().modules, (self.repo / "scripts/checks/test_scan.py",))
+
     def test_unresolved_absolute_scan_paths_require_the_full_suite(self) -> None:
         source = "scripts/component/subject.py"
-        invalid_path = str(self.repo / "bad") + "\0"
+        invalid_path = str(self.repo / "bad") + chr(0xD800)
         for historical in (False, True):
             with self.subTest(historical=historical):
                 self.write(source, "from pathlib import Path\n"
@@ -2289,11 +2319,11 @@ def shadow(root):
                 result = affected.select_affected(self.repo, self.base, self.modules, set())
                 self.assertIsInstance(result, affected.FullSuite)
                 assert isinstance(result, affected.FullSuite)
-                self.assertIn("embedded null", result.reason)
+                self.assertIn("surrogates not allowed", result.reason)
 
     def test_deep_scan_call_chain_preserves_the_full_suite_fallback(self) -> None:
         source = "scripts/component/subject.py"
-        invalid_path = str(self.repo / "bad") + "\0"
+        invalid_path = str(self.repo / "bad") + chr(0xD800)
         chain = "".join(f"def hop_{index}():\n    hop_{index + 1}()\n" for index in range(983))
         self.write(source, "from pathlib import Path\n" + chain
                    + f"def hop_983():\n    ignored(Path({invalid_path!r}))\n")
@@ -2307,7 +2337,7 @@ def shadow(root):
                 result = affected.select_affected(self.repo, self.base, self.modules, set())
                 self.assertIsInstance(result, affected.FullSuite)
                 assert isinstance(result, affected.FullSuite)
-                self.assertIn("embedded null", result.reason)
+                self.assertIn("surrogates not allowed", result.reason)
 
     def test_deep_scan_call_chain_resolves_the_leaf_scan(self) -> None:
         self.write("assets/subject.txt", "before\n")
@@ -2324,7 +2354,7 @@ def shadow(root):
 
     def test_deep_imported_binding_chain_preserves_the_full_suite_fallback(self) -> None:
         source = "scripts/component/subject.py"
-        invalid_path = str(self.repo / "bad") + "\0"
+        invalid_path = str(self.repo / "bad") + chr(0xD800)
         for index in range(982):
             self.write(f"scripts/component/hop_{index}.py",
                        f"from scripts.component.hop_{index + 1} import ROOT as NEXT\n" + "ROOT = NEXT\n")
@@ -2340,7 +2370,7 @@ def shadow(root):
                 result = affected.select_affected(self.repo, self.base, self.modules, set())
                 self.assertIsInstance(result, affected.FullSuite)
                 assert isinstance(result, affected.FullSuite)
-                self.assertIn("embedded null", result.reason)
+                self.assertIn("surrogates not allowed", result.reason)
 
     def test_imported_binding_cycle_preserves_candidate_order(self) -> None:
         reader = "scripts/component/subject.py"

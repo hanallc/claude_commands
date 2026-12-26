@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field, fields as data_fields, is_dataclass, replace
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
 from functools import cache
 from heapq import merge
@@ -28,7 +28,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
-from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType, WorkStep as WorkStep
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -43,6 +43,7 @@ class ActionChanged(ListError, question_record.AnswerRefused):
 
 
 AFTER_CONDITION = "Delivered"
+REQUEST_USED_REFUSAL = "this request already has a different action or words"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -72,18 +73,6 @@ class ReportKind(StrEnum):
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
 OFFERED_MARKS = tuple(mark for mark in ItemMark if mark is not ItemMark.WAITING_ON_QUESTION)
-
-
-class WorkStep(StrEnum):
-    DESIGN = "design"
-    WRITING = "writing"
-    REVIEWING = "reviewing"
-    TESTING = "testing"
-    MERGING = "merging"
-    PROVING = "proving"
-    INVESTIGATING = "investigating"
-    REPORTING = "reporting"
-    TASK_WORKING = "task_working"
 
 
 class NoStep(Enum):
@@ -432,10 +421,14 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
+OWNER_MOVE_SOURCE = "Owner move"
+
+
 class PageNoticeOrigin(StrEnum):
     LIST_PAGE = "List page"
     STUDIO = "Studio"
     CLI = "CLI"
+    OWNER_MOVE = OWNER_MOVE_SOURCE
 
 
 class PriorityWordsSave(StrEnum):
@@ -486,9 +479,24 @@ class PageFeedback:
         return self.typed_words or self.carries_action_words
 
     @property
+    def start_message(self) -> bool:
+        """Tell if Start now of the owner queue wrote this message. It holds no words of nate (List 6313)."""
+        return (self.action == "action-words" and self.origin is PageNoticeOrigin.STUDIO
+                and not self.has_user_words and not self.form_words)
+
+    @property
+    def automatic_message(self) -> bool:
+        return self.start_message or self.origin is PageNoticeOrigin.OWNER_MOVE
+
+    @property
+    def goes_to_producer(self) -> bool:
+        """Tell if the message holds words of nate that the producer gets when a recipient left the staff."""
+        return self.has_user_words or self.action in ("tell", "not-applied", "moved-form", "scheduled-assignee")
+
+    @property
     def retry_after_alert(self) -> bool:
         # A record without saved failures is older than the automatic retry.
-        return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)
+        return self.typed_words or self.studio_save_notice or self.automatic_message or bool(self.failed_recipients)
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -981,7 +989,7 @@ class RunDelivery:
     notices: tuple[ScheduledNotice, ...]
 
     def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
-        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        """Settle the instruction and drop a held message that the producer did not get yet."""
         return replace(self, notices=tuple(
             replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
             if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
@@ -1171,6 +1179,12 @@ class ListItem:
     proofs: tuple[ListProof, ...] = ()
     agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
+    # A display row has no messages. It names the questions of nate that wait in its conversation here.
+    waiting_question_ids: tuple[str, ...] = data_field(default=(), compare=False, repr=False)
+    # A published row has no log, so it carries the result of the_list.nate_waits_for_team.
+    published_team_turn: bool | None = data_field(default=None, compare=False, repr=False)
+    # A published row also carries the result of the_list.tell_waits.
+    published_tell_waits: bool | None = data_field(default=None, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
 
@@ -1196,7 +1210,11 @@ class ListItem:
         if isinstance(self.native_question, NativeQuestionItem) and next(_unread_question_replies(self), None) is not None:
             return
         # A Closed item can have an unread answer after its last close.
-        for entry in reversed(self.log):
+        late = _late_answers(self)
+        for index in range(len(self.log) - 1, -1, -1):
+            entry = self.log[index]
+            if index in late:
+                continue
             if isinstance(entry.what, (QuestionAnswered, ReturnedAnswer)):
                 if entry.time == self.unread_since:
                     return
@@ -1234,7 +1252,7 @@ class ListItem:
     def repair_revision(self) -> RepairRevision | NoRepairRevision:
         bug = item_type(self) is ItemType.BUG
         if self.state is ItemState.CLOSED or (
-                not bug and (not isinstance(self.report, ListReport) or self.state is not ItemState.DELIVERED)):
+                not bug and (not isinstance(ask_report(self), ListReport) or self.state is not ItemState.DELIVERED)):
             return NoRepairRevision.ABSENT
         facts = (str(self.state_entered), self.next_step, self.owner, self.producer)
         if bug:
@@ -1459,6 +1477,14 @@ class GoStateChanged:
 
 
 @dataclass(frozen=True)
+class GoReturned:
+    """Keep why the action of a checked Go did not start. The Go is valid again."""
+
+    ask: Ask
+    reason: str
+
+
+@dataclass(frozen=True)
 class GoNotDelivered:
     """Show nate that the Go message did not reach one recipient."""
 
@@ -1474,7 +1500,7 @@ PageActivity = PageFeedback | PageReceipt
 
 ListEvent = (AgentQuestionAsked | AgentQuestionAnswered | AgentQuestionWithdrawn | FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
              | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
-             | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
+             | AskWithdrawn | GoGiven | GoStateChanged | GoReturned | GoNotDelivered | PageActivity)
 
 
 LogContent = str | ListEvent
@@ -1510,6 +1536,11 @@ def folder(keeper: staff.StaffId) -> Path:
 
 def list_folder_identity(keeper: staff.StaffId) -> Path:
     return record_store.folder_identity(folder(keeper))
+
+
+def short_list_time(moment: datetime, zone: tzinfo | None) -> str:
+    local = moment.astimezone(zone)
+    return f"{local:%b} {local.day} {local:%H:%M %Z}"
 
 
 def time_value(text: str) -> Timestamp:
@@ -2210,7 +2241,7 @@ def validate_item_text(item: ListItem) -> None:
         validate_one_line(item.needs_me_sentence, "Needs me sentence")
     if item.state is ItemState.CLOSED:
         validate_closing_words(item.closing_words)
-    if item.state is ItemState.DELIVERED and isinstance(item.report, ListReport):
+    if item.state is ItemState.DELIVERED and isinstance(ask_report(item), ListReport):
         validate_one_line(item.next_step, "how to try the repair")
     for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
                         ("evidence", item.evidence), ("done_when", item.done_when)):
@@ -2406,8 +2437,8 @@ def recorded_item_type(item: ListItem) -> ItemType | NoItemType:
     """Read the type from the saved choice, report or native question."""
     if isinstance(item.item_type, ItemType):
         return item.item_type
-    if isinstance(item.report, ListReport):
-        return TYPE_BY_REPORT[item.report.kind]
+    if isinstance(report := ask_report(item), ListReport):
+        return TYPE_BY_REPORT[report.kind]
     if item.question_kind is not NoQuestionItem.ORDINARY:
         return ItemType.QUESTION
     return NoItemType.ABSENT
@@ -2461,6 +2492,25 @@ def read_tags(value: object) -> tuple[Tag, ...]:
 
 def item_reports(item: ListItem) -> tuple[ListReport, ...]:
     return (item.report, *item.later_reports) if isinstance(item.report, ListReport) else ()
+
+
+def _published_change(item: ListItem, report: ListReport) -> bool:
+    return report.kind is ReportKind.CHANGE and report.evidence_key in item.record_details
+
+
+def held_change_keys(item: ListItem) -> tuple[str, ...]:
+    """Give the key of each published change that this item holds."""
+    return tuple(report.evidence_key for report in item_reports(item) if _published_change(item, report))
+
+
+def ask_reports(item: ListItem) -> tuple[ListReport, ...]:
+    """Give each report that is not a published change."""
+    return tuple(report for report in item_reports(item) if not _published_change(item, report))
+
+
+def ask_report(item: ListItem) -> ListReport | NoListReport:
+    """Give the report that this item answers. A published change is not that report."""
+    return next(iter(ask_reports(item)), NoListReport.ABSENT)
 
 
 def report_with_key(item: ListItem, key: str, scope: str = "") -> ListReport | NoListReport:
@@ -2868,7 +2918,7 @@ _ACTION_KEYS = {
     "Unparked": {"delivered_change", "delivered_item"}, "Linked reviews": {"keys"}, "Unlinked reviews": {"keys"},
     "Removed Evidence copy": {"copy"}, "Ask opened": {"ask"}, "Ask withdrawn": {"ask", "reason"},
     "Choice answered": {"ask"}, "Answer not delivered": {"ask", "recipient"},
-    "Go given": {"ask"}, "Go state changed": {"ask"}, "Go not delivered": {"ask", "recipient"},
+    "Go given": {"ask"}, "Go state changed": {"ask"}, "Go returned": {"ask", "reason"}, "Go not delivered": {"ask", "recipient"},
     "Step started": {"event_id", "working_count", "tool", "worker", "step", "started"},
     "Not before passed": {"not_before"}, "Queue done": {"row"}, "Plan approved": {"revision", "button"},
 }
@@ -2994,6 +3044,12 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
                     raise ListError("invalid Go state change")
                 content = GoStateChanged(ask)
+            case {"action": "Go returned", "ask": value, "reason": str(reason)} if len(fields) == 3:
+                ask = _read_ask(value)
+                if ask.kind is not AskKind.GO or ask.state is not GoState.GIVEN:
+                    raise ListError("a returned Go needs a given Go request")
+                validate_one_line(reason, "Go result")
+                content = GoReturned(ask, reason)
             case {"action": "Go not delivered" | "Answer not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")
@@ -3120,6 +3176,12 @@ def held_list_items() -> Generator[None]:
 
 _kept_items: dict[str, _HeldItem] = {}
 _kept_items_lock = threading.Lock()
+_kept_items_complete = False
+
+
+def full_list_kept() -> bool:
+    """Say if this process keeps the items of a complete read. The first read fills the items one by one."""
+    return _kept_items_complete and bool(_kept_items)
 
 
 def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
@@ -3129,6 +3191,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
     read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
     item uses the kept item too.
     """
+    global _kept_items_complete
     if _held_items.get() is not None:
         return read()
     with _kept_items_lock:
@@ -3141,6 +3204,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
             present = {id(row.item) for row in rows.values()}
             for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
                 del _kept_items[path]
+        _kept_items_complete = True
         return rows
 
 
@@ -3564,7 +3628,7 @@ _WRITTEN_HEADER = re.compile(
 _LINK_FIELDS = ("reviews", "filed_exchanges", "later_reports")
 
 
-def _links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
+def links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
     """Check the header and the link fields of a row. Decode the full header only when it is not as written here."""
     try:
         text = saved.decode()
@@ -3594,14 +3658,15 @@ def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
                       naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
-                      skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
+                      skip_recursive_rows: bool = True,
+                      stopping: Callable[[], bool] = lambda: False) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
     With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
     the decode of each row. A key that JSON or the record header can escape selects every row.
     A row with damaged links can have lost a key, so the scan reads it too and reports its damage.
 
-    A missing root is an incomplete scan when the caller requires the root.
+    A missing root is an incomplete scan when the caller requires the root. A stop also gives an incomplete scan.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
@@ -3635,12 +3700,14 @@ def scan_list_records(*, require_root: bool = False,
                         or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
                 location = f"{keeper}/{stem}"
+                if stopping():
+                    raise IncompleteListScan("the scan stopped")
                 if wanted:
                     row = path / name
                     # The read below reports a row that this read cannot open.
                     with suppress(OSError):
                         saved = row.read_bytes()
-                        if not any(key in saved for key in wanted) and _links_are_whole(store, stem, saved):
+                        if not any(key in saved for key in wanted) and links_are_whole(store, stem, saved):
                             continue
                 try:
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
@@ -3692,7 +3759,7 @@ WORKING_CHANGE = FieldChange("Updated", {"state": ItemState.WORKING})
 
 
 def is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
-    """Find a state or mark change saved with Tell feedback."""
+    """Find a state or mark change saved with Tell feedback or the start message of Start now."""
     event = log[index].what
     if index + 1 == len(log) or not (
             event == WORKING_CHANGE or isinstance(event, FieldChange) and "marks" in event.fields
@@ -3700,7 +3767,8 @@ def is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
         return False
     feedback = log[index + 1]
     return (is_page_source(feedback.source) and feedback.time == log[index].time
-            and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
+            and isinstance(feedback.what, PageFeedback)
+            and (feedback.what.action == "tell" or feedback.what.start_message))
 
 
 def staff_field_update(event: LogContent, source: str) -> bool:
@@ -3712,8 +3780,10 @@ def staff_field_update(event: LogContent, source: str) -> bool:
 
 
 def own_page_entry(entry: ItemChange) -> bool:
-    """Find nate's own page entries. They do not change the unread update."""
+    """Find nate's own page entries and the messages of the owner move. They do not change the unread update."""
     if entry.source == IMAGE_ANSWER_SOURCE:
+        return True
+    if isinstance(entry.what, PageFeedback) and entry.what.origin is PageNoticeOrigin.OWNER_MOVE:
         return True
     if entry.source == TOP_PRIORITY_SOURCE and isinstance(entry.what, PageFeedback) and entry.what.studio_save_notice:
         return True
@@ -3744,18 +3814,41 @@ def _kept_question_changes(log: tuple[ItemChange, ...], start: int, end: int) ->
             yield log[index]
 
 
+def _late_answers(item: ListItem) -> frozenset[int]:
+    """Find the log indexes of answers from before the close of a Closed item.
+
+    The answer line comes after the close in the log, but the answer time is before it.
+    At equal times the log order decides, so the answer is not late.
+    A read of the item or of a linked change does not count, because nate did not see the answer then.
+    An item that is open again shows such an answer as unread.
+    """
+    if item.state is not ItemState.CLOSED:
+        return frozenset()
+    late: set[int] = set()
+    closed: Timestamp = NoTimestamp.UNSET
+    for index, change in enumerate(item.log):
+        content = change.what
+        if isinstance(content, FieldChange) and content.action == "Closed" and not is_change_history(change):
+            closed = change.time if not isinstance(closed, datetime) else max(closed, change.time)
+        elif (isinstance(content, (QuestionAnswered, ReturnedAnswer)) and isinstance(closed, datetime)
+              and change.time < closed):
+            late.add(index)
+    return frozenset(late)
+
+
 def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
-    """Give unread changes in reverse order. Exclude page feedback and its Tell state change.
+    """Give unread changes in reverse order. Exclude page feedback and the state or mark change saved with it.
 
     A read or a close ends the walk. A reopen is the last change that the walk gives.
     """
     if not isinstance(item.unread_since, datetime):
         return
     question = is_question_type(item)
+    late = _late_answers(item)
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if isinstance(content, FormatEvent) or is_change_history(change):
+        if index in late or isinstance(content, FormatEvent) or is_change_history(change):
             continue
         if question and isinstance(content, MarkedReadKeepingUpdates):
             yield from _kept_question_changes(item.log, content.first_unseen, index)
@@ -3777,7 +3870,9 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
-    return _question_reply_changes(reversed(item.log), item.legacy_read_replies, _nate_answer_times(item))
+    late = _late_answers(item)
+    log = (item.log[index] for index in range(len(item.log) - 1, -1, -1) if index not in late)
+    return _question_reply_changes(log, item.legacy_read_replies, _nate_answer_times(item))
 
 
 def _nate_answer_times(item: ListItem) -> tuple[datetime, ...]:
@@ -3868,7 +3963,16 @@ def is_page_source(source: str) -> bool:
     return source in PAGE_SOURCES
 
 
+def shown_source(source: str) -> str:
+    """Name the person or the agent behind a saved source. An action on the Studio is from nate."""
+    return "nate" if is_page_source(source) else source
+
+
 def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeOrigin.STUDIO, action: str = "") -> None:
+    if origin is PageNoticeOrigin.OWNER_MOVE:
+        if source != OWNER_MOVE_SOURCE:
+            raise ListError("an owner move message must use the Owner move source")
+        return
     if origin is PageNoticeOrigin.CLI and action == "unpause":
         return
     if origin is PageNoticeOrigin.CLI and action == "action-words" and source == TOP_PRIORITY_SOURCE:

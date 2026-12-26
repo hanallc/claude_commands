@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -43,12 +44,26 @@ def send_message(recipient: str, sender: str, message: str, *, timeout: float | 
 
 
 class TimerSendStopped(send_result.UnconfirmedSendOutcome):
-    """The List timer stopped the command before it returned a result."""
+    """The time limit of a List send stopped the command before it returned a result."""
 
 
-_list_timer = ContextVar("list_timer", default=False)
+_list_send = ContextVar("list_send", default=False)
 timer_round: ContextVar[TimerRound | None] = ContextVar("timer_round", default=None)
 _saved_status: ContextVar[dict[str, bool]] = ContextVar("saved_status", default={})
+_retry_words = ContextVar("retry_words", default=False)
+
+
+def retry_requested() -> bool:
+    return _retry_words.get()
+
+
+@contextmanager
+def retry_saved_words() -> Generator[None]:
+    token = _retry_words.set(True)
+    try:
+        yield
+    finally:
+        _retry_words.reset(token)
 
 
 @contextmanager
@@ -65,34 +80,42 @@ def status_unchanged(person: str, reason: str) -> bool:
 
 
 @contextmanager
-def list_timer_sends(evidence: TimerRound | None = None) -> Generator[None]:
-    token = _list_timer.set(True)
-    active = timer_round.set(evidence)
+def limited_list_sends() -> Generator[None]:
+    """The timer and the page use the same limit for each List send."""
+    token = _list_send.set(True)
     try:
         yield
     finally:
+        _list_send.reset(token)
+
+
+@contextmanager
+def list_timer_sends(evidence: TimerRound | None = None) -> Generator[None]:
+    active = timer_round.set(evidence)
+    try:
+        with limited_list_sends():
+            yield
+    finally:
         timer_round.reset(active)
-        _list_timer.reset(token)
 
 
 def message_outcome(recipient: str, sender: str, message: str, *options: str, timeout: float | None = None
                     ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
-    """Only the List timer supplies a limit when the caller omits one."""
+    """Only a List send supplies a limit when the caller omits one."""
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
-    command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
     limit = timeout
     if limit is None:
         remaining = operation_deadline.remaining()
-        if _list_timer.get():
+        if _list_send.get():
             settings = conf.read("send")
             remaining = min(remaining, settings.number("delivery_timeout") + settings.number("caller_margin_seconds"))
         limit = None if math.isinf(remaining) else remaining
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=limit,
-                                env=session_send.notice_environment())
+        result = session_send.send_words(message, "--to", recipient, "--from", sender, *arguments, urgent=urgent,
+                                         timeout=limit, environment=session_send.notice_environment())
     except subprocess.TimeoutExpired:
-        if timeout is not None or not _list_timer.get():
+        if timeout is not None or not _list_send.get():
             raise
         return TimerSendStopped(), "The sender did not confirm delivery before the time limit."
     error = (result.stderr or result.stdout).strip() or "message delivery failed"
@@ -106,19 +129,27 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
 UNROUTED_ALERT = 42
 
 
+class ConfiguredDuty(Enum):
+    """The review_links.conf setting that names the duty for an alert."""
+
+    UNROUTED_ALERT_RECIPIENT = "unrouted_alert_recipient"
+
+
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,
-           still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str = "") -> None:
+           still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str = "",
+           duty: staff.Duty | ConfiguredDuty = ConfiguredDuty.UNROUTED_ALERT_RECIPIENT) -> None:
     """Try one alert without waiting for another render's lock. A switched-off alert sends nothing."""
     if not switch.allowed(UNROUTED_ALERT):
         return
     try:
-        _notify(root, listing, row, reason, candidates, still_unrouted, instruction)
+        _notify(root, listing, row, reason, candidates, still_unrouted, instruction, duty)
     except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable) as error:
         print("review-links unrouted alert: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
 def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...],
-            still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str) -> None:
+            still_unrouted: Callable[[], bool | staff.StaffSnapshot], instruction: str,
+            duty: staff.Duty | ConfiguredDuty) -> None:
     key = hashlib.sha256(json.dumps([listing, row["#"], reason]).encode()).hexdigest()
     folder = root / ".review-link-unrouted"
     folder.mkdir(parents=True, exist_ok=True)
@@ -153,6 +184,7 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
             message += "\n" + instruction
         record = route if isinstance(route, staff.StaffSnapshot) else None
         with conf.diagnostics(report=False):
-            recipient = duty_alert.configured(settings, "unrouted_alert_recipient", record)
+            recipient = (duty_alert.configured(settings, duty.value, record) if isinstance(duty, ConfiguredDuty)
+                         else duty_alert.recipient(duty, record))
         send_message(recipient.address, Path(__file__).stem, recipient.message(message))
         atomic_file.write_text_atomic(path, json.dumps({"last_try": now, "sent": True}) + "\n")

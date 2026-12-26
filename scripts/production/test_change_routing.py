@@ -266,7 +266,7 @@ class StaffRoutingTests(unittest.TestCase):
               mock.patch.object(staff, "authority_snapshot", return_value=record),
               mock.patch.object(change_page, "send_message") as send):
             _ = change_page.send_to_staff(recipient, "review", "Try again")
-            send.assert_called_once_with(f"session:{current}", "review", "Try again")
+            send.assert_called_once_with(f"staff:{producer.id}", "review", "Try again")
         cast(mock.Mock, self.alert).assert_not_called()
 
     def test_a_producer_without_a_session_stays_unrouted(self) -> None:
@@ -275,6 +275,30 @@ class StaffRoutingTests(unittest.TestCase):
         row = {"#": "C1", "Producer": producer.id}
         owner = self.router(record).owner(row, self.root / "change-review - top.md")
         self.assertIsInstance(owner, change_routing.UnroutedChange)
+
+    def test_a_producer_without_a_session_alerts_the_missing_agent_holder_once(self) -> None:
+        _ = self.configured_root_document()
+        _ = self.enterContext(production_staff_record())
+        _ = self.enterContext(mock.patch.object(change_routing, "configured_lists_directory", return_value=self.root))
+        _ = self.enterContext(mock.patch.object(unrouted_alert, "notify", notify_unrouted))
+        send = cast(mock.Mock, self.enterContext(mock.patch.object(unrouted_alert, "send_message")))
+        producer = fixture_member("producer", name="writer")
+        holder = fixture_member("producer", name="last-resort")
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, holder.id)
+        _ = staff.set_hold(producer.id, staff.Exited("2026-12-25T00:00:00+00:00", "nate", "The work ended."))
+        listing = self.root / "change-review - top.md"
+        for _read in range(2):
+            _ = self.router().owner({"#": "C1", "Change": "Move the switch", "Producer": producer.id}, listing)
+        send.assert_called_once()
+        recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+        self.assertEqual(recipient, f"staff:{holder.id}",
+                         "The alert of a producer with no session went to the unrouted-alerts holder.")
+        self.assertEqual(message.splitlines(), [
+            "Change review routing needs attention", "List: top", "Row: C1", "Change: Move the switch",
+            f"Reason: No current session for producer {producer.id}", "Candidates: writer"])
+        _ = self.router().owner({"#": "C2", "Producer": fixture_runtime_id("missing-producer")}, listing)
+        self.assertEqual(cast(str, send.call_args.args[0]), f"staff:{self.top.id}",
+                         "The alert of an unknown producer left the unrouted-alerts holder.")
 
     def test_a_showrunner_producer_owns_its_change(self) -> None:
         self.assertEqual(self.router().owner({"#": "C1", "Producer": self.child.id}, self.root / "change-review - top.md"),
@@ -475,7 +499,8 @@ class StaffRoutingTests(unittest.TestCase):
         self.assertEqual(assignment.production, doc)
         cast(mock.Mock, self.alert).assert_called_once_with(self.root / "links", "orphan", row,
                                                           f"No staff record for {identity}", (identity,),
-                                                          still_unrouted=mock.ANY)
+                                                          still_unrouted=mock.ANY,
+                                                          duty=unrouted_alert.ConfiguredDuty.UNROUTED_ALERT_RECIPIENT)
 
     def test_an_orphan_list_keeps_a_broken_parent_unrouted_with_the_root_document(self) -> None:
         doc = self.configured_root_document()
@@ -745,7 +770,7 @@ class StaffRoutingTests(unittest.TestCase):
                         change_page.deliver(delivery, status)
                     self.assertEqual(answer, "works")
                     send.assert_called_once()
-                    self.assertEqual(send.call_args.args[0], f"session:{parent.current_session}")
+                    self.assertEqual(send.call_args.args[0], f"staff:{parent.id}")
                     self.assertIsInstance(status.slots(change_page.ReviewPage(listing, docs["builds"], (), ""), "C777").verdict,
                                           change_page.NoDelivery)
 

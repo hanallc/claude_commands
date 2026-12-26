@@ -96,6 +96,7 @@ Direct starts outside the desktop (`herdr_sessions.py start` and `resume`) refus
 - If `PromptNotSubmitted` has `never_typed` set, `add_unit` closes the new session with `close_untyped_session`. The staff row and worktree let the same command start the session again.
 - `agent_not_ready` reads the visible screen and raises `AgentNotReady(screen)`. No key is sent.
 - After a ready start, `OpeningPrompt(text)` is sent once with `agent prompt`. `NoOpeningPrompt` sends nothing.
+- A prompt of 128 KiB or more goes through the herdr socket request `agent.prompt`, because it does not fit in one command argument. Herdr types it whole and presses Enter once. A request above 1 MiB is refused before any key: `HerdrCommandNotStarted`.
 
 **Placement.** `HerdrPlace(session, pane)` is where a process lives. `NotInHerdr` means the process has no place.
 
@@ -159,7 +160,7 @@ Every Claude launch writes trust before starting Claude. The target account does
 
 - `trust_claude_launch(folder, config_dir)` calls the shared `_write_claude_trust` writer.
   The writer sets `projects[key].hasTrustDialogAccepted` in the target account's `.claude.json`.
-  It holds `accounts.claude_config_lock` across the read and atomic replacement.
+  It holds `file_lock.claude_config_lock`, the lock folder of Claude, across the read and atomic replacement.
   It preserves other settings and writes the file with private permissions.
   An explicit `CLAUDE_CONFIG_DIR` selects its own `.claude.json`. Otherwise Claude uses `$HOME/.claude.json`.
 - `repository_trust_key(folder)` gives the exact repository key from `git rev-parse --git-common-dir`.
@@ -216,14 +217,12 @@ The pass stays active, and the pane stays open, including a managed worker with 
 The matching DONE reply then uses the normal completion hook.
 The command refuses workers held by another parent.
 A restore retry (`--retry-pass`) reads the transcript and returns without another submission when the prompt was delivered.
-A repeated assign opens a new pass. For a completed managed Astra review, each explicit rerun sends one completion notice through the shared hook code.
+A repeated assign opens a new pass.
 Each completion notice ends its first line with `; pass <dispatch instance id>`.
 An explicit rerun repeats the saved completion text with the same pass id.
-This rule also applies to a completed managed Astra review.
 The saved completion preserves the reason and pane for a close anomaly.
 A successful completed rerun sets its status file to `done` after it sends the notice.
 Each notice names the worker and uses its native identity, including reruns from the director.
-The saved completion supplies the sender identity for a retired managed Astra reviewer.
 The sender identity remains the same after a session change and retirement.
 Turn and run events send one notice when the outcome, reply, or run ids change.
 An unchanged outcome, reply, and run ids send no notice.
@@ -479,7 +478,7 @@ Run these modules through the queue from the repository root on natedev.
 
 The turn hook closes a completed pane at once after DONE.
 The close retains the staff row and conversation.
-The next assign resumes the conversation in a new pane.
+The next assign in the same run and phase resumes the conversation in a new pane. New work starts an empty conversation.
 The close reads no agent state, dispatch state, transcript, detached run, or foreground activity to permit closure.
 It sends no graceful quit and calls no process check before closure.
 

@@ -49,7 +49,7 @@ from scripts.copies import copy_guard
 from scripts.production.cli_fixture import invoke_cli
 
 def main():
-    copy_guard.main()
+    copy_guard.main(claude=False)
     return 0
 
 script = sys.argv[1]
@@ -80,7 +80,16 @@ TRANSCRIPT_GROUP: dict[str, object] = {"matcher": "Bash",
                                       "hooks": [{"type": "command", "command": TRANSCRIPT_COMMAND, "timeout": 10}]}
 TRANSCRIPT_PATCH_GROUP: dict[str, object] = {"matcher": "apply_patch",
                                             "hooks": [{"type": "command", "command": TRANSCRIPT_COMMAND, "timeout": 10}]}
-PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP, TRANSCRIPT_GROUP, TRANSCRIPT_PATCH_GROUP]
+
+
+def role_group(event: str, timeout: int, matcher: str = "*") -> dict[str, object]:
+    command = ('[ "${HERDR_AGENT_PANE:-}" != 1 ] || [ -n "${UNIT_TEAM_ROLE:-}" ] || exec "$HOME/.claude/scripts/lib/py" '
+               f'"$HOME/.claude/scripts/hooks/hook_dispatch.py" {event} directors')
+    return {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+
+
+PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP, TRANSCRIPT_GROUP, TRANSCRIPT_PATCH_GROUP,
+              role_group("codex_pre_tool_use", 3060, "Bash")]
 BERTH_SHELL_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-berth.py"'
 BERTH_SHELL_GROUP: dict[str, object] = {"matcher": "Bash",
                                         "hooks": [{"type": "command", "command": BERTH_SHELL_COMMAND, "timeout": 30}]}
@@ -113,9 +122,11 @@ CLEAR_END_GROUP: dict[str, object] = {"matcher": "*",
 TURN_END_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/../herdr/turn_end.py"'
 TURN_END_GROUP: dict[str, object] = {"matcher": "*",
     "hooks": [{"type": "command", "command": TURN_END_COMMAND, "timeout": 10}]}
-LIFECYCLE_GROUPS = {"SessionStart": [STE_GROUP, QUEUE_GROUP, STAFF_START_GROUP], "SubagentStart": [STE_GROUP],
-                    "PreCompact": [COMPACTION_GROUP], "UserPromptSubmit": [CLEAR_TURN_GROUP],
-                    "PostCompact": [CLEAR_END_GROUP], "Stop": [TURN_END_GROUP]}
+LIFECYCLE_GROUPS = {"SessionStart": [STE_GROUP, QUEUE_GROUP, STAFF_START_GROUP, role_group("codex_role_start", 50)],
+                    "SubagentStart": [STE_GROUP], "PreCompact": [COMPACTION_GROUP],
+                    "UserPromptSubmit": [CLEAR_TURN_GROUP, role_group("codex_role_prompt", 30)],
+                    "PostCompact": [CLEAR_END_GROUP], "Stop": [TURN_END_GROUP, role_group("codex_stop", 30)],
+                    "SessionEnd": [role_group("codex_session_end", 3)]}
 
 
 INTERRUPTED_REMOVAL = """import os, runpy, signal, sys
@@ -399,6 +410,17 @@ with socket.socket(fileno=int(sys.argv[1])) as server:
 """
 
 
+ROLE_HOOK_PAYLOADS: tuple[tuple[str, dict[str, object]], ...] = (
+    ("codex_pre_tool_use", {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                            "tool_input": {"command": "git stash list"}}),
+    ("codex_role_start", {"hook_event_name": "SessionStart", "source": "startup"}),
+    ("codex_role_prompt", {"hook_event_name": "UserPromptSubmit", "prompt": "Continue."}),
+    ("codex_stop", {"hook_event_name": "Stop", "turn_id": "turn",
+                    "last_assistant_message": "decision: approve the checkpoint"}),
+    ("codex_session_end", {"hook_event_name": "SessionEnd"}),
+)
+
+
 class CodexHookInstallerTests(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
@@ -436,6 +458,8 @@ class CodexHookInstallerTests(unittest.TestCase):
             "FN_LENGTH_HOOK_STATE": str(self.root / "fn-state"),
             "STUB_STATE": str(self.state_file),
             "PATH": str(bin_dir),
+            # The prompt steps start this command detached. A test home has no reader of its activity.
+            "AUTO_SILENCE_COMMAND": "true",
         }
         copies_config = self.root / "fixture-config/copies.conf"
         copies_config.parent.mkdir()
@@ -584,11 +608,22 @@ class CodexHookInstallerTests(unittest.TestCase):
         ]})
         _ = self.hooks_file.write_text(json.dumps(config))
 
-    def prepare_private_hooks(self, *, claude: bool = False) -> None:
-        checkout = INSTALLER.parents[2]
+    def link_scripts(self) -> None:
         shared = self.home / ".claude"
         shared.mkdir(exist_ok=True)
-        (shared / "scripts").symlink_to(checkout / "scripts", target_is_directory=True)
+        (shared / "scripts").symlink_to(INSTALLER.parents[2] / "scripts", target_is_directory=True)
+
+    def role_registrations(self) -> dict[str, str]:
+        """Read the registered command of each role hook, by its dispatcher event."""
+        config = cast(dict[str, dict[str, list[dict[str, list[dict[str, str]]]]]], json.loads(self.hooks_file.read_text()))
+        commands = [handler["command"] for groups in config["hooks"].values() for group in groups
+                    for handler in group["hooks"] if "/hook_dispatch.py" in handler["command"]]
+        registrations = {command.partition('hook_dispatch.py" ')[2].split()[0]: command for command in commands}
+        self.assertEqual(len(registrations), len(commands), "A role hook is registered two times.")
+        return registrations
+
+    def prepare_private_hooks(self, *, claude: bool = False) -> None:
+        self.link_scripts()
         _ = self.environment.pop("CODEX_HOME", None)
         _ = self.environment.pop("CLAUDE_CONFIG_DIR", None)
         installed = self.run_installer("install", private_home=self.codex_home)
@@ -1164,6 +1199,114 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                 else:
                     self.assertEqual(result.stdout, "")
 
+    def test_live_install_lists_and_trusts_the_role_hooks(self) -> None:
+        installed = self.run_installer("install")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertEqual(set(self.role_registrations()), {event for event, _ in ROLE_HOOK_PAYLOADS})
+        checked = self.run_installer("check")
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        for name in ("shell-checks", "role-start", "role-prompt", "role-stop", "role-end"):
+            self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
+
+    def test_private_install_replaces_the_live_role_hooks(self) -> None:
+        installed = self.run_installer("install")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        live = self.role_registrations()
+        self.prepare_private_hooks()
+        private = self.role_registrations()
+        self.assertEqual(set(private), set(live))
+        for command in private.values():
+            self.assertNotIn("directors", command)
+
+    def role_hook_payload(self, event: str, session: str) -> dict[str, object]:
+        return {"session_id": session, "cwd": str(self.root), **dict(ROLE_HOOK_PAYLOADS)[event]}
+
+    def test_live_role_hooks_do_nothing_for_a_session_that_is_not_a_live_director(self) -> None:
+        from scripts.hooks import hook_dispatch
+        from scripts.hooks.test_stop_direct_continue import SESSION, director_stop_fixture
+
+        self.link_scripts()
+        installed = self.run_installer("install")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        _ = self.environment.pop("UNIT_TEAM_ROLE", None)
+        commands = self.role_registrations()
+        with director_stop_fixture() as fixture:
+            environment = {**fixture.environment, "HOME": str(self.home), "HERDR_AGENT_PANE": "1",
+                           "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
+            director = staff.StaffRow(staff.StaffId(SESSION), "showrunner", "director", staff.StaffRoot(),
+                                      current_session=staff.StaffId(SESSION), run=staff.OpenRun(fixture.run))
+            receipt = hook_dispatch.codex_stop_directory(self.root / "pause/codex-stops", SESSION) / "receipt"
+            receipt.parent.mkdir(parents=True)
+            _ = receipt.write_text("earlier turn\n")
+
+            def state() -> dict[Path, bytes]:
+                return {path: path.read_bytes() for folder in (fixture.root, self.root / "pause", self.root / "state")
+                        for path in folder.rglob("*") if path.is_file()}
+
+            python = self.root / "recording-python"
+            started = self.root / "python-started"
+            _ = python.write_text(f"#!/bin/sh\n: > {shlex.quote(str(started))}\nexit 1\n")
+            python.chmod(0o755)
+            for session_kind, rows, extra in (
+                ("worker launch", (director,), {"UNIT_TEAM_ROLE": "impl", "CLAUDE_PYTHON": str(python)}),
+                ("no launch of ours", (director,), {"HERDR_AGENT_PANE": "", "CLAUDE_PYTHON": str(python)}),
+                ("worker row", (replace(director, kind="worker", run=staff.NoRun(),
+                                        role=staff.KnownWorkerRole("impl")),), {}),
+                ("test unit", (replace(director, kind="test_unit", unit_type=staff.UnitDetails("direct")),), {}),
+                ("test showrunner", (replace(director, kind="test_showrunner"),), {}),
+                ("no staff row", (), {}),
+            ):
+                _ = fixture.staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}))
+                before = state()
+                for event, _ in ROLE_HOOK_PAYLOADS:
+                    if "CLAUDE_PYTHON" in extra:
+                        # A warm command gets the Python of the hook server, not the recording one.
+                        self.cold_commands.discard(commands[event])
+                    with self.subTest(session=session_kind, event=event):
+                        result = self.replay_hook(commands[event], self.role_hook_payload(event, SESSION),
+                                                  environment={**environment, **extra})
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                        self.assertEqual(state(), before)
+            self.assertFalse(started.exists())
+
+    def test_live_role_hooks_help_a_unit_and_a_showrunner(self) -> None:
+        from scripts.hooks import hook_dispatch
+        from scripts.hooks.test_stop_direct_continue import SESSION, director_stop_fixture
+
+        self.link_scripts()
+        installed = self.run_installer("install")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        _ = self.environment.pop("UNIT_TEAM_ROLE", None)
+        commands = self.role_registrations()
+        for kind, role_text in (("unit", "commands/unit/direct.md"), ("showrunner", "commands/showrunner/produce.md")):
+            with director_stop_fixture() as fixture:
+                environment = {**fixture.environment, "HOME": str(self.home), "HERDR_ENV": "0", "HERDR_AGENT_PANE": "1",
+                               "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
+                if kind == "unit":
+                    fixture.set_unit_type("direct")
+                results = {event: self.replay_hook(commands[event], self.role_hook_payload(event, SESSION),
+                                                   environment=environment)
+                           for event in ("codex_role_start", "codex_pre_tool_use", "codex_stop")}
+                for event, result in results.items():
+                    with self.subTest(kind=kind, event=event):
+                        self.assertEqual((result.returncode, result.stderr), (0, ""))
+                with self.subTest(kind=kind, help="role text"):
+                    self.assertIn(role_text, self.hook_context(results["codex_role_start"].stdout))
+                with self.subTest(kind=kind, help="git stash"):
+                    output = cast(dict[str, dict[str, str]],
+                                  json.loads(results["codex_pre_tool_use"].stdout))["hookSpecificOutput"]
+                    self.assertEqual(output["permissionDecision"], "deny")
+                    self.assertIn("git stash", output["permissionDecisionReason"])
+                with self.subTest(kind=kind, help="wait record"):
+                    self.assertIn("WaitingForUser", (fixture.run / "turn_wait.json").read_text())
+                with self.subTest(kind=kind, help="session end"):
+                    receipts = hook_dispatch.codex_stop_directory(self.root / "pause/codex-stops", SESSION)
+                    self.assertTrue(receipts.is_dir())
+                    ended = self.replay_hook(commands["codex_session_end"],
+                                             self.role_hook_payload("codex_session_end", SESSION), environment=environment)
+                    self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, "", ""))
+                    self.assertFalse(receipts.exists())
+
     def test_transcript_guard_denies_a_conversation_file_change_by_shell_or_patch(self) -> None:
         self.prepare_private_hooks()
         path = "~/.claude/projects/project/session.jsonl"
@@ -1232,6 +1375,63 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                     entry = pane_launch.read_strict(Path(environment["HERDR_PANE_RECORD_DIR"]) / f"{host}.json")[pane]
                     self.assertEqual((entry.get("session_id"), entry.get("pid"), entry.get("proc_start")),
                                      (session, owner, session_records.process_start(owner)))
+
+    def test_live_role_start_gives_the_staff_row_the_new_thread_of_its_pane(self) -> None:
+        from scripts.herdr import pane_launch
+        from scripts.hooks.test_stop_direct_continue import SESSION, director_stop_fixture
+        from scripts.message import session_records
+        from scripts.agents.remote import local_machine
+        from scripts.production import fake_unit_host, staff
+
+        self.link_scripts()
+        installed = self.run_installer("install")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        _ = self.environment.pop("UNIT_TEAM_ROLE", None)
+        hook = self.role_registrations()["codex_role_start"]
+        host, pane, owner, shell = "live-role", "w1:p1", os.getpid(), 998070
+        driver = """
+import os, sys
+from scripts.production import fake_unit_host
+fake_unit_host.process(os.environ, os.getpid(), os.getppid(), ["dispatcher"], {})
+os.execl("/bin/sh", "sh", "-c", sys.argv[1])
+"""
+        for source, mark in (("clear", {"STAFF_ID": SESSION}), ("startup", {})):
+            with self.subTest(source=source, mark=mark), director_stop_fixture() as fixture:
+                thread = fixture_runtime_id(f"new-thread-{source}")
+                environment = {**self.environment, **fixture.environment, **fake_unit_host.environment(self.root),
+                               "HOME": str(self.home), "PATH": os.environ["PATH"], "HERDR_ENV": "1",
+                               "HERDR_SESSION": host, "HERDR_PANE_ID": pane, "HERDR_AGENT_PANE": "1", **mark,
+                               "HERDR_PANE_RECORD_DIR": str(self.root / "panes"),
+                               "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
+                launch = ["codex", "--no-daemon"]
+                fake_unit_host.process(environment, owner, shell, launch, {}, started="12345")
+                info = {"shell_pid": shell, "foreground_process_group_id": owner,
+                        "foreground_processes": [{"pid": owner, "argv": launch}]}
+                _ = Path(environment["FAKE_HERDR_RESPONSES"]).write_text(json.dumps({
+                    f"--session {host} pane process-info --pane {pane}": {
+                        "code": 0, "stdout": json.dumps({"result": {"process_info": info}})},
+                    f"--session {host} pane list": {"code": 0, "stdout": json.dumps({"result": {"panes": [
+                        {"pane_id": pane, "agent_session": {"kind": "id", "value": thread}}]}})},
+                }))
+                staffed = cast(dict[str, list[dict[str, object]]], json.loads(fixture.staff_file.read_text()))
+                staffed["rows"][0].update(staff.RecordedOwnership(1, "codex", local_machine()).to_json())
+                _ = fixture.staff_file.write_text(json.dumps(staffed))
+                panes = self.root / "panes" / f"{host}.json"
+                panes.parent.mkdir(exist_ok=True)
+                entry = pane_launch.launch(pane, SESSION, str(self.root), {}, launch, kind="codex")
+                entry["pid"], entry["proc_start"] = owner, session_records.process_start(owner) or ""
+                _ = panes.write_text(json.dumps({pane: entry}))
+                result = subprocess.run(
+                    [str(INSTALLER.parents[1] / "lib/py"), "-c", driver, hook],
+                    input=json.dumps({"hook_event_name": "SessionStart", "source": source, "session_id": thread,
+                                      "cwd": str(self.root)}),
+                    env=environment, cwd=self.root, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                    check=False)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                (row,) = cast(dict[str, list[dict[str, object]]], json.loads(fixture.staff_file.read_text()))["rows"]
+                self.assertEqual((row["id"], row["current_session"]), (SESSION, thread))
+                self.assertIn("commands/showrunner/produce.md", self.hook_context(result.stdout))
+                self.assertEqual(pane_launch.read_strict(panes)[pane].get("pid"), owner)
 
     def test_private_codex_prompt_retry_keeps_the_scheduled_source(self) -> None:
         from scripts.hooks import pause_record
@@ -1368,9 +1568,10 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(self.groups("PreCompact"), [COMPACTION_GROUP])
         self.assertIn(f"compaction-marker codex hook: trusted {self.hooks_file}:pre_compact:0:0", result.stdout)
         for event, listed_event, names, key, matcher in (
-            ("UserPromptSubmit", "userPromptSubmit", ("compaction-clear-turn",), "user_prompt_submit", None),
+            ("UserPromptSubmit", "userPromptSubmit", ("compaction-clear-turn", "role-prompt"), "user_prompt_submit", None),
             ("PostCompact", "postCompact", ("compaction-clear-end",), "post_compact", "*"),
-            ("Stop", "stop", ("turn-end",), "stop", None),
+            ("Stop", "stop", ("turn-end", "role-stop"), "stop", None),
+            ("SessionEnd", "sessionEnd", ("role-end",), "session_end", "*"),
         ):
             self.assertEqual(self.groups(event), LIFECYCLE_GROUPS[event])
             for index, name in enumerate(names):
@@ -1380,6 +1581,8 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                              [(matcher, "trusted", True)] * len(names))
         self.assertIn(f"ste codex hook: trusted {self.hooks_file}:session_start:0:0", result.stdout)
         self.assertIn(f"staff-start codex hook: trusted {self.hooks_file}:session_start:2:0", result.stdout)
+        self.assertIn(f"role-start codex hook: trusted {self.hooks_file}:session_start:3:0", result.stdout)
+        self.assertIn(f"shell-checks codex hook: trusted {self.hooks_file}:pre_tool_use:5:0", result.stdout)
         self.assertIn(f"ste-subagent codex hook: trusted {self.hooks_file}:subagent_start:0:0", result.stdout)
         self.assertEqual(self.state()["cwd"], str(self.home))
         self.assertEqual(self.state()["argv"], ["app-server"])
@@ -1421,14 +1624,15 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         result = self.run_installer("install")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.groups("UserPromptSubmit"), [{**group, "hooks": [custom]}, CLEAR_TURN_GROUP])
+        self.assertEqual(self.groups("UserPromptSubmit"), [{**group, "hooks": [custom]}, *LIFECYCLE_GROUPS["UserPromptSubmit"]])
         entries = [entry for entry in self.listed_handlers() if entry["eventName"] == "userPromptSubmit"]
         self.assertEqual([(entry["command"], entry["trustStatus"]) for entry in entries],
-                         [("custom-prompt", "trusted"), (CLEAR_TURN_COMMAND, "trusted")])
+                         [("custom-prompt", "trusted"), (CLEAR_TURN_COMMAND, "trusted"),
+                          (codex_hooks.LIVE_ROLE_HOOKS[2].command, "trusted")])
 
         again = self.run_installer("install")
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
-        self.assertEqual(self.groups("UserPromptSubmit"), [{**group, "hooks": [custom]}, CLEAR_TURN_GROUP])
+        self.assertEqual(self.groups("UserPromptSubmit"), [{**group, "hooks": [custom]}, *LIFECYCLE_GROUPS["UserPromptSubmit"]])
 
     def test_install_keeps_the_hooks_link_and_adds_missing_hooks_to_its_target(self) -> None:
         shared = self.root / "shared"
@@ -1491,7 +1695,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         written = [key for call in writes
                    for edit in cast(list[dict[str, object]], cast(dict[str, object], call["params"])["edits"])
                    for key in cast(dict[str, object], edit["value"])]
-        self.assertEqual(written, [f"{self.hooks_file}:pre_tool_use:{index}:0" for index in range(len(PRE_GROUPS))] + [
+        self.assertEqual(written, [f"{self.hooks_file}:pre_tool_use:{index}:0" for index in range(len(PRE_GROUPS) - 1)] + [
             f"{self.hooks_file}:session_start:0:0", f"{self.hooks_file}:subagent_start:0:0",
             f"{self.hooks_file}:session_start:1:0", f"{self.hooks_file}:session_start:2:0",
             f"{self.hooks_file}:post_tool_use:{len(original)}:0",
@@ -1500,6 +1704,9 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
             f"{self.hooks_file}:stop:0:0",
             f"{self.hooks_file}:post_tool_use:{len(original) + 1}:0",
             f"{self.hooks_file}:post_tool_use:{len(original) + 2}:0",
+            f"{self.hooks_file}:pre_tool_use:{len(PRE_GROUPS) - 1}:0", f"{self.hooks_file}:session_start:3:0",
+            f"{self.hooks_file}:user_prompt_submit:1:0", f"{self.hooks_file}:stop:1:0",
+            f"{self.hooks_file}:session_end:0:0",
         ])
         self.assertEqual(len(self.trust()), len(codex_hooks.HOOKS))
 
@@ -2378,7 +2585,8 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                        "queue-start codex hook: trusted", "staff-start codex hook: trusted", "queue-tools codex hook: trusted",
                        "compaction-marker codex hook: trusted", "compaction-clear-turn codex hook: trusted",
                        "compaction-clear-end codex hook: trusted",
-                       "turn-end codex hook: trusted", "berth-shell codex hook: trusted", "self-edit-watch codex hook: trusted"]
+                       "turn-end codex hook: trusted", "berth-shell codex hook: trusted", "self-edit-watch codex hook: trusted",
+                       *(f"{hook.name} codex hook: trusted" for hook in codex_hooks.LIVE_ROLE_HOOKS)]
 
         trust = self.trust()
         berth_key = next(key for key in trust if key.endswith(":pre_tool_use:0:0"))
@@ -2421,7 +2629,8 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                           "queue-tools codex hook: absent", "compaction-marker codex hook: absent",
                           "compaction-clear-turn codex hook: absent",
                           "compaction-clear-end codex hook: absent", "turn-end codex hook: absent",
-                          "berth-shell codex hook: absent", "self-edit-watch codex hook: absent"])
+                          "berth-shell codex hook: absent", "self-edit-watch codex hook: absent",
+                          *(f"{hook.name} codex hook: absent" for hook in codex_hooks.LIVE_ROLE_HOOKS)])
 
     def test_check_reports_absent_untrusted_modified_and_disabled(self) -> None:
         absent = self.run_installer("check")

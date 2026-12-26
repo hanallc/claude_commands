@@ -246,6 +246,30 @@ with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', 
                 self.assertIs(settings_page.undo_zone(root, again["hold"]), send_hold.UndoResult.UNDONE)
             self.assertEqual(user_zone.configured_zone_name(), before)
 
+    def test_a_refused_zone_change_keeps_the_earlier_undo(self) -> None:
+        before, chosen, refused = "America/New_York", "Asia/Tokyo", "Asia/Ho_Chi_Minh"
+        with TemporaryDirectory() as folder, patch.dict(os.environ, CONF_DIR=folder):
+            root = Path(folder)
+            path = root / "user_zone.conf"
+            _ = path.write_text(f"zone={before}\n")
+
+            def change(name: str, **_options: object) -> zone.ZoneChange:
+                previous = user_zone.configured_zone_name()
+                _ = path.write_text(f"zone={name}\n")
+                return zone.ZoneChange(name, previous, True)
+
+            with patch.object(zone, "change_zone", side_effect=zone.Refusal("The zone did not change.")):
+                with self.assertRaises(zone.Refusal):
+                    _ = settings_page.save_zone(root, refused, 30)
+                self.assertIsNone(settings_page.ZONE_UNDO.read(root))
+            with patch.object(zone, "change_zone", change):
+                saved = settings_page.save_zone(root, chosen, 30)
+            with patch.object(zone, "change_zone", side_effect=OSError("The disk is full.")), self.assertRaises(OSError):
+                _ = settings_page.save_zone(root, refused, 30)
+            with patch.object(zone, "change_zone", change):
+                self.assertIs(settings_page.undo_zone(root, saved["hold"]), send_hold.UndoResult.UNDONE)
+            self.assertEqual(user_zone.configured_zone_name(), before)
+
 
 class TimeZoneMenuTests(TestCase):
     def check_menu(self, probe: bytes, *, current: str = "America/New_York") -> None:

@@ -51,7 +51,7 @@ from scripts.console_text import check as console_text
 from scripts.production import list_exchange, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header, source_paths
-from scripts.lib import urgency
+from scripts.lib import after_locks, urgency
 from scripts.lib.urgency import Urgency, UrgencyError
 from scripts.lib.atomic_file import write_locked_atomic, write_text_atomic
 from scripts.lib.git_exclude import require_untracked_ignored
@@ -951,12 +951,11 @@ def register(production: Production) -> None:
     owner = production.owner
     test_role = is_test_kind(owner.kind)
     claude_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    codex_id = os.environ.get("CODEX_THREAD_ID", "") if test_role else ""
+    codex_id = os.environ.get("CODEX_THREAD_ID", "")
     codex = bool(codex_id and (codex_id == owner.current_session or not claude_id))
     session_id = codex_id if codex else claude_id
     if not session_id:
-        required = "the native session ID" if test_role else "CLAUDE_CODE_SESSION_ID"
-        raise RegistrationFailure("register", f"{required} is required")
+        raise RegistrationFailure("register", "the native session ID is required")
     if codex and (staff.runtime_id() != session_id or owner.current_session != session_id):
         raise RegistrationFailure("register", "the Codex thread does not own this production")
     require_admission(production)
@@ -1208,6 +1207,8 @@ class QuestionRecord:
     answer_words: str = field(default="", compare=False)
     check_owner: Callable[[list_records.ItemOwner], None] | None = field(default=None, compare=False)
     guard_action: QuestionAction | None = field(default=None, compare=False)
+    # An answer that nate gave in a session closes the question with no saved words.
+    closing_action: QuestionAction | None = field(default=None, compare=False)
 
     @property
     def assigned_id(self) -> QuestionId:
@@ -2763,7 +2764,7 @@ def outstanding_lock(outstanding: Path, *, existing_only: bool = False, wait: bo
             raise
         yield
         return
-    with stream as lock:
+    with after_locks.lock_scope(), stream as lock:
         wait = wait and not record_store.holds_list_lock()
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
@@ -3511,7 +3512,7 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
                 save_history = None if history is None else lambda: history(path, current.item, now)
                 saved = replace(current, status="closed" if close else current.status,
                                 guard_action=action if protect_followup else None, answer_words=answer_words,
-                                delivery_id=selected.delivery_id)
+                                closing_action=action if close else None, delivery_id=selected.delivery_id)
                 # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
@@ -4388,8 +4389,15 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
 ASK_DESCRIPTION = "File a question for the user. Write its parts as ~/.claude/docs/question_template.md says."
 
 
-@admitted
 def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("questions", "open", "next", "mark-important", "ask", "answer", "withdraw", "reply", "questions-table"):
+        return staff.record_command(__file__, argv, _local_main)
+    return _local_main(argv)
+
+
+@admitted
+def _local_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("prompt", "delivery"):
@@ -4437,7 +4445,7 @@ def main() -> int:
             _ = subcommand.add_argument("--unit", default="", help="the asking unit's staff id; without --production, select its parent")
             _ = subcommand.add_argument("--urgency", default="", help="user, blocks, soon (with --due), normal or later")
             _ = subcommand.add_argument("--due", default="")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     action = cast(str, args.action)
     try:
         if action in ("prompt", "delivery"):
