@@ -459,8 +459,7 @@ def page_screenshot(firefox: str, render_url: str, capture: new_item_dialog.Live
         output = profile.folder / "page.png"
         run_process_group([firefox, "--headless", "--no-remote", "--profile", str(profile.folder),
                            "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), render_url],
-                          timeout=conf.read("review_links").whole("page_capture.limit_seconds"),
-                          pass_fds=(profile.lock,)).check_returncode()
+                          timeout=PAGE_CAPTURE_FIREFOX_SECONDS, pass_fds=(profile.lock,)).check_returncode()
         try:
             with output.open("rb") as stream:
                 image = stream.read(limit + 1)
@@ -484,6 +483,7 @@ def page_capture_failure(error: OSError | subprocess.SubprocessError) -> str:
             return type(error).__name__
 
 
+PAGE_CAPTURE_FIREFOX_SECONDS = 15
 PAGE_CAPTURE_TTL_SECONDS = 600
 PAGE_CAPTURE_PREVIEW_SECONDS = 20
 PAGE_CAPTURE_FOLDER = ".review-link-page-captures"

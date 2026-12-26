@@ -135,10 +135,6 @@ new_item.max_capture_width=4096
 new_item.max_capture_height=2160
 # whole: 1..8
 page_capture.max_active=8
-
-# Limit the time in seconds for Firefox to take one page screenshot.
-# whole: 1..120
-page_capture.limit_seconds=15
 """,
         "console": """# range: 0..120
 status.round_trip_limit_seconds=1

@@ -1427,7 +1427,7 @@ The capture key belongs to the browser draft, even when The List saves a differe
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.
 Firefox makes the picture with a new profile folder in the normal temporary folder (`capture_profile.py`).
-Firefox waits for its profile writes. A busy disk can delay the picture past `page_capture.limit_seconds` (15 seconds by default).
+Firefox waits for its profile writes. A busy disk can delay the picture past the 15-second limit.
 If the capture fails after Send, the item shows the saved reason under **Attachments**.
 The server removes the folder after each picture. The server and Firefox hold a lock on it.
 The next picture removes a folder that a stopped server left in the temporary folder, but only when no program holds its lock.
@@ -1480,7 +1480,7 @@ The **Address** row shows one line with an ellipsis when the address is too long
 The cell tooltip and the Send request contain the full address.
 The dialog shows Error lines and Script errors when the page has errors.
 
-The `new_item.*` and `page_capture.*` keys in `config/review_links.conf` set the New item limits.
+The `new_item.*` keys and `page_capture.max_active` in `config/review_links.conf` set the New item limits.
 `new_item.max_capture_bytes` limits each gzip snapshot to 5 MiB by default.
 `new_item.max_capture_document_bytes` limits each decoded snapshot to 32 MiB by default.
 A new Send uses the live values.

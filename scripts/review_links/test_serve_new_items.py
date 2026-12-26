@@ -58,7 +58,7 @@ from scripts.review_links import (
     list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
     serve, settings_page, studio_page, workflow_page,
 )
-from scripts.lib import atomic_file, conf, live_settings, user_zone, zone
+from scripts.lib import atomic_file, conf, live_settings, machines, user_zone, zone
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -5213,9 +5213,8 @@ addEventListener('DOMContentLoaded', async () => {
         prefix = "There is no screenshot of the page that you sent this from."
         workers: list[Callable[[], None]] = []
 
-        configuration = conf.path("review_links")
-        self.addCleanup(configuration.write_bytes, configuration.read_bytes())
-        _ = write_config_fixture(configuration, "page_capture.limit_seconds=7\n")
+        _ = write_config_fixture(conf.path("machines"))
+        machine = machines.this_machine()
 
         def timeout(command: Sequence[str], **options: object) -> None:
             limit = options["timeout"]
@@ -5251,12 +5250,12 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(capture_profile, "remove_left_profiles")):
             for failure, reason in (
                     ("off", ""), ("before Send", ""),
-                    ("before bind", "Firefox on natedev stopped with an error."),
-                    ("timeout", "natedev did not finish it in 7 seconds."),
-                    ("error", "Firefox on natedev stopped with an error."),
+                    ("before bind", f"Firefox on {machine} stopped with an error."),
+                    ("timeout", f"{machine} did not finish it in 7 seconds."),
+                    ("error", f"Firefox on {machine} stopped with an error."),
                     ("queue", "Too many screenshots waited before it."),
-                    ("missing", "The screenshot program did not start on natedev."),
-                    ("no PNG", "Firefox on natedev gave no usable screenshot."),
+                    ("missing", f"The screenshot program did not start on {machine}."),
+                    ("no PNG", f"Firefox on {machine} gave no usable screenshot."),
                     ("full", "Too many screenshots were open at that time.")):
                 with self.subTest(failure=failure), patch.object(
                         shutil, "which", return_value=None, side_effect=None if failure == "missing" else fake_firefox):
@@ -5299,7 +5298,8 @@ addEventListener('DOMContentLoaded', async () => {
                         else:
                             errors = {"timeout": timeout,
                                       "error": subprocess.CalledProcessError(1, "firefox")}
-                            with patch.object(serve, "run_process_group", side_effect=errors.get(failure)):
+                            with (patch.object(serve, "run_process_group", side_effect=errors.get(failure)),
+                                  patch.object(serve, "PAGE_CAPTURE_FIREFOX_SECONDS", 7) if failure == "timeout" else nullcontext()):
                                 run()
                         if failure == "timeout":
                             with self.subTest(check="Studio versions"):

@@ -12,6 +12,7 @@ from enum import StrEnum
 from hashlib import sha256
 from itertools import pairwise
 
+from scripts.lib import machines
 from scripts.production import list_records, record_store, staff
 from scripts.review_links import form_nonce
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlinks
@@ -32,17 +33,17 @@ class ScreenshotFailure(StrEnum):
     def sentence(self, seconds: int) -> str:
         match self:
             case ScreenshotFailure.TIMEOUT:
-                return f"natedev did not finish it in {seconds} seconds."
+                return f"{machines.this_machine()} did not finish it in {seconds} seconds."
             case ScreenshotFailure.FIREFOX:
-                return "Firefox on natedev stopped with an error."
+                return f"Firefox on {machines.this_machine()} stopped with an error."
             case ScreenshotFailure.QUEUE:
                 return "Too many screenshots waited before it."
             case ScreenshotFailure.FULL:
                 return "Too many screenshots were open at that time."
             case ScreenshotFailure.START:
-                return "The screenshot program did not start on natedev."
+                return f"The screenshot program did not start on {machines.this_machine()}."
             case ScreenshotFailure.OUTPUT:
-                return "Firefox on natedev gave no usable screenshot."
+                return f"Firefox on {machines.this_machine()} gave no usable screenshot."
             case ScreenshotFailure.UNKNOWN:
                 return ""
 
