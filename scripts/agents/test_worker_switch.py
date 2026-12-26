@@ -24,7 +24,7 @@ from unittest.mock import Mock, PropertyMock, patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts
-from scripts.agents import detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
+from scripts.agents import detached_results, detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader, pass_notices, turn_end, worker_panes
@@ -2082,8 +2082,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertTrue(progress_history.record_worker_park(run, source.id, instance, instance, launch=launch))
             with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
                 assert isinstance(hold, worker_panes.WorkerLockHold)
-                reason = detached_runs.resume_result_worker(self.current(source), hold, run,
-                                                            detached_runs.ResultSubmissionPass(instance, instance))
+                reason = detached_results.resume_result_worker(self.current(source), hold, run,
+                                                            detached_results.ResultSubmissionPass(instance, instance))
             self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.id}`")
             # The park marker stays, so the next restore still finds the parked pass.
             self.assertTrue(progress_history.parked_worker_pass(self.task(source)))

@@ -571,6 +571,9 @@ class ChangeMoveTests(ListPageFixture):
             self.assertIn(f"change_page.py answer-question --item {KEY} --question {tag} ", text)
             sent.append((target.id, tag))
 
+        def without_a_verdict(closing: r.ListItem, _: str) -> r.ListItem:
+            return closing
+
         page = change_page.ReviewPage(self.path, doc, ("C1",), "")
         status = change_page.DeliveryStatus(self.root / "reviews")
         with (patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent), "REVIEW_LINKS_ROOT": str(status.root)}),
@@ -593,8 +596,8 @@ class ChangeMoveTests(ListPageFixture):
                     asked = status.ask(page, "C1", f"Which {end} is next?")
                     assert isinstance(asked, change_page.QuestionDelivery)
                     if case == "closed while a question waits" and end == "answer":
-                        # The close gives the change its verdict. A failed verdict write leaves the question open.
-                        with patch.object(change_review, "record_close_verdicts"):
+                        # The close gives the change its verdict. Here the change has none, as after a link to a Closed item.
+                        with patch.object(change_review, "with_close_verdicts", side_effect=without_a_verdict):
                             _ = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
                     current = r.load(MORTY.id, item.id)
                     assert current.conversation is not None
@@ -816,6 +819,8 @@ class ChangeMoveTests(ListPageFixture):
             ("staff note before the reply", (feedback, log(1, OWNER.name, "Checked."), reply), {}, answered),
             ("two replies", (feedback, log(1, OWNER.name, "Answer: Wait."), reply), {}, closed),
             ("next entry of nate", (feedback, log(1, "nate", "works"), reply), {}, closed),
+            ("next entry recorded for nate",
+             (feedback, log(1, review_events.RECORDED_ANSWER_PREFIX + OWNER.name, "works"), reply), {}, closed),
             ("reply with a request", (feedback, replace(reply, feedback_request_id="answer:other")), {}, closed),
             ("reply of the slot", (log(-1, "nate", "question: " + QUESTION), feedback, reply), slot, closed))
         for case, events, question, expected in cases:

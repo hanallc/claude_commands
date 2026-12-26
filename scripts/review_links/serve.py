@@ -1922,15 +1922,19 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 
 
 def inherit_studio_page(cache: studio_cache.StudioPageCache) -> None:
-    """Take the start page that a restart passed on. A page load does not wait then, so the start jobs wait."""
+    """Take the start page that a restart passed on. A page load does not wait then, so the start jobs wait.
+    Without this page, a page load waits for the first render, so only the later jobs wait."""
     descriptor = os.environ.pop(STUDIO_PAGE_FD, None)
-    if descriptor is None:
-        return
-    try:
-        cache.inherit_page(int(descriptor))
+    if descriptor is not None:
+        try:
+            cache.inherit_page(int(descriptor))
+            cache.readers.start_order.hold()
+            return
+        except (OSError, ValueError, KeyError) as error:
+            print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
+    if cache.warm_start:
+        cache.readers.start_order.need(StartJob.REVIEW, StartJob.STUDIO)
         cache.readers.start_order.hold()
-    except (OSError, ValueError, KeyError) as error:
-        print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
 
 
 def save_read_rows() -> None:

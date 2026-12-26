@@ -31,7 +31,8 @@ from scripts.style import style_ledger
 from scripts.style.approved_renames import AppliedInCode
 
 
-from scripts.style.ledger_test_support import (remove_generation_schema, LedgerTestCase, LedgerStatus, PARENT_FILE, style_unit_id)
+from scripts.style.ledger_test_support import (LEDGER_GUARDS, remove_generation_schema, remove_ledger_guards, LedgerTestCase,
+                                               LedgerStatus, PARENT_FILE, style_unit_id)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct import phase_reservation, recorder_state
 from scripts.lib import berth_board, unit_runs
@@ -1601,6 +1602,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         database = ledger.database
         ledger.close()
         with closing(sqlite3.connect(database)) as connection:
+            _ = remove_ledger_guards(connection, *LEDGER_GUARDS)
             _ = connection.execute("ALTER TABLE tickets DROP COLUMN cells")
             _ = connection.execute("ALTER TABLE judgments DROP COLUMN declared_scope")
             _ = connection.execute("ALTER TABLE judgments DROP COLUMN read_files")

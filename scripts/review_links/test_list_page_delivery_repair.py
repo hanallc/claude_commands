@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+import time
 import unittest
 from concurrent.futures import Future
 from typing import cast
@@ -139,6 +140,36 @@ class ListPageDeliveryTests(ListPageFixture):
             self.assertIs(self.studio_evaluate(
                 f'Boolean(recordDetails({row}).querySelector(\'[value="not works"]\')?.getClientRects().length)'
             ), True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_page_reloads_for_a_new_script_while_a_not_fixed_waits_for_its_delivery(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        release = threading.Event()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            if recipient == OWNER.id and "Not fixed for item" in message:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                # Words in a form stop a reload.
+                _ = self.studio_evaluate("""repairForm().elements.words.value='';
+repairForm().elements.words.dispatchEvent(new Event('input'));
+repairButton().click()""")
+                self.studio_wait("repairStatus()==='Saved. Delivery is pending.'")
+                browser = self.chrome()
+                browser.loaded.clear()
+                _ = self.studio_evaluate("""document.querySelector('[data-page-status]').dataset.scriptVersion='older-script';
+document.dispatchEvent(new Event('review-item-saved'))""")
+                deadline = time.monotonic() + 20
+                while not browser.loaded:
+                    _ = browser.read(deadline)
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_late_undo_reports_pending_until_confirmation(self) -> None:
