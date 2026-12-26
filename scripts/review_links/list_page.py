@@ -13290,7 +13290,7 @@ function bindFeedbackForm(form,view=tableView){
     const detail=recordDetails(row);
     const current=detail?.querySelector('[data-feedback-form]');
     if(current!==form) current?.clearSentWords?.(stamp,sent);
-    detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
+    removeRecordDraftCopy(detail);
    }
   };
   const clearSavedDraft=(stamp,sent)=>{
@@ -14550,7 +14550,7 @@ function clearSavedWords(key,record){
   const form=detail?.querySelector('[data-feedback-form]');
   form?.clearSentWords?.(undefined,sent);
   notice ??= form?.querySelector('[data-send-status]');
-  if(clear) detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
+  if(clear) removeRecordDraftCopy(detail);
  }
  if(!clear) return;
  drafts.set(key,{...draft,words:'',requestId:undefined});
@@ -16184,7 +16184,9 @@ function listOverlayView(item,source){
   deliveryRequest:()=>null,
   settled:()=>Promise.resolve(),
   rowSettled:()=>Promise.resolve(),
-  showDraftCopy:()=>{},
+  showDraftCopy:(words,editable)=>{
+   if(current()) showRecordDraftCopy(recordDetails(item),words,editable);
+  },
  };
 }
 

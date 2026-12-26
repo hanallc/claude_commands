@@ -468,6 +468,21 @@ function openRecordOverlay(item,close){
  toggle.addEventListener('click',close);
 }
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
+function recordDraftCopy(detail){
+ return detail?.querySelector(':scope>label>[data-review-draft]');
+}
+function removeRecordDraftCopy(detail){
+ recordDraftCopy(detail)?.parentElement.remove();
+}
+function showRecordDraftCopy(detail,words,editable){
+ if(!words || editable) return removeRecordDraftCopy(detail);
+ const copy=recordDraftCopy(detail);
+ if(copy){copy.value=words;return;}
+ const label=document.createElement('label'),field=document.createElement('textarea');
+ label.textContent='Your unsaved words';
+ field.value=words;field.readOnly=true;field.dataset.reviewDraft='';
+ label.append(field);detail.append(label);
+}
 function actionNoticeStatus(item,questionKey){
  const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
   '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status],[data-agent-reply="'+CSS.escape(questionKey)+'"] [role=alert]';
@@ -1016,11 +1031,7 @@ function savedItemError(request){
  drawDetailStatus();
 }
 function showDraftCopy(words,editable){
- if(!words || editable || viewDetail.querySelector('[data-review-draft]')) return;
- const label=document.createElement('label'),field=document.createElement('textarea');
- label.textContent='Your unsaved words';
- field.value=words;field.readOnly=true;field.dataset.reviewDraft='';
- label.append(field);viewDetail.append(label);
+ showRecordDraftCopy(viewDetail,words,editable);
 }
 function returnItemDetail(){
  if(!openItem) return;

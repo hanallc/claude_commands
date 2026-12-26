@@ -1290,6 +1290,49 @@ const savedStudioTop=""", 1)
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_overlay_shows_one_draft_without_a_text_box_after_refusal(self) -> None:
+        source = self.add("Open the related item", number=1)
+        _ = self.add("Check the result", number=2)
+        self.add_after(source, 2)
+        self.browser_action_sequence(r"""
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const openWindow=()=>recordDetails(row).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const listed=document.querySelector('[data-list-item][data-number="2"]');
+ const words='Keep my words.';
+ const reviewWords='Keep the Review words.';
+ const checkCopy=when=>{
+  const review=overlay.querySelector('[data-unsaved-review-key] textarea');
+  check(review?.value===reviewWords,when+' keeps the Review words. Found '+review?.value);
+  const copies=recordDetails(overlay.querySelector('[data-list-item]')).querySelectorAll(':scope>label>[data-review-draft]');
+  check(copies.length===1,when+' shows one draft copy. Found '+copies.length+'.');
+  const field=copies[0];
+  check(field?.readOnly && field.value===words && field.getClientRects().length &&
+   field.closest('label')?.textContent==='Your unsaved words',when+' shows the returned words in a read-only field.');
+ };
+ openWindow();
+ await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+ const target=overlay.querySelector('[data-feedback-form]');
+ target.elements.words.value=words;
+ target.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell',target);
+ const detail=recordDetails(listed);
+ detail.querySelector('[data-feedback-form]').remove();
+ reviewDrafts.set('review',{edit:{draft:{feedback:reviewWords}}});
+ showReviewDraftNotice('review',detail.querySelector('[data-list-item-content]'));
+ // Include the field value in the HTML of the reply.
+ const notice=detail.querySelector('[data-unsaved-review-key] textarea');
+ notice.defaultValue=notice.value;
+ readback=key=>({...itemSnapshots.get(key),detail_revision:'replacement',detail_html:detail.innerHTML});
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!target.isConnected && overlay.querySelector('[data-list-item-content]'));
+ checkCopy('The refusal');
+ document.querySelector('[data-list-review-dialog] [data-close]').click();
+ openWindow();
+ await waitForAction(()=>overlay.querySelector('[data-list-item-content]'));
+ checkCopy('The reopened window');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_item_window_action_changes_the_list_row(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         source = self.add("Open the related item", number=1)
