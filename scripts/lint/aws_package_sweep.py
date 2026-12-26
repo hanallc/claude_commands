@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -40,7 +40,8 @@ def check_package(path: Path, cache: Path, cutoff: float) -> Generator[
 
 
 def package_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float,
-                 stop_requested: Callable[[], bool]) -> list[removal_guard.ListedEntry]:
+                 stop_requested: Callable[[], bool], timing: AbstractContextManager[None],
+                 ) -> list[removal_guard.ListedEntry]:
     rows: list[removal_guard.ListedEntry] = []
     try:
         cache = cache_folder()
@@ -51,23 +52,24 @@ def package_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutof
     except (OSError, ValueError) as error:
         picture_sweep.print_error(removal_guard.single_line(error), LABEL)
         return rows
-    for name in names:
-        if stop_requested():
-            break
-        if not KEY.fullmatch(name):
-            continue
-        path = cache / name
-        try:
-            with check_package(path, cache, cutoff) as (_, found, _):
-                if isinstance(plan, removal_guard.RemovalList):
-                    _ = plan.add_reviewed(path, found.size, REASON, found.fingerprint)
-                    rows.append(plan.rows[path])
-                else:
-                    print(f"kept for a manual removal list: {path} (sweep, {REASON})")
-        except (removal_guard.ChangedEntry, removal_guard.Refused):
-            continue
-        except (OSError, ValueError) as error:
-            print(f"kept {str(path)!r}: {removal_guard.single_line(error)}")
+    with timing:
+        for name in names:
+            if stop_requested():
+                break
+            if not KEY.fullmatch(name):
+                continue
+            path = cache / name
+            try:
+                with check_package(path, cache, cutoff) as (_, found, _):
+                    if isinstance(plan, removal_guard.RemovalList):
+                        _ = plan.add_reviewed(path, found.size, REASON, found.fingerprint)
+                        rows.append(plan.rows[path])
+                    else:
+                        print(f"kept for a manual removal list: {path} (sweep, {REASON})")
+            except (removal_guard.ChangedEntry, removal_guard.Refused):
+                continue
+            except (OSError, ValueError) as error:
+                print(f"kept {str(path)!r}: {removal_guard.single_line(error)}")
     return rows
 
 

@@ -7975,8 +7975,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     if sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
         pictures = picture_sweep.picture_rows(plan, stop_requested, steps.step("pictures"))
         if not stop_requested():
-            with steps.step("AWS packages"):
-                packages = aws_package_sweep.package_rows(plan, cutoff, stop_requested)
+            packages = aws_package_sweep.package_rows(plan, cutoff, stop_requested, steps.step("AWS packages"))
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
     # Their build folders go with them, so the judgment below does not list these folders.
     status = end_finished_worktrees(plan, scope, steps, removing=removing)
