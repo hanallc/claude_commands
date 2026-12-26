@@ -101,8 +101,16 @@ def started_review_server(address: tuple[str, int], root: Path, *,
         with patch.object(serve, "threading", wraps=threading, Thread=StartupRecoveryThread):
             server = ReviewLinksTestServer(address, root, initialize_review=initialize_review)
         with server:
-            for worker in startup_workers:
-                worker.join(TEST_HANG_GUARD_SECS)
-                if worker.is_alive():
-                    raise AssertionError("Startup recovery did not finish.")
+            if any(worker.is_alive() for worker in startup_workers):
+                # Recovery posts stored sends to this server. The caller starts its own listener after the yield.
+                listener = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                listener.start()
+                try:
+                    for worker in startup_workers:
+                        worker.join(TEST_HANG_GUARD_SECS)
+                        if worker.is_alive():
+                            raise AssertionError("Startup recovery did not finish.")
+                finally:
+                    server.shutdown()
+                    listener.join()
             yield server

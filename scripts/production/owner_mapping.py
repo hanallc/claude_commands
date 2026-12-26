@@ -46,6 +46,7 @@ class Entry:
     phase: str = ""
     plan: str = ""
     done: bool = False
+    no_status: bool = False
 
 
 class NotReviewed(Enum):
@@ -394,12 +395,12 @@ def read_sources(owner: staff.StaffRow, *, plans: tuple[Path, ...] = (), add_ons
     occurrences: Counter[str] = Counter()
 
     def add(source: Source, path: Path, order: int, words: str, after: str = "", *,
-            phase: str = "", plan: str = "", done: bool = False) -> str:
+            phase: str = "", plan: str = "", done: bool = False, no_status: bool = False) -> str:
         identity = json.dumps([source, str(path), phase, words, after, done])
         occurrences[identity] += 1
         digest = hashlib.sha256(f"{identity}/{occurrences[identity]}".encode()).hexdigest()
         key = f"{source}-{digest[:8]}"
-        entries.append(Entry(key, source, path, order, words, after, phase, plan, done))
+        entries.append(Entry(key, source, path, order, words, after, phase, plan, done, no_status))
         return key
 
     queue = unit_queue.state_path(owner.id)
@@ -423,10 +424,10 @@ def read_sources(owner: staff.StaffRow, *, plans: tuple[Path, ...] = (), add_ons
             absent.append(path)
             continue
         text = path.read_text()
-        phases = plan_history.plan_phase_details(path).phases
+        phases, open_sections, no_status = plan_history.owner_move_phases(text)
         done_ids.update((path, phase["id"]) for phase in phases if phase["done"])
         standing = _standing(text)
-        if not any(not phase["done"] for phase in phases) and not standing:
+        if not open_sections and not standing:
             continue
         title = re.search(r"^#\s+(.+)$", text, re.MULTILINE)
         plan = add(Source.PLAN, path, 1, title[1].strip() if title else path.stem)
@@ -439,7 +440,8 @@ def read_sources(owner: staff.StaffRow, *, plans: tuple[Path, ...] = (), add_ons
                 after = ", ".join(deps)
                 if condition:
                     after = (after + "; " if after else "") + f"Waits for {condition.rstrip(' .')}"
-                _ = add(Source.PHASE, path, order, phase["title"], after, phase=phase["id"], plan=plan)
+                _ = add(Source.PHASE, path, order, phase["title"], after, phase=phase["id"], plan=plan,
+                        no_status=phase["id"] in no_status)
         sibling = path.with_name(re.sub(r"[^a-z0-9]+", "-", path.stem.lower()).strip("-") + "-next.md")
         if sibling in siblings:
             continue
@@ -647,7 +649,8 @@ def _show(mapping: OwnerMapping) -> None:
         outcome = result.value if isinstance(result, NotReviewed) else str(result)
         after = f" (after {entry.after})" if entry.after else ""
         words = " ".join((entry.words + after).split())
-        print(f"{entry.key} | {mark_text} | {outcome} | {words}")
+        note = " (no status, read as open)" if entry.no_status else ""
+        print(f"{entry.key} | {mark_text} | {outcome} | {words}{note}")
     for path in mapping.absent:
         print(f"not found | {path}")
     for item in mapping.unit_rows:

@@ -159,11 +159,8 @@ The proof runs only for a tip outside main. The sweep uses it for its list and f
 If HEAD is on main and another tip has only equal changes, the sweep keeps the worktree. `worktrees.py finish` by hand can end it.
 For worktrees, `end_landed`, unit retirement and `make_worktree.sh` do not use this proof.
 
-For numbered copies, the sweep and hand removal use this proof for each unshared HEAD reflog commit and its ancestors.
-Hand removal also checks the unshared ancestors of a HEAD outside `origin/main`.
-The check skips commits that the owner names or that a proof for a descendant covers.
-Equal changes never permit the sweep to remove an idle copy with HEAD outside `origin/main`.
-For hand removal, the owner must still name that HEAD.
+For numbered copies, the sweep and hand removal accept equal changes for HEAD, reflog commits and their ancestors.
+See `copies.md` for the commit check.
 
 ### Settings template copy
 

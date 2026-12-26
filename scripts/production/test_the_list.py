@@ -4113,7 +4113,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual("Keep the length limits:" + limits, REFUSAL_LIMITS + "\n")
                 # One model call for each sent field, and none for the corrected call.
                 self.assertEqual(reader.call_count, fields)
-                self.assertEqual(self.command(*command, "--latest-status", "The fix is in.", "--next-step", "It merges today.")[::2],
+                self.assertEqual(self.command(*command, "--latest-status", four, "--next-step", "It merges today.")[::2],
                                  (0, ""))
                 self.assertEqual(reader.call_count, fields)
 
@@ -4238,19 +4238,57 @@ the_list.fire_scheduled(timedelta(minutes=2))
         refused = review.QuestionReviewFailed("", ("Name the check.",))
         add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
         done = ("--done-when", "The page opens at once.")
-        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
-              patch.object(review, "review_question", return_value=refused)):
-            code, _, errors = self.command(*add, "--title", "Make the page fast", "--next-step", "Check it.", *done)
-            self.assertEqual(code, 1)
-            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
-            code, _, errors = self.command(*add, "--title", "Remove the token row", "--next-step", "You do nothing.")
-            self.assertEqual((code, errors), (0, ""))
-            code, _, errors = self.command(*add, "--title", "Open the page fast", "--next-step", "Check the page.", *done)
-            self.assertEqual((code, errors), (0, ""))
-            # The refusal is used, so the next new item gets its own review.
-            code, _, errors = self.command(*add, "--title", "Show the date", "--next-step", "Check the date.")
-            self.assertEqual(code, 1)
-            self.assertIn("Name the check.", errors)
+        for name, step in (("saved", "You do nothing."), ("refused", "Read /tmp/proof.txt.")):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", return_value=refused) as reader):
+                code, _, errors = self.command(*add, "--title", "Make the page fast", "--next-step", "Check it.", *done)
+                self.assertEqual(code, 1)
+                self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+                self.assertEqual(reader.call_count, 3)
+                with patch.object(the_list, "now", return_value=START + timedelta(minutes=30)):
+                    code, _, errors = self.command(*add, "--title", "Remove the token row", "--next-step", step)
+                    if name == "saved":
+                        self.assertEqual((code, errors), (0, ""))
+                    else:
+                        self.assertEqual(code, 1)
+                        self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+                        code, _, errors = self.command(*add, "--title", "Remove the token row", "--next-step", "Read the proof.")
+                        self.assertEqual((code, errors), (0, ""))
+                    code, _, errors = self.command(*add, "--title", "Open the page fast", "--next-step", "Check the page.",
+                                                   "--done-when", "The page opens in one second.")
+                    self.assertEqual((code, errors), (0, ""))
+                    self.assertEqual(reader.call_count, 3)
+                with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
+                    code, _, errors = self.command(*add, "--title", "Show the date", "--next-step", "Check the date.")
+                self.assertEqual(code, 1)
+                self.assertIn("Name the check.", errors)
+
+    def test_refused_add_settings_expire_but_text_matches_stay(self) -> None:
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--title")
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with self.list_config.open("a", encoding="utf-8") as config:
+            _ = config.write("# whole: 1..1440\nrefused_add.settings_keep_minutes=5\n")
+        for name in ("expired", "old format"):
+            state = self.root / "notify" / name
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(state),
+                                                             "CONF_DIR": str(self.list_config.parent)}),
+                  patch.object(review, "review_question", return_value=refused) as reader):
+                self.assertEqual(self.command(*add, "Fast page")[0], 1)
+                if name == "old format":
+                    record, = (state / "console-refusals/new-items").glob("*/[!.]*")
+                    marks = record.read_text(encoding="utf-8").splitlines()
+                    _ = record.write_text("".join(mark.partition("@")[0] + "\n" for mark in marks), encoding="utf-8")
+                else:
+                    with patch.object(the_list, "now", return_value=START + timedelta(minutes=4)):
+                        self.assertEqual(self.command(*add, "Show the date")[::2], (0, ""))
+                minutes = 5 if name == "expired" else 1
+                with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                    code, _, errors = self.command(*add, "Open the page fast")
+                    self.assertEqual(code, 1)
+                    self.assertIn("Name the check.", errors)
+                    self.assertEqual(self.command("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id,
+                                                  "--title", "Fast page")[::2], (0, ""))
+                    self.assertEqual(reader.call_count, 2)
 
     def test_a_second_item_with_the_same_next_step_keeps_the_refusal_of_the_first(self) -> None:
         """List 2237: two items with the same settings and next step are not one item, so each gets one refusal at most."""
@@ -4258,7 +4296,6 @@ the_list.fire_scheduled(timedelta(minutes=2))
         add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--next-step", "You do nothing.")
         first = (*add, "--title", "Make the page fast", "--latest-status")
         second = (*add, "--title", "Remove the token row", "--latest-status", "The row shows a token.")
-        four = "The row is gone. The alert is gone. The token stays. The page is fast."
         for name, refuse_second in (("saved at once", False), ("refused by a fixed rule", True)):
             with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
                   patch.object(review, "review_question", return_value=refused)):
@@ -4266,17 +4303,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(code, 1)
                 self.assertIn("latest_status: Revise the list field draft. Name the check.", errors)
                 if refuse_second:
-                    code, _, errors = self.command(*second, "--done-when", four)
+                    code, _, errors = self.command(*second, "--done-when", "Read /tmp/proof.txt.")
                     self.assertEqual(code, 1)
-                    self.assertIn("point-at-most-three-sentences", errors)
+                    self.assertIn("omit-file-path: /tmp/proof.txt", errors)
                     self.assertNotIn("Name the check.", errors)
                 code, _, errors = self.command(*second, "--done-when", "The row is gone.")
                 self.assertEqual((code, errors), (0, ""))
                 code, out, errors = self.command(*first, "The page opens after 9 seconds.")
                 self.assertEqual((code, errors), (0, ""))
                 self.assertEqual(list_records.load(MORTY.id, out.strip()).latest_status, "The page opens after 9 seconds.")
-                # Both refusals are used, so a third item gets its own review.
-                code, _, errors = self.command(*add, "--title", "Show the date")
+                with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
+                    code, _, errors = self.command(*add, "--title", "Show the date")
                 self.assertEqual(code, 1)
                 self.assertIn("Name the check.", errors)
 
@@ -4302,7 +4339,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(self.command(*add, "Bug", "--title", "Fast page", *status)[0], 1)
             code, _, errors = self.command(*add, "Task", "--title", "Make the page fast", *status)
             self.assertEqual((code, errors), (0, ""))
-            code, _, errors = self.command(*add, "Bug", "--title", "Show the date", "--latest-status", "The row has no date.")
+            with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
+                code, _, errors = self.command(*add, "Bug", "--title", "Show the date", "--latest-status", "The row has no date.")
             self.assertEqual(code, 1)
             self.assertIn("title: Revise the list field draft. Name the check.", errors)
 
@@ -4311,23 +4349,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
         second = (*add, "--title", "Remove the token row", "--latest-status", "The row shows a token.", "--done-when")
         refused = review.QuestionReviewFailed("", ("Name the check.",))
-        find_refusals = console_text.draft_field_refusals
+        first = (*add, "--title", "Make the page fast")
+        field_key = console_text.draft_field_key
 
-        def find_then_remove(draft: review.QuestionKey) -> list[review.QuestionKey]:
-            found = find_refusals(draft)
-            if found:
-                shutil.rmtree(self.root / "notify" / "console-refusals")
-            return found
+        def remove_before_check(draft: review.QuestionKey, field: str) -> review.QuestionKey:
+            # Save the first item after the second call selects its draft and before it checks the fields.
+            if field == "latest_status":
+                self.assertEqual(self.command(*first)[::2], (0, ""))
+            return field_key(draft, field)
 
-        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
-              patch.object(review, "review_question", return_value=refused)):
-            self.assertEqual(self.command(*add, "--title", "Make the page fast")[0], 1)
-            with patch.object(console_text, "draft_field_refusals", side_effect=find_then_remove):
-                code, _, errors = self.command(*second, "The row is gone. The alert is gone. The token stays. The page is fast.")
-            self.assertEqual(code, 1)
-            self.assertIn("point-at-most-three-sentences", errors)
-            code, _, errors = self.command(*second, "The row is gone.")
-            self.assertEqual((code, errors), (0, ""))
+        for name, done in (("refused", "Read /tmp/proof.txt."), ("saved", "The row is gone.")):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", return_value=refused) as reader):
+                before = len(the_list.records(MORTY.id))
+                self.assertEqual(self.command(*first)[0], 1)
+                with patch.object(console_text, "draft_field_key", side_effect=remove_before_check):
+                    code, _, errors = self.command(*second, done)
+                if name == "refused":
+                    self.assertEqual(code, 1)
+                    self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+                    code, _, errors = self.command(*second, "The row is gone.")
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual(len(the_list.records(MORTY.id)), before + 2)
+                reader.assert_called_once()
 
     def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
         """List 2474: a new item of another unit gets its own review and keeps the refusal of the first item."""
@@ -4366,7 +4410,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         ask = ("ask", item.id, "--kind", "go", "--target", OWNER.id, "--what", "Merge the fix.", "--why")
         add = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id, "--title", "Rename the delay",
                "--next-step")
-        for name, first, second, rule in (("update", (*update, three), (*update, four), "point-at-most-three-sentences"),
+        for name, first, second, rule in (("update", (*update, three), (*update, path), "omit-file-path"),
                                           ("ask", (*ask, three), (*ask, four), "point-at-most-three-sentences"),
                                           ("add", (*add, "Read the delay."), (*add, path), "omit-file-path")):
             with self.subTest(name):
