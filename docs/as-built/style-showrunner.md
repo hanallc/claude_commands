@@ -376,7 +376,7 @@ The Rust extension applies every ledger change on that connection. It can see ch
 It covers the board read, the selector call and publication of its effects.
 A new selection retry for a refused assignment uses the same lock.
 `Ledger.selection_write` holds the ledger write lock during reply verification and the ledger effects.
-A style command on the Mac asks natedev before it takes the ledger write lock. The three exceptions are below: `ticket refuse`, the staff id migration, and the release of a pending Berth claim.
+A style command on the Mac asks natedev before it takes the ledger write lock. The three exceptions are below: `ticket refuse`, the staff id migration, and the check of the Berth claims.
 `Ledger._read_staff_before_lock` reads the staff record before the lock. An approval is also read before the lock.
 `ticket widen` and `ticket refuse` compare the ticket again under the lock. If it changed, they start again.
 This order has two known limits. List 1684 Part 5 closes them in Rust.
@@ -387,13 +387,16 @@ This order has two known limits. List 1684 Part 5 closes them in Rust.
 `ticket refuse` asks under the lock only if its last attempt is the first attempt that needs the answer.
 This is always so with `write.lock_attempts=1`. The value is 3.
 
-`ticket widen` reads its approval before the lock in each attempt, also in the last one.
+`ticket widen` reads its approval before the lock in each attempt that adds paths, also in the last one.
 If the ledger changes during each attempt, it stops with "the ticket changed before widening" and writes nothing. Run it again.
 
 The staff id migration (`migrate_staff_ids`) asks natedev under the lock. A person runs it once for a ledger with old owner names.
 It reads the owners again before it writes, because an old name must not get the id of a different unit.
 
-The release of a pending Berth claim asks natedev under the lock for each open ticket that has no recorded worktree (`_legacy_berth_worktree`).
+The check of the Berth claims asks natedev under the lock for a ticket that has no recorded worktree (`_legacy_berth_worktree`).
+A merge and the release of a pending claim do this check for the open tickets of other units. A merge also does it for its own ticket.
+A merge does the check when the repository has a Berth journal, also when no claim is pending.
+A new assignment records the worktree, so only an old ticket makes this wait.
 An old staff record can hide such a ticket, and Berth can then release its claim.
 
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
