@@ -45,7 +45,7 @@ _ADDRESS_MARKER = re.compile(
 # Allow only complete prose forms. A path or a filename around them keeps the token plain.
 _PROSE_ADDRESS = re.compile(
     r"[\[(]*(?:see:\#\w[\w-]*|\#\w[\w-]*/\#\w[\w-]*)[\])!?.,;:]*", re.IGNORECASE)
-_DIGITS = re.compile(r"[0-9]+")
+_GROUP_ITEM_NUMBER = re.compile(r"[0-9]{3,}+")
 # List 2517: '#' and a word that starts with a letter can name a tag. '&' keeps '&#x27;' out.
 _TAG_REFERENCE = re.compile(r"(?<![\w#&])#(?P<tag>[^\W\d_][\w-]*)")
 _INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
@@ -53,7 +53,7 @@ _FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
 _NON_ITEM_HASH = re.compile(
     r"(?<![\w#&])(?:color|pr|attempt|bug|step|runs?|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
     + r"|(?:github|(?<![.-])[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
-    + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
+    + _FORMATTED_SPACE + r"(?P<hash>#[0-9]++)(?!\w)(?:/(?P<second>#[0-9]++)(?!\w))?",
     re.IGNORECASE,
 )
 _CSS_QUOTED_VALUE = (
@@ -86,10 +86,8 @@ _REFERENCE = re.compile(
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
         | item[ \t]+[0-9]{1,2}[ \t]+of[ \t]+(?:the[ \t]+)?plan\b
         | (?:review|adhoc|queue)[ \t]+item[ \t]+[0-9]{1,2}(?!\w)
-        | (?:review|adhoc|queue)[ \t]+items[ \t]+[0-9]{1,2}(?!\w)
-            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{1,2}(?!\w))*+
-            (?!(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{3})
-        | (?-i:lists?)[ \t]+[0-9]{1,2}(?!\w)
+        | (?-i:lists)\b
+        | (?-i:list)[ \t]+[0-9]{1,2}(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
         | lines?[ \t]+l[0-9]+(?:(?:[ \t]*[-–][ \t]*|[ \t]+to[ \t]+)l?[0-9]+(?!\w)
             |(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)l?[0-9]{1,3}(?!\w))*(?!\w)
@@ -98,8 +96,8 @@ _REFERENCE = re.compile(
         | (?<![:-])[\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+caches?\b
-        | (?:items|lists)[ \t]+(?P<sequence>[0-9]+(?!\w)
-            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+(?!\w|\.[0-9]))+)
+        | (?:items|lists)[ \t]+(?P<sequence>[0-9]++(?!\w)
+            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]++(?!\w|\.[0-9]))++)
         | items[ \t]+(?P<range>[0-9]+(?:[ \t]*[-–][ \t]*|[ \t]+to[ \t]+)[0-9]+)(?!\w|\.[0-9])
         | item[ \t]+(?P<pair>[0-9]+/[0-9]+)(?!\w|\.[0-9])
         | items[ \t]+(?P<single>[0-9]{3,})(?!\w|\.[0-9])
@@ -344,9 +342,14 @@ def _outside_addresses(pattern: re.Pattern[str], text: str, start: int, end: int
 
 def _label_spans(text: str, start: int, end: int, starts_line: bool) -> Iterator[tuple[int, int]]:
     for match in _outside_addresses(_REFERENCE, text, start, end):
-        if match.lastgroup in ("sequence", "range", "pair"):
-            for number in _DIGITS.finditer(text, *match.span(match.lastgroup)):
+        if match.lastgroup == "sequence":
+            for number in _GROUP_ITEM_NUMBER.finditer(text, *match.span("sequence")):
                 yield number.span()
+        elif match.lastgroup in ("range", "pair"):
+            # Match both ends before linking either one.
+            ends = [number.span() for number in _GROUP_ITEM_NUMBER.finditer(text, *match.span(match.lastgroup))]
+            if len(ends) == 2:
+                yield from ends
         elif match["label"] is not None:
             yield match.span("label")
         elif match.lastgroup in ("number", "single"):
@@ -429,7 +432,10 @@ def _references[R](markup: str, find: Callable[[str, TextSegment, int, int], Ite
 def _item_references(markup: str) -> Iterator[ItemReference]:
     excluded: set[int] = set()
     if "#" in markup:
-        excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
+        for context in _NON_ITEM_HASH.finditer(markup):
+            excluded.add(context.start("hash"))
+            if context["second"] is not None:
+                excluded.add(context.start("second"))
         for declaration in _CSS_DECLARATION.finditer(markup):
             if "\n" not in declaration[0] and "\r" not in declaration[0]:
                 excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
