@@ -77,7 +77,8 @@ class CourierUnreadTests(CourierGuardFixture):
         self.assertEqual(self.pushes(), [])
         remove_second()
         ended = [json.dumps({"state": state, "retry_at": None, "messages": [first]}) for state in ("rejected", "uncertain")]
-        for number, content in enumerate([*ended, '{"state":', '{}']):
+        damaged = [json.dumps({"state": state, "retry_at": retry, "messages": [first]}) for state, retry in (("", None), ("rejected", ""))]
+        for number, content in enumerate([*ended, *damaged, '{"state":', '{}']):
             with self.subTest(content=content):
                 _ = claim.write_text(content)
                 self.assertEqual(self.pushes(), [])

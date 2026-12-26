@@ -10,6 +10,7 @@ try:
 except FileNotFoundError:
     pass
 
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
@@ -31,6 +32,8 @@ LATE_SECONDS = 900
 TOLD = "courier-unread.told"
 LOCK = "courier-unread.lock"
 PUSH_SECONDS = 30
+# cargo-courier refuses a claim with another state.
+CLAIM_STATES = frozenset(("prepared", "submitting", "uncertain", "rejected", "confirmed"))
 # The phone shows a short text. The file of the message has the complete one.
 ALERT_LENGTH = 160
 
@@ -116,8 +119,10 @@ def _still_waiting(mailbox: str, known: set[str]) -> bool:
         try:
             claim = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
             state, messages, retry = claim["state"], claim["messages"], claim["retry_at"]
-            if not isinstance(state, str) or not isinstance(messages, list) or not messages or not isinstance(retry, str | None):
+            if state not in CLAIM_STATES or not isinstance(messages, list) or not messages or not isinstance(retry, str | None):
                 return False
+            if retry is not None:
+                _ = datetime.fromisoformat(retry)
             for message in cast(list[object], messages):
                 if not isinstance(message, str) or not message:
                     return False
