@@ -1949,11 +1949,13 @@ They count each running session once, whether the receipt arrives on time or lat
 The running count and the bar exclude workers that the move kept stopped on the target account.
 The card and the dialog use the saved `stopped_state` and the target account of the row.
 
-- `<worker> has no task now. Its next task starts on <account>.`
-- `<worker> is paused. Its next start uses <account>.`
-- `<worker> is exited. Its next start uses <account>.`
+- `<worker> had no task at the move to <account>.`
+- `<worker> was paused at the move to <account>.`
+- `<worker> had exited at the move to <account>.`
 
-For an older result with `kept_stopped` and no state, both views show `<worker> moved.`
+If the hold is unknown, both views show `<worker> stayed stopped at the move to <account>.`
+For an unnumbered target, the line ends at `at the move.`
+These lines describe the move until its record leaves the history. A later resume does not change the saved result.
 The number of members in the heading includes this worker.
 A saved result without `kept_stopped` counts as running.
 Only an unknown delivery result adds a message to the attention table.

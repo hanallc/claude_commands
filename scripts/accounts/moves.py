@@ -3461,7 +3461,7 @@ def _move_staff() -> dict[str, staff.StaffRow]:
 
 
 def worker_hold_state(reference: str) -> str:
-    """An unconfirmed move records only that the worker stayed stopped."""
+    """Read the hold when the move reports that the worker stayed stopped."""
     row = _move_staff().get(reference)
     if row is None or not staff.is_paused_or_exited(row):
         return ""

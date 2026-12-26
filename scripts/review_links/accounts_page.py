@@ -2335,13 +2335,13 @@ def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
 
 
 def _moved_text(state: moves.MoveMemberState) -> str:
-    if isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) and state.kept_stopped and isinstance(state.target, str):
-        account = html.escape(state.target)
-        if state.stopped_state == "no task":
-            return f"has no task now. Its next task starts on {account}."
-        if state.stopped_state in ("paused", "exited"):
-            return f"is {state.stopped_state}. Its next start uses {account}."
-    return "moved."
+    if not isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) or not state.kept_stopped:
+        return "moved."
+    text = {"no task": "had no task", "paused": "was paused", "exited": "had exited"}.get(
+        state.stopped_state, "stayed stopped")
+    if isinstance(state.target, str) and isinstance(parse_account_label(state.target), NumberedAccountLabel):
+        return f"{text} at the move to {html.escape(state.target)}."
+    return f"{text} at the move."
 
 
 def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | None) -> str:

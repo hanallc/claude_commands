@@ -5479,6 +5479,12 @@ def refused_move_state(refused: SessionMoveRefused, target: str, started: dateti
     return moves.MemberMoveFailed(ended, elapsed, reason, destination, stopped=refused.stopped, failure_kind=kind)
 
 
+def worker_stopped_state(result: stop_results.WorkerKeptStopped) -> str:
+    if isinstance(result.saved_account, stop_results.NoWorkToStart):
+        return "no task"
+    return moves.worker_hold_state(result.session_id)
+
+
 def retry_without_start_state(outcome: stop_results.WorkerKeptStopped | SessionIdlePaneClosed | SessionMoveRefused, target: str,
                               started: datetime) -> moves.MemberAlreadyOnTarget | moves.MemberMoveFailed:
     """Give the state of a retry that started nothing. It replaces the failed row of the first move."""
@@ -5491,7 +5497,7 @@ def retry_without_start_state(outcome: stop_results.WorkerKeptStopped | SessionI
         case stop_results.WorkerKeptStopped() | SessionIdlePaneClosed() | SessionMoveRefused():
             # The worker is paused or exited, or it has no work. Its next resume or assign starts it, so the failed row
             # needs no more attention.
-            state = outcome.stopped_state if isinstance(outcome, stop_results.WorkerKeptStopped) else "no task"
+            state = worker_stopped_state(outcome) if isinstance(outcome, stop_results.WorkerKeptStopped) else "no task"
             return moves.MemberAlreadyOnTarget(ended, elapsed, target, kept_stopped=True, stopped_state=state)
 
 
@@ -5570,7 +5576,7 @@ class _WorkerMoveProgress:
                 state = retry_without_start_state(outcome, target, started)
             self._set(row, state, moves.move_destination(target))
             if state is None and isinstance(outcome, stop_results.WorkerKeptStopped) and outcome.saved_account == target:
-                moves.settle_failed_rows(row.id, target, outcome.stopped_state)
+                moves.settle_failed_rows(row.id, target, worker_stopped_state(outcome))
 
     def end(self) -> None:
         """Close the record. A move that found nothing to move leaves no record."""

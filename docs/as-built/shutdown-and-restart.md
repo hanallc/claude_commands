@@ -937,11 +937,17 @@ If the session still runs, the restore says so. It sends no prompt and does not 
 The result of a detached run stays in the queue until the worker resumes.
 An account move also does not start a paused or exited worker. The next `agents resume <worker>` starts it on the new account. An open switch can keep its own account. `accounts.md` describes this move.
 
-`agents resume <worker>` prints one result for the worker. A remote parent returns the same result.
+`agents resume <worker>` prints the worker result. A remote parent returns the same result.
+The command also lists finished dispatches and reply paths for that worker.
+It reports detached runs that it reaps and prints anomalies.
 
-- The command reports `up` only when the worker pane shows the expected session. The line gives the session, program, account and current pane.
-  The session can run in a different pane from the one in the switch journal.
-- If the session did not start after a switch, the command reports `session did not start` and exits 8.
+- The command reports `up` for an open worker or a confirmed program switch.
+  The line gives the session, program, account and pane.
+  After a switch, the command wakes pending results and removes the restart entry before it scans the worker once.
+  If the expected session runs, the line gives its current pane.
+  If the scan confirms that the session does not run, the command reports `session did not start` and exits 8.
+  If the scan fails or gives no clear result, the command uses the confirmed switch result.
+  A restart record error prints an anomaly and preserves the running result.
 - An idle worker can stay closed. The command ends its pause or exit, prints `closed; its next assign starts it` and exits 0.
 
 When the worker needs a start, the command checks no-worker mode and the holds on worker starts.

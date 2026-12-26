@@ -2257,7 +2257,11 @@ The card and dialog use the member states from `MoveProgress` in `scripts/accoun
 The progress files are in `~/.local/state/accounts/move-progress/`.
 The page uses the Accounts session read and later move results to resolve any known running session before it renders counts and rows.
 The running count includes members that started on the target and members whose session already ran there.
-It does not include a worker that the move kept stopped on the target of the row. The worker is paused or exited, or it has no work. The card and the dialog show `<worker> moved.` for each one, and the line stays until its record goes away.
+The count excludes a worker that the move kept stopped on the target.
+The card and dialog show whether the worker was paused, had exited or had no task.
+If the state is unknown, they show `<worker> stayed stopped at the move to <account>.`
+They name the target if it was a numbered account.
+The line describes the move and stays until the record leaves the history.
 The count line and bar show only states with members.
 Each member counts as **starting** after its stop is confirmed, even while other members stop.
 Each confirmed start on the target counts as **running**.
@@ -2297,7 +2301,8 @@ The attention row gives one of these details when it applies.
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
 A held member counts as running when its staff row names the target. A Codex worker also needs a start after the refusal.
-A paused or exited worker does not count as running then. The card and the dialog show `<worker> moved.` for it, unless the page finds its session on the target.
+The page checks failed rows for a session on the target.
+A later resume does not change a saved stopped result or its running count.
 The page can recover a failed Claude result after the writer marks the batch ended.
 It can also recover the result when it proves the writer process is gone.
 The page checks that the same process generation runs the session in the full destination folder.

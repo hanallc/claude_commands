@@ -6504,7 +6504,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
         _publish_batch_progress(batch)
         target = batch.destinations.get(session, batch.target)
         if result.saved_account == target:
-            moves.settle_failed_rows(row.member.reference, target, result.stopped_state)
+            moves.settle_failed_rows(row.member.reference, target, accounts.worker_stopped_state(result))
         return
     if isinstance(row.state, moves.MemberWaiting) and isinstance(result, moves.MemberWaiting):
         if row.state.holder == result.holder and row.state.target == result.target:

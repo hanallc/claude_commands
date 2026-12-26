@@ -990,7 +990,18 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         _ = self.check_worker_runs(source, account, profile)
 
     def test_a_resume_finishes_a_stopped_switch_to_codex(self) -> None:
-        self.check_resume("codex", "_reserve_profile_destination")
+        from scripts.agents import shutdown_record
+
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "_reserve_profile_destination")
+            shutdown_record.save([str(source.id)])
+            with (patch.object(worker_panes, "wake_worker_results", wraps=worker_panes.wake_worker_results) as wake,
+                  patch.object(worker_panes, "observe_worker", return_value=worker_panes.WorkerNotObserved.CURRENT) as scan):
+                self.check_resume_changes_the_program(source, "codex")
+            scan.assert_called_once()
+            wake.assert_called()
+            self.assertNotIn(str(source.id), shutdown_record.read())
 
     def test_a_resume_finishes_a_switch_to_codex_that_stopped_at_its_prompt(self) -> None:
         self.check_resume("codex", "prompt")
@@ -1451,6 +1462,10 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 self.assertEqual(case.fixture.move(account).returncode, 1)
             shown, = moves.read_move_progress()
             case.check_shown_as_moved(shown)
+            result = stop_results.WorkerKeptStopped(source.id, "Unrelated wording", account)
+            self.assertEqual(accounts.worker_stopped_state(result), "paused")
+            with patch.object(staff, "initial_snapshot", side_effect=OSError("unavailable")):
+                self.assertEqual(accounts.worker_stopped_state(result), "")
 
     def test_a_retry_that_cannot_give_a_held_worker_the_account_keeps_its_failure(self) -> None:
         source = self.worker("claude")
@@ -1698,8 +1713,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def check_shown_as_moved(self, shown: moves.MoveProgress, *, idle: bool = False) -> None:
         """Prove that the card and the Moves window tell the move of the one stopped worker, and count no running worker."""
         for page in (self.moves_window(), accounts_page.moves_dialog((shown,), timezone.utc)):
-            text = (f"has no task now. Its next task starts on {shown.target}." if idle
-                    else f"is paused. Its next start uses {shown.target}.")
+            text = (f"had no task at the move to {shown.target}." if idle
+                    else f"was paused at the move to {shown.target}.")
             self.assertIn(f">showrunner/director/writer {text}<", page)
             self.assertNotIn("</b> running", page)
             self.assertNotIn("attention", page)
@@ -1865,7 +1880,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         # The line is for a worker on the target of the row. The page counts a worker on another account as elsewhere.
         elsewhere = int(failed.progress.target != account)
         status = "paused" if isinstance(hold, staff.Paused) else "exited"
-        line = f">{row.member.name} is {status}. Its next start uses {account}.<"
+        line = f">{row.member.name} {'was paused' if status == 'paused' else 'had exited'} at the move to {account}.<"
         self.assertEqual((window.count(line), window.count("</b> elsewhere"), window.count("</b> running")),
                          (1 - elsewhere, elsewhere, int(bool(others))))
         moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True,

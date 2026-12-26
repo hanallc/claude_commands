@@ -535,7 +535,7 @@ class MovesBoardTests(unittest.TestCase):
                     history, actions = accounts_page.checked_move_history((retry, old), reading)
                     board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
                     self.assertIn(f'aria-label="{running} running"', board)
-                    self.assertEqual(board.count("praxis moved."), lines)
+                    self.assertEqual(board.count("praxis stayed stopped at the move to claude1."), lines)
                     self.assertNotIn("mv-attention", board)
                     self.assertFalse(actions)
 
@@ -545,17 +545,20 @@ class MovesBoardTests(unittest.TestCase):
         states = (moves.MemberAlreadyOnTarget(AT, timedelta(), "claude1", kept_stopped=True, stopped_state="no task"),
                   moves.MemberMoved(AT, timedelta(), target="claude1", kept_stopped=True, stopped_state="paused"),
                   moves.MemberAlreadyOnTarget(AT, timedelta(), "claude1", kept_stopped=True, stopped_state="exited"),
-                  moves.MemberMoved(AT, timedelta(), target="claude1", kept_stopped=True))
+                  moves.MemberMoved(AT, timedelta(), target="claude1", kept_stopped=True),
+                  moves.MemberMoved(AT, timedelta(), kept_stopped=True, stopped_state="paused"))
         move = replace(move_progress_fixture(), group="workers", members=tuple(
             moves.MoveMemberProgress(moves.MoveMember(str(index), f"writer-{index}"), state, moves.MoveMemberKind.STAFF)
             for index, state in enumerate(states)))
         moves.finish_move_progress(moves.TrackedMove(move, moves.own_claim_owner(), AT))
         saved = moves.read_tracked_move(move.batch_id).progress
         for page in (accounts_page.moves_board((saved,), AT, timezone.utc), accounts_page.moves_dialog((saved,), timezone.utc)):
-            self.assertIn(">writer-0 has no task now. Its next task starts on claude1.<", page)
-            self.assertIn(">writer-1 is paused. Its next start uses claude1.<", page)
-            self.assertIn(">writer-2 is exited. Its next start uses claude1.<", page)
-            self.assertIn(">writer-3 moved.<", page)
+            self.assertIn(">writer-0 had no task at the move to claude1.<", page)
+            self.assertIn(">writer-1 was paused at the move to claude1.<", page)
+            self.assertIn(">writer-2 had exited at the move to claude1.<", page)
+            self.assertIn(">writer-3 stayed stopped at the move to claude1.<", page)
+            self.assertIn(">writer-4 was paused at the move.<", page)
+            self.assertNotIn(" moved.", page)
             self.assertNotIn("</b> running", page)
 
     def test_a_worker_that_stays_stopped_has_its_line_and_no_running_count(self) -> None:
@@ -580,7 +583,7 @@ class MovesBoardTests(unittest.TestCase):
                 self.assertEqual([f'aria-label="{running} running"' in card, 'style="width:100.000%"' in card, "mv-bar" in card],
                                  [running > 0] * 3)
                 for page in (card, accounts_page.moves_dialog((move,), timezone.utc)):
-                    self.assertEqual(re.findall(r">(writer-\d) moved\.<", page), [f"writer-{running + index}" for index in range(stopped)])
+                    self.assertEqual(re.findall(r">(writer-\d) stayed stopped at the move to claude1\.<", page), [f"writer-{running + index}" for index in range(stopped)])
                     self.assertEqual(f'data-move-stage="running">{running}</b> running' in page, running > 0)
                     self.assertNotIn("kept stopped", page)
 
@@ -1082,8 +1085,8 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn('aria-label="1 waiting, 4 running, 2 not moved"', card)
         for page in (board, card):
             self.assertEqual(re.findall(r'<p class="mv-line[^>]*>([^<]+)</p>', page), [
-                "paused worker is paused. Its next start uses claude6.",
-                "exited worker is exited. Its next start uses claude6.",
+                "paused worker was paused at the move to claude6.",
+                "exited worker had exited at the move to claude6.",
             ])
         self.assertNotIn("live-on-target", card)
         self.assertNotIn("started-on-target", card)
