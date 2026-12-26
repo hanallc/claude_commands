@@ -3733,7 +3733,7 @@ def investigation_history(entry: ListRecord, key: str, today: datetime, names: s
         sections.append(review_page.answer_section(record.answer))
     if isinstance(record.submission, new_item_dialog.ReviewSubmission):
         sections.append(review_page.submission_assets(
-            key, record.submission, failure=item_details.screenshot_failure(item, key)))
+            key, record.submission, failure=item_details.screenshot_failure(key)))
     if record.state is investigation.InvestigationState.OPEN and (
             reason := shown_reason(record.waiting_why, record.submission, key, reasons)):
         sections.append(review_page.waiting_reason_html(reason))
@@ -4121,13 +4121,34 @@ def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, 
     return ()
 
 
+def question_screenshot(item: list_records.ListItem, submission: new_item_dialog.ReviewSubmission) -> str:
+    """Find the screenshot that a moved Question received as a message."""
+    if review_submissions.PAGE_SCREENSHOT in submission.images:
+        return ""
+    notice = the_list.feedback_requests(item).get("screenshot/" + submission.request_id)
+    if notice and notice.action == "moved-form":
+        name = Path(notice.words.rpartition("\n")[2]).name
+        if review_submissions.PASTED_IMAGE_NAME.fullmatch(name):
+            return f"{pasted_image.PATH}?name={name}"
+    return ""
+
+
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
+    native = item.native_question
+    if (isinstance(native, list_records.NativeQuestionItem) and item.question_kind is list_records.QuestionItemKind.FROM_NATE
+            and item.question_registration):
+        registration = update_registration.read_question_metadata(item.id, item.question_registration)
+        if "review_submission" in registration.fields:
+            submission = new_item_dialog.read_submission(registration.fields["review_submission"])
+            key = f"question/{registration.owner}/{item.id}.md"
+            return review_page.submission_assets(key, submission, failure=item_details.screenshot_failure(native.source_key),
+                                                 screenshot_url=question_screenshot(item, submission))
     report = list_records.ask_report(item)
     if isinstance(report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
         if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
                                        for key in investigation.moved_keys(item)):
             return ""
-        return review_page.list_report_evidence(report, reviews, item_details.screenshot_failure(item, report.evidence_key))
+        return review_page.list_report_evidence(report, reviews, item_details.screenshot_failure(report.evidence_key))
     return ''
 
 

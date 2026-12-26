@@ -545,6 +545,9 @@ class PageCapture:
 
 
 def capture_evidence_key(target: new_item_dialog.ScopedSubmissionKey) -> str:
+    # Studio keeps the Question source key in the row. It omits the registration.
+    if target.kind is new_item_dialog.SubmissionKind.QUESTION:
+        return f"submission/question/{target.request_id}"
     return f"investigation/{target.recipient_id}/{target.item_id}"
 
 
@@ -4923,6 +4926,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     server.root, review_page.ListReviewLink(key, review_page.ListReviewCopy(copy)))
             else:
                 item = snapshot.records.get(key)
+                if item is not None and key.startswith("question/") and route.path == review_page.SAVED_ATTACHMENT_PATH:
+                    item = snapshot.refresh_linked_review(server.review_cache.root, item)
                 if (item is None and key.startswith(("investigation/", "question/", "proposal/"))
                         and re.fullmatch(r"[0-9a-f]{12}", fields["id"][0])):
                     item = review_page.completed_item(server.review_cache.root, key, snapshot.members, legacy="")
