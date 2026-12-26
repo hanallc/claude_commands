@@ -2766,8 +2766,8 @@ def _finished_output(need: str) -> _FinishedOutput:
 def _checkout_check(path: Path, not_needed: Collection[str] = ()) -> build_copies.CheckoutCheck:
     """Give the checkout check of the disk cleanup for one numbered copy.
 
-    The check prints each commit that only the reflog of the copy names. not_needed holds the commits
-    that the owner gave as waste.
+    The check prints each commit from the reflog or HEAD that still keeps the copy.
+    The owner can discard the commits in not_needed.
     """
     def keep_without_notice(_path: Path, _reason: object) -> None:
         """The command prints the reason itself."""
@@ -6102,7 +6102,8 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = remove.add_argument("--copy", default="", metavar="PATH",
                             help="remove an owned numbered copy, leftover folder pair, ended test run or empty copy parent")
     _ = remove.add_argument("--not-needed", nargs="+", action="extend", default=[], metavar="COMMIT",
-                            help="with --copy: the full hash of each commit in the copy that can go with it")
+                            help="with --copy, give the full hash of HEAD if outside origin/main "
+                                 + "and each listed commit that no shared ref holds")
     _ = run.add_argument("--commit", required=True)
     _ = run.add_argument("--item", metavar="LNNNN")
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")
