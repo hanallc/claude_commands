@@ -25,7 +25,7 @@ def report_read_error() -> Generator[None]:
     try:
         yield
     except (OSError, ValueError, RuntimeError, staff.StaffRefused, staff.StaffNotFound, change_review.ChangeReviewError) as error:
-        print(f"picture sweep: {removal_guard.single_line(error)}")
+        print(f"picture sweep: {removal_guard.single_line(error)}", file=sys.stderr)
 
 
 def picture_rows(plan: removal_guard.RemovalList | removal_guard.ListMode,
@@ -40,7 +40,7 @@ def picture_rows(plan: removal_guard.RemovalList | removal_guard.ListMode,
         except FileNotFoundError:
             return rows
     except (OSError, ValueError, RuntimeError) as error:
-        print(f"picture sweep: {removal_guard.single_line(error)}")
+        print(f"picture sweep: {removal_guard.single_line(error)}", file=sys.stderr)
         return rows
 
     from scripts.review_links import images
