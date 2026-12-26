@@ -1548,7 +1548,7 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
 def save_item(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     """Save the item while the caller holds the store lock."""
     if item.agent_questions and item.log:
-        item = list_questions.settle(item, item.log[-1].time, item.log[-1].source, _found_claim_ids(store.owner, item))
+        item = list_questions.settle(item, item.log[-1].time, item.log[-1].source)
     if isinstance(store, list_records.UnallocatedQuestions):
         text = _item_record(item)
         with _question_lock(item.id, item.question_registration, wait=False):
@@ -5326,6 +5326,8 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
             record.check_owner(item.owner)
         if record.guard_action is not None and (reason := _staff_question_followup_refusal(item, keeper, record)):
             raise update_registration.RegistrationFailure(record.guard_action, reason)
+        if record.status == "closed":
+            _check_found_claims(keeper, item)
         pending = record.item.get("followup")
         if record.answer_words:
             saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
@@ -6354,7 +6356,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         if changed.state is not item.state:
             changed = _with_working_eta(_settle_run_confirmations(changed, moment))
         if changed.agent_questions:
-            changed = list_questions.settle(changed, moment, source, _found_claim_ids(keeper, changed))
+            changed = list_questions.settle(changed, moment, source)
         entries: list[ItemChange] = []
         kept_unread_since: Timestamp = NoTimestamp.UNSET
         schedule_changed = schedule_fields(item.schedule) != schedule_fields(changed.schedule)
@@ -12324,16 +12326,11 @@ def _finish_item_answers(keeper: staff.StaffId, item: ListItem) -> None:
             _finish_found_answer(keeper, item.id, q.question_id)
 
 
-def _found_claim_ids(keeper: staff.StaffId, item: ListItem) -> Iterator[str]:
-    for q in list_questions.open_questions(item):
-        if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
-            yield q.question_id
-
-
 def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     """Refuse a concurrent change if an answer stopped after the first check."""
-    for question_id in _found_claim_ids(keeper, item):
-        raise ListError(f"Retry the change after the saved answer for {item.id} {question_id}.")
+    for q in list_questions.open_questions(item):
+        if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
+            raise ListError(f"Retry the change after the saved answer for {item.id} {q.question_id}.")
 
 
 def recover_found_answers() -> None:

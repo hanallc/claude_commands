@@ -1,5 +1,4 @@
 """Apply the question rules to a List item."""
-from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime
 
@@ -58,13 +57,10 @@ def withdraw(item: r.ListItem, identity: str, moment: datetime, reason: str) -> 
     return _resolve(item, identity, r.AgentQuestionWithdrawal(moment, reason))
 
 
-def settle(item: r.ListItem, moment: datetime, source: str, pending_answers: Iterable[str]) -> r.ListItem:
-    """Keep the mark current. Leave questions with pending answers open when the item closes."""
+def settle(item: r.ListItem, moment: datetime, source: str) -> r.ListItem:
+    """Keep the mark current and close each open question when the item closes."""
     if item.state is r.ItemState.CLOSED:
-        pending = set(pending_answers)
         for q in open_questions(item):
-            if q.question_id in pending:
-                continue
             item = withdraw(item, q.question_id, moment, "The item closed.")
             event = r.AgentQuestionWithdrawn(question(item, q.question_id))
             item = replace(item, log=(*item.log, r.ItemChange(moment, event, source)))
