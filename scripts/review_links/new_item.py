@@ -1147,7 +1147,7 @@ class ResendArguments(argparse.Namespace):
 @admitted
 def resend_reply(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="new_item.py resend-reply",
-                                     description="Send the reply command of a waiting item to its current owner.",
+                                     description="Send the answer command of a waiting item again.",
                                      epilog="The command refuses completed requests and unknown IDs. "
                                      + "It sends the waiting old form of a moved proposal, also when its item is Closed.")
     _ = parser.add_argument("item", help="the native item ID or full submission key")
@@ -1160,7 +1160,7 @@ def resend_reply(arguments: list[str]) -> int:
     if isinstance(identity, change_page.ReplyCommandPending):
         print(f"Delivery of the reply command for {identity.item} is pending.")
         return Outcome.PENDING
-    print(f"Accepted the reply command for delivery to the owner of {identity}.")
+    print(f"Accepted the answer command of {identity} for delivery.")
     return Outcome.FILED
 
 
@@ -1276,7 +1276,7 @@ def main(arguments: list[str] | None = None) -> int:
             return ssh_command.forward("review_links/new_item.py", argv, label="new_item", ssh_program=ssh_program)
         return resend_reply(argv[1:])
     parser = argparse.ArgumentParser(prog="new_item.py", description=__doc__, epilog=(
-        "The item owner receives the reply command through Review delivery. "
+        "The owner or the first agent of the route receives the answer command through Review delivery. "
         f"To send it again, run {RESEND_FORM}."))
     _ = parser.add_argument("item_type", type=str.lower, choices=(*ItemType, new_item_dialog.SCHEDULED_KIND))
     _ = parser.add_argument("assignee")

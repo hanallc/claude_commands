@@ -47,6 +47,7 @@ from scripts.review_links import (
     review_link, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.browser_test_support import Chrome, firefox_probe_results, outage_view_script
+from scripts.review_links.change_answer_test_support import answer_as_owner, calling_as_owner
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.list_page_test_support import (
@@ -8475,7 +8476,8 @@ window.fetch=()=>new Promise(resolve=>{
             request = status.slots(page, 'C1').question
             assert isinstance(request, change_page.OpenQuestion)
             output = io.StringIO()
-            with redirect_stdout(output), patch.object(review_link, 'review_root', return_value=status.root):
+            with (redirect_stdout(output), patch.object(review_link, 'review_root', return_value=status.root),
+                  calling_as_owner(key, status.root)):
                 self.assertEqual(change_page.main(['answer-question', '--item', key, '--question', request.question_id,
                                                    '--text', 'The filter now stays visible.']), 0)
             self.assertEqual(output.getvalue(), 'Answered sdlc/C1\n')
@@ -8857,7 +8859,7 @@ window.fetch=()=>new Promise(resolve=>{
             assert isinstance(request, change_page.OpenQuestion)
             _ = list_page.submit(status.root, urlencode(self.fields(original, 'remove')), status)
             self.answer_linked_change(page, status, 'C2', reply)
-            self.assertFalse(change_page.answer_item('sdlc/C2', reply, request.question_id, status))
+            self.assertFalse(answer_as_owner('sdlc/C2', reply, request.question_id, status))
 
         saved = list_records.load(MORTY.id, item.id)
         self.assertIs(saved.state, list_records.ItemState.CLOSED)

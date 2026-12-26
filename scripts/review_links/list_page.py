@@ -46,7 +46,7 @@ from scripts.review_links import change_browser, change_page, console, console_t
 from scripts.review_links import former_owner, image_store, images, item_details, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
-from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
+from scripts.review_links import review_save_bug, review_submissions, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import picture_links, plan_panel, question_record, schedule_controls, sequence_view, waiting_presses
 from scripts.review_links.sequence_view import SequenceGroup
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
@@ -1897,9 +1897,32 @@ def review_card(identity: str, reviews: Mapping[str, review_items.ReviewItem]) -
 NO_FAILED_QUESTIONS: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class NewItemReasons:
+    """How a card shows the waiting reasons that New item saved. Each reason names the agent that nate sent the item to.
+
+    The line that names who will answer replaces each of them. Else a report shows the present agent of its orders.
+    """
+    saved: frozenset[str] = frozenset()
+    line_shown: bool = False
+    by_record: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
+SAVED_REASONS = NewItemReasons()
+
+
+def open_question_recipients(entry: ListRecord, *, newest_first: bool = False) -> tuple[staff.StaffId, ...]:
+    """Return the recipient of each open List question one time."""
+    questions = reversed(entry.item.questions) if newest_first else entry.item.questions
+    return tuple(dict.fromkeys(question.recipient_id(entry.keeper) for question in questions if question.answer is None))
+
+
 def waiting_note(entry: ListRecord, names: staff_names.StaffNames, *, hidden: bool = False) -> str:
     item = entry.item
     notes: dict[str, str] = {}
+    agent = the_list.new_item_question_agent(item, entry.keeper, names.members)
+    if agent is not None and agent not in open_question_recipients(entry):
+        notes[agent] = f"{names.html(agent, owner_name(names.members, agent))} will answer."
     for question in item.questions:
         if question.answer is not None:
             continue
@@ -1939,9 +1962,11 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
 def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *, followup: bool | None = None) -> str:
     item = entry.item
     if item.conversation is not None and item.conversation.membership() is list_exchange.ConversationMembership.WAITING:
-        recipient = staff.StaffId(item.conversation.turn)
-        label = names.html(recipient, owner_name(names.members, recipient))
-        return f'<small data-open-question-note>{label} answering</small>'
+        agent = the_list.new_item_question_agent(item, entry.keeper, names.members)
+        agents = ((staff.StaffId(item.conversation.turn),) if agent is None
+                  else dict.fromkeys((agent, *open_question_recipients(entry))))
+        labels = ", ".join(names.html(agent, owner_name(names.members, agent)) for agent in agents)
+        return f'<small data-open-question-note>{labels} answering</small>'
     if followup is None:
         followup = the_list.has_open_followup(item)
     if item.question_kind is not list_records.QuestionItemKind.TO_NATE and not followup:
@@ -3542,8 +3567,56 @@ def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames
     return f"Answered by {who}."
 
 
+def answer_line_shown(item: list_records.ListItem, visibility: list_question_delivery.WaitingForAnswer
+                      | list_question_delivery.QuestionAttention) -> bool:
+    """Tell if the card shows the line that names who will answer."""
+    return isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
+
+
+def new_item_reasons(entry: ListRecord, visibility: list_question_delivery.WaitingForAnswer
+                     | list_question_delivery.QuestionAttention, members: staff.StaffSnapshot) -> NewItemReasons:
+    """Read which agent the card names for what nate sent from New item."""
+    if not the_list.has_answer_route(entry.item):
+        return SAVED_REASONS
+    line_shown = answer_line_shown(entry.item, visibility)
+    agents = {} if line_shown else the_list.new_item_report_agents(entry.item, entry.keeper, members)
+    return NewItemReasons(frozenset(review_submissions.answer_reason(row.name) for row in members.rows), line_shown,
+                          {key: review_submissions.answer_reason(owner_name(members, agent)) for key, agent in agents.items()})
+
+
+def shown_reason(reason: str, origin: new_item_dialog.SubmissionOrigin, key: str, reasons: NewItemReasons) -> str:
+    """Return the waiting reason that the card shows for the record with this key. A blank text shows no reason."""
+    if reason not in reasons.saved or not isinstance(origin, new_item_dialog.ReviewSubmission):
+        return reason
+    return "" if reasons.line_shown else reasons.by_record.get(key, reason)
+
+
+def linked_card_reason(review: review_items.ReviewItem, members: staff.StaffSnapshot) -> str:
+    """Return the waiting reason for the linked card of a record. That card has no line that names who will answer.
+
+    A report with no orders names the recipient of the newest open List question, because that question replaces the report.
+    A record with no List item, or one that cannot be read, keeps its saved reason.
+    """
+    source, origin = review.source, review_items.submission_origin(review)
+    if (review.state is not review_items.ReviewState.WAITING or not isinstance(origin, new_item_dialog.ReviewSubmission)
+            or not isinstance(source, (review_items.InvestigationSource, review_items.ProposalSource))):
+        return review.waiting_why
+    try:
+        if (place := review_submissions.record_place(review_items.source_path(review), source.record, origin)) is None:
+            return review.waiting_why
+        keeper, identity = place
+        entry = ListRecord(keeper, list_records.load(keeper, identity))
+        reasons = new_item_reasons(entry, list_question_delivery.QuestionAttention(), members)
+        if review.key not in reasons.by_record and (asked := open_question_recipients(entry, newest_first=True)):
+            reasons = replace(reasons, by_record={review.key: review_submissions.answer_reason(owner_name(members, asked[0]))})
+    except the_list.RECORD_FAULTS as error:
+        print(f"list_page: {review.key}: waiting reason: {error}", file=sys.stderr)
+        return review.waiting_why
+    return shown_reason(review.waiting_why, origin, review.key, reasons)
+
+
 def investigation_history(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                          rows: list[tuple[datetime, str]]) -> str:
+                          rows: list[tuple[datetime, str]], reasons: NewItemReasons) -> str:
     """Show each moved report and put its original owner and events in the item log."""
     item = entry.item
     sections: list[str] = []
@@ -3562,8 +3635,8 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
             sections.append(review_page.answer_section(record.answer))
         if isinstance(record.submission, new_item_dialog.ReviewSubmission):
             sections.append(review_page.submission_assets(key, record.submission))
-        if record.state is investigation.InvestigationState.OPEN and record.waiting_why:
-            sections.append(review_page.waiting_reason_html(record.waiting_why))
+        if record.state is investigation.InvestigationState.OPEN:
+            sections.append(review_page.waiting_reason_html(shown_reason(record.waiting_why, record.submission, key, reasons)))
         zone = user_zone()
         filed = review_items.aware(datetime.fromisoformat(record.filed), zone)
         prefix = html.escape(key, quote=True)
@@ -3589,7 +3662,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                  pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
                  failed_questions: frozenset[str] = NO_FAILED_QUESTIONS, report_evidence: str = '',
                  investigations: tuple[investigation.Investigation, ...] = (), plan_shown: bool = False,
-                 definition: workflow.Definition) -> str:
+                 reasons: NewItemReasons = SAVED_REASONS, definition: workflow.Definition) -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
@@ -3609,7 +3682,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                 cards.append(QuestionCard(markup, change.time, True, ()))
     shown_cards, logged_rows = shown_question_cards(cards)
     if item.record_details and (plan_shown or not item.display_only):
-        report_evidence += investigation_history(entry, today, names, logged_rows)
+        report_evidence += investigation_history(entry, today, names, logged_rows, reasons)
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
     show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
@@ -3963,25 +4036,36 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
     return ''
 
 
-def waiting_reasons(item: list_records.ListItem, reviews: ReviewRecords, change_keys: frozenset[str]) -> str:
+def waiting_reasons(item: list_records.ListItem, reviews: ReviewRecords, change_keys: frozenset[str],
+                    reasons: NewItemReasons = SAVED_REASONS) -> str:
     """Show each reason that a linked review waits. Show the same reason one time."""
-    reasons = dict.fromkeys(review.waiting_why for key in review_detail_keys(item, change_keys=change_keys)
-                            if (review := reviews.get(key)) is not None
-                            and review.state is review_items.ReviewState.WAITING and review.waiting_why)
-    return ''.join(review_page.waiting_reason_html(reason) for reason in reasons)
+    shown = dict.fromkeys(shown_reason(review.waiting_why, review_items.submission_origin(review), key, reasons)
+                          for key in review_detail_keys(item, change_keys=change_keys)
+                          if (review := reviews.get(key)) is not None
+                          and review.state is review_items.ReviewState.WAITING)
+    return ''.join(review_page.waiting_reason_html(reason) for reason in shown if reason)
 
 
 def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: datetime, answer_links: AnswerLinks, *,
-                 change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
+                 change_keys: frozenset[str] = NO_CHANGE_KEYS, reasons: NewItemReasons = SAVED_REASONS) -> str:
     links = ''
     if reviews is not LinkedReviewRead.AFTER_RENDER:
         if keys := tuple(key for key in linked_review_keys(item) if key not in change_keys):
             cards = (review_card(identity, reviews) for identity in keys)
             links = ('<p>' + review_summary(item, reviews, today, change_keys=change_keys)
                      + '</p><p>' + ' · '.join(cards) + '</p>')
-        links += linked_html(waiting_reasons(item, reviews, change_keys)
+        links += linked_html(waiting_reasons(item, reviews, change_keys, reasons)
                              + _report_review_details(item, reviews, change_keys=change_keys), answer_links)
     return '<div data-list-review-links>' + links + '</div>'
+
+
+def item_visibility(entry: ListRecord, status: change_page.DeliveryStatus
+                    ) -> list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention:
+    """Read whether an open item waits for an answer to nate."""
+    item = entry.item
+    return (list_question_delivery.question_visibility(entry.keeper, item, status)
+            if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
+            else list_question_delivery.QuestionAttention())
 
 
 @record_store.shared_record_folders()
@@ -3997,7 +4081,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     reviews_by_row = linked_review_rows(root, members, review_records, (entry.item for entry in entries),
                                        disk_cache=disk_cache, sources=sources)
-    today = the_list.now()
+    today, status = the_list.now(), change_page.DeliveryStatus(root)
     changes = review_page.read_linked_changes(root, {key for entry in entries for key in entry.item.reviews},
                                              members, zone=user_zone(), sources=sources)
     updates: list[str] = []
@@ -4014,7 +4098,9 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                        + '<span data-list-review-summary>'
                        + review_summary(entry.item, reviews, today, change_keys=change_keys) + '</span>'
                        + review_links(entry.item, reviews, today, AnswerLinks(entry.keeper, read_links(entry.keeper), entry.item.number),
-                                      change_keys=change_keys) + '</template>')
+                                      change_keys=change_keys,
+                                      reasons=new_item_reasons(entry, item_visibility(entry, status), members))
+                       + '</template>')
     if sources.notices:
         updates.append('<template data-list-review-read-error></template>')
     updates.append(notice)
@@ -4201,9 +4287,9 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         approval_status = plan_panel.running(plan.press, definition)
         panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition),
                                definition, result_time)
-    waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
+    waiting, reasons = answer_line_shown(item, visibility), new_item_reasons(entry, visibility, names.members)
     answer_links = AnswerLinks(entry.keeper, links, item.number)
-    sections = (review_links(item, reviews, today, answer_links, change_keys=change_keys)
+    sections = (review_links(item, reviews, today, answer_links, change_keys=change_keys, reasons=reasons)
                 + waiting_note(entry, names, hidden=not waiting))
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = latest_answer = ''
@@ -4237,7 +4323,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         change_keys=change_keys, description=description_section(entry, secret, links, names) + panel, links=links,
         pictures=PictureLinkAccess(pictures, secret) if isinstance(pictures, PictureLinkStore) else pictures,
         failed_questions=failed, report_evidence=report_evidence(item, reviews),
-        plan_shown=isinstance(plan, plan_panel.PlanDetail), definition=definition)
+        plan_shown=isinstance(plan, plan_panel.PlanDetail), reasons=reasons, definition=definition)
 
 
 HANA_HISTORY = re.compile(r"hana/[AD][1-9]\d*")
@@ -4407,9 +4493,7 @@ def _render_item_detail(root: Path, entry: ListRecord, status: change_page.Deliv
                                                   (list_records.ScannedListRow(entry.keeper, item),)))
         reviews = {review_page.review_key(key): value for key, value in selected.items()}
     item_details.end_step("reviews")
-    visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
-                  if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
-                  else list_question_delivery.QuestionAttention())
+    visibility = item_visibility(entry, status)
     item_details.end_step("question")
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
@@ -4671,8 +4755,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         state += state_note_html(item)
     if isinstance(item.report, list_records.ListReport) and facts["state_entered"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(facts["state_entered"]), today) + '</small>'
-    if open_question:
-        state += question_answering_note(entry, names, followup=open_followup)
+    question_note = question_answering_note(entry, names, followup=open_followup) if open_question else ""
+    state += question_note
     if not facts.get("choice_failures"):
         state += words_note(entry, names, today)
     state += check_row_html(item, today, parked=parked or scheduled)
@@ -4710,8 +4794,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                      *review_answer_targets(entry, reviews, answer_links, change_keys))
     prose_version = prose_links_version(prose_targets, inline_targets, facts)
     sequence = links.sequence_version(item, today, model=model)
-    # The Late mark turns on when the producer order is sent, so the card version carries it.
-    version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
+    # The Late mark and the agent that answers change with the orders, not with the item. So the card version carries them.
+    version_data = (facts["revision"], mark, visibility, parked, sequence, question_late, question_note,
                     linked_review_versions, replies.read_data(), change_versions,
                     picture_versions(pictures, entry.keeper, item.id, facts["picture_urls"]), prose_version)
     if isinstance(plan, plan_panel.PlanView):
@@ -13683,11 +13767,10 @@ function bindFeedbackForm(form,view=tableView){
     }
     reply=result;
     const showOlderResult=()=>{if(result?.applied===false && result.reason) showUnsaved(result.reason);};
+    if(result?.applied===false){notApplied=true;answer.end(false);}
     if(!latestRequest()){showOlderResult();return;}
     saved=true;
-    if(result?.applied===false){
-     notApplied=true;
-     answer.end(false);
+    if(notApplied){
      delete item.dataset.undoPending;
      const current=await readSavedItem({receipt:false});
      if(!latestRequest()){showOlderResult();return;}

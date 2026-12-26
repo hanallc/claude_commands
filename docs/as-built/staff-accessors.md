@@ -116,7 +116,7 @@ Review retries if neither recipient can receive the alert.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
-| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available or give no answer (`the_list.question_route`). The holder also gets a notice when stall watch cannot refuse the permission prompt of another producer. An alert about a change whose producer has no current session also goes to the holder (`change_routing.StaffRouting.unrouted`). Only a producer can hold it. |
+| `missing-agent-questions` | A question, a Bug, an Investigation or a Proposal that nate sent from New item goes to the holder when its agent and that agent's producer are not available or give no answer (`the_list.question_route`). The holder also gets a notice when stall watch cannot refuse the permission prompt of another producer. An alert about a change whose producer has no current session also goes to the holder (`change_routing.StaffRouting.unrouted`). Only a producer can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
@@ -703,7 +703,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
 | `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |
 | `scripts/review_links/change_browser.py` | read | QuestionStaff.read resolves question answer recipients; the shared routing record supplies question owners |
-| `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
+| `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; authority_snapshot finds an answering session that the Mac copy does not have; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
 | `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
 | `scripts/review_links/console_watch.py` | read | `duty_alert.configured` finds the holder of the duty in `console_down.alert_recipient` when alert 81 goes out |
 | `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |

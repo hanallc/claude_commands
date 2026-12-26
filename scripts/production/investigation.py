@@ -30,7 +30,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, list_settings
 from scripts.production import change_routing, delivery_state, new_item_answer, new_records, record_store, staff
 from scripts.production.issues import Issue, header_fields, located_numbered_note
-from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
+from scripts.review_links import new_item_dialog, reply_proofs, review_events
 from scripts.review_links.review_events import ReviewLog
 from scripts.production.record_store import state_root as state_root
 
@@ -741,12 +741,8 @@ def _save(store: Investigations, item: Investigation, path: Path,
               "filed": item.filed, "answered": item.answered, "read": item.read,
               "question_length": str(len(item.question)), "review_log": review_events.encode(item.log),
               "waiting_why": item.waiting_why, "kind": item.kind}
-    publication = nullcontext()
     if isinstance(item.submission, new_item_dialog.ReviewSubmission):
-        if new_record:
-            publication = reply_proofs.publishing(item.submission.proof_identity(item.id),
-                                                  reply_proofs.NoteProof(reply=item.submission.reply_proof))
-        else:
+        if not new_record:
             _require_moved(store, item.id, path)
         fields["review_submission"] = json.dumps(new_item_dialog.stored_submission(item.submission))
     if item.purpose is not InvestigationPurpose.INVESTIGATE:
@@ -767,8 +763,7 @@ def _save(store: Investigations, item: Investigation, path: Path,
         with sequence.write(path, item.id, store.owner, folder=store.folder(), new_record=new_record,
                             before_write=before_write):
             try:
-                with publication:
-                    store.write(item.id, fields, body, path=path, new_record=new_record)
+                store.write(item.id, fields, body, path=path, new_record=new_record)
             except record_store.ReusedReviewRecord:
                 return read_review_record(path)
     return item
@@ -892,11 +887,7 @@ class NewInvestigation:
         fields: new_records.InvestigationDetails = {"waiting_why": self.reason}
         if isinstance(self.submission, new_item_dialog.ReviewSubmission):
             fields["review_submission"] = new_item_dialog.stored_submission(self.submission)
-            proof = reply_proofs.NoteProof(reply=self.submission.reply_proof)
-            with reply_proofs.publishing(self.submission.proof_identity(identity), proof, published=path.is_file):
-                yield new_records.ReservedRecord(destination, {key: fields})
-        else:
-            yield new_records.ReservedRecord(destination, {key: fields})
+        yield new_records.ReservedRecord(destination, {key: fields})
 
 
 def write_record(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
@@ -1039,7 +1030,7 @@ def prepare_answer(owner: staff.StaffId, identity: str, text: str, *,
 @dataclass(frozen=True)
 class SubmissionReply:
     key: new_item_dialog.ScopedSubmissionKey
-    token: str
+    answerer: staff.StaffId
 
 
 @dataclass(frozen=True)
@@ -1049,15 +1040,15 @@ class NativeReply:
 
 _NATIVE_REPLY = NativeReply()
 
-def answer_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, token: str, *,
+def answer_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, answerer: staff.StaffId, *,
                       owner: staff.StaffId) -> bool:
-    return prepare_submission_reply(path, key, text, token, owner=owner)()
+    return prepare_submission_reply(path, key, text, answerer, owner=owner)()
 
 
-def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, token: str, *,
+def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, text: str, answerer: staff.StaffId, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the scoped reply and return a function that checks and saves it."""
-    save = _prepare_answer(_store(owner), key.item_id, text, "", SubmissionReply(key, token), source=path)
+    save = _prepare_answer(_store(owner), key.item_id, text, "", SubmissionReply(key, answerer), source=path)
     return lambda: save()[1]
 
 
@@ -1086,19 +1077,17 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
         records = record_store.NumberedRecords(destination.keeper, "list", "L", "list item", InvestigationError)
         fields = records.read(f"L{destination.number}").fields
         conversation = list_exchange.decode_conversation(fields.get("conversation", ""))
-        prefix = list_exchange.work_prefix(investigation_record_key(item))
-        if conversation and any(message.request.startswith(prefix) for message in conversation.messages):
-            raise InvestigationError("This request has a replacement. Use the List reply command.")
+        if refusal := list_exchange.replacement_refusal(conversation, investigation_record_key(item)):
+            raise InvestigationError(refusal)
     if isinstance(reply, SubmissionReply):
         key = reply.key
         if (item.kind.value != key.kind.value
                 or not isinstance(item.submission, new_item_dialog.ReviewSubmission)
                 or item.submission.request_id != key.request_id):
             raise InvestigationError("The selected investigation changed.")
-        new_item_dialog.require_reply_token(item.submission, reply.token)
     else:
         if isinstance(item.submission, new_item_dialog.ReviewSubmission):
-            raise InvestigationError("Use the scoped reply from the Review item.")
+            raise InvestigationError(new_item_answer.other_command(item.submission_scope))
         original = path if new_records.list_path(path) else store.path(identity)
         delivery = change_routing.delivery_path(change_routing.review_root(), original, identity)
         question = change_routing.delivery_slots(delivery).question
@@ -1121,6 +1110,7 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
                     source: Path | None = None) -> Callable[[], tuple[Investigation, bool]]:
     if not text.strip():
         raise InvestigationError("answer must not be empty")
+    author = reply.answerer if isinstance(reply, SubmissionReply) else store.owner
     selected_path, selected, repeated = _answer_target(store, identity, text, question_id, reply, source)
     key = _answer_key(selected_path, reply.key.request_id if isinstance(reply, SubmissionReply) else question_id)
     # List 2495: an answer saves at the first call, in its simple form when it fails the check.
@@ -1134,7 +1124,7 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
             if (path, item) != (selected_path, selected):
                 raise InvestigationError("The selected investigation changed.")
             item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=answer,
-                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+answer)))
+                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(author), "Answer: "+answer)))
             _ = _save(store, item, path)
             console_text.clear_refusal(key)
             return item, True
@@ -1303,10 +1293,10 @@ class InvestigationPathSelection(Enum):
 
 def review_action(owner: staff.StaffId, identity: str, action: str, words: str, *,
                   path: InvestigationReviewCopy | InvestigationPathSelection = InvestigationPathSelection.BY_ID,
-                  new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof = reply_tokens.MINT_REPLY_PROOF,
+                  next_wait: reply_proofs.NextReplyWait = reply_proofs.WRITER_CHOOSES_REPLY_WAIT,
                   check: Callable[[], object] | None = None, feedback_key: str = "") -> Investigation:
     """Record a Review action at the selected Investigation path."""
-    return _write_review_action(owner, identity, action, words, path=path, new_reply_proof=new_reply_proof,
+    return _write_review_action(owner, identity, action, words, path=path, next_wait=next_wait,
                                 check=check, feedback_key=feedback_key)
 
 
@@ -1319,7 +1309,7 @@ class WaitingInvestigationReview:
 
 def _write_review_action(owner: staff.StaffId, identity: str, action: str, words: str, *,
                          path: InvestigationReviewCopy | InvestigationPathSelection | WaitingInvestigationReview,
-                         new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof,
+                         next_wait: reply_proofs.NextReplyWait,
                          check: Callable[[], object] | None, feedback_key: str = "") -> Investigation:
     check_wait = isinstance(path, WaitingInvestigationReview)
     if action not in ("read", "log") and not check_wait and not words.strip():
@@ -1345,7 +1335,7 @@ def _write_review_action(owner: staff.StaffId, identity: str, action: str, words
         if check_wait and (item.submission != path.shown.submission or not waiting):
             raise InvestigationReviewChanged("The selected investigation changed.")
 
-        scoped = isinstance(new_reply_proof, reply_tokens.ReplyTokenProof)
+        scoped = not isinstance(next_wait, reply_proofs.WriterChoosesReplyWait)
         if action != "log" and not exact and not check_wait and item.state != InvestigationState.ANSWER_READY:
             if action == "read":
                 raise InvestigationError(f"{identity}: cannot read an investigation in state {item.state}")
@@ -1370,8 +1360,7 @@ def _write_review_action(owner: staff.StaffId, identity: str, action: str, words
         if action == "question" and (not waiting or scoped):
             submission = item.submission
             if isinstance(submission, new_item_dialog.ReviewSubmission):
-                proof = new_reply_proof if scoped else reply_tokens.mint()
-                submission = submission.next_reply_wait(item.id, proof)
+                submission = submission.next_reply_wait(next_wait)
             updated = replace(updated, state=InvestigationState.OPEN, answered="", read="",
                               waiting_why=review_events.require_waiting_why(words), submission=submission)
         elif action != "log" and action != "question":
@@ -1394,7 +1383,7 @@ def record_review_log(owner: staff.StaffId, identity: str, words: str, *,
 def change_waiting(record: Investigation, action: str, words: str, *, check: Callable[[], object] | None = None) -> None:
     """Update a waiting Investigation selected by its owner and ID."""
     _ = _write_review_action(record.owner, record.id, action, words, path=WaitingInvestigationReview(record),
-                             new_reply_proof=reply_tokens.MINT_REPLY_PROOF, check=check)
+                             next_wait=reply_proofs.WRITER_CHOOSES_REPLY_WAIT, check=check)
 
 
 def set_waiting_why(owner: staff.StaffId, identity: str, text: str) -> None:

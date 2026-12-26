@@ -15,7 +15,7 @@ from unittest.mock import patch
 from scripts.agents.remote import local_machine
 from scripts.message import session_send
 from scripts.production import change_move as move, change_review, change_routing, item_changes, list_exchange as exchange
-from scripts.production import list_records as r, list_settings, new_records, record_store, staff, the_list
+from scripts.production import list_records as r, list_settings, new_item_answer, new_records, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
 from scripts.review_links import change_page, console, list_page, review_events, staff_names
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
@@ -416,6 +416,11 @@ class ChangeMoveTests(ListPageFixture):
             self.assertEqual(the_list.main([*arguments, "Q9"]), 1)
             answer.assert_called_once()
         self.assertIn(f"Unknown question. Use --question {SLOT}.", errors.getvalue())
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": MORTY.current_session}),
+              patch.object(change_page, "main", return_value=1), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(the_list.main([*arguments, SLOT]), 1)
+        self.assertEqual(errors.getvalue(), new_item_answer.refused_answer(
+            ANSWER, (the_list.question_answer_command(MORTY.id, saved.id, SLOT),)) + "\n")
 
     def test_reopened_question_keeps_the_turn(self) -> None:
         """A question to nate that is open again still waits for him after the move of a change with an old question."""
@@ -520,7 +525,7 @@ class ChangeMoveTests(ListPageFixture):
         assert closed.conversation is not None
         self.assertEqual(closed.conversation.cancelled, frozenset({prompt.id}))
 
-    def test_moved_question_with_no_time_or_owner_gets_its_orders(self) -> None:
+    def test_moved_question_with_no_time_goes_first_to_the_agent_on_the_page(self) -> None:
         store = r.item_store(MORTY.id)
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, OWNER))):
             item = self.add("Check the orders", ItemState.WORKING)
@@ -532,15 +537,21 @@ class ChangeMoveTests(ListPageFixture):
         thread = saved.conversation
         assert thread is not None
         prompt = replace(thread.messages[-1], time=exchange.TimeNotRecorded.ABSENT)
-        with store.locked():
-            the_list.save_item(store, replace(saved, conversation=replace(thread, messages=(*thread.messages[:-1], prompt))))
-        for members, owner, reminder in (
-                (staff.StaffSnapshot((MORTY, OWNER)), OWNER.id, the_list.QuestionReminder.OWNER),
-                (staff.StaffSnapshot((MORTY,)), None, the_list.QuestionReminder.PRODUCER)):
-            with self.subTest(owner=owner):
+        everyone, morty = staff.StaffSnapshot((MORTY, OWNER)), staff.StaffSnapshot((MORTY,))
+        # The producer of the item is MORTY. The page names the saved recipient of the question.
+        for name, members, recipient, agents in (
+                ("producer", everyone, MORTY.id, (MORTY.id, OWNER.id)),
+                ("no unit", morty, MORTY.id, (MORTY.id, the_list.NoSecondAgent.RECEIPT_ONLY)),
+                ("saved recipient", everyone, OWNER.id, (OWNER.id, the_list.NoSecondAgent.RECEIPT_ONLY)),
+                ("recipient not at work", morty, OWNER.id, (MORTY.id, the_list.NoSecondAgent.RECEIPT_ONLY))):
+            with self.subTest(name=name):
+                asked = replace(prompt, recipient=recipient)
+                with store.locked():
+                    the_list.save_item(store, replace(r.load(MORTY.id, item.id), conversation=replace(
+                        thread, turn=recipient, messages=(*thread.messages[:-1], asked))))
                 order, = the_list.due_change_question_orders(store, members, ASKED)
-                self.assertEqual((order.owner, order.reminder, order.producer, order.question.question_id, order.question.asked_at),
-                                 (owner, reminder, MORTY.id, SLOT, ""))
+                self.assertEqual((order.first, order.second, order.reminder, order.question.question_id, order.question.asked_at),
+                                 (*agents, the_list.QuestionReminder.FIRST, SLOT, ""))
 
     def follow_questions(self, case: str) -> None:
         """Follow three questions on one change: before the move, until an answer, and until a verdict."""
@@ -579,10 +590,16 @@ class ChangeMoveTests(ListPageFixture):
         with (patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent), "REVIEW_LINKS_ROOT": str(status.root)}),
               patch.object(the_list, "_send_assignment_notice", side_effect=record)):
             before = orders(ASKED + timedelta(hours=1))
-            self.assertEqual(before, [(OWNER.id, SLOT), (item.producer or MORTY.id, SLOT)])
+            self.assertEqual(before, [(item.producer or MORTY.id, SLOT), (OWNER.id, SLOT)])
             saved = self.save(item, self.history(item))
             list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
             self.assertEqual([question.question_id for _, question in item_changes.open_questions(saved)], [SLOT])
+            _ = the_list.refresh_list_projections()
+            rows = the_list.display_projected_list_records(lambda row: row.studio.display, lambda _keeper, full, _row: full)
+            shown, = (row for row in rows if row.number == item.number)
+            self.assertTrue(shown.display_only)
+            for found in (shown, r.load(MORTY.id, item.id)):
+                self.assertEqual(the_list.question_late(found, MORTY.id), case != "closed before the move")
             self.assertEqual(orders(ASKED + timedelta(days=1)), [])
             # A change with no item in its table has receipts with the change key.
             receipts = store.folder() / ".question-reminders"
