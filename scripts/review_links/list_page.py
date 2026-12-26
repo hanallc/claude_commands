@@ -1093,6 +1093,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                    if the_list.question_read_kept_updates(item) else set[int]())
     for index, (change, fields) in enumerate(zip(item.log, the_list.log_field_changes(item), strict=True)):
         content = history_links.event(change.what)
+        # The page has no word for these fields, so the line would be empty.
         if (isinstance(content, list_records.FieldChange) and content.action == "Updated"
                 and list_records.DISPLAY_LOG_FIELDS.isdisjoint(content.fields)):
             continue
