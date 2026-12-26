@@ -908,7 +908,7 @@ class GoneUnitLockTests(unittest.TestCase):
         with mock.patch.object(store, "append_line", replace_after_sync):
             status, _, errors = self.remove(self.showrunner_session)
         self.assertNotEqual(status, 0)
-        self.assertIn("kept:", errors)
+        self.assertIn(f"kept {self.unit}: ", errors)
         self.assertIn(str(target), errors)
         self.assertEqual(len(records), 2)
         self.assertFalse(earlier.exists())
