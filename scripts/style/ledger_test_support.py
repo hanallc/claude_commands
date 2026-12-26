@@ -1040,6 +1040,7 @@ class LedgerTestCase(TicketResultCase):
             ids.append(finding.finding_id)
         others: tuple[Path, ...] = ()
         if kept:
+            ledger.set_tip(base, "main")
             others = (self.root / "kept.md",)
             stays = ledger.hold(rule, path, 1, source.splitlines()[0], "type", "u8", "u16", self.blob(rule), judging)
             ledger.file_held(stays.finding_id, others[0])
