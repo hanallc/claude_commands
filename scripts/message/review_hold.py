@@ -1034,7 +1034,7 @@ def try_director_release_locks(*, wait_for_message_state: bool = False) -> Gener
 
 @contextmanager
 def _file_lock(path: Path, mode: int) -> Generator[None]:
-    _make_review_folder(path.parent)
+    _make_state_folder(path.parent)
     if mode == fcntl.LOCK_EX and _director_message_lock_wait.get() is not None:
         operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
@@ -1302,22 +1302,21 @@ def without_new_state_roots() -> Generator[None]:
 
 
 def state_roots() -> set[Path]:
-    return {message_state_directory().parent, Path.home()}
+    roots = {message_state_directory().parent}
+    with suppress(RuntimeError):
+        roots.add(Path.home())
+    return roots
 
 
-def _make_state_folder(root: Path, folder: Path, *, mode: int = 0o700) -> None:
+def _make_state_folder(folder: Path, *, mode: int = 0o700) -> None:
     """Create state roots on first use. Release processes can create only their children."""
     try:
         folder.mkdir(mode=mode, parents=_allow_new_state_roots, exist_ok=True)
     except FileNotFoundError:
-        if _allow_new_state_roots or root not in folder.parent.parents:
+        if _allow_new_state_roots or state_roots().isdisjoint(folder.parent.parents):
             raise
-        _make_state_folder(root, folder.parent, mode=0o777)
+        _make_state_folder(folder.parent, mode=0o777)
         folder.mkdir(mode=mode, exist_ok=True)
-
-
-def _make_review_folder(folder: Path) -> None:
-    _make_state_folder(Path.home(), folder)
 
 
 def _pause_root() -> Path:
@@ -1362,7 +1361,7 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
     if owner in active:
         yield
         return
-    _make_review_folder(path.parent)
+    _make_state_folder(path.parent)
     held = False
     try:
         with ExitStack() as locks:
@@ -1396,7 +1395,7 @@ def try_pause_lock(identity: StaffId) -> Generator[bool]:
     held = False
     try:
         path = _pause_lock_path(identity)
-        _make_review_folder(path.parent)
+        _make_state_folder(path.parent)
         with _standalone_lock(path, 0) as descriptor:
             held = descriptor is not None
             if held:
@@ -1419,14 +1418,14 @@ def kept_marker(identity: StaffId) -> Path:
 
 def mark_kept(identity: StaffId) -> None:
     path = kept_marker(identity)
-    _make_review_folder(path.parent)
+    _make_state_folder(path.parent)
     path.touch()
 
 
 def write_kept_retry(path: Path, deadline: float, delay: float) -> None:
     """Keep the retry in memory if the pause state root disappears."""
     with suppress(FileNotFoundError):
-        _make_review_folder(path.parent)
+        _make_state_folder(path.parent)
         write_text_atomic(path, f"{deadline} {delay}", make_folder=False)
 
 
@@ -1490,7 +1489,7 @@ def wake_kept_at_turn_end(address: str) -> None:
 def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
     """A native mailbox can wait for the lock of its staff member."""
     folder = _director_release_marks(lock_id)
-    _make_review_folder(folder)
+    _make_state_folder(folder)
     (folder / ("kept-" + quote(identity, safe=""))).touch()
 
 
@@ -1503,7 +1502,7 @@ def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_
     """Publish the request before a waiting sender can take the next turn."""
     mark = _director_release_marks(identity) / key.value
     if wake_on_unlock:
-        _make_review_folder(mark.parent)
+        _make_state_folder(mark.parent)
         mark.touch()
     with pause_lock(identity, timeout=0):
         # The mark requests the lock. The timer handles retries after we take the lock.
@@ -2042,7 +2041,7 @@ def _timer_invocation(invocation: list[str]) -> tuple[list[str], list[str]]:
 
 def release_inbox() -> Path:
     path = message_state_directory() / "releases"
-    _make_state_folder(path.parent.parent, path)
+    _make_state_folder(path)
     return path
 
 
@@ -2109,7 +2108,7 @@ def wait_for_release_turn(key: BatchRecipientKey) -> bool:
         if not isinstance(owner, NoDirectorBatchOwner):
             identity = owner
     path = _pause_lock_path(cast("StaffId", identity))
-    _make_review_folder(path.parent)
+    _make_state_folder(path.parent)
     with file_lock.exclusive_within(path, operation_deadline.remaining(batch_retry_seconds())) as result:
         return result is file_lock.LockResult.ACQUIRED
 
@@ -2197,7 +2196,7 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
         entry["outcome"] = "measured"
     directory = release_log_directory()
     try:
-        _make_state_folder(directory.parent, directory, mode=0o777)
+        _make_state_folder(directory, mode=0o777)
         with (directory / "log.jsonl").open("a+b", buffering=0) as log:
             repeat_guard.write_jsonl_row(log.fileno(), entry)
     except OSError as error:

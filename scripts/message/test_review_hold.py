@@ -859,6 +859,13 @@ class StateRootTests(unittest.TestCase):
                     self.fail("The pause operation accepted a removed home.")
                 self.assertFalse(home.exists())
 
+    def test_release_uses_the_absolute_state_folder_when_home_lookup_fails(self) -> None:
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root)}),
+              mock.patch.object(Path, "home", side_effect=RuntimeError("Fixture home lookup failed")),
+              review_hold.without_new_state_roots()):
+            _ = (review_hold.release_inbox() / "owner").write_text("worker")
+            self.assertEqual((self.root / "message/releases/owner").read_text(), "worker")
+
     def test_release_can_take_the_first_pause_lock_in_an_existing_home(self) -> None:
         with (tempfile.TemporaryDirectory(dir=self.root) as home,
               mock.patch.dict(os.environ, {"HOME": home, "XDG_STATE_HOME": str(self.root)}),
