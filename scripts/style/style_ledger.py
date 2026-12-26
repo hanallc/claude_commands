@@ -3035,16 +3035,9 @@ class Ledger:
                 self._staff_resolver = error
 
     def _read_remote_facts_before_lock(self) -> None:
-        """Read the unit settings on natedev now. The first read of the resolver gets all of them with one question."""
-        from scripts.agents import remote
-
-        resolver = self._staff_resolver
-        if staff.is_owner() or not isinstance(resolver, session_staff.RowResolver):
-            return
-        for row in resolver.record.rows:
-            if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine != remote.local_machine():
-                _ = resolver.unit_branch(row)
-                return
+        """Read the unit settings and production documents on natedev now."""
+        if not staff.is_owner() and isinstance(self._staff_resolver, session_staff.RowResolver):
+            self._staff_resolver.read_other_machine()
 
     def unit_row(self, reference: str) -> staff.StaffRow:
         """Resolve a ticket holder through the staff join."""
@@ -3483,7 +3476,7 @@ class Ledger:
             edit = style_reader.json_object(reply["edit"]) if reply["status"] != "matching" else {}
             rules = edit.get("decision_rules")
             expected = {} if rules is None else {Path(path): rule for path, rule in style_reader.json_object(rules).items()}
-            if expected and ask_now():
+            if expected and (decisions is None or ask_now()):
                 decisions = ProposalReader(expected)
             with self._proof_write():
                 if reply["revision"] != self.revision():
@@ -3496,8 +3489,8 @@ class Ledger:
                     raise ChangedBeforeLock(f"{id}: the refusals changed before release")
                 if reply["status"] == "matching":
                     return recorded
-                if expected and (decisions is None or any(decisions.read(issue).value("style_rule") != rule
-                                                          for issue, rule in expected.items())):
+                if decisions is not None and any(decisions.read(issue).value("style_rule") != rule
+                                                 for issue, rule in expected.items()):
                     raise ChangedBeforeLock(f"{id}: the decision changed before release")
                 self._rust_ticket_edit(ticket, "refuse", _now(), edit)
             return self.bulk_refusals(id)

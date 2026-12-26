@@ -384,6 +384,9 @@ This order has two known limits. List 1684 Part 5 closes them in Rust.
 - An approval can end while the command waits for the lock after the read. The command then uses the old approval.
   The staff record has the same limit.
 
+`ticket refuse` asks under the lock only if its last attempt is the first attempt that needs the answer.
+This is always so with `write.lock_attempts=1`. The value is 3.
+
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
 These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.
 They do not run after a failed commit or a rollback. A decision stays open when another command filed a finding to it after the lock.

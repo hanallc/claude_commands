@@ -43,7 +43,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.style import coverage_report
 from scripts.style import live_proposals, style_proposals, style_next_adapter
 from scripts.style import unit_files
-from scripts.production import proposal_issue, staff
+from scripts.production import proposal_issue, session_staff, staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 
@@ -5107,6 +5107,44 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
               mock.patch.object(style_ledger, "retry_on_change", new=last_attempt)):
             ledger.ticket_assign("3", "main")
         self.assertIn("staff", questions)
+
+        # A unit without a worktree and a production document also have facts on natedev.
+        unit = record.rows[0]
+        for name, row in (
+            ("removed worktree", replace(unit, worktree=staff.RemovedWorktree("natedev", self.root / "removed"))),
+            ("production document", replace(unit, worktree=staff.WorktreeUnfilled(),
+                                            doc=staff.LiveDoc("natedev", self.root / "production.md"))),
+        ):
+            def remote_facts(_arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                ask("facts")
+                return subprocess.CompletedProcess([], 0, "{}", "")
+
+            questions.clear()
+            with (self.subTest(remote=name), closing(style_ledger.open_ledger(self.repo)) as ledger,
+                  mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "authority_snapshot", return_value=replace(record, rows=(row, *record.rows[1:]))),
+                  mock.patch.object(remote, "local_machine", return_value="mac"),
+                  mock.patch.object(remote, "other_machine", return_value="natedev"),
+                  mock.patch.object(session_staff, "subprocess", mock.Mock(wraps=subprocess, run=remote_facts))):
+                _ = ledger.migrate_staff_ids()
+                self.assertEqual(questions, ["facts"])
+
+    def test_a_refusal_on_the_mac_succeeds_with_one_permitted_attempt(self) -> None:
+        ledger, issue, ids = self.refusal_ticket()
+        proposal = proposal_issue.read_proposal(issue)
+        record = staff.snapshot()
+        configuration = self.root / "config/style_ledger.conf"
+        _ = write_config_fixture(configuration, "# whole: 1..\nwrite.lock_attempts=1\n")
+
+        def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            answer = proposal.fields if arguments[0] == "records" else live_proposals.supplied(proposal)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+
+        with (mock.patch.dict(os.environ, config_environment(configuration.parent)),
+              mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev),
+              mock.patch.object(staff, "authority_snapshot", return_value=record)):
+            refused = ledger.ticket_refuse("2", ids[:1], "Nate", "blocked")
+        self.assertEqual([row.finding_id for row in refused], list(ids[:1]))
 
     def test_the_last_refuse_attempt_on_the_mac_keeps_the_answer_that_stopped_the_attempt_before(self) -> None:
         ledger, issue, ids = self.refusal_ticket()
