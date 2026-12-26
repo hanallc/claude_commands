@@ -122,6 +122,51 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                         text = cast(herdr.OpeningPrompt, claude.call_args.args[1]).text
                         self.assertIn(claude_text, text)
 
+    def test_profile_history_path_passes_the_scratch_guard(self) -> None:
+        source = staff.StaffRow(staff.StaffId(fixture_runtime_id("history")), "producer", "dwight", staff.STAFF_ROOT,
+                                current_session=staff.native_id(fixture_runtime_id("history-source")))
+        moved = replace(source, current_session=staff.native_id(fixture_runtime_id("history-destination")))
+        client = herdr.Herdr("fixture")
+        pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
+        sent = herdr.PromptSubmitted(datetime.now(timezone.utc))
+        hook = Path(__file__).resolve().parents[1] / "hooks/pre-tool-use-scratch-guard.py"
+        for family in ("claude", "codex"):
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                folder = root / "dwight"
+                folder.mkdir()
+                account = (accounts.CodexWorkersAccount("codex1", root) if family == "codex"
+                           else accounts.NamedAccount("claude1", root))
+                launch = restart.ProfileSwitchLaunch(source, models_registry.LaunchSettings(family, "model", "high", ""),
+                    account, root, "workspace", "dwight", {}, (), restart.DirectorSwitchAdmission(),
+                    restart.SavedProfileDestination(pane, moved.current_session))
+                with (patch.object(restart, "export_profile_work", return_value={"run": ""}),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((moved,))),
+                      patch.object(session_folder, "launch_folder", return_value=folder),
+                      patch.object(client, "command_terminal", return_value=pane.terminal),
+                      patch.object(restart, "_codex_profile_prompt", return_value=sent) as codex,
+                      patch.object(client, "submit_opening_prompt", return_value=sent) as claude):
+                    old_family = "claude" if family == "codex" else "codex"
+                    _ = restart.resume_profile_work(launch, moved, pane.pane, source, old_family, "move", sent.at, client)
+                text = (cast(str, codex.call_args.args[4]) if family == "codex"
+                        else cast(herdr.OpeningPrompt, claude.call_args.args[1]).text)
+                output = Path(text.split("save its output to ", 1)[1].split(".\n", 1)[0])
+                self.assertTrue(output.is_relative_to(root))
+                self.assertTrue(output.parent.is_dir())
+                environment = {**os.environ, "SESSION_TEMP_ROOT": str(root)}
+                _ = environment.pop("TMPDIR", None)
+                _ = environment.pop("CLAUDE_SESSION_FOLDER", None)
+                if family == "claude":
+                    environment.update(TMPDIR=str(session_folder.temp_folder(folder)), CLAUDE_SESSION_FOLDER=folder.name)
+                payload = json.dumps({"session_id": moved.current_session, "tool_name": "Bash", "cwd": str(root),
+                                      "tool_input": {"command": f"echo history > {shlex.quote(str(output))}"}})
+                result = subprocess.run([str(hook)], input=payload, env=environment, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(result.stdout, result.stdout)
+                self.assertEqual(output, session_folder.temp_folder(folder) / "profile-switch-move.txt")
+                _ = output.write_text("history", encoding="utf-8")
+
     def test_only_a_new_conversation_gets_the_line_on_timers(self) -> None:
         line = ("Timers and background shell tasks of the old session did not move. Find them in the old conversation, "
                 "and start again each one that you still need.\n")
