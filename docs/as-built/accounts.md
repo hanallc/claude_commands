@@ -1946,7 +1946,14 @@ The page counts each member once. It uses the latest member timestamp across all
 A later observation on the same account preserves the resume message receipt.
 The card and dialog read the delivery result from the saved move record.
 They count each running session once, whether the receipt arrives on time or late.
-A worker that the move kept stopped on the target of the row is not in the running count or the bar. The worker is paused or exited, or it has no work. The card and the dialog show `<worker> moved.` for each one.
+The running count and the bar exclude workers that the move kept stopped on the target account.
+The card and the dialog use the saved `stopped_state` and the target account of the row.
+
+- `<worker> has no task now. Its next task starts on <account>.`
+- `<worker> is paused. Its next start uses <account>.`
+- `<worker> is exited. Its next start uses <account>.`
+
+For an older result with `kept_stopped` and no state, both views show `<worker> moved.`
 The number of members in the heading includes this worker.
 A saved result without `kept_stopped` counts as running.
 Only an unknown delivery result adds a message to the attention table.

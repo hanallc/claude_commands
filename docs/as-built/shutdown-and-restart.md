@@ -894,7 +894,6 @@ A paused worker does not start. If it has an open task, `agents resume <worker>`
 
 If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript. The cases below are exceptions.
 It does this for an open pane also, because the new session can wait there for its task.
-The command prints the new session, its program, its account and its pane.
 It can also finish a switch that has no saved request, from the claim, the journal and the model row, as the account move does (`accounts.md`).
 The restore holds the worker lock, which proves that no other process runs this switch. The open task of the worker stays.
 If the model row names the old program again before the switch finishes, the old session returns on its old account.
@@ -938,8 +937,16 @@ If the session still runs, the restore says so. It sends no prompt and does not 
 The result of a detached run stays in the queue until the worker resumes.
 An account move also does not start a paused or exited worker. The next `agents resume <worker>` starts it on the new account. An open switch can keep its own account. `accounts.md` describes this move.
 
-`agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
-This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
+`agents resume <worker>` prints one result for the worker. A remote parent returns the same result.
+
+- The command reports `up` only when the worker pane shows the expected session. The line gives the session, program, account and current pane.
+  The session can run in a different pane from the one in the switch journal.
+- If the session did not start after a switch, the command reports `session did not start` and exits 8.
+- An idle worker can stay closed. The command ends its pause or exit, prints `closed; its next assign starts it` and exits 0.
+
+When the worker needs a start, the command checks no-worker mode and the holds on worker starts.
+Then it ends the pause or exit and starts the worker.
+This order also applies to a program change or a start for a detached run.
 The saved command of an open pass repeats only after the pause or the exit ends, because an assignment refuses a paused or exited worker.
 If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
 A change that starts and then fails can leave the pause ended.

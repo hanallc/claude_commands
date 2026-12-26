@@ -138,6 +138,14 @@ class AgentsUsageTests(unittest.TestCase):
     def test_resume_of_a_worker_restores_it_under_its_parent_on_the_parent_machine(self) -> None:
         from scripts.production import worker
 
+        def restore_worker(_parent: StaffId, *, only: frozenset[StaffId], worker_hold: worker.WorkerHold,
+                           report: worker.RestoreReport) -> worker.ExitCode:
+            self.assertIs(worker_hold, worker.WorkerHold.END)
+            identity, = only
+            report.running[identity] = worker_panes.OpenWorker(child, "w1:p2", "t2", herdr.AgentStatus.WORKING)
+            report.elapsed[identity] = 0.1
+            return worker.ExitCode.OK
+
         for host, calls in (("natedev", 0), ("mac", 1)):
             with self.subTest(host=host):
                 parent = staff.StaffRow(StaffId("unit-row"), "unit", "alpha", staff.StaffRoot(),
@@ -154,21 +162,57 @@ class AgentsUsageTests(unittest.TestCase):
                       mock.patch.object(remote, "other_machine", return_value="mac"),
                       mock.patch.object(herdr, "reboot_lock", return_value=nullcontext()),
                       mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((parent, child))),
-                      mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK) as restore,
+                      mock.patch.object(staff, "backend", return_value=staff.CodexBackend(Path(folder))),
+                      mock.patch.object(worker, "restore", side_effect=restore_worker) as restore,
                       mock.patch.object(stop_resume, "resume") as resume,
                       mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                           ["ssh"], 0, "p40-tooltip: restored under alpha\nrc=0\n", "")) as ssh):
                     code, output, errors = self.invoke(["resume", child.id])
                 self.assertEqual((code, errors), (0, ""))
                 self.assertIn("p40-tooltip: restored under alpha", output)
+                self.assertEqual(len(output.splitlines()), 1)
                 self.assertEqual(ssh.call_count, calls)
                 if calls:
                     restore.assert_not_called()
                     self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[6].partition(";")[0])[-2:],
                                      ["--", child.id])
                 else:
-                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}), worker_hold=worker.WorkerHold.END)
+                    self.assertIn("is up on Codex, account unknown", output)
+                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}),
+                                                    worker_hold=worker.WorkerHold.END, report=mock.ANY)
                 resume.assert_not_called()
+
+    def test_remote_worker_resume_returns_the_worker_failure(self) -> None:
+        from scripts.production import worker
+
+        parent = staff.StaffRow(StaffId("unit-row"), "unit", "alpha", staff.StaffRoot(),
+            current_session=StaffId("alpha-session"), worktree=staff.PresentWorktree("mac", Path("/fixture/alpha")),
+            unit_type=staff.UnitDetails("direct"))
+        child = staff.StaffRow(StaffId("worker-row"), "worker", "writer", staff.ReportsTo(parent.id),
+                               current_session=StaffId("worker-session"))
+
+        def fail(_parent: StaffId, *, report: worker.RestoreReport, **_options: object) -> worker.ExitCode:
+            report.failures[child.id] = child.name, "session did not start"
+            return worker.ExitCode.UNCERTAIN
+
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.dict(os.environ, shutdown_fixture_configuration(Path(folder))),
+              mock.patch.object(herdr, "reboot_lock", return_value=nullcontext()),
+              mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((parent, child))),
+              mock.patch.object(shutdown, "other_machine", return_value="mac"),
+              mock.patch.object(remote, "other_machine", return_value="mac"),
+              mock.patch.object(worker, "restore") as restore):
+            for effect, status, reason in ((fail, 8, "session did not start"),
+                                           (ValueError("invalid restart record"), 2, "invalid restart record")):
+                restore.side_effect = effect
+                with mock.patch.object(unit_retirement, "unit_machine_is_local", return_value=True):
+                    code, output, errors = self.invoke(["resume", "--here", "--", child.id])
+                reply = subprocess.CompletedProcess(["ssh"], 0, f"{output}rc={code}\n", errors + "transport warning\n")
+                with (mock.patch.object(unit_retirement, "unit_machine_is_local", return_value=False),
+                      mock.patch.object(subprocess, "run", return_value=reply)):
+                    self.assertEqual(self.invoke(["resume", child.id]), (status, "", f"writer: {reason}\n"))
+                restore.assert_called_once()
+                restore.reset_mock()
 
     def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:
         configuration = test_stop_resume.profile_switch_configuration()

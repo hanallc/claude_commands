@@ -33,7 +33,7 @@ from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread, local
-from typing import ClassVar, Literal, NamedTuple, Never, TextIO, cast, final, override
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Never, TextIO, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -805,7 +805,172 @@ def stop_resume_configuration() -> FixtureConfiguration:
         return FixtureConfiguration.capture(configuration)
 
 
+if TYPE_CHECKING:
+    from scripts.agents.test_worker_switch import WorkerSwitchCommandTests
+
+
 class WorkerResumeTests(unittest.TestCase):
+    def worker_case(self, *, open_task: bool = True) -> tuple[WorkerSwitchCommandTests, staff.StaffRow]:
+        from scripts.agents.test_worker_switch import WorkerSwitchCommandTests
+
+        case = set_up_fixture(self.addCleanup, WorkerSwitchCommandTests())
+        with (case.fixture.root / "conf/accounts.conf").open("a") as settings:
+            _ = settings.write("# range: 1..\nmove.admitted_claim_lease_seconds=30\n")
+        source = case.worker("claude", open_task=open_task)
+        role_map.write_role_map(role_map.RoleMapChange("units", "claude1", "Fixture pool.",
+                                                       datetime.now(timezone.utc).isoformat(), move_id="fixture"))
+        return case, source
+
+    def test_resume_does_not_report_a_stopped_switch_destination_as_up(self) -> None:
+        from scripts.production import worker
+
+        case, source = self.worker_case()
+        with case.connected(source):
+            case.stop_switch(source, "codex", "prompt")
+            current = case.current(source)
+            launches = len(case.fixture.world.requests)
+            finish = moves.finish_member_move
+
+            def finish_and_stop(member: staff.StaffId, claim: moves.MemberMoveClaim) -> bool:
+                finished = finish(member, claim)
+                self.assertTrue(finished)
+                case.fixture.world.end_agent(case.pane(current))
+                return finished
+
+            with patch.object(moves, "finish_member_move", side_effect=finish_and_stop):
+                code, output, errors = case.resume(source.name)
+        self.assertFalse(moves.has_open_family_switch(source.id))
+        self.assertEqual(len(case.fixture.world.requests), launches)
+        self.assertEqual((code, output), (int(worker.ExitCode.UNCERTAIN), ""))
+        self.assertEqual([line for line in errors.splitlines() if line.startswith(f"{source.name}:")],
+                         [f"{source.name}: session did not start"])
+
+    def test_resume_reports_the_current_pane_of_a_finished_switch(self) -> None:
+        case, source = self.worker_case()
+        with case.connected(source):
+            case.stop_switch(source, "codex", "finish_member_move")
+            current = case.current(source)
+            world = case.fixture.world
+            world.end_agent(case.pane(current))
+            world.add(current, "w1:p9", family="codex")
+            launches = len(world.requests)
+            code, output, errors = case.resume(source.name)
+        self.assertEqual((code, len(world.requests)), (0, launches), errors)
+        self.assertNotIn(f"{source.name}:", errors)
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn(f"{current.current_session}: Codex is up on codex1 in w1:p9", output)
+
+    def test_resume_reports_an_already_running_worker_once(self) -> None:
+        case, source = self.worker_case()
+        with case.connected(source):
+            pane = case.pane(source)
+            case.fixture.world.locations[pane]["agent_status"] = "working"
+            code, output, errors = case.resume(source.name)
+        self.assertEqual((code, errors, case.fixture.world.requests), (0, "", []))
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn(f"{source.current_session}: Claude is up on claude1 in {pane}", output)
+
+    def test_resume_reports_the_new_session_of_an_idle_restart(self) -> None:
+        case, source = self.worker_case(open_task=False)
+        with (case.fixture.root / "conf/direct.conf").open("a") as settings:
+            _ = settings.write("worker_first_turn_text=Fixture first turn.\n# range: 1..600\nworker_first_turn_seconds=5\n")
+        case.close_pane(source)
+        shutdown_record.save([str(source.id)])
+        _ = write_registry(case.registry, {"roles": {f"worker.{source.id}": "codex:gpt-test:high"}}, update=True)
+        code, output, errors = case.resume(source.name)
+        current = case.current(source)
+        self.assertEqual(code, 0, errors)
+        self.assertNotEqual(current.current_session, source.current_session)
+        world = case.fixture.world
+        pane, = (key for key, (pid, _, _) in world.foreground.items()
+                 if world.processes[pid].current_identity == current.current_session)
+        self.assertIn(f"{current.current_session}: Codex is up on codex1 in {pane}", output)
+        self.assertEqual(shutdown_record.read(), [])
+
+    def test_resume_reports_an_unreadable_pane_once(self) -> None:
+        from scripts.herdr.test_worker_panes import PaneWorld
+
+        case, source = self.worker_case()
+        assert isinstance(case.fixture.world, PaneWorld)
+        case.fixture.world.unknown[case.pane(source)] = "worker process identity is unavailable"
+        code, output, errors = case.resume(source.name)
+        self.assertEqual((code, output), (8, ""))
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn("worker process identity is unavailable", errors)
+
+        code, output, errors = case.agents("resume", "--here", source.name)
+        self.assertEqual((code, errors), (8, ""))
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn("worker process identity is unavailable", output)
+
+    def test_resume_reports_an_unreadable_startup_pane_once(self) -> None:
+        case, source = self.worker_case(open_task=False)
+        case.close_pane(source)
+        shutdown_record.save([str(source.id)])
+        reason = "startup pane identity is unavailable"
+
+        def start(*_args: object, **_options: object) -> worker_panes.ProcessUnknownWorker:
+            evidence = pane_reader.current_pane_evidence.get()
+            assert isinstance(evidence, herdr.RestorePaneEvidenceRun)
+            herdr.Herdr(herdr.shared_session()).report_unknown_panes(
+                staff.StaffSnapshot((source,)), [herdr.UnknownPane("w1:p9", "t2", reason)], evidence, launches={})
+            return worker_panes.ProcessUnknownWorker(source, "w1:p9", "terminal", reason)
+
+        with patch.object(worker_panes, "start_or_resume", side_effect=start):
+            code, output, errors = case.resume(source.name)
+        self.assertEqual((code, output), (8, ""))
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(reason, errors)
+
+    def test_resume_reports_a_parent_that_disappears(self) -> None:
+        from scripts.production import worker
+
+        case, source = self.worker_case()
+        assert isinstance(source.parent, staff.ReportsTo)
+        restore = worker.restore
+
+        def missing(parent: staff.StaffId, *, only: frozenset[staff.StaffId], report: worker.RestoreReport,
+                    worker_hold: worker.WorkerHold) -> worker.ExitCode:
+            return restore(parent, only=only, report=report, worker_hold=worker_hold, record=staff.StaffSnapshot((source,)))
+
+        with patch.object(worker, "restore", side_effect=missing):
+            code, output, errors = case.resume(source.name)
+        self.assertEqual((code, output, errors), (8, "", f"{source.name}: parent {source.parent.id} has no staff row\n"))
+
+    def test_resume_preserves_a_numeric_session_suffix(self) -> None:
+        from scripts.production import worker
+
+        case, source = self.worker_case()
+        session = staff.StaffId("01234567-abcd-4321-abcd-123456789012")
+
+        def restore(_parent: staff.StaffId, *, report: worker.RestoreReport, **_options: object) -> worker.ExitCode:
+            row = replace(source, current_session=session)
+            report.running[row.id] = worker_panes.OpenWorker(row, "w1:p2", "t2", herdr.AgentStatus.WORKING)
+            report.elapsed[row.id] = 0.1
+            return worker.ExitCode.OK
+
+        with patch.object(worker, "restore", side_effect=restore):
+            code, output, errors = case.resume(source.name)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn(f"{session}: Claude is up on claude1 in w1:p2", output)
+
+    def test_resume_fails_when_the_scan_omits_the_worker(self) -> None:
+        case, source = self.worker_case()
+        with patch.object(worker_panes, "observe_selected", return_value=[]):
+            code, output, errors = case.resume(source.name)
+        self.assertEqual((code, output, errors), (8, "", f"{source.name}: {worker_panes.WorkerNotObserved.CURRENT.value}\n"))
+
+    def test_resume_leaves_an_idle_worker_closed_until_assign(self) -> None:
+        case, source = self.worker_case(open_task=False)
+        with case.connected(source):
+            case.fixture.world.end_agent(case.pane(source))
+            _ = staff.pause(source.id, "fixture")
+            code, output, errors = case.resume(source.name)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(case.current(source).paused, staff.Active())
+        self.assertEqual(output, f"{source.name}: closed; its next assign starts it\n")
+        self.assertEqual(case.fixture.world.requests, [])
+
     def test_resume_without_a_worker_record_returns_the_restored_pane(self) -> None:
         from scripts.herdr.test_worker_panes import live_detached_run
 

@@ -118,6 +118,16 @@ class WorkerKeptStopped:
     reason: str
     saved_account: str | NoAccountSaved | NoWorkToStart
 
+    @property
+    def stopped_state(self) -> str:
+        if isinstance(self.saved_account, NoWorkToStart):
+            return "no task"
+        if self.reason.startswith("The worker is paused"):
+            return "paused"
+        if self.reason.startswith("The worker exited"):
+            return "exited"
+        return ""
+
 
 @dataclass(frozen=True)
 class WorkerNeedsPaneMove:
@@ -137,13 +147,14 @@ ResumeResult = ClaudeUp | ResumeFailed | SessionNotFound
 MoveResult = ResumeResult | MoveHandedOff | StopFailed | ResumePending | WorkerKeptStopped | WorkerNeedsPaneMove
 
 
-def claude_up_line(result: ClaudeUp) -> str:
+def claude_up_line(result: ClaudeUp, *, program: str = "") -> str:
     label = note_file.parse_account_label(result.account)
     agent = f"{label.tool.capitalize()} " if isinstance(label, note_file.NumberedAccountLabel) else ""
     placement = f" in {result.pane_id}" if result.pane_id else ""
     if result.start_state is ClaudeStartState.ALREADY_RUNNING:
         return f"{result.session_id}: unchanged; {agent}runs on {result.account}{placement}"
-    return (f"{result.session_id}: {agent + 'is ' if agent else ''}up on {result.account}{placement} "
+    account = f"{program}, account unknown" if program else result.account
+    return (f"{result.session_id}: {agent + 'is ' if agent or program else ''}up on {account}{placement} "
             + f"({result.elapsed_seconds:.1f} s)")
 
 

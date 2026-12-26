@@ -539,6 +539,25 @@ class MovesBoardTests(unittest.TestCase):
                     self.assertNotIn("mv-attention", board)
                     self.assertFalse(actions)
 
+    def test_stopped_workers_show_the_saved_state_and_target(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        states = (moves.MemberAlreadyOnTarget(AT, timedelta(), "claude1", kept_stopped=True, stopped_state="no task"),
+                  moves.MemberMoved(AT, timedelta(), target="claude1", kept_stopped=True, stopped_state="paused"),
+                  moves.MemberAlreadyOnTarget(AT, timedelta(), "claude1", kept_stopped=True, stopped_state="exited"),
+                  moves.MemberMoved(AT, timedelta(), target="claude1", kept_stopped=True))
+        move = replace(move_progress_fixture(), group="workers", members=tuple(
+            moves.MoveMemberProgress(moves.MoveMember(str(index), f"writer-{index}"), state, moves.MoveMemberKind.STAFF)
+            for index, state in enumerate(states)))
+        moves.finish_move_progress(moves.TrackedMove(move, moves.own_claim_owner(), AT))
+        saved = moves.read_tracked_move(move.batch_id).progress
+        for page in (accounts_page.moves_board((saved,), AT, timezone.utc), accounts_page.moves_dialog((saved,), timezone.utc)):
+            self.assertIn(">writer-0 has no task now. Its next task starts on claude1.<", page)
+            self.assertIn(">writer-1 is paused. Its next start uses claude1.<", page)
+            self.assertIn(">writer-2 is exited. Its next start uses claude1.<", page)
+            self.assertIn(">writer-3 moved.<", page)
+            self.assertNotIn("</b> running", page)
+
     def test_a_worker_that_stays_stopped_has_its_line_and_no_running_count(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
@@ -1054,14 +1073,18 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(states[3], moved_later)
         self.assertEqual(moves.read_tracked_move(move.batch_id).progress.members[3].state, moved_later)
         kept_stopped = replace(moved_later, kept_stopped=True)
-        self.assertEqual(states[4:], [kept_stopped, kept_stopped, moved_later, moved_later])
+        self.assertEqual(states[4:], [replace(kept_stopped, stopped_state="paused"), replace(kept_stopped, stopped_state="exited"),
+                                      moved_later, moved_later])
         board = accounts_page.moves_dialog((saved,), timezone.utc)
         self.assertIn('data-move-stage="running">4</b> running', board)
         waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
         card = accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc)
         self.assertIn('aria-label="1 waiting, 4 running, 2 not moved"', card)
         for page in (board, card):
-            self.assertEqual(re.findall(r'<p class="mv-line[^>]*>([^<]+) moved\.<', page), ["paused worker", "exited worker"])
+            self.assertEqual(re.findall(r'<p class="mv-line[^>]*>([^<]+)</p>', page), [
+                "paused worker is paused. Its next start uses claude6.",
+                "exited worker is exited. Its next start uses claude6.",
+            ])
         self.assertNotIn("live-on-target", card)
         self.assertNotIn("started-on-target", card)
 

@@ -2041,7 +2041,8 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
             return replace(row, state=moves.MemberMoved(
                 confirmed, state.elapsed, target=state.target,
                 later=observation.check is moves.MoveRetryRefusal.LATER_SUCCESS,
-                kept_stopped=observation.kept_stopped and running is None))
+                kept_stopped=observation.kept_stopped and running is None,
+                stopped_state=observation.stopped_state if running is None else ""))
         return row
 
     return tuple(replace(move, members=tuple(checked_member(move.batch_id, row) for row in move.members))
@@ -2333,6 +2334,16 @@ def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
     return f"about {_move_duration(remaining)} left" if remaining else ""
 
 
+def _moved_text(state: moves.MoveMemberState) -> str:
+    if isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) and state.kept_stopped and isinstance(state.target, str):
+        account = html.escape(state.target)
+        if state.stopped_state == "no task":
+            return f"has no task now. Its next task starts on {account}."
+        if state.stopped_state in ("paused", "exited"):
+            return f"is {state.stopped_state}. Its next start uses {account}."
+    return "moved."
+
+
 def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | None) -> str:
     lines: list[str] = []
     for row in move.members:
@@ -2348,7 +2359,7 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
             text = f"takes {_move_duration(extra)} longer than usual."
         elif isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) and (
                 row.waited_for or row.retry_batch or _member_stage(state, move.target, move.active) == "kept stopped"):
-            text = "moved."
+            text = _moved_text(state)
         else:
             continue
         lines.append(f'<p class="mv-line">{html.escape(row.member.name)} {text}</p>')
@@ -2393,7 +2404,8 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
         counts, _ = _move_counts(move)
         active = move.active
         result = _move_count_text(counts) + "".join(
-            f'<p class="mv-line mv-kept-stopped">{html.escape(row.member.name)} moved.</p>' for row in move.members
+            f'<p class="mv-line mv-kept-stopped">{html.escape(row.member.name)} {_moved_text(row.state)}</p>'
+            for row in move.members
             if _member_stage(row.state, move.target, active) == "kept stopped")
         if active:
             if not result:

@@ -5471,7 +5471,8 @@ def refused_move_state(refused: SessionMoveRefused, target: str, started: dateti
     elapsed = max(timedelta(), ended - started)
     destination = moves.move_destination(target)
     if refused.reason in tuple(UnconfirmedMove):
-        return moves.MemberMoved(ended, elapsed, target=destination, kept_stopped=refused.stopped)
+        stopped_state = moves.worker_hold_state(refused.session_id) if refused.stopped else ""
+        return moves.MemberMoved(ended, elapsed, target=destination, kept_stopped=refused.stopped, stopped_state=stopped_state)
     kind, reason = refused.failure_kind, moves.move_failure_reason(refused.reason)
     if refused.runs_on:
         return moves.MemberRetainedOnAccount(ended, elapsed, reason, destination, failure_kind=kind, account=refused.runs_on)
@@ -5490,7 +5491,8 @@ def retry_without_start_state(outcome: stop_results.WorkerKeptStopped | SessionI
         case stop_results.WorkerKeptStopped() | SessionIdlePaneClosed() | SessionMoveRefused():
             # The worker is paused or exited, or it has no work. Its next resume or assign starts it, so the failed row
             # needs no more attention.
-            return moves.MemberAlreadyOnTarget(ended, elapsed, target, kept_stopped=True)
+            state = outcome.stopped_state if isinstance(outcome, stop_results.WorkerKeptStopped) else "no task"
+            return moves.MemberAlreadyOnTarget(ended, elapsed, target, kept_stopped=True, stopped_state=state)
 
 
 def _worker_move_state(row: staff.StaffRow, outcome: SessionMoveOutcome, target: str,
@@ -5568,7 +5570,7 @@ class _WorkerMoveProgress:
                 state = retry_without_start_state(outcome, target, started)
             self._set(row, state, moves.move_destination(target))
             if state is None and isinstance(outcome, stop_results.WorkerKeptStopped) and outcome.saved_account == target:
-                moves.settle_failed_rows(row.id, target)
+                moves.settle_failed_rows(row.id, target, outcome.stopped_state)
 
     def end(self) -> None:
         """Close the record. A move that found nothing to move leaves no record."""
