@@ -32,6 +32,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.message import review_hold, send
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -2497,6 +2498,7 @@ window.fixtureRefreshList=async()=>{
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="list-page-test-")))
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults", return_value=()))
         config = self.root / "config"
