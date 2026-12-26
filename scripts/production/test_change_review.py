@@ -339,6 +339,41 @@ class ProducerImageRequirementTests(ProducerFixture):
         self.assertEqual(code, 1)
         self.assertIn("C76", error)
 
+    def test_edit_corrects_the_words_of_no_visible_change_with_no_image(self) -> None:
+        hidden = f"{delivery_store.HIDDEN_CHECK}. You see: {delivery_store.HIDDEN_SEE}"
+        _ = self.listing.write_text(LIST.replace("| not yet | Launch Hana |", f"| not yet | {hidden} |", 1))
+        batch_file = self.root / "batch.json"
+        for command in ("edit", "batch"):
+            with self.subTest(command=command):
+                words = f"{delivery_store.NO_VISIBLE_CHANGE}: the {command} text is correct"
+                fields = {"production": "top", "list": str(self.listing), "row": "C76", "change": words,
+                          "check": delivery_store.HIDDEN_CHECK, "see": delivery_store.HIDDEN_SEE}
+                _ = batch_file.write_text(json.dumps([{"op": "edit", **fields}]))
+                arguments = (("batch", "--file", str(batch_file)) if command == "batch"
+                             else ("edit", *(part for name, value in fields.items() for part in (f"--{name}", value))))
+                code, _, error = run(*arguments)
+                self.assertEqual((code, error), (0, ""))
+                row = change_review.pending(self.listing)[0]
+                self.assertEqual((row["Change"], row[change_review.CHECK], row[change_review.IMAGE]), (words, hidden, ""))
+
+    def test_edit_with_no_image_refuses_a_change_that_is_visible_before_or_after_it(self) -> None:
+        hidden = (delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE)
+        saved = LIST.replace("| not yet | Launch Hana |", f"| not yet | {hidden[0]}. You see: {hidden[1]} |", 1)
+        batch_file = self.root / "batch.json"
+        for name, text, (check, see) in (("a visible change gets hidden words", LIST, hidden),
+                                         ("a hidden change gets check steps", saved, ("Open the page", "A green light"))):
+            _ = self.listing.write_text(text)
+            fields = {"production": "top", "list": str(self.listing), "row": "C76", "change": "Edited",
+                      "check": check, "see": see}
+            _ = batch_file.write_text(json.dumps([{"op": "edit", **fields}]))
+            for arguments in (("edit", *(part for key, value in fields.items() for part in (f"--{key}", value))),
+                              ("batch", "--file", str(batch_file))):
+                with self.subTest(name=name, command=arguments[0]):
+                    code, _, error = run(*arguments)
+                    self.assertEqual(code, 1)
+                    self.assertIn("C76: a visible row requires an image", error)
+                    self.assertEqual(self.listing.read_text(), text)
+
     def test_batch_names_every_imageless_row_and_writes_nothing(self) -> None:
         _ = self.listing.write_text(LIST)
         before = self.listing.read_bytes(), self.listing.stat().st_mtime_ns

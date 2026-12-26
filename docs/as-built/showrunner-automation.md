@@ -694,6 +694,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   `--image` accepts a PNG path or a registered image id.
   `batch` checks all edits before any list write and names every row without an image.
   `edit` keeps an existing image and requires an image when the row has none.
+  A row with “No visible change” needs no image while its check stays “Nothing to check”.
   Edit and verdict cleanup remove an image only when no row in any known review list names it.
   An image reference lock protects the reference scan and image removal.
   Row writers hold the same lock from the image check through the list write.
