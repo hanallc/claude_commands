@@ -3338,9 +3338,9 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         if repeated_refusal is not None:
             return WaitingForSync(0, f"cargo style selected the same refused work again ({repeated_refusal})")
         style_next_adapter.apply_effects(context, effects)
-        for note in style_next_adapter.reply_list(reply, "notes"):
-            print(_note_line(note))
         outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
+    for note in style_next_adapter.reply_list(reply, "notes"):
+        print(_note_line(note))
     for path, content in phase_files.items():
         atomic_write(path, content)
     if digests is not None:

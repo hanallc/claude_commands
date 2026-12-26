@@ -14,8 +14,8 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Iterable
-from contextlib import closing, redirect_stdout
+from collections.abc import Callable, Generator, Iterable
+from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -874,6 +874,7 @@ class InstalledBinaryTests(StylePlanFixture):
 
                 publish = style_plan._publish_rust_reply  # pyright: ignore[reportPrivateUsage]
                 with (mock.patch.object(staff, "is_owner", return_value=False),
+                      mock.patch.object(staff, "authority_snapshot", return_value=record),
                       mock.patch.object(staff, "owner_read", new=natedev)):
                     context = style_next_adapter.EffectContext(ledger, row.worktree)
                     with self.assertRaisesRegex(StaleSelection, "no proposal answer"), ledger.selection_write():
@@ -936,6 +937,35 @@ class InstalledBinaryTests(StylePlanFixture):
                       mock.patch.object(style_proposals, "renumber", new=lambda: ask("renumber"))):
                     _ = publish(refill, reply, observed, proposals)
                 self.assertIn(question, questions)
+
+    def test_no_list_change_follows_a_failed_commit(self) -> None:
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        effects = [{"kind": "wait_for_sync", "unit": ticket_owner_id("names")}, {"kind": "renumber"}]
+
+        @contextmanager
+        def failed_commit() -> Generator[None]:
+            yield
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with (mock.patch.object(style_proposals, "renumber") as renumber,
+              mock.patch.object(ledger, "selection_write", new=failed_commit),
+              self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"),
+              style_next_adapter.effects_write(context)):
+            style_next_adapter.apply_effects(context, effects)
+        renumber.assert_not_called()
+
+    def test_a_decision_with_a_finding_filed_after_the_lock_stays_open(self) -> None:
+        rule = self.rule("read")
+        self.proposals_field(self.root)
+        self.sync()
+        issue = self.held_proposal(rule, self.sources[0])
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with (mock.patch.object(style_proposals, "proposal_command") as command,
+              style_next_adapter.effects_write(context)):
+            style_next_adapter.apply_effects(context, [{"kind": "close", "issue": str(issue), "reason": "resolved"}])
+        command.assert_not_called()
 
     def test_a_finding_filed_during_selection_gains_approval(self) -> None:
         rule = self.rule("read")

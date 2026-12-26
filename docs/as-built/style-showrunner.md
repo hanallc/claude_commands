@@ -376,9 +376,10 @@ The Rust extension applies every ledger change on that connection. It can see ch
 It covers the board read, the selector call and publication of its effects.
 A new selection retry for a refused assignment uses the same lock.
 `Ledger.selection_write` holds the ledger write lock during reply verification and the ledger effects.
-No question goes to natedev while the ledger write lock is held.
-On the Mac, a close, start, refresh or renumber waits for natedev, so `effects_write` does it after the lock ends.
+In a refill, no question goes to natedev while the ledger write lock is held.
+On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
 These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.
+They do not run after a failed commit. A decision stays open when another command filed a finding to it after the lock.
 `queue` takes no refill lock.
 
 **Selection order.** The Rust selector uses the unit's configured families and pilot scope.

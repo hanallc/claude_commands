@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import cache, partial
+from functools import partial
 from itertools import groupby
 from typing import Literal, cast, override
 from pathlib import Path
@@ -528,7 +528,7 @@ def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[st
         writer.refresh(read_proposal(issue))
 
 
-# These effects write the List or its order. On the Mac they wait for natedev.
+# These effects write the List or its order. On the Mac they can wait for natedev.
 _LIST_EFFECTS = frozenset(("close", "refresh", "start", "renumber"))
 
 
@@ -537,12 +537,9 @@ def _refresh_folder(effect: Mapping[str, object]) -> Path | Literal["other_effec
 
 
 def _refresh_group(context: EffectContext, folder: Path, effects: Iterator[Mapping[str, object]]) -> None:
-    @cache
-    def writer() -> style_proposals.DecisionWriter:
-        return style_proposals.decision_writer(context.ledger, folder, "")
-
+    writer = style_proposals.decision_writer(context.ledger, folder, "")
     for effect in effects:
-        _refresh_decision(replace(writer(), parent=json_text(effect["parent"])), effect)
+        _refresh_decision(replace(writer, parent=json_text(effect["parent"])), effect)
 
 
 def _apply_list_effects(context: EffectContext) -> None:
@@ -555,6 +552,9 @@ def _apply_list_effects(context: EffectContext) -> None:
             match effect["kind"]:
                 case "close":
                     issue = Path(json_text(effect["issue"])).expanduser()
+                    # Another command can file a finding to the decision after the lock ends.
+                    if style_proposals.left_to_build(style_proposals.issue_findings(context.ledger, issue)):
+                        continue
                     style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
                 case "start":
                     issue = Path(json_text(effect["issue"])).expanduser()
@@ -568,13 +568,22 @@ def effects_write(context: EffectContext) -> Generator[None]:
     """Hold the ledger lock for the ledger effects. Then write the List effects that apply_effects kept.
 
     The List effects can wait for natedev, so they run without the lock. They run also when a later ledger effect
-    fails, because the ledger keeps the effects before it. The staff record comes from before the lock.
+    fails, because the ledger keeps the effects before it. A failed commit keeps nothing, so no List effect runs.
+    The staff record comes from before the lock.
     """
+    failure: BaseException | None = None
     try:
         with staff.supplied_snapshot(context.ledger.staff_resolver().record), context.ledger.selection_write():
-            yield
-    finally:
-        _apply_list_effects(context)
+            try:
+                yield
+            except BaseException as error:
+                failure = error
+                raise
+    except BaseException as error:
+        if error is failure:
+            _apply_list_effects(context)
+        raise
+    _apply_list_effects(context)
 
 
 def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
