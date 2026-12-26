@@ -1733,6 +1733,11 @@ class ListPageTests(ListPageFixture):
         self.assertIn("Q1", list_records.unread_answer_ids(saved))
         self.assertGreaterEqual(saved.log[-1].time, datetime.fromisoformat(first.questions[0].asked_at))
 
+    def save_owner_answer(self, identity: str, question: str) -> None:
+        with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", identity, "--keeper", MORTY.id,
+                                            "--question", question, "--text", "The old answer."]), 0)
+
     def test_works_keeps_a_late_answer_on_a_delivered_enhancement(self) -> None:
         report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.ENHANCEMENT)
         item, page, status = self.linked_change_records(report)
@@ -1753,13 +1758,41 @@ class ListPageTests(ListPageFixture):
                                   request="works", revision=delivered.repair_revision)
         self.assertFalse(the_list.has_open_question(list_records.load(MORTY.id, item.id)))
         reopened = the_list.reopen(MORTY.id, item.id, source="nate")
-        with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
-            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
-                                            "--question", "Q1", "--text", "The old answer."]), 0)
+        self.save_owner_answer(item.id, "Q1")
         saved = list_records.load(MORTY.id, item.id)
         self.assertIs(saved.state, reopened.state)
         self.assertIn("Q1", list_records.unread_answer_ids(saved))
         self.assertFalse(the_list.open_question_ids(saved))
+        _ = list_question_delivery.ask_work(MORTY.id, item.id, "sdlc/C9", OWNER.id, "Which width?", status)
+        self.assertEqual(the_list.open_question_ids(list_records.load(MORTY.id, item.id)), {"Q2"})
+
+    def test_reopened_item_saves_the_late_answer_of_a_question_outside_the_conversation(self) -> None:
+        report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.ENHANCEMENT)
+        item, page, status = self.linked_change_records(report)
+        self.move_linked_changes(item, page)
+        _ = self.ask_about_backfill(item, status)
+        old = question_record.Question("Q9", (NOW - timedelta(hours=1)).isoformat(), "Old question?", recipient=OWNER.id)
+        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(current, questions=(*current.questions, old)))
+        delivered = list_records.load(MORTY.id, item.id)
+        closed = the_list.check_report(MORTY.id, item.id, list_records.ReportVerdict.WORKS, "",
+                                       request="works", revision=delivered.repair_revision)
+        self.assertFalse(the_list.has_open_question(closed))
+        _ = the_list.reopen(MORTY.id, item.id, source="nate")
+        self.save_owner_answer(item.id, "Q9")
+        self.assertIn("Q9", list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    def test_reopened_bug_saves_a_new_question_after_a_late_answer(self) -> None:
+        report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.BUG)
+        item, page, status = self.linked_change_records(report)
+        self.move_linked_changes(item, page)
+        old = question_record.Question("Q1", (NOW - timedelta(hours=1)).isoformat(), "Old question?", recipient=OWNER.id)
+        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(current, questions=(old,), conversation=None))
+        delivered = list_records.load(MORTY.id, item.id)
+        _ = the_list.check_report(MORTY.id, item.id, list_records.ReportVerdict.WORKS, "",
+                                  request="works", revision=delivered.repair_revision)
+        self.save_owner_answer(item.id, "Q1")
+        self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.CLOSED)
+        _ = the_list.reopen(MORTY.id, item.id, source="nate")
         _ = list_question_delivery.ask_work(MORTY.id, item.id, "sdlc/C9", OWNER.id, "Which width?", status)
         self.assertEqual(the_list.open_question_ids(list_records.load(MORTY.id, item.id)), {"Q2"})
 
@@ -1779,6 +1812,12 @@ class ListPageTests(ListPageFixture):
         self.assertIs(saved.item.state, list_records.ItemState.ANSWERED)
 
     def test_registered_closed_question_waits_for_the_owner_before_the_list(self) -> None:
+        self.check_question_waits_for_the_owner(2)
+
+    def test_question_that_reopens_a_checked_change_waits_for_the_owner_before_the_list(self) -> None:
+        self.check_question_waits_for_the_owner(1)
+
+    def check_question_waits_for_the_owner(self, number: int) -> None:
         prompt = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/width", "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW, list_exchange.Nate.USER, OWNER.id,
             list_exchange.QuestionWithoutAnswer.CLOSED)
@@ -1807,14 +1846,15 @@ class ListPageTests(ListPageFixture):
                     flock(holder, fcntl.LOCK_UN)
                 flock(fd, flags)
 
-            with patch.object(fcntl, "flock", side_effect=release_on_wait):
-                delivery = self.press_change(item, status, 2, "question", "Which filter?").delivery
+            with (patch.object(fcntl, "flock", side_effect=release_on_wait),
+                  patch.object(change_review, "_caller_name", return_value="nate")):
+                delivery = self.press_change(item, status, number, "question", "Which filter?").delivery
             assert isinstance(delivery, change_page.PageQuestionSend)
             assert isinstance(delivery.job, change_page.QuestionJob)
             delivery.job.release()
         saved = list_records.load(MORTY.id, item.id)
         self.assertIs(saved.state, list_records.ItemState.CLOSED)
-        self.assertEqual(self.open_work_question(saved, "C2").words, "Which filter?")
+        self.assertEqual(self.open_work_question(saved, f"C{number}").words, "Which filter?")
 
     def test_ended_question_requires_its_answerer(self) -> None:
         prompt, item, page, _ = self.closed_filter_prompt()

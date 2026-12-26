@@ -3246,15 +3246,16 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if during_validation and sender is None:
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
+            from scripts.production import the_list
+
             if linked is not None and outcome in ("question", "validate"):
-                if reviewed_without_works:
-                    change_review.reopen_linked_fault(page.review_list, current, message_page.production)
-                # TEMPORARY: removed in List 2973 phase 4
-                retain_linked_exchange(status, page, current, slots, message_page.production)
+                with change_review.image_reference_lock(), the_list.item_question_lock(linked.keeper, linked.item):
+                    if reviewed_without_works:
+                        change_review.reopen_linked_fault(page.review_list, current, message_page.production)
+                    # TEMPORARY: removed in List 2973 phase 4
+                    retain_linked_exchange(status, page, current, slots, message_page.production)
                 current = answer_row(page, row_id)
             if outcome == "question":
-                from scripts.production import the_list
-
                 ask_work = partial(cast(Callable[..., MessageDelivery | NoMessageDelivery],
                                         import_module("scripts.review_links.list_question_delivery").ask_work),
                                    attempt=studio_request.get())

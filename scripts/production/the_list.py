@@ -436,10 +436,11 @@ def message_conversation(
     if history is None:
         return None
     messages = list(history)
+    ended = {entry.what.question.question_id for entry in item.log if isinstance(entry.what, QuestionClosed)}
     for question in item.questions:
         if question.answer is not None:
             # Keep the answer in the List record. It has no sender for a message.
-            if item.state is ItemState.CLOSED:
+            if item.state is ItemState.CLOSED or question.question_id in ended:
                 continue
             return None
         identity = question.question_id
@@ -502,6 +503,11 @@ def _item_question_lock(store: record_store.NumberedRecords, identity: str, *,
     if finish_answers and "agent_questions" in fields:
         _finish_item_answers(store.owner, read_item(store, identity, fields, body))
     return _question_lock(identity, fields.get("question_registration", ""))
+
+
+def item_question_lock(keeper: staff.StaffId, identity: str) -> AbstractContextManager[None]:
+    """Wait for the question owner before a page action takes the List lock."""
+    return _item_question_lock(item_store(keeper), identity, finish_answers=False)
 
 
 def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
@@ -6661,8 +6667,16 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
             live = repaired if isinstance(repaired, datetime) else moment
             status = delivery_status(facts, f"Live since {shown_time(live, labeled=True)}")
         schedule = NoSchedule.UNSET if bug else item.schedule
-        if bug or item.conversation is not None:
+        if bug:
             item = _archive_unanswered_questions(item, moment, PAGE_SOURCE)
+        elif item.conversation is not None:
+            # A question outside the conversation stays open for an answer after a reopen.
+            asked = {message.local_question for message in item.conversation.messages}
+            outside = tuple(question for question in item.questions
+                            if question.answer is None and question.question_id not in asked)
+            item = _archive_unanswered_questions(
+                replace(item, questions=tuple(q for q in item.questions if q not in outside)), moment, PAGE_SOURCE)
+            item = replace(item, questions=(*item.questions, *outside))
         return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=WORKS_CLOSING_WORDS, closed_by=PAGE_SOURCE,
                        latest_status=status, next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET, schedule=schedule)
 
