@@ -3275,7 +3275,8 @@ const until=async(test,message)=>{
                                                    "open", source_name="Q1.md")
         unrelated = interrupt_answer(other.path.stem)
         saved = unrelated.read_bytes()
-        for target in (record, moved):
+        incomplete = case.file_refusal(case.fixture.unit, "incomplete", command="mv draft final")
+        for target in (record, moved, incomplete):
             if target is moved:
                 answer_sources.create_question(moved, staff.snapshot())
             identity = target.path.stem
@@ -3287,7 +3288,7 @@ const until=async(test,message)=>{
             self.addCleanup(cache.close)
             with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
                   patch.object(serve, "tailscale_ip", return_value="127.0.0.1"), capture_sender("send_to_staff")):
-                if target is record:
+                if target is not moved:
                     path = review_page.PAGE_PATH
                     body = case.refusal_answer(cache.get(), key, "Keep the draft.")
                 else:
@@ -3296,9 +3297,27 @@ const until=async(test,message)=>{
                     route = change_browser.question_route(target, staff.snapshot())
                     body = urlencode({"row": key, "token": change_browser.row_token(browser, key),
                                       "question_revision": route.signature, "outcome": "answer", "feedback": "Keep it."})
-                status, reply = self.post(path, body)
+                if target is incomplete:
+                    link = update_registration.question_link(target)
+                    staged = link.rename(link.with_suffix(".pending"))
+                    lookup = update_registration.read_filed_staff_question
+
+                    def publish(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot, *,
+                                use_default_on_folder_error: bool = False
+                                ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
+                        result = lookup(owner, filename, members, use_default_on_folder_error=use_default_on_folder_error)
+                        if staged.exists():
+                            _ = staged.rename(link)
+                        return result
+
+                    with patch.object(update_registration, "read_filed_staff_question", publish):
+                        status, reply = self.post(path, body)
+                else:
+                    status, reply = self.post(path, body)
                 self.assertEqual(status, 200, reply)
             self.assertEqual(unrelated.read_bytes(), saved)
+            if target is incomplete:
+                self.assertIn("Keep the draft.", target.path.read_text())
             parent = list_records.load(keeper, identity)
             self.assertIs(parent.state, list_records.ItemState.CLOSED)
             child, = set(folder.glob("L*.md")) - before

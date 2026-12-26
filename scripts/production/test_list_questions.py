@@ -1,5 +1,6 @@
 """Test questions on the List in a temporary home."""
 import io
+import json
 import multiprocessing
 import os
 import unittest
@@ -10,7 +11,8 @@ from dataclasses import replace
 from datetime import timedelta
 from itertools import product
 from multiprocessing.synchronize import Barrier
-from typing import override
+from pathlib import Path
+from typing import cast, override
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -348,6 +350,78 @@ done_when_length: "0"
             _ = the_list.found_work(KEEPER, item.id, RUNNER, WORK, request="ask")
         self.assertNotIn(b"agent_questions", before)
         self.assertEqual(self.store.path(item.id).read_bytes(), before)
+
+    def test_edits_during_found_answer(self) -> None:
+        write = record_store.NumberedRecords.write
+
+        def interrupt(store: record_store.NumberedRecords, key: str, fields: Mapping[str, str], body: str) -> None:
+            if store.folder() == self.store.folder() and key != item.id:
+                raise OSError("Interrupted write")
+            write(store, key, fields, body)
+
+        for route in ("sequence-add", "sequence-unlink", "late-close", "linked-close"):
+            with self.subTest(route=route):
+                prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{KEEPER}/{uuid4().hex}.md",
+                    "initial", list_exchange.Direction.QUESTION_TO_NATE, "Use this runner?", START, RUNNER.id,
+                    list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN)
+                if route == "linked-close":
+                    with the_list.lock_exchange_source(prompt.source_key) as source:
+                        destination = the_list.file_exchanges(source, (prompt,), prompt.question,
+                            linked=the_list.NextNumber.AVAILABLE, owner=RUNNER.id, members=staff.snapshot())
+                    item = r.load(KEEPER, f"L{destination.number}")
+                else:
+                    item = self.fixture.add()
+                key = KEEPER, item.id
+                peer = self.fixture.add("Peer") if route.startswith("sequence-") else None
+                if peer is not None and route == "sequence-unlink":
+                    words = json.dumps([peer.number, "related", [item.number]])
+                    _ = the_list.save_sequence_add(*key, r.PageRequest("link", "sequence-add", words))
+                q = the_list.found_work(*key, RUNNER, WORK, request="ask")
+                before = set(self.store.folder().glob("L*.md"))
+                choice = r.FoundWorkAnswer.QUEUE if route == "sequence-unlink" else r.FoundWorkAnswer.START
+                with (patch.object(record_store.NumberedRecords, "write", interrupt),
+                      self.assertRaisesRegex(OSError, "Interrupted write")):
+                    _ = the_list.answer_question(*key, q.question_id, choice, "Use Studio.", "original")
+                claim = self.store.folder() / f".found-work-{item.id}-{q.question_id}"
+                pending = claim.read_bytes()
+                if peer is not None:
+                    if route == "sequence-add":
+                        words = json.dumps([peer.number, "related", [item.number]])
+                        _ = the_list.save_sequence_add(*key, r.PageRequest("add", route, words))
+                    else:
+                        links, _ = the_list.folder_sequence_links(KEEPER)
+                        words = json.dumps([peer.number, [link.fields() for link in links.group(item.number)]])
+                        _ = the_list.save_sequence_unlink(*key, r.PageRequest("unlink", "sequence-unlink", words))
+                    self.assertEqual(claim.read_bytes(), pending)
+                    the_list.recover_found_answers()
+                    self.assertEqual(r.load(*key).related_to, (peer.number,) if route == "sequence-add" else ())
+                elif route == "late-close":
+                    staged = claim.rename(claim.with_suffix(".pending"))
+                    read = Path.read_text
+
+                    def publish(path: Path, encoding: str | None = None, errors: str | None = None,
+                                newline: str | None = None) -> str:
+                        try:
+                            return read(path, encoding, errors, newline=newline)
+                        finally:
+                            if path == claim and staged.exists():
+                                _ = staged.rename(claim)
+
+                    with patch.object(Path, "read_text", publish):
+                        self.assertIs(the_list.close(*key, "Done.", source="nate").state, r.ItemState.CLOSED)
+                else:
+                    closed = replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
+                    with the_list.lock_exchange_source(prompt.source_key) as source:
+                        _ = the_list.file_exchanges(source, (closed,), prompt.question,
+                            linked=the_list.NextNumber.AVAILABLE, owner=RUNNER.id, members=staff.snapshot())
+                    self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
+                child, = set(self.store.folder().glob("L*.md")) - before
+                answer = r.load(*key).agent_questions[0].status
+                assert isinstance(answer, r.AgentQuestionAnswer)
+                number = cast(dict[str, int], json.loads(pending))["number"]
+                self.assertEqual((answer.answer, answer.words, answer.number), (choice, "Use Studio.", number))
+                self.assertEqual(child.stem, f"L{number}")
+                self.assertEqual(r.load(KEEPER, child.stem).related_to, (item.number,))
 
     def test_interrupted_answer(self) -> None:
         from scripts.production import update_registration

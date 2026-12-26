@@ -1076,6 +1076,8 @@ Its description holds the original words. Its status names the item and question
 A Bug, Enhancement or Feature starts with design needed. An Investigation or Task has no design field.
 The List saves the answer in `.found-work-L42-W2` with the new number, choice, words and request ID.
 After a stop, the next item change or server start finishes the saved answer with the same number.
+A Sequence change and a message save under the List lock leave that saved answer for the next change or server start.
+If an answer stops during a conflicting change, the change finishes that answer and saves again one time.
 The List removes the reservation after it saves the answer on L42.
 
 ### Turn into
