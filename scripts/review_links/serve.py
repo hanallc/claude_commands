@@ -4740,7 +4740,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if key:
             if len(key) <= 32:
                 raise record_store.SubmissionError("Use a key for this draft.")
-            server.send_holds.record_page_copy(key)
+            try:
+                server.send_holds.record_page_copy(key)
+            except OSError as error:
+                print(f"review-links page copy receipt: {error}", file=sys.stderr)
+                self.json_response(503, {"error": "The page screenshot is unavailable."})
+                return
             server.page_captures.picture_arrived(key)
             if server.ensure_page_capture(key, capture, limit=limit):
                 self.json_response(202, {"capture_key": key})
@@ -7768,9 +7773,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 draft["request_id"] = (
                     re.sub(r"(?<=-)[0-9a-f]{32}(?=-|$)", identity, previous, count=1)
                     if re.match(r"(?:s1|r[126])-[0-9a-f]{32}(?:-|$)", previous) else "r6-" + identity)
-                page_copy = self.headers.get(send_hold.PAGE_COPY_HEADER, "")
-                if new_item_dialog.capture_key_matches_draft(page_copy, previous):
-                    self.headers.replace_header(send_hold.PAGE_COPY_HEADER, str(draft["request_id"]) + page_copy[len(previous):])
                 capture = draft.get("capture_key")
                 if (isinstance(capture, str)
                         and new_item_dialog.capture_key_matches_draft(capture, previous)):

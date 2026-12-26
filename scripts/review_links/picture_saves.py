@@ -100,11 +100,9 @@ def batch(root: Path, count: str, saved: send_hold.PendingFile, response: send_h
     pictures = send_hold.PictureBatch(count=number, target=target, results={})
     if target["kind"] == "submission" and number > 0:
         key = send_hold.replay_header(saved, send_hold.PAGE_COPY_HEADER)
-        if key and body.lstrip().startswith(b"{"):
-            request = cast(dict[str, object], json.loads(body))
-            draft = request.get("request_id")
-            if isinstance(draft, str) and new_item_dialog.capture_key_matches_draft(key, draft):
-                pictures["page_copy_key"] = key
+        # The hold identifies the submission. The browser keeps its key when the server changes the draft ID.
+        if len(key) > 32 and new_item_dialog.PAGE_CAPTURE_KEY.fullmatch(key):
+            pictures["page_copy_key"] = key
     return pictures
 
 
