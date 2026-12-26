@@ -2176,7 +2176,7 @@ def field_markups(entry: ListRecord, log: LogFacts) -> Iterator[str]:
         history = LinkTexts()
         try:
             sections = investigation_history(entry, key, today, names, [], history.collect, show_report=False)
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             # The open card reports the damage. Keep the other records in the index.
             continue
         yield from sections

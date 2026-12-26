@@ -5993,9 +5993,11 @@ addEventListener('load',async()=>{
         key = investigation.investigation_record_key(study)
         report = list_records.ListReport(list_records.ReportKind.INVESTIGATION, key, "See item 62.")
         history = dict(investigation.history_fields(replace(study, title="Read item 71"), report))
-        for missing, numbers in (("", [62, 71]), ("review_log", [62])):
-            with self.subTest(missing=missing):
-                fields = {name: value for name, value in history.items() if name != missing}
+        absent = {name: value for name, value in history.items() if name != "review_log"}
+        no_words = [{"time": NOW.isoformat(), "who": MORTY.id, "words": None}]
+        for damage, fields, numbers in (("none", history, [62, 71]), ("no log", absent, [62]),
+                                        ("no words", {**history, "review_log": no_words}, [62])):
+            with self.subTest(damage=damage):
                 moved = replace(imported, reviews=(), report=report, record_details={key: fields})
                 entry = list_page.ListRecord(MORTY.id, moved)
                 self.assertEqual(list_page.prose_references(entry, list_page.facts_log(entry)), (numbers, []))
