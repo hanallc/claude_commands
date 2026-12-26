@@ -1830,6 +1830,9 @@ It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 On the Mac, the `account-usage` job saves the Mac observation once in each `github_unlock_remote_read_minutes`.
+The job then reads natedev. `<machine>.unanswered` marks a read that has no answer.
+After five minutes the job saves the Mac observation and repeats that read. It removes the mark when it saves the answer.
+The command `scripts.whoami.github_unlock publish` does the same work as the job.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
 The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
