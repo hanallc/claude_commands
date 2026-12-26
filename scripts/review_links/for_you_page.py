@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -636,6 +637,10 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
+// Without proof, the server possibly has the answer.
+function goNotSent(reason,message=reason){
+ return reason===''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''' ? reason : 'Not sent: '+message;
+}
 // A request for the result of a send reads no answers.
 function goStatusBody(data){
  const body=new URLSearchParams(data);
@@ -1006,7 +1011,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    failure.className='for-you-notice';
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
-   report(failure,'Not sent: '+reason);
+   report(failure,goNotSent(reason));
   },(message,failed)=>{
    report(notice,failed ? message+' Your answer is saved and waits. You do not need to do anything.' : message);
    // An answer that did not apply has no delivery.

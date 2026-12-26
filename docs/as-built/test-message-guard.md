@@ -1,6 +1,7 @@
 # Message files in Python tests
 
 The unittest hook installs the guard when the loader or runner starts.
+It also installs the guard when a program makes a test case, so a direct call of a test method has the guard too.
 It sets `DEVTOOLS_TEST_MESSAGE_GUARD` and keeps the startup hook in `PYTHONPATH`.
 The test process also marks subprocesses that receive a replacement environment with `DEVTOOLS_TEST_RUN_FOLDER`.
 The test launcher passes the guard path, protected folders and report identity to direct Python commands.
@@ -28,7 +29,10 @@ Without `XDG_STATE_HOME`, tests also protect the message folder under the config
 Isolated Python children retain both configured paths with the protected folders.
 The guard supplies missing paths when a child uses `Popen` to start a marked command with a new environment.
 Tests can add a temporary folder with `DEVTOOLS_TEST_MESSAGE_ROOT`.
-By default, the guard protects only the message state and pause folders.
+The guard protects the live run folders too (see docs/as-built/closed-copy.md).
+It protects the account notes folder: `notes_directory` in `config/accounts.conf`, saved in `DEVTOOLS_TEST_LIVE_NOTES`.
+A private `AGENT_NOTES_DIR` does not change the protected folder.
+By default, the guard protects no other folder.
 It does not protect `.batches`, `.holds`, `broadcast-deliveries` or the escalate folder outside those paths.
 The guard permits ordinary file reads.
 It checks SQLite connections even when the caller requests read access.

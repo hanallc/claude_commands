@@ -1891,7 +1891,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
 const submit=fetch.bind(window);
 const heldFetch=(url,options)=>window.fetch(url,options);
 heldFetch.newId=()=>'a'.repeat(24);
-const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply(){},clearActionNotice(){},showHiddenActionResults(){}};
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply(){},clearSavedPressNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1907,7 +1907,7 @@ window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status
  tagErrors.clear();
  let reads=0;
  window.fetch=async(url,options)=>{
-  if(options.method==='POST') return Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  if(options.method==='POST') return Response.json({state:'saved',answer:'',delivery_pending:false,detail_unavailable:true});
   if(new URL(url,location.href).searchParams.get('item-state')==='L1') reads++;
   return Response.json({tags:['red']});
  };
@@ -1925,7 +1925,7 @@ const heldFetch=(url,options)=>window.fetch(url,options);
 const row=document.createElement('div');
 let drawing=false;
 const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},
- apply(){},clearActionNotice(){},showHiddenActionResults(){}};
+ apply(){},clearSavedPressNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;

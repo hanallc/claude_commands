@@ -666,9 +666,13 @@ class ListPageDeliveryTests(ListPageFixture):
                     self.assertIsInstance(result, dict)
                     saved = cast(dict[str, object], result)
                     # The page can confirm the result before this read.
-                    if saved != {"status": 404, "result": {"hold_state": "confirmed"}}:
+                    reply = cast(dict[str, object], saved["result"])
+                    if reply.get("hold_state") == "confirmed":
+                        self.assertEqual(saved["status"], 404, saved)
+                        reply = cast(dict[str, object], reply["reply"])
+                    else:
                         self.assertEqual(saved["status"], 200, saved)
-                        self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
+                    self.assertIs(reply["words_saved"], True, saved)
 
                     if reload_during_undo:
                         self.open_studio_review_fixture(origin)
@@ -3725,6 +3729,87 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_retry_answer_shows_the_pending_text_until_its_send_ends(self) -> None:
         self.check_pending_retry("answer", "Retry answer delivery")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_confirmed_retry_shows_sent_only_after_the_delivery(self) -> None:
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words("works", "The menu shows the choice again.")
+            online = threading.Event()
+
+            def send(*_args: object, **_options: object) -> change_page.DeliveryConfirmed:
+                if not online.is_set():
+                    raise OSError("The owner is offline.")
+                return change_page.DeliveryConfirmed()
+
+            row = f"""document.querySelector('[data-number="{item.number}"]')"""
+            retry = f"recordDetails({row})?.querySelector('[data-action-words-retries] button')"
+            missing = f"document.body.innerText.includes({json.dumps(f'Not sent to {OWNER.name}.')})"
+            with (patch.object(change_page, "send_to_staff", side_effect=send),
+                  patch.object(change_page, "alert_delivery_failures", return_value=True),
+                  self.studio_review_server() as origin):
+                self.open_studio_review_fixture(origin, "?show=closed")
+                self.studio_wait(f"Boolean({row}?.getClientRects().length)")
+                _ = self.studio_evaluate(f"recordIsOpen({row}) || {row}.querySelector('.list-toggle').click()")
+                self.studio_wait(f"Boolean({retry}) && {missing}")
+                self.studio_review_check(r"""
+ const request=window.fetch;
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method!=='POST' || new URLSearchParams(options.body).get('action')!=='retry-words') return response;
+  // Another page reads and confirms the reply before this page can read it.
+  const id=new Headers(options.headers).get('X-Undo-Request'),address='/send-hold/'+id;
+  while((await request(address,{cache:'no-store'})).status===202);
+  await request(address+'/confirm',{method:'POST',headers:{'X-Undo-Request':id}});
+  window.confirmedReply=await request(address,{cache:'no-store'});
+  return confirmedReply.clone();
+ };
+ window.sentTexts=0;
+ const look=()=>{
+  if(document.body.innerText.includes('Sent the saved words.')) sentTexts++;
+  requestAnimationFrame(look);
+ };
+ look();
+""")
+                _ = self.studio_evaluate(f"{retry}.click()")
+                self.studio_wait(f"window.confirmedReply && {retry} && {missing}")
+                self.assertEqual(self.studio_evaluate("confirmedReply.headers.get('X-Send-Hold-Outcome')"), "confirmed")
+                self.assertEqual(self.studio_evaluate("sentTexts"), 0)
+                online.set()
+                _ = self.studio_evaluate(f"{retry}.click()")
+                self.studio_wait(f"document.body.innerText.includes('Sent the saved words.') && !{retry}")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_confirmed_go_shows_its_failed_send(self) -> None:
+        item = self.add("Push the branch", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push the branch.",
+                             why="The push needs approval.", config=False, requester=MORTY.id, source=MORTY.name)
+        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_wait("document.querySelector('[data-go-box-form=go] button')?.getClientRects().length")
+            self.studio_review_check(r"""
+ const request=window.fetch;
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method!=='POST' || new URL(url,location.href).pathname!==GO_PATH ||
+   new URLSearchParams(options.body).has('delivery-mode')) return response;
+  // Another page reads and confirms the reply before this page can read it.
+  const id=new Headers(options.headers).get('X-Undo-Request'),address='/send-hold/'+id;
+  while((await request(address,{cache:'no-store'})).status===202);
+  await request(address+'/confirm',{method:'POST',headers:{'X-Undo-Request':id}});
+  window.confirmedReply=await request(address,{cache:'no-store'});
+  return confirmedReply.clone();
+ };
+ document.querySelector('[data-go-box-form=go] button').click();
+""".replace("GO_PATH", json.dumps(go_ledger.GO_PATH)))
+            self.studio_wait("window.confirmedReply && "
+                             + "document.querySelector('[data-for-you-notice]').textContent.startsWith('Not sent: Delivery failed: ')")
+            self.assertEqual(self.studio_evaluate("confirmedReply.headers.get('X-Send-Hold-Outcome')"), "confirmed")
+            self.assertIs(self.studio_evaluate("document.querySelector('[data-for-you-notice]').checkVisibility()"), True)
+        saved, = list_records.load(MORTY.id, item.id).asks
+        self.assertIs(saved.is_open, False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_retry_keeps_the_name_that_a_message_without_words_misses(self) -> None:

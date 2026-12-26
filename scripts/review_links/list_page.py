@@ -2511,7 +2511,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + '<input type="hidden" name="until" value="">'
             + f'<textarea class="list-composer" id="words-{heading}" name="words" rows="3" placeholder="Your words" '
             + f'aria-label="Your words for {question.question_id}"></textarea>'
-            + buttons + '<span role="alert" hidden></span></form></section>')
+            + page_frame.SAVE_WAIT + buttons + '<span role="alert" hidden></span></form></section>')
 
 
 def choice_recipients(item: list_records.ListItem, target: staff.StaffId) -> tuple[staff.StaffId, ...]:
@@ -8509,7 +8509,7 @@ DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + VALUE_PICKER_COLORS + TAG_STYLE
          + review_page.QUESTION_COLOR_RULE
          + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + review_page.WAITING_REASON_STYLE + page_frame.UNDO_TOAST_STYLE
-         + page_frame.COUNTED_FOLD_STYLE + page_frame.NEW_MARK_STYLE) + '''
+         + page_frame.COUNTED_FOLD_STYLE + page_frame.ANSWER_HELP_STYLE + page_frame.NEW_MARK_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -8730,7 +8730,7 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask button:where(:not([name="answer"])){min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
-.list-ask small{color:var(--ink-3)}
+.list-ask small{color:var(--ink-3)}.list-ask [data-save-wait]{width:100%}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
 .list-go-sent b{color:var(--done)}
@@ -9520,9 +9520,9 @@ async function readTagResult(response,receipt=false){
  return result;
 }
 function clearSavedNotice(key,action){
- tableView.clearActionNotice(key,action);
+ tableView.clearSavedPressNotice(key,action);
  const card=activeListCard();
- if(card?.item?.dataset.key===key) card.view.clearActionNotice(action);
+ if(card?.item?.dataset.key===key) card.view.clearSavedPressNotice(action);
 }
 async function saveListTag(key,edit,draft,undo,answer){
  const [keeper,id]=key.split('/');
@@ -9715,7 +9715,7 @@ function showAnswerRead(key,failed,kind='failure'){
  if(!row) return;
  const {questionKey,message}=answerReadNotice,label='Item '+row.dataset.number;
  if(failed) tableView.showActionResult(row,undefined,label,{kind,message,questionKey,hiddenMessage:label+': '+message});
- else tableView.clearQuestionNotice(row,questionKey,message);
+ else tableView.clearActionNotice(row,questionKey,text=>text===message);
 }
 /** A new action does not end the reason of an earlier failed read. The row does not come back for it. */
 function keepAnswerReadReason(key){
@@ -10510,10 +10510,10 @@ function refreshAfterListSave(needed){
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
-// A check found the save. End only the reason that the page could not confirm it.
+// A check found the save. End only a reason that the page had no proof of it.
 function endUnconfirmedSave(notices){
  for(const notice of document.querySelectorAll(notices))
-  if(notice.textContent===reviewUnconfirmedSave) showActionFailure(notice);
+  if(reviewUnprovedReason(notice.textContent)) showActionFailure(notice);
  refreshAfterListSave(true);
 }
 let parkExpiryTimer,parkExpiryOwed=false;
@@ -11144,7 +11144,7 @@ function restoreMissingAnswers(item){
   if(edit?.itemKey!==key || edit.requestId || !edit.draft.feedback ||
      detail.querySelector('[data-studio-question-card="'+CSS.escape(id)+'"],[data-studio-change="'+CSS.escape(id)+'"]')) continue;
   document.movePastedPictures?.('words-'+id,box);
-  returnStudioWords([key,{words:edit.draft.feedback},'words'],message);
+  returnStudioWords([key,{words:edit.draft.feedback},'words'],message || tableView.actionNotice(item,id));
   reviewDrafts.delete(id);
  }
 }
@@ -11888,7 +11888,7 @@ function bindStudioQuestion(item,card,form,view){
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
    foundSaved:result=>{
     if(asks && !result.words_saved) return;
-    tableView.clearQuestionNotice(resultItem,questionKey,reviewUnconfirmedSave);
+    tableView.clearActionNotice(resultItem,questionKey,reviewUnprovedReason);
     if(asks){stops.ask(key);void stops.askEnded(key,true);}
     endUnconfirmedSave('[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]');
    },
@@ -12693,7 +12693,7 @@ function bindAgentReply(form,item,view){
  if(boundAgentReplies.has(form)) return;
  boundAgentReplies.add(form);
  const key=item.dataset.key+'/'+form.dataset.agentReply;
- const field=form.elements.words,notice=form.querySelector('[role=alert]');
+ const field=form.elements.words,notice=form.querySelector('[role=alert]'),wait=form.querySelector('[data-save-wait]');
  // While an answer waits for its reply, its words cannot change and no second press is possible.
  const sync=()=>{
   const waiting=Boolean(agentDrafts.get(key)?.sending);
@@ -12704,6 +12704,8 @@ function bindAgentReply(form,item,view){
  form.restoreReply=()=>{
   const draft=agentDrafts.get(key);
   field.value=draft?.words ?? '';
+  // A copy that opens during the wait also says why it is closed.
+  showActionFailure(wait,draft?.sending && draft.stored===false ? heldFetch.closedText : '');
   showActionFailure(notice,draft ? draft.error : tableView.actionNotice(item,form.dataset.agentReply));
   form.hidden=Boolean(draft?.sending && draft.stored);
   sync();
@@ -12788,7 +12790,10 @@ function bindAgentReply(form,item,view){
    refresh=response.ok;
    if(!response.ok || (result.applied===false && !result.words_saved)) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
+   // The server has the answer, so each copy leaves as after a stored save.
+   pending.stored=true;
    if(pending.unsaved) showUnsaved(false);
+   showDraft();
    if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
    queueMicrotask(releaseDraftRows);
    const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');
@@ -13798,7 +13803,8 @@ function bindFeedbackForm(form,view=tableView){
     });
     const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
     if(holdRefused) refused=true;
-    if(listHoldMissing(response,result)) refused=false;
+    // Without proof, the server possibly saved the press.
+    if(listHoldMissing(response,result) || result?.reason===reviewUnconfirmedSave) refused=false;
     if(questionRead && response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
     if(questionRead) refused=holdRefused || (!response.ok && response.status<500 &&
      !listHoldMissing(response,result) && !result?.failure_attempt);
@@ -13872,7 +13878,8 @@ function bindFeedbackForm(form,view=tableView){
     let result;
     try{result=await post();}
     catch(error){
-     if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone) throw error;
+     // The server ended an unproved press, so a second post has a new press ID.
+     if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone || error.message===reviewUnconfirmedSave) throw error;
      if(parkingReceipt) await new Promise(resolve=>setTimeout(resolve,Number(content.dataset.parkRetrySeconds)*1000));
      applied=false;
      // After a later action, this action is not sent again. Its reason shows.
@@ -14062,7 +14069,8 @@ function bindFeedbackForm(form,view=tableView){
      if(current?.item_state==='Working'){
       priority.started=true;
       applySavedState(current,{metadataOnly:true});
-      if(!error.message.includes('The top priority save failed.'))
+      // An unconfirmed save has no proof of a failure, so its own text stays.
+      if(error.message!==reviewUnconfirmedSave && !error.message.includes('The top priority save failed.'))
        error.message='The item is ''' + working_label + r'''. The top priority save failed. '+error.message;
      }
     }
@@ -14604,7 +14612,7 @@ async function sendLostGoWords(item,pressed=false){
   }catch(error){
    answer?.finish(result,false);
    record.sending=false;
-   if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
+   if(pressed || !refused) answerNotice(item,goNotSent(error.message),true,record.data.get('ask'),!pressed);
   }
   bindOpenActionWordsRetries(key);
  }
@@ -15037,7 +15045,7 @@ document.addEventListener('submit',async event=>{
    if(refused) draft?.returned();
    refreshListToken=refused && (reason===listTokenRefusal || reason==='This question changed. Your answer was not sent.');
    const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
-    'Not sent: '+unsentListWords(reason,data.get('words'));
+    goNotSent(reason,unsentListWords(reason,data.get('words')));
    tableView.applyAction();
    answerNotice(item,message,true,ask);
    if(hadFocus) void view.settled().then(()=>{
@@ -16070,7 +16078,7 @@ function listOverlayView(item,source){
    notice(result.message);
    if(result.action) refusal=result;
   },
-  clearActionNotice:action=>{
+  clearSavedPressNotice:action=>{
    if(refusal?.action!==action) return;
    refusal.onSaved?.();
    notice('');

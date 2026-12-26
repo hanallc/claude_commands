@@ -628,6 +628,17 @@ type ScanRequest = tuple[ScanScopeKey, ScanBindings, bool, frozenset[ScanScopeKe
 type ScanTarget = tuple[str, ScanScope, dict[str, ResolvedDirectory], bool]
 
 
+def resolve_absolute_scan_path(path: str, parts: tuple[str, ...]) -> Path | OutsideRepository:
+    """Resolve the path. No file has a null character in its name, so such a path is outside the repository."""
+    absolute = Path(path).joinpath(*parts)
+    if "\0" in str(absolute):
+        # A later parent step can remove the part with the null character.
+        absolute = Path(posixpath.normpath(absolute))
+        if "\0" in str(absolute):
+            return OutsideRepository()
+    return absolute.resolve()
+
+
 def unresolved_scan_paths(facts: dict[str, SourceFacts]) -> bool:
     """Check whether pruning could suppress an error from path resolution."""
     checked: set[ScanPath] = set()
@@ -639,7 +650,7 @@ def unresolved_scan_paths(facts: dict[str, SourceFacts]) -> bool:
             for value in paths:
                 if isinstance(value, ScanPath) and isinstance(value.root, AbsolutePathRoot) and value not in checked:
                     try:
-                        _ = Path(value.root.path).joinpath(*value.parts).resolve()
+                        _ = resolve_absolute_scan_path(value.root.path, value.parts)
                     except (OSError, ValueError):
                         return True
                     checked.add(value)
@@ -738,11 +749,14 @@ def repository_scan_graph(repo: Path, facts: dict[str, SourceFacts], bare_module
                     case SourceFileRoot():
                         origin = RepositoryDirectory(source)
                     case AbsolutePathRoot(path):
-                        absolute = Path(path).joinpath(*parts).resolve()
-                        try:
-                            origin = RepositoryDirectory(absolute.relative_to(repository_root).as_posix())
-                        except ValueError:
-                            origin = OutsideRepository()
+                        absolute = resolve_absolute_scan_path(path, parts)
+                        if isinstance(absolute, OutsideRepository):
+                            origin = absolute
+                        else:
+                            try:
+                                origin = RepositoryDirectory(absolute.relative_to(repository_root).as_posix())
+                            except ValueError:
+                                origin = OutsideRepository()
                         parts = None
                     case ParameterRoot(name):
                         origin = parameters.get(name, OutsideRepository())

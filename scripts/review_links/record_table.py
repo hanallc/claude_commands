@@ -1888,7 +1888,7 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   return submission;
  },
  showActionResult,showHiddenActionResults,
- clearActionNotice(key,action){
+ clearSavedPressNotice(key,action){
   const notice=actionNotices.get(key);
   if(!notice || notice.action!==action) return;
   notice.onSaved?.();
@@ -1898,11 +1898,11 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   showHiddenActionResults();
  },
  actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
- /** End this reason of a question. A different reason stays. */
- clearQuestionNotice(item,questionKey,message){
-  if(this.actionNotice(item,questionKey)!==message) return;
+ /** End the reason of an item or a question if "ends" accepts it. A different reason stays. */
+ clearActionNotice(item,questionKey,ends){
+  if(!ends(this.actionNotice(item,questionKey))) return;
   actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
-  if(latestActionFailure?.questionKey===questionKey) latestActionFailure=null;
+  if(latestActionFailure?.key===item.dataset.key && latestActionFailure.questionKey===questionKey) latestActionFailure=null;
   showHiddenActionResults();
  },
  applyAction(){apply(false,{animate:true});},
