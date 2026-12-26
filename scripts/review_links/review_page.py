@@ -1480,14 +1480,25 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
+class EfficiencyHolderSearch(Enum):
+    SEARCH_LIST = "Search the List for efficiency holders."
+
+
+type EfficiencyHolders = Sequence[the_list.ListReviewRow] | EfficiencyHolderSearch
+
+
 def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
-                             zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
-    """Use the same List rows for the paths and the Review items."""
+                             zone: ZoneInfo, sources: ReviewSourceStamps, *,
+                             rows: EfficiencyHolders = EfficiencyHolderSearch.SEARCH_LIST) -> list[ReviewItem]:
+    """Use display rows to select IDs. Read the paths and Review items from disk."""
     wanted = dict.fromkeys(key for key in keys if key.startswith(candidates.KEY_START))
     if not wanted:
         return []
     documents = review_items.local_review_documents(members)
-    saved_candidates = tuple(candidates.list_candidates())
+    only_items = (list_records.AllItems.INCLUDED if isinstance(rows, EfficiencyHolderSearch) else
+                  frozenset(row.item.id for row in rows for report in list_records.item_reports(row.item)
+                            if report.kind is list_records.ReportKind.EFFICIENCY and report.evidence_key in wanted))
+    saved_candidates = tuple(candidates.list_candidates(only_items))
     paths: dict[str, Path] = {}
     for saved in saved_candidates:
         if saved.key in wanted:
@@ -1507,9 +1518,10 @@ def read_linked_efficiencies(keys: Iterable[str], members: staff.StaffSnapshot,
 
 
 def read_linked_project_records(root: Path, keys: Sequence[str], members: staff.StaffSnapshot,
-                                zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
+                                zone: ZoneInfo, sources: ReviewSourceStamps, *,
+                                rows: EfficiencyHolders = EfficiencyHolderSearch.SEARCH_LIST) -> list[ReviewItem]:
     """The sorted keys put efficiencies before proposals."""
-    efficiencies = read_linked_efficiencies(keys, members, zone, sources)
+    efficiencies = read_linked_efficiencies(keys, members, zone, sources, rows=rows)
     items = review_items.ordered(review_items.with_later(efficiencies, sources, zone=zone), sources, zone)
     items.sort(key=lambda item: item.key)
     for key in keys:
@@ -1614,7 +1626,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
             return
         selected = list(read_linked_change_candidates(root, wanted, members, zone=zone, sources=inputs))
         remaining = sorted(wanted - {item.key for item in selected})
-        selected.extend(read_linked_project_records(root, remaining, members, zone, inputs))
+        selected.extend(read_linked_project_records(root, remaining, members, zone, inputs, rows=publication.rows))
         items = [item for item in selected if item.key in wanted]
         yield from review_items.ordered(review_items.with_later(items, inputs, zone=zone), inputs, zone)
 
