@@ -3304,15 +3304,32 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(str(path), records)
 
     def test_expired_copy_with_uncommitted_work_stays(self) -> None:
-        for number, name in enumerate(("source.txt", "untracked.txt"), 1):
-            with self.subTest(name=name):
+        cases = ("tracked", "untracked", "--assume-unchanged", "--skip-worktree",
+                 "MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash")
+        for number, case in enumerate(cases, 1):
+            with self.subTest(case=case):
                 path = self.idle_copy(number)
+                name = "untracked.txt" if case == "untracked" else "source.txt"
+                git = worktree_records.git
+                if case.startswith("--"):
+                    _ = git(path, "update-index", case, name)
                 _ = (path / name).write_text("unsaved work\n")
+                autostash = case.endswith(("AUTOSTASH", "/autostash"))
+                marker = Path(git(path, "rev-parse", "--absolute-git-dir").stdout.strip()) / case
+                if autostash:
+                    stash = git(path, "stash", "create", environment=fixture_git_environment(self.root)).stdout.strip()
+                    _ = git(path, "restore", "--", name)
+                    marker.parent.mkdir(exist_ok=True)
+                    _ = marker.write_text(stash + "\n")
+                if case not in ("tracked", "untracked"):
+                    self.assertEqual(git(path, "status", "--porcelain", "--untracked-files=no").stdout, "")
                 with mock.patch.object(sweep, "send_sweep_keep") as send:
                     status, printed = self.run_sweep("remove")
                 self.assertEqual(status, 0, printed)
                 self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
                 self.assertNotIn(f"listed for removal: {path}", printed)
+                if autostash:
+                    _ = git(path, "stash", "apply", marker.read_text().strip())
                 self.assertEqual((path / name).read_text(), "unsaved work\n")
                 send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
         self.assertNotIn('"copy release"', self.records())

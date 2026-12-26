@@ -198,9 +198,11 @@ Each completed release writes a `sweep_trim` row with the `copy release` cause a
 
 Both commands use the checkout check of the disk cleanup, `finished_output.check_numbered_checkout` (List 6506).
 The remover does the check under the claim lock and the lease lock, directly before it moves and deletes the folder.
-The copy stays for any of these reasons.
+Ordinary removal keeps the copy for any of these reasons.
 
 - The checkout has a changed tracked file or an untracked file.
+- A tracked file has the `assume-unchanged` or `skip-worktree` flag. Git status can omit edits to that file.
+- The Git directory of the worktree contains `MERGE_AUTOSTASH`, `rebase-merge` or `rebase-apply`. It can hold the only record of saved edits.
 - HEAD is outside `origin/main` and the owner did not name HEAD with `--not-needed`.
 - Git cannot check ancestry, or HEAD changes during the check.
 - The checkout has an ignored file that no build or tool makes again.
@@ -213,6 +215,7 @@ After an interrupted delete, the checkout at its staging path can lack files. Th
 After an OSError, the remover returns the partly deleted checkout to its own path. The full check then finds the deleted files and keeps the copy.
 
 Removal deletes HEAD and its reflog. To discard commits, use `copies.py remove --copy <path> --not-needed <full hash> ...`.
+`--not-needed` requires `--copy` and accepts only full commit hashes.
 The command requires the full hash of HEAD outside `origin/main`, even when a branch holds HEAD.
 When HEAD is on `origin/main`, the command refuses its hash.
 
@@ -224,9 +227,13 @@ Also name each commit in these groups that no shared ref reaches.
 
 The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
 After the HEAD check passes, the command prints `only in <path>: <hash> <date> <subject>` for each missing commit hash.
+The refusal names the short hashes and the unit that owns the copy.
 The owner can save these commits on a branch instead. The command refuses extra hashes. All other checks still apply.
-The disk cleanup supplies no hashes, so it keeps each copy with HEAD outside `origin/main`.
-`worktrees.py finish` and the cleanup of finished worktrees do not read the reflog.
+The disk cleanup supplies no hashes, so it keeps ordinary copies with HEAD outside `origin/main`.
+Retired copies have a separate rescue procedure.
+The sweep of finished worktrees reads the HEAD reflog to identify worktrees where work has not started.
+`worktrees.py finish --discard` can read the HEAD reflog to verify a switch from the recorded branch to another branch.
+Neither operation uses the numbered copy check for commits in the reflog.
 The Hana guest has no module for the check, so a copy there stays.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.

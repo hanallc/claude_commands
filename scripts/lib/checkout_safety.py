@@ -345,8 +345,6 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
              *(f"--exclude={name}" for name in _WORKTREE_REFS), refs],
             cwd=child.work_tree, env=env, pass_fds=checkout.descriptors, capture_output=True,
             timeout=timeout, check=True)
-        if listed.stderr:
-            raise ValueError("Git could not list the commits")
         # Git lists children before parents. Follow parents only from HEAD, never from an unrelated reflog entry.
         reachable = outside_heads.copy()
         for line in listed.stdout.decode(errors="replace").split("\n"):
@@ -417,12 +415,25 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                          "--untracked-files=all", "--ignore-submodules=none"],
                                         cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                         capture_output=True, timeout=timeout, check=False)
+                files = subprocess.run([*command, "ls-files", "-v", "-z"],
+                                       cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
+                                       capture_output=True, timeout=timeout, check=False)
+                if status.returncode or status.stderr or files.returncode or files.stderr:
+                    return failure
+                # Git status can omit edits to files with these index flags.
+                if any(entry[:1].islower() or entry[:1] == b"S" for entry in files.stdout.split(b"\0")):
+                    return WorktreeKeepReason.DIRTY
+                # The registration can hold the only record of an automatic stash.
+                for name in ("MERGE_AUTOSTASH", "rebase-merge", "rebase-apply"):
+                    try:
+                        _ = os.stat(name, dir_fd=checkout.registration, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    return WorktreeKeepReason.DIRTY
                 if head != "HEAD" and read_head() != head:
                     # The proof was for the old HEAD, so the new one counts as work outside main.
                     return WorktreeKeepReason.HEAD_CHANGED if retired else WorktreeKeepReason.AWAITING_MAIN
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return failure
-    if status.returncode or status.stderr:
         return failure
     entries = os.fsdecode(status.stdout).split("\0")
     if any(entry and not entry.startswith("!! ") for entry in entries):
