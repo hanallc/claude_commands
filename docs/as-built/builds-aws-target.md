@@ -2262,7 +2262,11 @@ The export keeps the Rust overlay, NVIDIA driver, and NVIDIA kernel modules when
 The measured rebuild times and regional read estimates favor importing all three parts.
 The export cache uses those paths as its key.
 New trials share the export cache at `<build root>/claude/.aws/closure-cache`.
-The cache follows the existing unused-folder sweep rule.
+The full Linux sweep removes approved packages after two days without use.
+Each trial holds a hard link to the export while it needs the package.
+If the sweep stops after it removes the export, the next trial rebuilds the package under both locks.
+It removes the remaining checksum just before it renames the new package onto the empty folder.
+Any other file prevents the rename.
 The state folder keeps the cache lock, public path answers, and older exports.
 The bucket uses the export's SHA-256 as its key.
 Each box substitutes the public paths with the NixOS cache signing key.

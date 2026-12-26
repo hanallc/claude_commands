@@ -703,6 +703,9 @@ class ApprovedCleanup:
     entries: Mapping[Path, ApprovedCleanupEntry]
     kind: CleanupRemoval
 
+    def newest_ctime_ns(self) -> int:
+        return max(entry.stamp[-1] for entry in self.entries.values())
+
 
 @dataclass(frozen=True)
 class HeldEntry:
@@ -1104,12 +1107,12 @@ class SurveyedEntry:
 
 
 @dataclass(frozen=True)
-class PictureFolder(HeldEntry):
+class SingleLinkFileFolder(HeldEntry):
     """The survey must find only regular files in this folder."""
 
 
 @contextmanager
-def check_picture(path: Path) -> Generator[tuple[PictureFolder, Survey, ApprovedCleanup]]:
+def check_picture(path: Path) -> Generator[tuple[SingleLinkFileFolder, Survey, ApprovedCleanup]]:
     """Hold the parent and check the exact entries that can go."""
     from scripts.review_links import image_store, review_link
 
@@ -1117,19 +1120,26 @@ def check_picture(path: Path) -> Generator[tuple[PictureFolder, Survey, Approved
     if (sys.platform != "linux" or path.parent != root / image_store.CHANGE_FOLDER
             or not image_store.IDENTITY.fullmatch(path.name) or root.resolve(strict=True) != root):
         raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+    with check_file_folder(path, "picture") as result:
+        yield result
+
+
+@contextmanager
+def check_file_folder(path: Path, kind: str) -> Generator[tuple[SingleLinkFileFolder, Survey, ApprovedCleanup]]:
+    """Hold the parent and allow only regular files with one link."""
     with open_folder_parent(path.parent, Path("/"), create=False) as base:
-        parent = os.open(image_store.CHANGE_FOLDER, DIRECTORY_FLAGS, dir_fd=base)
+        parent = os.open(path.parent.name, DIRECTORY_FLAGS, dir_fd=base)
         try:
             parent_info = os.fstat(parent)
             if os.fstat(base).st_uid != os.getuid() or parent_info.st_uid != os.getuid():
-                raise Refused(RefusalReason.UNVERIFIED_PATH, "another user owns the picture root")
+                raise Refused(RefusalReason.UNVERIFIED_PATH, f"another user owns the {kind} root")
             mount = mount_id(base)
             if mount_id(parent) != mount:
                 raise Refused(RefusalReason.MOUNT, str(path.parent))
             info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
             if not stat.S_ISDIR(info.st_mode):
                 raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
-            checked = PictureFolder(path, parent, info, identity(parent_info), mount)
+            checked = SingleLinkFileFolder(path, parent, info, identity(parent_info), mount)
             entries: dict[Path, SurveyedEntry] = {}
             found = survey(path, checked, refuse_bare=True, entries=entries)
             yield checked, found, ApprovedCleanup(entries, CleanupRemoval.PLAIN)
@@ -1137,7 +1147,7 @@ def check_picture(path: Path) -> Generator[tuple[PictureFolder, Survey, Approved
             os.close(parent)
 
 
-def survey(path: Path, checked: CheckedEntry | PictureFolder | None = None, *, refuse_bare: bool = False,
+def survey(path: Path, checked: CheckedEntry | SingleLinkFileFolder | None = None, *, refuse_bare: bool = False,
            entries: dict[Path, SurveyedEntry] | None = None) -> Survey:
     """Record the identity, size and newest change of each entry without following links.
 
@@ -1160,7 +1170,7 @@ def survey(path: Path, checked: CheckedEntry | PictureFolder | None = None, *, r
         if stop_requested():
             raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if isinstance(checked, PictureFolder) and relative != ".":
+        if isinstance(checked, SingleLinkFileFolder) and relative != ".":
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise Refused(RefusalReason.UNMATCHED_FORM, str(path / relative))
             _check_leaf(parent, name, path / relative, identity(info), checked.mount)

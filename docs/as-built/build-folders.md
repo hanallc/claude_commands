@@ -35,7 +35,7 @@ The `verify-tree` tool folder has the same parent.
 AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
 The `cpu-gate-image` tool folder lasts for the upload scope.
 Each `trial-<id>` target folder lasts until the trial removes its inputs.
-The shared `closure-cache` target folder follows the existing unused-folder sweep rule.
+The full Linux sweep checks each AWS test package in `closure-cache` and keeps the shared folder.
 
 ## Paths and names
 
@@ -1054,6 +1054,25 @@ The unused inventory and the removal checks continue to treat the kept copy as i
 
 See [Repository copies](copies.md) for the copy commands and [Worktrees](worktrees.md) for worktree removal.
 
+### AWS test packages
+
+The full Linux sweep checks `<build root>/claude/.aws/closure-cache/<key>`.
+Each key has 64 lower-case hexadecimal digits.
+The folder must belong to the user and share the cache mount.
+It must contain only two regular files with one link each, `closure.export` and `sha256`.
+A run adds a hard link to the export. Removal of that link changes the export ctime.
+The folder and both files must have ctimes older than `folders.unused_days` (2 days).
+
+Removal needs the proof and approval for `aws-test-package`.
+For each package, the sweep locks `<trial root>/.closure-cache/controller.lock` and then `closure-cache.lock` beside the cache.
+Both locks share one wait limit of `disk_cleanup.lock_wait_seconds`, including retries.
+The sweep checks the package and its fingerprint under both locks.
+It checks the stop request, proof and approval before each package and again before deletion.
+It also checks that both lock names still identify the files it holds.
+A lock timeout ends the batch. A changed lock file or a busy package name keeps only that package.
+If removal stops after the export goes, the next trial rebuilds the package.
+The sweep keeps the locks and the lease record. It leaves the cache use stamp unchanged.
+
 ### Change pictures
 
 A full Linux sweep checks folders under `<review root>/change-images` before it publishes the removal list.
@@ -1088,7 +1107,7 @@ A partial removal, a failed record or a print error gives exit status 1. The swe
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are change pictures, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are change pictures, `aws-test-package`, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.

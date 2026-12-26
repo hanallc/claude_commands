@@ -43,6 +43,7 @@ INITIAL_UID_MAP = ["0", "0", "4294967295"]
 
 class SweepCause(StrEnum):
     UNUSED_PICTURE = "unused change picture"
+    AWS_TEST_PACKAGE = "unused AWS test package"
 
 
 class RemovalKind(Enum):
@@ -55,6 +56,7 @@ class RemovalKind(Enum):
     IDLE_COPY = "idle-copy"
     SESSION = "session"
     UNUSED_PICTURE = "unused-picture"
+    AWS_TEST_PACKAGE = "aws-test-package"
     OLD_UNIT = "old-unit"
     MAC = "mac"
     OUTSIDE = "outside"
@@ -83,6 +85,7 @@ KIND_WORDS = {
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",
     RemovalKind.UNUSED_PICTURE: "unused pictures of changes",
+    RemovalKind.AWS_TEST_PACKAGE: "AWS test packages that no test run used for 2 days",
     RemovalKind.OLD_UNIT: "old build parts",
     RemovalKind.MAC: "the Mac",
     RemovalKind.OUTSIDE: "folders outside the model",
