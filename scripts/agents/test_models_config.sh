@@ -369,8 +369,6 @@ EOF
     agents_resolve direct.impl || fail "Codex model family did not resolve"
     [[ "$AGENT_FAMILY" == codex && "$AGENT_MODEL" == gpt-6.10-sol && "$AGENT_EFFORT" == xhigh ]] \
         || fail "sol did not select the highest numeric visible version from the current cache"
-    [[ "$(agents_codex_args)" == '-m gpt-6.10-sol -c model_reasoning_effort="xhigh"' ]] \
-        || fail "Codex launch arguments did not use the resolved family slug"
     agents_resolve direct.test || fail "bare Codex model family did not resolve"
     [[ "$AGENT_MODEL" == gpt-6.10-sol && -z "$AGENT_EFFORT" ]] \
         || fail "bare family did not preserve the CLI's default effort"
@@ -599,11 +597,6 @@ test_canonical_profiles() (
 
 [roles]
 unit=claude:opus:high
-unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25=codex:gpt-test:medium
-unit.na%2Eme%20%3D%20caf%C3%A9%25=claude:sonnet:max
-unit.single=claude:sonnet:high
-showrunner.ops%231=claude:opus:high
-showrunner.ops%25231=claude:sonnet:max
 worker.implement=codex:gpt-test:
 worker.test=codex:gpt-test:high
 
@@ -618,27 +611,9 @@ merge_branch.family=codex
 merge_branch.codex.model=gpt-test:medium
 merge_branch.codex.service_tier=default
 EOF
-    agents_resolve_profile 'unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25.model' unit.model 1
-    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == codex:gpt-test:medium ]] \
-        || fail "encoded unit profile did not resolve"
-    while read -r unique_name expected; do
-        agents_resolve_profile unit.east/single.model unit.model "$unique_name"
-        [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == "$expected" ]] \
-            || fail "bare unit fallback did not match verified uniqueness"
-    done <<'EOF'
-1 claude:sonnet:high
-0 claude:opus:high
-EOF
-    agents_resolve_profile showrunner.ops%231.model
-    [[ "$AGENT_MODEL:$AGENT_EFFORT" == opus:high ]] || fail "literal hash profile did not resolve"
-    agents_resolve_profile showrunner.ops%25231.model
-    [[ "$AGENT_MODEL:$AGENT_EFFORT" == sonnet:max ]] || fail "literal percent profile collided with the hash profile"
     agents_resolve direct.impl
-    [[ "$(agents_codex_args)" == '-m gpt-test -c service_tier="fast"' ]] \
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT:$AGENT_SERVICE_TIER" == codex:gpt-test::fast ]] \
         || fail "implement did not preserve native effort or its pass tier"
-    agents_resolve_profile worker.implement.model
-    [[ "$(agents_codex_args)" == '-m gpt-test -c service_tier="fast"' ]] \
-        || fail "the worker pass profile did not resolve without a default key"
     agents_resolve direct.test
     [[ "$AGENT_SERVICE_TIER" == flex ]] || fail "test did not inherit the worker tier"
     output="$(agents_list_assignments)"

@@ -214,10 +214,6 @@ _models_cli_family() {
         "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-family --task "$1"
 }
 
-agents_role_key() {
-    _models_registry_read _agents_role_key_from_table "$1.$2"
-}
-
 _agents_role_key_from_table() {
     local index
     for index in "${!_models_launch_tasks[@]}"; do
@@ -234,10 +230,6 @@ _agents_read_role_key_from_table() {
     else
         _agents_role_key_from_table "$1"
     fi
-}
-
-agents_resolve_profile() {
-    _agents_resolve_task "" "" "$1" "${2:-}" "${3:-0}"
 }
 
 agents_set_role_profile() {
@@ -424,38 +416,6 @@ _models_table_has_key() {
     return 1
 }
 
-_agents_function_families_inline() {
-    _models_registry_read _agents_function_families_inline_from_table "$@"
-}
-
-_agents_function_families_inline_from_table() {
-    local function="$1" family first=1
-    for family in codex claude; do
-        _models_config_has_section "$function.$family" || continue
-        if [[ "$first" -eq 1 ]]; then
-            printf '%s' "$family"
-            first=0
-        else
-            printf ', %s' "$family"
-        fi
-    done
-}
-
-# Print the family a function must use to launch agents.
-_agents_pinned_family() {
-    _models_registry_read _agents_pinned_family_from_table "$@"
-}
-
-_agents_pinned_family_from_table() {
-    local function="$1" family found=""
-    for family in codex claude; do
-        _models_config_has_section "$function.$family" || continue
-        [[ -n "$found" ]] && return 0
-        found="$family"
-    done
-    [[ -z "$found" ]] || printf '%s' "$found"
-}
-
 # Every family whose catalog lists <agent>, inline for error text. Agent names
 # are disjoint across families, so exactly one match names a row's family and
 # two means the catalogs collided and the caller must refuse rather than pick.
@@ -470,24 +430,6 @@ _agents_agent_families_inline_from_table() {
             && ! _models_registry_has_key "$family.families" "$agent"; then
             continue
         fi
-        if [[ "$first" -eq 1 ]]; then
-            printf '%s' "$family"
-            first=0
-        else
-            printf ', %s' "$family"
-        fi
-    done
-}
-
-# Every family with an agent catalog, inline for error text.
-_agents_families_inline() {
-    _models_registry_read _agents_families_inline_from_table "$@"
-}
-
-_agents_families_inline_from_table() {
-    local family first=1
-    for family in codex claude; do
-        _models_config_has_section "$family.agents" || continue
         if [[ "$first" -eq 1 ]]; then
             printf '%s' "$family"
             first=0
@@ -812,19 +754,6 @@ _agents_codex_config_tier() {
             return 0
         fi
     done < "$CODEX_CONFIG_FILE"
-}
-
-# A running Codex turn uses only the registry. An empty setting means default.
-# A task without a row uses only the function's setting.
-agents_turn_service_tier() {
-    _models_registry_read _agents_turn_service_tier_from_table "$@"
-}
-
-_agents_turn_service_tier_from_table() {
-    local task="${1:-delegate}"
-    [[ "$task" == *.* ]] || task="$task."
-    _agents_resolve_service_tier "$task" codex || return
-    printf '%s' "${AGENT_SERVICE_TIER:-default}"
 }
 
 # A row's tier as /default_models shows it: `-` for claude, which never takes one; the
@@ -1153,17 +1082,6 @@ _agents_set_service_tier() {
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
     _models_apply_role_edits "$candidate" "$role_edits" service_tiers || return $?
     _models_registry_store_with_cli "$candidate" "/default_models ${scope:+$(_agents_display_task "$scope") }$tier" "$action" "${cli_changes[@]}"
-}
-
-agents_codex_args() {
-    printf '%s %s' '-m' "$AGENT_MODEL"
-    if [[ -n "$AGENT_EFFORT" ]]; then
-        printf ' %s %s' '-c' "model_reasoning_effort=\"$AGENT_EFFORT\""
-    fi
-    if [[ -n "${AGENT_SERVICE_TIER:-}" ]]; then
-        printf ' %s %s' '-c' "service_tier=\"$AGENT_SERVICE_TIER\""
-    fi
-    printf '\n'
 }
 
 agents_claude_args() {

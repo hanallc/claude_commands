@@ -352,7 +352,6 @@ print('{"type":"result","result":"fixture completed"}')
     def _codex_fixture(self) -> None:
         with (self.scripts / "agents/models_config.sh").open("a") as script:
             _ = script.write("\nagents_resolve() { AGENT_FAMILY=codex; }\n"
-                             + "agents_codex_args() { echo '--model fixture'; }\n"
                              + "agents_workers_home() { printf '%s\\n' \"$HOME/.codex1\"; }\n")
         self.script(self.bin / "codex", (self.bin / "claude").read_text().partition("\n")[2])
         self.env["DIRENV_DIFF"] = json.dumps({"IN_NIX_SHELL": "impure", "CODEX_HOME": str(self.root / "project-account")})

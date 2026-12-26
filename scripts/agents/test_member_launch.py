@@ -93,11 +93,8 @@ _NON_LAUNCH_LINES = {
         ('codex_command', 'options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]'),
         ('main', 'program = program or resolve_program("codex")'),
     },
-    "scripts/agents/models_config.sh": {  # Model options and registry lookup.
+    "scripts/agents/models_config.sh": {  # Registry lookup.
         ('_agents_set_service_tier', 'tasks="$(_models_cli_rows codex --keys-only)" || return 1'),
-        ('agents_codex_args', 'agents_codex_args() {'),
-        ('agents_codex_args', 'printf \' %s %s\' \'-c\' "model_reasoning_effort=\\"$AGENT_EFFORT\\""'),
-        ('agents_codex_args', 'printf \' %s %s\' \'-c\' "service_tier=\\"$AGENT_SERVICE_TIER\\""'),
     },
     "scripts/agents/restart.py": {  # Builder handoff to Herdr.
         ('session_launch', 'return "codex", command.environment, command.arguments'),
@@ -557,7 +554,7 @@ def codex_launch_bypasses(path: str, source: str, tree: ast.Module | None = None
         scopes = _shell_scopes(lines)
         found = _shell_launch_lines(source)
         found.update(index for index, line in enumerate(lines, 1) if not line.lstrip().startswith("#")
-                     and (_CODEX_FLAG.search(line) or re.search(r"\bagents_codex_args\b", line)))
+                     and _CODEX_FLAG.search(line))
     allowed = _NON_LAUNCH_LINES.get(path, set())
     return [f"{path}:{index}: {lines[index - 1].strip()}" for index in sorted(found)
             if (scopes.get(index, ""), lines[index - 1].strip()) not in allowed]
@@ -578,7 +575,7 @@ class CodexCommandTests(unittest.TestCase):
             ("launcher.sh", 'program=$(command -v codex)\n"$program" resume "$thread"', 1),
             ("launcher.sh", 'python3 - <<\'PY\'\nprogram = shutil.which("codex")\nos.execv(program, (program,))\nPY', 2),
             ("launcher.sh", "bash <<'SH'\nprogram=$(which codex)\n\"$program\"\nSH", 2),
-            ("scripts/agents/models_config.sh", 'agents_codex_args() {\n    codex\n}', 2),
+            ("scripts/agents/models_config.sh", '_agents_set_service_tier() {\n    codex\n}', 2),
         )
         for path, source, expected_line in examples:
             with self.subTest(source=source):

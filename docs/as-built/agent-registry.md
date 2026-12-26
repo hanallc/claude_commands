@@ -332,7 +332,6 @@ Sourcing the file defines functions without reading or synchronizing the registr
 | `agents_set_model <agent> [function]` | Changes role models and preserves valid efforts. |
 | `agents_set_row <task> <agent>[:<effort>]` | Selects a role model or edits the CLI model for its family. |
 | `agents_set_service_tier <tier> [function or task]` | Saves a role or CLI tier. `inherit` removes the selected override. |
-| `agents_codex_args` | Emits model, optional effort, and optional service-tier flags. |
 | `agents_claude_args` | Emits model and optional effort flags. |
 
 The editor validates the complete requested change before publication.
