@@ -2806,8 +2806,9 @@ A page load does not wait for a render that only brings news from the files.
   - After publication, Studio uses the published snapshot and the usual List caches. An ordinary Review save needs a published snapshot.
 - A List stop and its release each change the List view, so no kept page is valid (List 6415).
   If the view changes during a Review build, the worker stops that build at the end of the current step.
-  The cache records the List view at the start of each read attempt.
-  The worker compares the current view with the previous attempt’s view, even during the first Review build.
+  The Review cache records the List view when the server creates the cache.
+  At each read attempt, the cache records the current view. The worker compares it with the previous recorded view.
+  This check includes a change between the first Studio render and the first Review read.
   If the view changed and Studio has a start page, the worker renders that page before it builds the new snapshot.
   This order also applies when a reader waits for the Review snapshot.
   A page load shares the render or gets the page that Studio kept.
@@ -2846,7 +2847,7 @@ The worker retries a failed start render at the clock age.
 The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, query, seconds, CPU seconds and cause.
-The cause is `read`, `start`, `change`, `new List view`, `clock` or `no reader` with the configured period.
+The cause is `read`, `load`, `start`, `save`, `new List view` or `no reader` with the configured period in minutes.
 Each process keeps the List items it decodes with `list_records.load`, by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.

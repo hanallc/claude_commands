@@ -15,6 +15,7 @@ import time
 import threading
 import unittest
 from collections.abc import Buffer, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta
 from functools import partial
@@ -685,6 +686,7 @@ class ReviewPageTests(ReviewPageFixture):
                 view = new_view
 
         for change, expected in (
+            ("before the first Review read", ["Studio", "Review"]),
             ("during the first Review build", ["old actions", "Studio", "Review"]),
             ("during Review", ["old actions", "Studio", "Review"]),
             ("before Review", ["Studio", "Review"]),
@@ -693,11 +695,13 @@ class ReviewPageTests(ReviewPageFixture):
             with self.subTest(change=change):
                 view = record_store.ListView()
                 published = threading.Event()
-                first = change == "during the first Review build"
+                first = change in ("before the first Review read", "during the first Review build")
                 cache = review_page.ReviewSnapshotCache(
                     self.root, start_worker=False, interval=0.01, on_review_publication=published.set,
                     initialize_on_start=first, before_new_view=read_studio)
-                if not first:
+                if change == "before the first Review read":
+                    view = new_view
+                elif not first:
                     _ = cache.get()
                     if change == "during Review":
                         _ = self.question()
@@ -718,8 +722,25 @@ class ReviewPageTests(ReviewPageFixture):
         end_step = review_page.end_build_step
         steps: list[str] = []
         closing_now = threading.Event()
+        reader_waiting = threading.Event()
+
+        class ReaderCondition(threading.Condition):
+            @override
+            def wait(self, timeout: float | None = None) -> bool:
+                if cache.stopped():
+                    raise AssertionError("The reader started another wait after the cache stopped.")
+                reader_waiting.set()
+                return super().wait(timeout)
 
         class ClosingCache(review_page.ReviewSnapshotCache):
+            @override
+            def __post_init__(self) -> None:
+                self._condition: threading.Condition = ReaderCondition()
+                super().__post_init__()
+
+            def stopped(self) -> bool:
+                return self._stop.is_set()
+
             def await_close(self) -> None:
                 closing_now.set()
                 _ = self._stop.wait(TEST_HANG_GUARD_SECS)
@@ -738,10 +759,14 @@ class ReviewPageTests(ReviewPageFixture):
         _ = cache.get()
         steps.clear()
         cache.invalidate()
-        with self.assertNoLogs(review_page.__name__, level="WARNING"), patch.object(
-                review_page, "end_build_step", finish_step), closing(cache):
-            cache.start()
-            self.assertTrue(closing_now.wait(TEST_HANG_GUARD_SECS))
+        with ThreadPoolExecutor(max_workers=1) as reader, self.assertNoLogs(review_page.__name__, level="WARNING"):
+            with patch.object(review_page, "end_build_step", finish_step), closing(cache):
+                cache.start()
+                self.assertTrue(closing_now.wait(TEST_HANG_GUARD_SECS))
+                result = reader.submit(cache.retained)
+                self.assertTrue(reader_waiting.wait(TEST_HANG_GUARD_SECS))
+            with self.assertRaises(review_page.SnapshotNotReady):
+                _ = result.result()
         self.assertEqual(steps, ["Review"])
 
     def test_all_snapshot_waits_of_one_save_share_one_limit(self) -> None:

@@ -2169,7 +2169,7 @@ class ReviewSnapshotCache:
     before_new_view: Callable[[], None] = field(default=lambda: None, kw_only=True)
     question_queue: review_items.QuestionQueueCache = field(default_factory=review_items.QuestionQueueCache, init=False)
     _builds: int = field(default=0, init=False)
-    _last_read_attempt_view: record_store.ListView | None = field(default=None, init=False)
+    _last_observed_view: record_store.ListView = field(default_factory=record_store.list_view, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
     _condition: threading.Condition = field(default_factory=threading.Condition,init=False)
     _save_lock: threading.Lock = field(default_factory=threading.Lock,init=False)
@@ -2365,14 +2365,15 @@ class ReviewSnapshotCache:
             while isinstance(current := self.published(), SnapshotUnavailable):
                 view = record_store.list_view()
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not self._thread.is_alive():
+                if self._stop.is_set() or remaining <= 0 or not self._thread.is_alive():
                     raise SnapshotNotReady('The Review snapshot is not available.')
                 self.readers.start_order.need(StartJob.REVIEW)
                 if isinstance(self._snapshot, ReviewSnapshot) or (not self._busy and not self.initialize_on_start):
                     self._initialization_requested = True
                     self._request_check()
                 ready = self._condition.wait_for(
-                    lambda: isinstance(self.published(), ReviewSnapshot) or (not self._busy and not self._wake.is_set()),
+                    lambda: self._stop.is_set() or isinstance(self.published(), ReviewSnapshot)
+                    or (not self._busy and not self._wake.is_set()),
                     timeout=remaining)
                 if ready and isinstance(self.published(), SnapshotUnavailable) and record_store.list_view() == view:
                     raise SnapshotNotReady('The Review snapshot is not available.')
@@ -2837,9 +2838,9 @@ class ReviewSnapshotCache:
         with self._condition:
             if worker and self._stop.is_set():
                 raise ReviewWorkerStopped
-            previous = self._last_read_attempt_view
-            self._last_read_attempt_view = view
-        if worker and previous is not None and previous != view:
+            previous = self._last_observed_view
+            self._last_observed_view = view
+        if worker and previous != view:
             # Studio reads the published snapshot. Release the lock before the render.
             self.before_new_view()
             if self._stop.is_set():
