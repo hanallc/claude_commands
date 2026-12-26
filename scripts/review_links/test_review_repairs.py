@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from scripts.production import list_records
 from scripts.lib import conf, urgency
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, footer_counts, investigation, next_item, staff, the_list, update_registration
@@ -308,7 +309,7 @@ class ReviewRepairsTests(unittest.TestCase):
     def browser(self, markup: str, probe: str, place: str = '/', width: int = 1440) -> list[str]:
         results: list[list[str]] = []
         complete = threading.Event()
-        probe_timeout = 60
+        probe_timeout = TEST_HANG_GUARD_SECS
         case = self.case
         markup=markup.replace('<head>','<head><script>'+test_review_page.BODY_READY_SCRIPT+'</script>',1)
         document = markup.replace('</body>', '<img hidden src="/complete"><script>'
@@ -805,8 +806,11 @@ window.fetch=async(url,options={})=>{
    form.elements.feedback.value=words;
    form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    const saved=new Promise((resolve,reject)=>{
-    const limit=setTimeout(()=>reject(new Error('The change card did not save: '+card.dataset.key)),8000);
-    frame.addEventListener('review-card-saved',()=>{clearTimeout(limit);resolve();},{once:true});
+    frame.addEventListener('review-card-saved',resolve,{once:true});
+    // A save that fails makes the card ready again without the saved event.
+    frame.addEventListener('review-card-busy',()=>{
+     if(!frame.hasAttribute('data-saving')) reject(new Error('The change card did not save: '+card.textContent));
+    });
    });
    form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));await saved;
    frame.remove();

@@ -1764,8 +1764,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  }catch(error){failures.push(String(error));}
  return failures;
 })()""".replace("__STUDIO_REVIEW_STEPS__", steps)
+        # A wait of the page ends first, so that the failure names its condition.
         result = browser.command("Runtime.evaluate",
-                                 {"expression": script, "awaitPromise": True, "returnByValue": True}, browser.session)
+                                 {"expression": script, "awaitPromise": True, "returnByValue": True}, browser.session,
+                                 timeout=TEST_HANG_GUARD_SECS + 20)
         self.assertNotIn("exceptionDetails", result, result)
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
@@ -1928,7 +1930,8 @@ window.fixtureRefreshList=async()=>{
    if(!condition()) throw new Error('The change finished without '+words()+'.');
   }
   if(condition()) return;
-  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+words()),8000)));
+  // Each change of the page checks the condition again. Only a hang reaches this limit.
+  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+words()),__HANG_GUARD_MS__)));
  };
  const press=(number,action,text)=>{
   const control=button(number,action);
@@ -1960,7 +1963,7 @@ window.fixtureRefreshList=async()=>{
  const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const refreshList=()=>window.fixtureRefreshList();
-""" + steps)
+""".replace("__HANG_GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)) + steps)
 
     def answer_linked_change(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
                              row: str, words: str) -> None:
