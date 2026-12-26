@@ -19029,6 +19029,100 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                                  expected)
                 self.assertEqual(trace.state, memory_trace.TraceEnd(round(ended * 1000), 18000, 0, coverage))
 
+    def test_mac_trace_sums_placed_roots_and_follows_the_test_counter(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, adopt_assignment, assignment_for, consume_permission, placement_request, publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "memory_feed.conf",
+                f"output_folder={fixture.root}\nmac_activity_refresh_seconds=30\n")
+            request = replace(placement_request(fixture), local=wire.LocalAdmissionUnavailable("direct Mac run"))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            worker = self.start_trace_reader(fixture, TRACE_POLICY).traces
+            assert isinstance(worker, memory_trace.TraceWorker)
+            claim = adopt_assignment(fixture, request, assignment)
+            launch = consume_permission("launch", assignment, claim)
+            self.assertIsInstance(fixture.server.handle_request(launch)[0], wire.FirstAuthorization)
+            started = fixture.clock.now()
+            root = queue_view.MacBuild(101, "/fixture", started, resident_bytes=12,
+                gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=f"{assignment.episode}/{assignment.attempt}")
+            other = replace(root, pid=102, gate_placement="other/attempt", resident_bytes=900)
+            second = replace(root, pid=103, resident_bytes=8)
+            testing = replace(second, counter=progress.ProgressCounter("test:nextest", 1, 10))
+            ci = replace(testing, pid=104, origin=queue_view.MacBuildOrigin.CI)
+            for offset, builds, error in (
+                    (-1, (root,), ""),
+                    (5, (root, other, ci), ""),
+                    (10, (root, testing), "Mac reading unavailable"),
+                    (15, (other,), ""),
+                    (20, (root, replace(second, resident_bytes=queue_view.MacMemoryUnavailable())), ""),
+                    (35, (root, other, second), ""),
+                    (65, (root, testing), "")):
+                fixture.clock.advance(started + offset + 2 - fixture.clock.now())
+                _ = (fixture.root / "mac-builds.json").write_text(json.dumps({
+                    "read_at": started + offset, "error": error,
+                    "builds": [queue_view.mac_build_record(build) for build in builds]}))
+                self.dispatch(worker)
+                if offset == 20:
+                    path = fixture.root / "mac-builds.json"
+                    path.unlink()
+                    fixture.clock.advance(TRACE_POLICY.sample_seconds)
+                    self.dispatch(worker)
+                    _ = path.write_text('{"builds":')
+                    fixture.clock.advance(TRACE_POLICY.sample_seconds)
+                    with redirect_stderr(io.StringIO()):
+                        self.dispatch(worker)
+            ended = fixture.clock.now()
+            report = wire.ExecutionReport("report", assignment, claim, execution_identity.ExecutionNotStarted(),
+                                          placement.AttemptCompleted(0), placement.DispatchPathSettled())
+            _ = fixture.server.handle_request(report)
+            fixture.clock.advance(30)
+            self.dispatch(worker)
+            path, = worker.capture.store.root.glob("finished/*/*.jsonl")
+            trace = memory_trace.read_trace(path, TRACE_POLICY)
+            assert isinstance(trace, memory_trace.MemoryTrace)
+            shape = memory_trace.GeneralTraceShape("mac", "fixture", "nextest", ("cargo", "nextest", "run"))
+            self.assertEqual(trace.header, memory_trace.TraceHeader(assignment.attempt, memory_trace.shape_key(shape),
+                             round(started * 1000), 30000, 0, shape))
+            self.assertEqual([(sample.elapsed_ms, sample.program_bytes) for sample in trace.compile_samples],
+                             [(5000, 12), (35000, 20)])
+            self.assertEqual(trace.test_start, memory_trace.TestStarted(65000, memory_trace.TestReserveUnavailable()))
+            self.assertEqual(trace.test_samples, (memory_trace.TestSample(65000, 20),))
+            self.assertEqual(trace.state, memory_trace.TraceEnd(round(ended * 1000), 67000, 0, memory_trace.WholeRun()))
+
+    def test_mac_attempts_share_a_bad_reading_and_record_test_start_without_memory(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "memory_feed.conf",
+                f"output_folder={fixture.root}\nmac_activity_refresh_seconds=30\n")
+            worker = self.start_trace_reader(fixture, TRACE_POLICY).traces
+            assert isinstance(worker, memory_trace.TraceWorker)
+            shape = memory_trace.GeneralTraceShape("mac", "fixture", "nextest", ("cargo", "nextest", "run"))
+            started = fixture.clock.now()
+            for attempt in ("first", "second"):
+                source = memory_trace.MacRunSamples(f"episode/{attempt}", shape)
+                worker.start(memory_trace.RemoteTraceGrant(attempt, started, source, memory_trace.TraceAtLaunch()))
+            path = fixture.root / "mac-builds.json"
+            _ = path.write_text('{"read_at": 1, "builds": [null]}')
+            with (mock.patch.object(queue_view, "mac_build_reading", wraps=queue_view.mac_build_reading) as parse,
+                  redirect_stderr(io.StringIO())):
+                self.dispatch(worker)
+                self.assertEqual(parse.call_count, 1)
+            root = queue_view.MacBuild(101, "/fixture", started, gate_label=queue_view.MacGateLabel.PLACEMENT,
+                                       gate_placement="episode/first")
+            testing = replace(root, pid=102, resident_bytes=12, counter=progress.ProgressCounter("test:nextest", 1, 10))
+            for offset, builds in ((5, (root, testing)), (35, (replace(root, resident_bytes=8),))):
+                fixture.clock.advance(started + offset - fixture.clock.now())
+                write_text_atomic(path, json.dumps({"read_at": fixture.clock.now(),
+                    "builds": [queue_view.mac_build_record(build) for build in builds]}))
+                self.dispatch(worker)
+            trace = worker.capture.store.read_live("first")
+            assert isinstance(trace, memory_trace.MemoryTrace)
+            self.assertEqual(trace.test_start, memory_trace.TestStarted(5000, memory_trace.TestReserveUnavailable()))
+            self.assertEqual(trace.compile_samples, ())
+            self.assertEqual(trace.test_samples, (memory_trace.TestSample(35000, 8),))
+
     def test_hana_gpu_trace_follows_the_permission_and_test_counter(self) -> None:
         from scripts.aws_target import cloud_gate, gpu_size_trial, ledger
         from scripts.aws_target.aws_cli import AwsCli

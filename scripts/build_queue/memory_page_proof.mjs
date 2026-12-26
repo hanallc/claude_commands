@@ -4902,8 +4902,18 @@ try {
           merge_group:{repository:'demo', changes:2, units:2, merged:0, sent_back:0, pending:2, since:run.started_at}};
         awsRows['program_memory/aws-unavailable.json'] = {...awsRows['program_memory/aws-gpu.json'],
           used:{kind:'RemoteMemoryUnavailable'}, progress:null, read_at:null};
+        const macRows = {
+          'program_memory/mac-compile.json':{stage:{kind:'MacBuilding'}, progress:run.progress},
+          'program_memory/mac-test.json':{stage:{kind:'MacTesting'},
+            progress:{kind:'RowProgress', phase:'testing', done:7, total:10, percent:70, unit:'tests'}},
+        };
+        const macSamples = [[0, 1024 ** 3], [30000, 2 * 1024 ** 3]];
+        const macPhase = {state:'sampling', duration_ms:42000, segments:[macSamples], peak:macSamples[1]};
+        const macChart = {...chart, compile_reserve:null, test_reserve:null};
         const gpuSamples = [[0, 1024 ** 3], [60000, 2 * 1024 ** 3]];
         const chartCases = {modules, 'no-reserve':{...modules, compile_reserve:null},
+          'mac-compile':{...macChart, live:{...chart.live, compile:macPhase}},
+          'mac-test':{...macChart, live:{...chart.live, compile:{...chart.live.compile, state:'complete'}, test:macPhase}},
           'aws-gate':{...modules, whole_machine:true, compile_reserve:null, past:null, peak_run:null,
             live:{...modules.live, compile:{...modules.live.compile, segments:[[modules.live.compile.peak]]}}},
           'aws-gpu':{...chart, whole_machine:true, compile_reserve:null, test_reserve:null,
@@ -4921,6 +4931,8 @@ try {
             let release;
             chartHold = new Promise(resolve => { release = resolve; });
             const aws = awsRows[path];
+            const mac = macRows[path];
+            const remote = mac ? {kind:'mac-build', machine:'mac', targets:['mac'], ...mac} : aws;
             const box = `(() => { const card = document.querySelector('#tip');
               const {left, top, width, height} = card.getBoundingClientRect();
               const memory = [...card.querySelectorAll('dt')].filter(dt => dt.textContent === 'Memory');
@@ -4930,13 +4942,19 @@ try {
                   dt.classList.contains('group'), next.classList.contains('group')];
               });
               const table = card.querySelector('.program-phase-values');
-              return {box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
-                scope, reserved:card.querySelector('.program-keys').textContent.includes('Reserved') || table.textContent.includes('Reserved'),
+              const keys = card.querySelector('.program-keys');
+              const labels = [...card.querySelectorAll('dt')];
+              const progress = labels.at(-1).nextElementSibling;
+              return {fields:labels.map(dt => dt.textContent).slice(-4),
+                belowProgress:keys.getBoundingClientRect().top >= progress.getBoundingClientRect().bottom,
+                reserveLines:card.querySelectorAll('polyline.program-reserve').length,
+                box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+                scope, reserved:keys.textContent.includes('Reserved') || table.textContent.includes('Reserved'),
                 tableGap:table.getBoundingClientRect().bottom - table.rows[table.rows.length - 1].getBoundingClientRect().bottom,
                 empty:!!document.querySelector('#tip .program-phase.empty'), words:document.querySelector('#tip .program-phase svg').textContent.trim()}; })()`;
             const before = await evaluate(`(() => { hideTip();
-              Object.assign(latest.walk[0], {scaler_run:null, assignment_target:null, read_at:null, merge_group:null}, proofData.walk[0],
-                ${JSON.stringify(aws ? {queued:false, read_at:fixtureTime-3, reserved:0, counted:0, ...aws} : {})}, {program_memory:'${path}'});
+              Object.assign(latest.walk[0], {kind:null, stage:null, scaler_run:null, assignment_target:null, read_at:null, merge_group:null}, proofData.walk[0],
+                ${JSON.stringify(remote ? {queued:false, read_at:fixtureTime-3, reserved:0, counted:0, ...remote} : {})}, {program_memory:'${path}'});
               const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
               showTip('${key}', row.left + 200, row.bottom + 8); return ${box}; })()`);
             const read = chartReads;
@@ -4950,7 +4968,13 @@ try {
               ? 'chart' : 'Reading age';
             for (const state of [before, after]) {
               assert.deepEqual(state.scope, aws ? [['whole machine', next, true, false]] : [], path);
-              if (aws) {
+              if (mac) {
+                const progress = path === 'program_memory/mac-test.json' ? 'Testing' : 'Building';
+                assert.deepEqual(state.fields, ['Reading age', 'In queue cap', 'CPU used', progress], path);
+                assert.ok(state.belowProgress, path);
+              }
+              if (aws || mac) {
+                assert.equal(state.reserveLines, 0, path);
                 assert.equal(state.reserved, false, path);
                 assert.ok(state.tableGap < 2, path);
               }

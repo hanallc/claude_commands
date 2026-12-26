@@ -281,15 +281,19 @@ def mac_build_from_record(row: dict[str, object]) -> MacBuild:
                                                          for name in ("repository", "run_id", "attempt"))))
 
 
+def mac_build_reading(text: str) -> MacBuildReading:
+    data = cast(dict[str, object], json.loads(text))
+    rows = cast(list[dict[str, object]], data["builds"])
+    return MacBuildReading(float(cast(float, data["read_at"])), tuple(mac_build_from_record(row) for row in rows),
+                           str(data.get("error", "")), tuple(unplaced_run_from_record(row)
+                               for row in cast(list[dict[str, object]], data.get("unplaced_runs", []))),
+                           str(data.get("home", "")), mac_cpu.reading_from_record(data.get("cpu")))
+
+
 def read_mac_builds() -> MacBuildReading:
     """Read the cached Mac activity without a network call."""
     try:
-        data = cast(dict[str, object], json.loads(mac_reading_path().read_text()))
-        rows = cast(list[dict[str, object]], data["builds"])
-        return MacBuildReading(float(cast(float, data["read_at"])), tuple(mac_build_from_record(row) for row in rows),
-                               str(data.get("error", "")), tuple(unplaced_run_from_record(row)
-                                   for row in cast(list[dict[str, object]], data.get("unplaced_runs", []))),
-                               str(data.get("home", "")), mac_cpu.reading_from_record(data.get("cpu")))
+        return mac_build_reading(mac_reading_path().read_text())
     except (OSError, ValueError, TypeError, KeyError) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         return MacBuildReading(0, (), "Mac reading unavailable")

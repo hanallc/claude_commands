@@ -16,7 +16,7 @@ import re
 import sys
 from threading import Condition, Event, Thread
 from time import monotonic
-from typing import Protocol, cast, final
+from typing import TYPE_CHECKING, Protocol, cast, final
 from uuid import uuid4
 
 from scripts.build_queue import admission_records as records, progress_profile as progress, remote_use
@@ -29,6 +29,10 @@ from scripts.buildlog import record as buildlog_record
 from scripts.lib import conf, test_phase
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
 from scripts.lint import memory_admit as gate
+
+
+if TYPE_CHECKING:
+    from scripts.build_queue.queue_view import MacBuildReading
 
 
 _POLICY_SETTINGS = {
@@ -872,7 +876,7 @@ class TraceStore:
 
     def finished_files(self, key: str, *, ended_since_ms: int) -> frozenset[SealedTraceFile]:
         """List the finished traces of a shape by name, without a file read."""
-        files = _finished_files(_directory_entries(self.shape_folder(key)))
+        files = _finished_files(_directory_entries(self.shape_folder(key), raise_io_errors=True))
         return frozenset(file for file in files if file.ended_at_ms >= ended_since_ms)
 
     def read_whole_run(self, file: SealedTraceFile, key: str) -> MemoryTrace | None:
@@ -1002,14 +1006,33 @@ class TraceAtLaunch:
 
 
 @dataclass(frozen=True)
+class AwsGateSamples:
+    sidecar: Path
+    shape: Callable[[int], GeneralTraceShape]
+
+
+@dataclass(frozen=True)
+class HanaGpuSamples:
+    sidecar: Path
+    shape: Callable[[int], GeneralTraceShape]
+
+
+@dataclass(frozen=True)
+class MacRunSamples:
+    placement: str
+    shape: GeneralTraceShape
+
+
+@dataclass(frozen=True)
 class RemoteTraceGrant:
     reservation_id: str
-    sidecar: Path
     wall: float
-    shape: Callable[[int], GeneralTraceShape]
-    gate: bool
+    source: AwsGateSamples | HanaGpuSamples | MacRunSamples
     start: TraceAtLaunch | TraceResumed
     live: Event = field(default_factory=Event, compare=False)
+
+    def accepts(self, at: float, until: float) -> bool:
+        return self.wall <= at <= until and (isinstance(self.start, TraceAtLaunch) or at > self.start.at)
 
 
 @dataclass
@@ -1020,6 +1043,10 @@ class _AwaitingRemoteSample:
 @dataclass
 class _RemoteRecording:
     writer: TraceWriter
+
+
+@dataclass
+class _AwsRecording(_RemoteRecording):
     vcpus: int
     machine_changed: bool = False
 
@@ -1128,6 +1155,7 @@ class TraceCapture:
         self.process_start = process_start
         self.proc = proc
         self._reservations: dict[str, _TraceReservation] = {}
+        self._mac_readings: dict[tuple[Path, int, int], MacBuildReading] = {}
         self._remote: dict[str, _RemoteTrace] = {}
         self._pending_seals: dict[str, _PendingSeal] = {}
 
@@ -1282,38 +1310,101 @@ class TraceCapture:
                 trace.due = float("inf")
             _report(error, action=f"record {trace.grant.reservation_id}")
 
+    def _mac_reading(self) -> MacBuildReading:
+        from scripts.build_queue import queue_view
+
+        # The feed replaces the file atomically. Share each version across attempts and final reads.
+        path = queue_view.mac_reading_path()
+        try:
+            with path.open() as stream:
+                stat = os.fstat(stream.fileno())
+                version = path, stat.st_ino, stat.st_mtime_ns
+                if version not in self._mac_readings:
+                    try:
+                        reading = queue_view.mac_build_reading(stream.read())
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+                        _report(error, action=f"read {path}")
+                        reading = queue_view.MacBuildReading(0, (), "Mac reading unavailable")
+                    self._mac_readings = {version: reading}
+                return self._mac_readings[version]
+        except OSError:
+            return queue_view.MacBuildReading(0, (), "Mac reading unavailable")
+
+    def _open_remote(self, grant: RemoteTraceGrant, shape: GeneralTraceShape, seconds: float) -> TraceWriter:
+        header = TraceHeader(grant.reservation_id, shape_key(shape), round(grant.wall * _MS_PER_SECOND),
+                             round(seconds * _MS_PER_SECOND), 0, shape)
+        return self.store.resume_remote(header) if isinstance(grant.start, TraceResumed) else self.store.start(header)
+
     def _record_remote(self, trace: _RemoteTrace, until: float) -> None:
         grant = trace.grant
-        use = remote_use.read(grant.sidecar)
-        if (not isinstance(use, remote_use.RemoteUse) or not grant.wall <= use.at <= until
-                or not isinstance(use.used, int) or isinstance(grant.start, TraceResumed) and use.at <= grant.start.at):
-            return
+        source = grant.source
         recording = trace.recording
-        if isinstance(recording, _AwaitingRemoteSample):
-            if not isinstance(use.vcpus, int) or use.vcpus <= 0:
-                return
-            from scripts.aws_target.gate_availability import settings
+        testing = False
+        if isinstance(source, MacRunSamples):
+            from scripts.build_queue import kill_action, queue_view
 
-            values = settings()
-            seconds = (values.number("log_push_s") + values.number("result_poll_s") if grant.gate else
-                       values.whole("gpu_size_trial.progress_seconds") + values.whole("gpu_size_trial_result_poll_s"))
-            shape = grant.shape(use.vcpus)
-            header = TraceHeader(grant.reservation_id, shape_key(shape), round(grant.wall * _MS_PER_SECOND),
-                                 round(seconds * _MS_PER_SECOND), 0, shape)
-            writer = self.store.resume_remote(header) if isinstance(grant.start, TraceResumed) else self.store.start(header)
-            recording = trace.recording = _RemoteRecording(writer, use.vcpus)
+            reading = self._mac_reading()
+            if reading.error or not grant.accepts(reading.read_at, until):
+                return
+            elapsed = round((reading.read_at - grant.wall) * _MS_PER_SECOND)
+            if isinstance(recording, _RemoteRecording):
+                start = recording.writer.test_start
+                if (elapsed <= recording.writer.last_sample_ms
+                        or isinstance(start, TestStarted) and elapsed < start.elapsed_ms):
+                    return
+            builds = [build for build in reading.builds if build.gate_label is queue_view.MacGateLabel.PLACEMENT
+                      and build.gate_placement == source.placement and not kill_action.mac_ci(build)]
+            if not builds:
+                return
+            testing = source.shape.step == "nextest" and any(
+                isinstance(build.counter, progress.ProgressCounter) and build.counter.phase.startswith("test:")
+                for build in builds)
+            used = 0
+            for build in builds:
+                if not isinstance(build.resident_bytes, int):
+                    used = build.resident_bytes
+                    break
+                used += build.resident_bytes
+            if isinstance(recording, _AwaitingRemoteSample):
+                if not testing and not isinstance(used, int):
+                    return
+                writer = self._open_remote(grant, source.shape, queue_view.mac_activity_refresh_seconds())
+                recording = trace.recording = _RemoteRecording(writer)
+        else:
+            use = remote_use.read(source.sidecar)
+            if (not isinstance(use, remote_use.RemoteUse) or not grant.accepts(use.at, until)
+                    or not isinstance(use.used, int)):
+                return
+            used = use.used
+            elapsed = round((use.at - grant.wall) * _MS_PER_SECOND)
+            if isinstance(recording, _AwaitingRemoteSample):
+                if not isinstance(use.vcpus, int) or use.vcpus <= 0:
+                    return
+                from scripts.aws_target.gate_availability import settings
+
+                values = settings()
+                seconds = (values.number("log_push_s") + values.number("result_poll_s")
+                           if isinstance(source, AwsGateSamples) else
+                           values.whole("gpu_size_trial.progress_seconds") + values.whole("gpu_size_trial_result_poll_s"))
+                writer = self._open_remote(grant, source.shape(use.vcpus), seconds)
+                recording = trace.recording = _AwsRecording(writer, use.vcpus)
+            assert isinstance(recording, _AwsRecording)
+            if elapsed <= recording.writer.last_sample_ms:
+                return
+            if isinstance(use.spot, remote_use.SpotRetry) or isinstance(use.vcpus, int) and use.vcpus != recording.vcpus:
+                recording.machine_changed = True
+            if recording.writer.header.records_tests and isinstance(recording.writer.test_start, TestNotStarted):
+                counter = remote_use.current_counter(source.sidecar, grant.wall)
+                testing = isinstance(counter, progress.ProgressCounter) and counter.phase.startswith("test:")
         writer = recording.writer
-        elapsed = round((use.at - grant.wall) * _MS_PER_SECOND)
-        if elapsed <= writer.last_sample_ms:
+        if testing and writer.header.records_tests and isinstance(writer.test_start, TestNotStarted):
+            if isinstance(writer.append(TestStarted(elapsed, TestReserveUnavailable())), TraceLimit):
+                trace.due = float("inf")
+                return
+        if not isinstance(used, int):
             return
-        if isinstance(use.spot, remote_use.SpotRetry) or isinstance(use.vcpus, int) and use.vcpus != recording.vcpus:
-            recording.machine_changed = True
-        if writer.header.records_tests and isinstance(writer.test_start, TestNotStarted):
-            counter = remote_use.current_counter(grant.sidecar, grant.wall)
-            if isinstance(counter, progress.ProgressCounter) and counter.phase.startswith("test:"):
-                _ = writer.append(TestStarted(elapsed, TestReserveUnavailable()))
-        sample = (TestSample(elapsed, use.used) if isinstance(writer.test_start, TestStarted)
-                  else self._compile_sample(elapsed, use.used, progress.NoTraceCapture()))
+        sample = (TestSample(elapsed, used) if isinstance(writer.test_start, TestStarted)
+                  else self._compile_sample(elapsed, used, progress.NoTraceCapture()))
         if isinstance(writer.append(sample), TraceLimit):
             trace.due = float("inf")
         else:
@@ -1329,7 +1420,7 @@ class TraceCapture:
         coverage: WholeRun | IncompleteRun = WholeRun()
         if trace.failed or elapsed < writer.last_sample_ms:
             coverage = IncompleteRun(IncompleteReason.RECORDING_ERROR)
-        elif isinstance(trace.grant.start, TraceResumed) or recording.machine_changed:
+        elif isinstance(trace.grant.start, TraceResumed) or (isinstance(recording, _AwsRecording) and recording.machine_changed):
             coverage = IncompleteRun(IncompleteReason.RESTART)
         elif isinstance(release.status, ExitStatusUnavailable):
             coverage = IncompleteRun(IncompleteReason.SCOPE_LOST)

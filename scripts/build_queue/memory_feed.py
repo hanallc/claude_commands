@@ -2771,6 +2771,7 @@ class TooltipOwnerOverride(TypedDict):
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField, RunningMachineFields):
     kind: Literal["mac-build"]
+    program_memory: NotRequired[str]
     item: admission_records.ItemRecord
     kill_ref: NotRequired[str]
     row_owner: QueueRowName
@@ -5852,7 +5853,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     total = gib(host.total) if isinstance(host.total, int) else used + gib(captured.available)
     reserved = gib(sum(run.bytes for run in captured.runs))
     trace_owners: list[str | admission_records.RunningStep] = []
-    trace_rows: list[RunRow] = []
+    trace_rows: list[list[RunRow | MacBuildRow]] = []
     held_slots = {admission_records.run_owner(slot.run.pid, slot.run.start_time): slot
                   for slot in sorted((gate.between_steps(state) for state in explanation.decided_from.slots
                                       if gate.slot_in_force(state, explanation.now)),
@@ -5967,7 +5968,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
             trace_owners.append(hold.memory.owner)
-            trace_rows.append(walk[-1])
+            trace_rows.append([walk[-1]])
     if step_cpu is not None:
         for key, share in step_cpu.update(step_seconds, time.monotonic() if outside_sampled_at is None else outside_sampled_at).items():
             step_rows[key]["cpu_share"] = {"now": share}
@@ -6129,9 +6130,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
                 replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
-            if program_memory is not None and step.trace_id:
+            if program_memory is not None and step.trace_id and not step.mac_placement:
                 trace_owners.append(step)
-                trace_rows.append(remote_row)
+                trace_rows.append([remote_row])
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
             if not isinstance(admission_records.recorded_service_state(memory), NotServiceSlice) or memory.diagnostic:
@@ -6179,12 +6180,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             groups.setdefault(group, []).append(row)
         else:
             walk.append(row)
-    if program_memory is not None:
-        for index, reservation_id, view in program_memory.views(trace_owners, trace_reservations, explanation.now, host_name()):
-            try:
-                trace_rows[index]["program_memory"] = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
-            except OSError as error:
-                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
     walk.sort(key=lambda row: row["started_at"])
     for name, group_members in groups.items():
         amount = sum(row["used"] for row in group_members if isinstance(row["used"], float))
@@ -6387,6 +6382,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     else:
         with staff.supplied_snapshot(staff_display.members):
             mac_units = mac_build_units(mac_reading.builds, target_availability.mac_claims(snapshots))
+        mac_charts: dict[str, list[RunRow | MacBuildRow]] = {}
         mac_steps = {step.mac_placement: step for step in parsed.view.running if step.mac_placement}
         call_ids = {build.pid: call_id for build in mac_reading.builds
                     if not kill_action.mac_ci(build) and build.gate_placement not in mac_steps
@@ -6419,10 +6415,25 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
+                if program_memory is not None and placed.trace_id and not kill_action.mac_ci(build):
+                    if placed.trace_id not in mac_charts:
+                        mac_charts[placed.trace_id] = []
+                        trace_owners.append(placed)
+                        trace_rows.append(mac_charts[placed.trace_id])
+                    mac_charts[placed.trace_id].append(mac_row)
                 merge_notes = step_merge_fields(placed)
                 if "merge_group" in merge_notes:
                     mac_row["merge_group"] = merge_notes["merge_group"]
                 replace_hold_with_remote_row(placed.owner_run, mac_row)
+    if program_memory is not None:
+        for index, reservation_id, view in program_memory.views(
+                trace_owners, trace_reservations, explanation.now, host_name(), refreshed_at=memory_now):
+            try:
+                chart_path = program_memory_feed.write_chart(configuration.output_folder, reservation_id, view)
+                for chart_row in trace_rows[index]:
+                    chart_row["program_memory"] = chart_path
+            except OSError as error:
+                print(f"builds: cannot write a program memory chart: {error}", file=sys.stderr)
     # The held slot still contributes to memory totals (List 718).
     work_rows = [row for row in work_rows
                  if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]
