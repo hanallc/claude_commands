@@ -184,7 +184,10 @@ const content=document.body,actionPath='/studio',listRequestSignal=()=>undefined
  const send=fetch,failures=[],line=()=>orgView.querySelector('.org-failure')?.textContent;
  try{
   for(const [answer,reason] of [[()=>Promise.reject(new TypeError('Lost.')),'the Studio does not answer'],
-                                [()=>Promise.resolve(new Response('',{status:500})),'of a fault in the Studio']]){
+                                [()=>Promise.resolve(new Response('',{status:500})),'of a fault in the Studio'],
+                                [()=>Promise.resolve(new Response('',{status:502})),'the Studio does not answer'],
+                                [()=>Promise.resolve(new Response('',{status:503,headers:{'X-Save-Fault':'no_answer'}})),'the Studio does not answer'],
+                                [()=>Promise.resolve(new Response('',{status:503,headers:{'X-Save-Fault':'other'}})),'of a fault in the Studio']]){
    window.fetch=answer;
    orgView.replaceChildren();
    document.querySelector('[data-studio-view-button]').click();

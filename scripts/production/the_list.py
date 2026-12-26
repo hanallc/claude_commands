@@ -1868,15 +1868,10 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 16
+_LIST_PROJECTION_VERSION = 18
 # Later versions add only targets that refresh a card, so a page can show each row from this version on.
 # The first page after a new version then does not wait for the new index.
 _SHOWN_PROJECTION_VERSION = 14
-# These words can name an item in a saved record. A rendered log row also names each dependency and each found item.
-# A closed card shows the words of a linked investigation, which are not in the record.
-_ITEM_WORDS = re.compile(rb'(?i)items\b|"blocked_by"|investigation/|agent_questions: "\[\{|(?:#|l|item(?:\s|\\t)+|list(?:\s|\\t)+)0*([1-9][0-9]*)')
-# These words can name a tag in a saved record. JSON can write a letter as an escape.
-_TAG_WORDS = re.compile(rb'(?i)investigation/|#(?:[a-z\x80-\xff]|\\u)')
 _TEAM_TURN = "nate_waits_for_team"
 _TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
@@ -1932,7 +1927,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1943,37 +1938,24 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             unread = data["fields"]["unread_since"]
             unread_agrees = not unread or unread == data["studio_facts"]["unread_at"]
             unchanged = allowed and turn_known and tuple(data["stamp"]) == stamp
-            if unchanged and unread_agrees and older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION:
-                publication = ProjectionPublication.OLDER
-                data["studio_facts"]["waits_for_repair"] = True
-            elif older or not unchanged:
+            can_show_older = older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION
+            if not unchanged or older and not (unread_agrees and can_show_older):
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
-                # Version 13 reads an answer by its time and names a Tell that waits for the producer.
-                reply_can_change = data["version"] < 13 and (
-                    bool(data["studio_facts"]["replies"])
-                    or data["fields"]["state"] != ItemState.CLOSED.value and b'"feedback"' in content)
-                if (allowed and turn_known and not reply_can_change
-                        and revision == data["studio_facts"]["revision"]
-                        and unread_agrees
-                        and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], path.stem, content))):
-                    if data["version"] < 8:
-                        data["work"] = plan_state.SavedWorkFacts(
-                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
-                            not_before="", is_question=False)
-                    elif data["version"] == 8:
-                        data["work"].update(not_before="", is_question=False)
-                    if data["version"] < 11:
-                        data["studio_facts"]["answer_deliveries"] = ()
-                    data["version"] = _LIST_PROJECTION_VERSION
+                # A copy can have a new stamp and the same contents.
+                same = allowed and turn_known and unread_agrees and revision == data["studio_facts"]["revision"]
+                if same and not older:
                     data["stamp"] = stamp
-                else:
+                    publication = data
+                elif not (same and can_show_older):
                     data = _build_list_projection(store, path, stamp, allowance_stamp, zone, content, revision)
                     pending = not isinstance(record_store.list_view().backup, Path)
-                publication = data
+                    publication = data
+            if can_show_older and publication is ProjectionPublication.CURRENT:
+                publication = ProjectionPublication.OLDER
+                data["studio_facts"]["waits_for_repair"] = True
             required = (record_store.MISSING_STAMP if tuple(data["allowance_stamp"]) == record_store.MISSING_STAMP
                         else allowance_stamp)
             saved = ValidatedListProjection(_load_list_projection(store, data), stamp, required, zone, publication, pending)
@@ -1987,50 +1969,6 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         saved = replace(saved, publication=ProjectionPublication.CURRENT, pending=False)
         _cache_projection(path, written, saved, limit)
     return saved.row, saved.pending
-
-
-def _compatible_older_row(version: int, kind: str, identity: str, content: bytes) -> bool:
-    """Reuse a row only when the record rules out each field missing from that version."""
-    # Version 16 names the tags in each text of the card.
-    if _TAG_WORDS.search(content):
-        return False
-    if version >= 15:
-        return True
-    # Version 15 names the items in each text of the card. A record that names only its own item has none.
-    own = identity.removeprefix("L").encode()
-    if any(found[1] != own for found in _ITEM_WORDS.finditer(content)):
-        return False
-    if version >= 14:
-        return True
-    # Version 14 names the published changes. Only an item with record details has them.
-    if b"\nrecord_details:" in content:
-        return False
-    # Version 12 names the waiting questions of nate. Only a question item has them.
-    if version < 12 and b"\nquestion_registration:" in content:
-        return False
-    return version >= 11 or (_no_work_facts(version, kind, content) and _compatible_delivery_fields(content))
-
-
-def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
-    """Reuse a row only when the record rules out each fact missing from that version."""
-    if version >= 9:  # Version 9 and later have each work fact.
-        return True
-    if kind == ItemType.QUESTION.value or any(key in content for key in (b"question_kind:", b"design:", b"not_before:")):
-        return False
-    # Version 8 already has the Plan and step facts. A saved state can prove Plan approval.
-    return version == 8 or (kind != ItemType.PLAN.value and b"part_of:" not in content
-                            and b"Step started" not in content and b"Plan approved" not in content)
-
-
-def _compatible_version_six(content: bytes) -> bool:
-    """Version 6 omits the design and later reports from the display fields."""
-    header = content.partition(b"\n---")[0]
-    return b"\ndesign: " not in header and b"\nlater_reports: " not in header
-
-
-def _compatible_delivery_fields(content: bytes) -> bool:
-    """Only asks and feedback can change the mark, failure lines or recovery."""
-    return not any(marker in content for marker in (b"\nasks:", b'"ask"', b'"feedback"', b"Feedback to ", b"\\u"))
 
 
 class ProjectionPublication(Enum):
@@ -5803,6 +5741,8 @@ def _filing_destination(rows: tuple[ScannedListRow, ...], report: ListReport, *,
     key = report.evidence_key
     if not _changes_moved():
         return _report_destination(rows, key, report.submission_scope, requires_closed_link=requires_closed_link)
+    if report.kind is ReportKind.VALIDATION:
+        rows = tuple(row for row in rows if row.item.state is not ItemState.CLOSED)
     if report.kind in (ReportKind.CHANGE, ReportKind.VALIDATION):
         linked = [row for row in rows if key in row.item.reviews and (
             row.item.state is not ItemState.CLOSED or key in row.item.record_details)]

@@ -2526,7 +2526,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return True
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             reason = f"The Mac cannot connect to {staff.OWNER_MACHINE}. Nothing was sent. Your words stay on this page."
-            self.json_response(503, {"reason": reason, "error": reason})
+            self.json_response(503, {"reason": reason, "error": reason}, fault=save_fault.SaveFault.NO_ANSWER)
             return True
         # A held answer has the time to the end of Undo, and not the setting.
         if post and status == 200 and (route.path == settings_page.PAGE_PATH or hold and route.path.endswith("/undo")):
@@ -8522,7 +8522,7 @@ class MacSendHolds(StudioSendHolds):
             try:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
             except OSError as error:
-                return self._keep(hold_id, f"The press file cannot be written: {error}.")
+                return self._keep(hold_id, f"The press file cannot be written: {error}.", save_fault.of(error))
         headers = [*saved["headers"].items(), (send_hold.REQUEST_HEADER, hold_id)]
         form = base64.b64decode(saved["body"])
         if route.path in LIST_ACTION_PATHS:
@@ -8535,10 +8535,14 @@ class MacSendHolds(StudioSendHolds):
                 # natedev has the press now. The hold that it names has the result.
                 held = str(cast(dict[str, object], json.loads(result.body)).get("hold", hold_id))
                 result, hold, _ = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
+                if hold and cast(dict[str, object], json.loads(result.body)).get("save_applied") is True:
+                    with self._lock:
+                        self._applied.add(hold_id)
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.")
+            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.", save_fault.SaveFault.NO_ANSWER)
         if hold or result.needs_retry():
-            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.")
+            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.",
+                              send_hold.HoldState.PENDING if hold else result.fault)
         self._reported.discard(hold_id)
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
@@ -8581,13 +8585,13 @@ class MacSendHolds(StudioSendHolds):
             atomic_file.sync_folder(self._refusals.parent)
             atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
 
-    def _keep(self, hold_id: str, reason: str) -> bool:
+    def _keep(self, hold_id: str, reason: str,
+              fault: save_fault.SaveFault | Literal[send_hold.HoldState.PENDING]) -> bool:
         """Send the press again after the usual interval. Report its first failure only."""
         if hold_id not in self._reported:
             self._reported.add(hold_id)
             print(f"review-links: The Mac kept a stored press. {reason}", file=sys.stderr)
-        with self._lock:
-            self._retrying.add(hold_id)
+        self._retry_later(hold_id, None if fault is send_hold.HoldState.PENDING else fault)
         return False
 
 
