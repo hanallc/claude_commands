@@ -28,7 +28,7 @@ from typing import Literal, cast, overload, override
 from urllib.parse import parse_qs
 
 from scripts.list_stop.admission import admitted
-from scripts.production import change_review, item_changes, list_records
+from scripts.production import change_review, list_records
 from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
@@ -2806,7 +2806,6 @@ class UnclaimedChangeImages:
     folders: tuple[Path, ...]
 
 
-@item_changes.session
 def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
     """List old change pictures that no saved item or review row names."""
     directory = root.absolute() / image_store.CHANGE_FOLDER
@@ -2835,18 +2834,20 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
     # Picture names can overlap in a longer string of hexadecimal digits.
     names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
     for record in items:
-        for details in record.item.record_details.values():
-            if isinstance(image := details.get("image"), str):
-                candidates.discard(image)
         path = list_records.item_store(record.keeper).path(record.item.id)
         candidates.difference_update(names.findall(path.read_text(encoding="utf-8")))
 
-    # The List scan covers changes on items. Read both tables directly to avoid another List scan.
+    # The saved text of each item covers the changes on items. Read only the tables here.
     reviews = change_review.lists_directory()
-    lists = [path for path in reviews.iterdir() if path.match(change_review.PREFIX + "*.md")]
+    lists = {change_review.review_list_source(path) for path in reviews.iterdir()
+             if path.match(change_review.PREFIX + "*.md")}
     if not lists:
         raise ValueError(f"{reviews} has no review lists.")
-    for path in lists:
+    for path in map(change_review.review_list_source, change_review.named_review_lists()):
+        # A document can name a list that has no row yet. Its folder must be there.
+        if path.exists() or not path.parent.is_dir():
+            lists.add(path)
+    for path in sorted(lists):
         snapshot = change_review.source_snapshot(path)
         # A missing source gives an empty template to callers that create review lists.
         _ = path.stat()

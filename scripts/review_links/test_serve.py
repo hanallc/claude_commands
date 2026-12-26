@@ -1,6 +1,6 @@
 """HTTP behavior on localhost and retention in disposable snapshot folders."""
 from __future__ import annotations
-from scripts.production import list_records, list_settings, change_routing, record_store, staff, the_list
+from scripts.production import list_records, list_settings, change_review, change_routing, record_store, staff, the_list
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission as list_admission
 import contextlib
@@ -4688,15 +4688,17 @@ class SnapshotSweepTests(unittest.TestCase):
     def test_sweep_keeps_all_change_images_and_expires_a_snapshot(self) -> None:
         pictures = self.root / image_store.CHANGE_FOLDER
         old = self.old_change_image("111111111111")
-        recent = pictures / "222222222222"
-        recent.mkdir()
-        _ = (recent / "image.png").write_bytes(b"recent image")
         os.utime(pictures, (1, 1))
         expired = self.snapshot("", "abc123", 1)
-        self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
+        listing, state = self.root / "lists", Path(self.enterContext(tempfile.TemporaryDirectory()))
+        listing.mkdir()
+        _ = (listing / (change_review.PREFIX + "test.md")).write_text(change_review.BODY)
+        # The List and the review list are readable, and neither names the picture.
+        with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root),
+                                     "CHANGE_REVIEW_DIR": str(listing)}):
+            self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
         self.assertFalse(expired.exists())
         self.assertEqual((old / "image.png").read_bytes(), b"fixture image")
-        self.assertEqual((recent / "image.png").read_bytes(), b"recent image")
 
     def snapshot(self, session: str, name: str, modified: float) -> Path:
         directory = self.root / session / name

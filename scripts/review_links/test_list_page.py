@@ -7834,9 +7834,9 @@ window.fetch=()=>new Promise(resolve=>{
 
         root = self.root / "reviews"
         pictures = root / image_store.CHANGE_FOLDER
-        detail, closed, text, pending, linked, reviewed, unused, recent = (
-            registered_fixture_image(root) for _ in range(8))
-        for identity in (detail, closed, text, pending, linked, reviewed, unused):
+        detail, closed, text, pending, linked, reviewed, outside, unused, recent = (
+            registered_fixture_image(root) for _ in range(9))
+        for identity in (detail, closed, text, pending, linked, reviewed, outside, unused):
             os.utime(pictures / identity, (1, 1))
         os.utime(pictures / recent, (NOW.timestamp(), NOW.timestamp()))
         (pictures / "aaaaaaaaaaaa").symlink_to(pictures / unused)
@@ -7855,15 +7855,23 @@ window.fetch=()=>new Promise(resolve=>{
             f"## To review\n\n| # | Image |\n| --- | --- |\n| C1 | {pending} |\n\n"
             + f"## Reviewed\n\n| # | Image | Item |\n| --- | --- | --- |\n"
             + f"| C2 | {linked} | {item.id} |\n| C3 | {reviewed} | |\n")
+        outside_list, doc = self.root / "outside.md", self.root / "production.md"
+        _ = outside_list.write_text(f"## To review\n\n| # | Image |\n| --- | --- |\n| C4 | {outside} |\n")
+        _ = doc.write_text(f"{change_review.LIST_HEADER} `{outside_list}`\n")
+        future = self.root / "future.md"
+        _ = future.write_text(f"{change_review.LIST_HEADER} `{listing.with_name('no row yet.md')}`\n")
+        owners = (replace(OWNER, doc=staff.LiveDoc(local_machine(), doc)),
+                  replace(OWNER, id=staff.StaffId("7d1c4f0a-52be-4f0e-9a36-1b2f6c8e9d10"), name="future", doc=staff.LiveDoc(local_machine(), future)))
+        _ = self.enterContext(patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((MORTY, *owners))))
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
-            "1 of 8 picture folders have no name and are older than 14 days", str(pictures / unused)])
+            "1 of 9 picture folders have no name and are older than 14 days", str(pictures / unused)])
         _ = self.add(f"Use picture {unused}")
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(images.main(["unclaimed"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
-            "0 of 8 picture folders have no name and are older than 14 days"])
+            "0 of 9 picture folders have no name and are older than 14 days"])
 
     def test_unclaimed_change_images_requires_all_sources_even_without_candidates(self) -> None:
         from scripts.review_links import images

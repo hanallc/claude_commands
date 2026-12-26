@@ -6723,7 +6723,10 @@ These sources can name a picture.
 
 - A pending review row.
 - A reviewed row with or without an Item.
-- An open or closed List item, in `record_details[key]["image"]` or anywhere in its saved text.
+- The saved text of an open or closed List item. This text includes its changes.
+
+The review rows come from each list in the review folder and from each list that a showrunner's document names.
+A named list with no file has no row yet, so the command skips it.
 
 The command checks all sources even when no picture qualifies.
 It returns 1 with one line on stderr and nothing on stdout for these errors.
@@ -6731,7 +6734,9 @@ It returns 1 with one line on stderr and nothing on stdout for these errors.
 - The picture folder is missing, is a symlink or cannot be read.
 - The command cannot read a candidate folder. It skips a folder that disappears during the read.
 - The List root is missing, the scan finds no item or the command cannot read an item.
-- The review folder is missing, contains no review list or has a review list that the command cannot read.
+- The review folder is missing or contains no review list.
+- A review list is not a regular file, cannot be read or is in a missing folder.
+- The staff list or a showrunner's document cannot be read.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.
