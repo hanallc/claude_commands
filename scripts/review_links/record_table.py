@@ -316,7 +316,7 @@ min-height:44px;width:100%;text-align:left;border-radius:0}
 .list-table small{display:block;color:var(--ink-3);font-size:12px;margin-top:4px}
 .list-toggle{display:flex;gap:4px;align-items:center;padding:0!important;background:none;border:0;color:var(--ink-2);
 font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
-.list-chevron{font-size:22px;line-height:1;transition:transform .12s}.list-toggle[aria-expanded=true] .list-chevron{transform:rotate(90deg)}
+.list-chevron{font-size:22px;height:1em;line-height:.75;transition:transform .12s}.list-toggle[aria-expanded=true] .list-chevron{transform:rotate(90deg)}
 .list-state{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}
 .warning{color:var(--warning)}.error{color:var(--error)}.accent{color:var(--accent)}.room{color:var(--room)}.muted{color:var(--ink-3)}
 .list-table td:last-child{text-align:center}[data-detail]>td{padding:0;background:var(--hover)}
@@ -436,7 +436,7 @@ ITEM_VIEW_STYLE = '''@media(min-width:961px){
 .list-table th[data-list-eta],.list-table th[data-list-eta]>button,.list-table td[data-label="ETA"]{text-align:center}
 .list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
 .list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
- display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
+ display:block;margin-top:6px;font-weight:600}
 .list-table tbody[data-list-item]:has(>.list-row.open){background:var(--hover)}
 .list-table tbody[data-list-item]:has(>.list-row.open)>tr>td{border-bottom:0}
 .list-table .list-row.open>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}

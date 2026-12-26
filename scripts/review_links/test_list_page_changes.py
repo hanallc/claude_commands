@@ -44,7 +44,9 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import load_tests as load_tests
-from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, without_scripts
+from scripts.review_links.list_page_test_support import (
+    CONTRAST_SCRIPT, ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, without_scripts,
+)
 
 
 class ListPageTests(ListPageFixture):
@@ -109,6 +111,7 @@ class ListPageTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_phone_list_border_fits_with_the_card_open_and_closed(self) -> None:
         _ = self.add("Check the phone layout")
+        _ = self.answered_list_question()
         browser = self.chrome()
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
@@ -125,6 +128,30 @@ class ListPageTests(ListPageFixture):
  check(fits(),'The closed row fits inside the page.');
  const detail=(await openRow(item)).getBoundingClientRect();
  check(detail.width>0 && detail.right<item.getBoundingClientRect().right && fits(),'The open card fits inside the row.');
+ const status=recordDetails(item).querySelector('.list-field-latest_status');
+ check(status.getBoundingClientRect().top===item.querySelector('.list-row').getBoundingClientRect().bottom,
+  'The status starts below the row without a band.');
+""")
+            for width in (390, 1440):
+                _ = browser.command("Emulation.setDeviceMetricsOverride",
+                    {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                self.studio_review_check(CONTRAST_SCRIPT + r"""
+ const answer=row(2),form=(await openRow(answer)).querySelector('[data-feedback-form]');
+ for(const theme of ['dark','light']){
+  document.documentElement.dataset.theme=theme;
+  const readable=(node,label,min,property,pseudo)=>{
+   const ratio=contrastRatio(node,property,pseudo);
+   check(node.getClientRects().length && ratio>=min,innerWidth+' '+theme+' '+label+' contrast='+ratio);
+  };
+  for(const value of ['tell','question']){
+   const button=form.querySelector('[value="'+value+'"]');
+   check(button.disabled && parseFloat(getComputedStyle(button).borderTopWidth)>0,value+' is disabled with an edge.');
+   readable(button,value,3);
+   readable(button,value+' edge',3,'borderTopColor');
+  }
+  readable(answer.querySelector('[placeholder="+ tag"]'),'+ tag',4.5,'color','::placeholder');
+  readable(answer.querySelector('[data-new-answer]'),'New answer',4.5);
+ }
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -1313,7 +1340,9 @@ class ListPageTests(ListPageFixture):
         detail = self.investigation_detail(missing=True)
         self.assertNotIn("<h3>Investigation</h3>", detail)
         self.assertIn("Review item", detail)
-        self.assertIn("%2FI999", detail)
+        key = f"investigation/{OWNER.id}/I999"
+        self.assertIn(f'class="item-link-label" href="{html.escape(review_actions.studio_card_place(key))}"', detail)
+        self.assertIn(f'<span class="item-link-address">{key}</span>', detail)
 
     def test_open_item_keeps_the_investigation_link(self) -> None:
         detail = self.investigation_detail("Check the queue", closed=False)
@@ -5183,14 +5212,24 @@ class ListPageTests(ListPageFixture):
         _ = the_list.update(MORTY.id, pending.id, {"latest_status": "The team is waiting for a layout choice."},
                             source="morty")
         _ = the_list.update(MORTY.id, "L2", {"latest_status": "The answer specifies 800 pixels."}, source="morty")
+        read = self.answered_item("Check the answer spacing")
+        _ = the_list.mark_read(MORTY.id, read.id, source="nate")
+        _ = the_list.update(MORTY.id, read.id, {"latest_status": ""}, source="morty")
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
+            browser = self.chrome()
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                {"width": 390, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
             self.studio_review_check(r"""
  const answered=await openRow(row(2));
  const card=answered.querySelector('.list-lead-cards [data-filed-answer]');
  check(card?.textContent.includes('Which width?') && card.textContent.includes('Use 800 pixels.'),
   'The lead card shows the question and its answer.');
  check(!answered.querySelector('.list-field-latest_status'),'The answered lead card replaces Latest status.');
+ const read=await openRow(row(3));
+ const first=read.querySelector('.list-created + .list-lead-cards>section:first-child');
+ check(first?.matches('[data-question]') && getComputedStyle(first).marginTop==='12px',
+  'The answer keeps its gap after the creation date.');
  const unanswered=await openRow(row(1));
  check(unanswered.querySelector('.list-field-latest_status')?.textContent.includes(
   'The team is waiting for a layout choice.'),'The unanswered question keeps Latest status.');
@@ -5727,7 +5766,8 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(waiting_why.main(['--root', str(self.root / 'reviews'), 'set', '--item', key,
                                                '--text', 'The owner must check the log.']), 0)
         self.assertEqual(output.getvalue(), '')
-        with self.studio_review_server() as origin:
+        with (self.studio_review_server() as origin,
+              patch.object(picture_links.ConsolePictureLinks, "authority", urlsplit(origin).netloc)):
             linked = review_page.PAGE_PATH + "?show=all#show=open&" + urlencode({"jump": key})
             wrapped = "/console/" + console_paths.console_place_query("review", linked)
             unrelated = review_page.PAGE_PATH + "?" + urlencode({"item": "unrelated/I1"})
@@ -5751,14 +5791,16 @@ class ListPageTests(ListPageFixture):
  const note=evidence[0].closest('li');
  check(note.querySelector('.item-link-field').textContent==='Note',
   'The older Note supplies the link shared with Evidence.');
- const saved=note.querySelector('.item-link-address').textContent;
+ check(note.querySelector('.item-link-address').textContent===KEY,'The link shows the decoded review path.');
+ check(evidence[3].closest('li').querySelector('.item-link-address').textContent===FOREIGN,
+  'The same key on another server keeps its address.');
  const reviewPlace=link=>{
   const address=new URL(link.href);
   if(address.pathname!=='/console/' || address.searchParams.get('page')!=='studio') return null;
   const place=address.searchParams.get('at.studio');
   return place && new URL(place,address);
  };
- const log=[...detail.querySelectorAll('.list-log a.item-url')].filter(link=>link.textContent===saved);
+ const log=[...detail.querySelectorAll('.list-log a.item-url')].filter(link=>link.textContent===SAVED);
  check(log.length===2 && log.every(link=>link.href===evidence[0].href &&
   reviewPlace(link)?.pathname==='/console/studio/card' && link.target==='_blank'),
   'The Note and Evidence links in the Log open the Studio card in a new tab.');
@@ -5788,7 +5830,7 @@ class ListPageTests(ListPageFixture):
  check(card.querySelector('.review-box')?.dataset.key===KEY,'The item dialog opens its linked Review card.');
  close();
  check(!dialog.open && document.activeElement===studioLink,'Close returns focus to the original Studio link.');
-""".replace("KEY", json.dumps(key)))
+""".replace("KEY", json.dumps(key)).replace("SAVED", json.dumps(origin + linked)).replace("FOREIGN", json.dumps(foreign)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_close_restores_the_source_row_after_refresh(self) -> None:
@@ -6538,6 +6580,25 @@ class ListPageTests(ListPageFixture):
                 with self.subTest(path=path, prefix=prefix):
                     self.assertEqual(list_page.item_url_label(urlsplit(origin + prefix + path)), expected)
 
+        key = "submission/notes/Check layout.md"
+        direct = review_actions.studio_card_url(key)
+        place = review_actions.studio_card_place(key)
+        copy = direct + "&list-copy=2"
+        item10 = direct + "&list-item=keeper%2FL10"
+        item12 = direct + "&list-item=keeper%2FL12"
+        inline = direct + "&item=keeper%2FL10"
+        blank = review_actions.studio_card_place(" ")
+        empty = review_actions.studio_card_url("")
+        foreign = "https://example.test" + place
+        cases = ((direct, key), (place, key), (origin + direct, key), (foreign, foreign),
+                 (copy, copy), (item10, item10), (item12, item12), (inline, inline), (blank, blank), (empty, empty))
+        item = self.add("Check the paths", evidence="\n".join(url for url, _ in cases))
+        with patch.object(review_link, "link_host", return_value="console.test"):
+            panel = self.render_item_links_panel(list_page.ListRecord(MORTY.id, item), "", NOW, staff_names.read(), frozenset())
+        links = panel.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        rows = ElementTree.fromstring(f"<section>{links}</section>").findall("ul/li")
+        self.assertEqual([(row[0].get("href"), row[2].text) for row in rows], list(cases))
+
     def test_item_links_lists_oldest_sources_once(self) -> None:
         images = "http://console.test:8765/console/images#image=sample"
         related = "http://console.test:8765/console/list.html#item=keeper%2FL210"
@@ -6923,7 +6984,7 @@ class ListPageTests(ListPageFixture):
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "The report is ready."}, source="morty")
 
         self.browser_action_sequence(r'''
- const expected='Created Nov 15, 21:12 EST';
+ const expected='Created Nov 15 21:12 EST';
  const number=row.querySelector('.list-toggle');
  const line=recordDetails(row).querySelector('.list-status-heading .list-created');
  check(line?.textContent===expected && line.getClientRects().length>0,
@@ -6943,7 +7004,7 @@ class ListPageTests(ListPageFixture):
         detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
                                               status=change_page.DeliveryStatus(root), review_records={}).decode()
         panel = detail.split('<div class="list-panel list-panel-column"><div>', 1)[1]
-        self.assertTrue(panel.startswith('<span class="list-created">Created Nov 16, 13:00 EST</span>'))
+        self.assertTrue(panel.startswith('<span class="list-created">Created Nov 16 13:00 EST</span>'))
         self.assertNotIn('class="list-status-heading"', panel)
 
     def test_report_hides_latest_status_only_when_it_repeats_the_report_words(self) -> None:

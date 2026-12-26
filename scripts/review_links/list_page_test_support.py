@@ -87,6 +87,37 @@ function withDeliveredSeenResponse(fetchAction){{
 """
 
 
+CONTRAST_SCRIPT = """
+const contrastRatio=(node,property='color',pseudo=null)=>{
+ const brush=document.createElement('canvas').getContext('2d');
+ const style=getComputedStyle(node);
+ const paint=(color,opacity=1)=>{
+  brush.globalAlpha=opacity;
+  brush.fillStyle=color;
+  brush.fillRect(0,0,1,1);
+ };
+ const background=element=>{
+  if(element.parentElement) background(element.parentElement);
+  paint(getComputedStyle(element).backgroundColor);
+ };
+ const luminance=()=>{
+  const [r,g,b]=Array.from(brush.getImageData(0,0,1,1).data,v=>v/255)
+   .map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);
+  return 0.2126*r+0.7152*g+0.0722*b;
+ };
+ background(node.parentElement);
+ const paper=brush.getImageData(0,0,1,1);
+ if(property!=='borderTopColor') paint(style.backgroundColor,Number(style.opacity));
+ const fill=luminance();
+ if(!pseudo) brush.putImageData(paper,0,0);
+ const text=getComputedStyle(node,pseudo);
+ paint(text[property],Number(style.opacity)*(pseudo?Number(text.opacity):1));
+ const ink=luminance();
+ return (Math.max(ink,fill)+0.05)/(Math.min(ink,fill)+0.05);
+};
+"""
+
+
 def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 

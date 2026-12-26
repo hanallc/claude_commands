@@ -692,8 +692,7 @@ def eta_text(eta: list_records.Eta | list_records.LegacyEtaWord, today: datetime
 def item_created_text(opened: list_records.Timestamp, zone: tzinfo | None) -> str:
     if not isinstance(opened, datetime):
         return ""
-    local = opened.astimezone(zone)
-    return f"Created {local:%b} {local.day}, {local:%H:%M %Z}"
+    return "Created " + short_list_time(opened, zone)
 
 
 @dataclass(frozen=True)
@@ -2870,19 +2869,22 @@ def console_item_label(address: SplitResult) -> str:
     return ""
 
 
-def item_url_label(address: SplitResult) -> str:
-    destination = address
+def item_url_destination(address: SplitResult) -> SplitResult:
     if address.path.rstrip("/").endswith(("/console", "/console/console.html", "/console/index.html")):
         query = parse_qs(address.query)
         page = query.get("page", [""])[0]
         place = query.get(console_paths.CONSOLE_PLACE_PREFIX + page, [""])[0]
-        try:
-            destination = urlsplit(place)
-        except ValueError:
-            destination = address
         if page == "review" and not place:
-            return "Review item"
-    return console_item_label(destination) or address.netloc.rsplit("@", 1)[-1] + address.path
+            return urlsplit(review_page.PAGE_PATH)
+        try:
+            return urlsplit(place)
+        except ValueError:
+            return address
+    return address
+
+
+def item_url_label(address: SplitResult) -> str:
+    return console_item_label(item_url_destination(address)) or address.netloc.rsplit("@", 1)[-1] + address.path
 
 
 @dataclass(frozen=True)
@@ -2979,6 +2981,21 @@ def picture_thumbnails(record: image_store.ImageRecord) -> str:
     return f'<div class="item-picture-thumbnails"{group}>{thumbnails}</div>'
 
 
+def item_link_address(match: item_links.ItemUrlMatch, target: StudioLink, console: picture_links.ConsolePictureLinks) -> str:
+    """Show the path only for a review on this console."""
+    address = item_url_destination(match.address)
+    if not target.review_key and address.path != STUDIO_CARD_PATH:
+        return match.text
+    fields = parse_qs(address.query, keep_blank_values=True)
+    if "list-copy" in fields or "list-item" in fields or (address.path == STUDIO_CARD_PATH and "item" in fields):
+        return match.text
+    for url in (match.address, address):
+        if url.netloc and (url.scheme != "http" or url.netloc.lower() != console.authority):
+            return match.text
+    key = target.review_key or fields.get("body", [""])[0]
+    return key if key.strip() else match.text
+
+
 def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
                     pictures: PictureLinkAccess | ListPictureLinks, investigation_keys: frozenset[str],
                     definition: workflow.Definition) -> str:
@@ -2991,6 +3008,7 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
     links: list[str] = []
     has_pictures = False
     store = pictures.store if isinstance(pictures, PictureLinkAccess) else pictures
+    console = store.links if isinstance(store, PictureLinkStore) else picture_links.ConsolePictureLinks()
     for link in item_link_rows(entry, log, displayed_next_step, store):
         match, field, record = link.match, link.field, link.picture
         if field == FIELD_LABELS["unit"]:
@@ -3000,7 +3018,7 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
         target = studio_link(match)
         if target.review_key in investigation_keys:
             continue
-        url = match.text
+        url = item_link_address(match, target, console)
         row, delete, thumbnails = '<li>', '', ''
         if not isinstance(record, PlainItemLink):
             has_pictures = True
@@ -8696,6 +8714,7 @@ margin-left:calc(-1 * var(--title-reach,0px));position:relative;padding:6px 8px;
 .list-value-picker input{box-sizing:border-box;width:8ch;max-width:100%;height:22px;padding:0 3px;
  border:0;background:none;color:var(--ink);font:inherit;font-size:13px}
 .list-value-picker input:focus{outline:none;caret-animation:manual}
+[data-open-tag-editor] input::placeholder{color:var(--ink-3);opacity:1}
 .list-value-picker input:focus::placeholder,.list-value-picker:has([data-value-pill]) input::placeholder{color:transparent}
 .list-value-picker:has([data-value-pill]) input:placeholder-shown{width:1ch}
 [data-value-choices]{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:212px;
@@ -8931,7 +8950,7 @@ a:is(.list-top-link,[data-list-linked-card],[data-record-jump]){color:var(--acce
 .picture-delete-slot{position:relative;display:inline-block;width:26px;height:0;margin-inline-start:8px;vertical-align:middle}
 .picture-delete-slot>button[data-delete-picture]{position:absolute;transform:translateY(-50%)}
 .list-actions{position:relative}
-:is(.list-tell,.list-actions,.list-parking-actions,[data-title-editor])>button,.list-park [data-later-toggle]{
+:is(.list-tell,.list-actions,.list-parking-actions,.work-item-menu,[data-title-editor])>button,.list-park [data-later-toggle]{
  border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer
 }
 [data-list-item][data-parked]:not([data-parked="false"])
@@ -9006,11 +9025,12 @@ overflow-wrap:anywhere}
 }
 .list-table[data-park-overflow],.list-table tbody[data-park-overflow]{overflow:visible}
 .list-tell{display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap}
-.work-item-menu>[role=menu]{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(344px,calc(100% - 16px));
+.work-item-menu>[role=menu]{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:max-content;max-width:calc(100% - 16px);
  overflow:auto;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);box-shadow:0 6px 20px #0006}
 .work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
 .work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .work-item-menu [role=menuitem]:where(:enabled):is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
+@media(max-width:500px){.work-item-menu [role=menuitem]{grid-template-columns:1fr;gap:0}}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
 .work-item-menu [data-task-choice][aria-expanded=true]{background:color-mix(in srgb,var(--accent) 16%,transparent)}
@@ -9051,7 +9071,7 @@ overflow-wrap:anywhere}
 [data-studio-question-card] [data-review-body] h2{font-size:14px;margin:12px 0 4px}
 [data-studio-question-card] .question-choices{display:grid;gap:4px;border:0;margin:12px 0;padding:0}
 [data-studio-question-card] .question-choices label{display:flex;gap:8px;align-items:baseline}
-.list-table small[data-new-answer]{color:var(--accent)}
+.list-table small[data-new-answer]{color:var(--accent-text)}
 .page-question .question-unread{margin-inline-start:6px;color:var(--accent);text-transform:none}
 .list-panel:has([data-waiting-note]:not([hidden])){min-height:12rem}
 .list-panel [data-waiting-note]{margin-top:16px}
@@ -9069,6 +9089,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 /* List 1088: the approved Studio design of the List rows and the open item. */
 .list-rank-column{width:76px}
 .list-table td[data-list-rank]{font-variant-numeric:tabular-nums}
+.list-row .list-toggle{align-items:flex-start}
 .list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:103px}
 @media(min-width:961px){
 .list-number-column{width:70px}
@@ -9102,6 +9123,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 [data-feedback-form][data-saved-answer] [data-save-wait]{display:none}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
+.list-composer+.list-actions{margin-top:12px}
 .list-composer-bar .list-actions{margin:0;gap:8px}
 .list-composer-bar .list-parking-actions{align-items:center;margin:0;padding-left:14px;border-left:1px solid var(--line)}
 .list-composer-bar .list-parking-actions:not(:has(>:not([hidden]))){display:none}
@@ -9135,6 +9157,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-panel-column>div>.list-log-toggle b{font-weight:400;color:var(--ink-3)}
 .list-panel-column>div>.list-log-fold{margin:0 0 16px}
 @media(max-width:960px){
+.list-panel-column>div>.list-lead-cards:first-child>.list-field-latest_status:first-child{margin-top:0}
 .list-table .list-row .record-id{width:auto}
 .list-table .list-row td[data-label="Producer"]{font-size:inherit}.list-table .list-row td[data-label="Item"]{font-size:17px}
 .list-table .list-row td:is([data-label="Item"],[data-label="State"])::before{content:none}
