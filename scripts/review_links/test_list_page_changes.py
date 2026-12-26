@@ -45,6 +45,39 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 
 class ListPageTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_change_title_and_verdict_fit_the_row(self) -> None:
+        _, page, _ = self.linked_change_records()
+        earlier = "before Dec 16, no check"
+        with patch.object(change_review, '_commit'):
+            result = change_review.record_verdict(page.review_list, 'C1', earlier,
+                                                  NOW.date(), page.production)
+            self.assertIsInstance(result, change_review.VerdictRecorded)
+            change_review.record_review_log(page.review_list, "C1", f"closed: {earlier}",
+                                            page.production, who=change_review.BACKFILL_CLOSER)
+        browser = self.chrome()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            for width in (1440, 390):
+                with self.subTest(width=width):
+                    _ = browser.command("Emulation.setDeviceMetricsOverride",
+                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                    self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await ready(()=>change(1)?.getClientRects().length,'the change row');
+ const verdict=change(1).querySelector('.change-verdicts');
+ const text=verdict.querySelector('.change-verdict-text');
+ check(text.innerText==='before Dec 16, no check','The verdict has all the words.');
+ check(text.clientWidth>0 && text.scrollWidth<=text.clientWidth,'The verdict fits its cell.');
+ if(innerWidth===390){
+  const title=change(1).querySelector('summary').getBoundingClientRect();
+  check(title.width===change(1).getBoundingClientRect().width,'The title uses the full row width.');
+  check(verdict.getBoundingClientRect().top>=title.bottom,'The verdict starts below the title.');
+  const page=document.documentElement;
+  check(page.scrollWidth<=page.clientWidth,'The page fits the screen.');
+ }
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_phone_list_border_fits_with_the_card_open_and_closed(self) -> None:
         _ = self.add("Check the phone layout")
         browser = self.chrome()

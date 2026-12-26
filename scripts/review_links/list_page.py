@@ -8550,9 +8550,9 @@ font-weight:700}
 .list-panel .list-lead-cards>.page-question[data-studio-question-card]{padding-block:12px;border-bottom:1px solid var(--line)}
 .list-log-fold>.list-log-panel{contain:none}.list-log-fold>.list-log-panel>h3{display:none}
 .list-log-fold .list-log-scroll{max-height:var(--list-log-max-height)}
-:is(.list-changes,.list-investigations) .link-table{display:grid;grid-template-columns:minmax(0,1fr) 62px 116px 104px 64px;
+:is(.list-changes,.list-investigations) .link-table{display:grid;
 column-gap:12px;list-style:none;padding:0;margin:0 0 16px;font-size:14px}
-.list-changes .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 112px}
+.list-changes .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 160px}
 .link-table>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;padding:5px 0;
 border-top:1px solid var(--line);overflow-wrap:anywhere}
 .link-table>li[hidden]{display:none}
@@ -8588,9 +8588,8 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 .list-changes .link-table>li>:is([data-change-card],.change-notice,.change-result){grid-column:1/-1;justify-self:stretch}
 .list-changes .link-table>li:has(>details:not([open]))>[data-change-card]{display:none}
 .list-changes .link-head>:last-child{justify-self:start}
-.change-verdicts{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
-.change-verdict-text{flex:0 0 100%;min-inline-size:0;max-inline-size:112px;
- overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.change-verdicts{display:flex;flex-wrap:wrap;align-items:center;justify-self:start;gap:5px}
+.change-verdict-text{flex:0 0 100%;min-inline-size:0}
 .change-verdict-choice{position:relative;display:inline-flex}
 .change-verdicts button{display:grid;place-items:center;width:30px;min-height:28px;margin:0;padding:0;
  border:1px solid transparent;border-radius:5px;background:none;color:var(--ink-3);cursor:pointer}
@@ -8608,8 +8607,10 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 .list-changes li:last-child .change-verdict-tip{top:calc(100% + 4px);bottom:auto}
 .change-verdict-choice:is(:hover,:focus-within)>.change-verdict-tip{display:block}
 @media(pointer:coarse){.change-verdicts button{min-height:44px}}
-@media(max-width:640px){.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto}
- .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
+@media(max-width:640px){.list-changes .link-table{grid-template-columns:minmax(0,1fr)}
+ .list-changes .link-table>li.link-head,.link-table>li>:is(.link-main,.link-eta){display:none}
+ .change-verdicts{padding-inline-start:14px}
+ .change-verdict-text{flex:0 1 auto;padding-inline-start:6px}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
 .studio-change-card .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--ink-3);font-size:13px}
 .studio-change-card .change-open{color:var(--warning);border-color:currentColor}
