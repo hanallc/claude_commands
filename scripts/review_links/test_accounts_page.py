@@ -7708,20 +7708,29 @@ window.fetch=async(path,options)=>{
   for(const height of [1000,800]){
    frameElement.style.height=height+'px';await flush();
    document.querySelector('[data-pilot-role=impl] [data-move-profile-entry=role]').click();await flush();
+   let sessionsTop;
    const measure=count=>{
     const box=dialog.getBoundingClientRect(), save=field('[data-move-submit]').getBoundingClientRect();
     const cancel=field('[data-move-cancel]').getBoundingClientRect(), hint=field('[data-move-hint]').getBoundingClientRect();
     const accounts=field('[data-move-accounts]');
-    const position=[box.height,save.x,save.y,cancel.x,cancel.y].join();
+    const top=selector=>field(selector).getBoundingClientRect().top;
+    const position=[box.top,box.height,save.x,save.y,cancel.x,cancel.y,
+     ...['[data-pilot-model]','[data-pilot-effort]','[data-move-accounts]','[data-move-when]'].map(top)].join();
+    const sessions=field('.move-preview-status');
+    if(sessions.getClientRects().length){
+     const place=top('.move-preview-status');
+     if(place!==(sessionsTop??=place)) failures.push(height+' px The sessions line moves from '+sessionsTop+' to '+place);
+    }
     if(dialog.querySelectorAll('[name=target]').length!==count) failures.push('Wrong account count.');
     if(dialog.scrollHeight>dialog.clientHeight || accounts.scrollHeight>accounts.clientHeight) failures.push('Scroll bar.');
     if(!hint.height || hint.top<box.top || hint.bottom>save.top || save.bottom>box.bottom) failures.push('Hidden hint or Save.');
     return position;
    };
-   const start=measure(2);
+   const start=measure(2), hintTop=field('[data-move-hint]').getBoundingClientRect().top;
    await pick('opus');
    const claude=measure(7);
    if(claude!==start) failures.push(height+' px Claude layout '+claude+' differs from '+start);
+   if(field('[data-move-hint]').getBoundingClientRect().top!==hintTop) failures.push(height+' px The model moves the text above Save.');
    if(field('[data-move-hint]').textContent!=='Choose an account that can run this model.') failures.push('Wrong hint.');
    field('[name=target][value=claude2]').click();await flush();
    if(measure(7)!==start) failures.push('The account changes the layout.');

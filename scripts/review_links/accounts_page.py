@@ -3051,7 +3051,7 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
 .move-dialog[data-profile-mode] [data-move-accounts]{margin-inline:-8px;padding-inline:8px}
 .move-dialog[data-profile-mode] [data-move-capacity-note]{min-height:1lh}
-.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);text-wrap:balance}
+.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);margin-top:auto;text-wrap:balance}
 /* The session list shrinks first when the window reaches the viewport limit. */
 .move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
 .move-dialog[data-profile-mode] form>*{flex-shrink:0}
@@ -3064,7 +3064,8 @@ font:inherit;font-weight:600;cursor:pointer}
 [data-move-preview][data-sessions]+.move-hint [data-move-hint]{display:block}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
-.move-dialog[data-profile-mode] .move-actions{margin-top:auto;position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+.move-dialog[data-profile-mode] .move-hint[hidden]~.move-actions{margin-top:auto}
+.move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
 @media(max-height:840px){
  .move-dialog[data-profile-mode] .move-choice{padding-block:3px}
  .move-dialog[data-profile-mode] :is(.move-group,.move-current,.move-profile-fields,.move-hint){margin-bottom:8px}
@@ -4969,9 +4970,10 @@ async function refreshMoveReceipts(version){
 function moveSessions(liveRole,role){
  return liveRole ? moveEndpoint.members.filter(member=>member.live && member.group===role.group && !member.override) : [];
 }
-// Measure the longest account list with the optional lines and sessions before the first paint.
+// Keep room for the longest account list in its own block, then measure the window with its optional lines and sessions.
 function fixMoveHeight(){
- moveDialog.style.height='';
+ const accountField=moveChoices.closest('fieldset');
+ moveDialog.style.height='';accountField.style.minHeight='';
  if(!pilotEntry) return;
  const {scope,member,liveRole,entry}=pilotEntry;
  const note=moveForm.querySelector('[data-move-capacity-note]');
@@ -4991,6 +4993,10 @@ function fixMoveHeight(){
  }
  const extra=longest.slice(moveChoices.childElementCount).map(choice=>moveChoice(choice,null,true));
  moveChoices.append(...extra);
+ const noteHidden=note.hidden;
+ note.hidden=true;
+ if(!accountField.hidden) accountField.style.minHeight=accountField.getBoundingClientRect().height+'px';
+ note.hidden=noteHidden;
  const added=[note,...(liveRole ? [] : [movePreview]),
   ...(member?.live || scope.profile_key || entry==='remove' ? [] :
    [moveReset.closest('label'),moveWhenChoice('percent').closest('.move-percent')])].filter(part=>part.hidden);
