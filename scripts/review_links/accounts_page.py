@@ -3059,6 +3059,7 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
 .move-footer{display:contents}
 .move-dialog[data-profile-mode] .move-footer{display:block;position:sticky;bottom:-14px;margin-top:auto;background:var(--card);box-shadow:0 0 0 2px var(--card)}
+.move-dialog[data-profile-mode] .move-footer{margin-inline:-8px;padding-inline:8px}
 .move-dialog[data-profile-mode] .move-actions{padding-block:6px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
