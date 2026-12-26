@@ -188,6 +188,96 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_saved_edits_with_no_detail_keep_the_saved_text(self) -> None:
+        item = self.add("Read the report", number=1)
+        other = self.add("Publish the report", number=202)
+        root = self.root / "reviews"
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        for edit in ("title", "description", "sequence"):
+            if edit == "title":
+                _ = the_list.update(MORTY.id, item.id, {"title": "Check the report"}, source="nate")
+            elif edit == "description":
+                _ = the_list.update(MORTY.id, item.id, {"description": "Check item #202."}, source="nate")
+            else:
+                self.add_after(other, item.number)
+            after = self.render_card_fixture(root, include_counts=False).decode()
+            for failed_read in ((False,) if edit == "title" else (False, True)):
+                with self.subTest(edit=edit, failed_read=failed_read):
+                    steps = r"""
+ const edit=EDIT,sequence=edit==='sequence',failedRead=FAILED_READ,after=AFTER;
+ const words=edit==='title' ? 'Check the report' : 'Check item #202.';
+ window.rowIn=(page,key)=>page.querySelector('[data-list-item][data-key="'+key+'"]');
+ const find=selector=>rowIn(document,row.dataset.key).querySelector(selector);
+ if(sequence){
+  find('[data-sequence-add="after"]').click();
+  const input=find('[data-link-add-input]');
+  input.value='#202';
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ }else{
+  find('[data-edit-'+edit+']').click();
+  const editor=find('[data-'+edit+'-editor]');
+  editor.elements[edit].value=words;
+  editor.requestSubmit();
+ }
+ if(failedRead) initialCards.delete(row.dataset.key);
+ else if(edit==='description'){
+  // Only the detail request can supply the link.
+  const page=new DOMParser().parseFromString(after,'text/html');
+  initialCards.set(row.dataset.key,recordDetails(rowIn(page,row.dataset.key)).innerHTML);
+ }else refreshMarkup=after;
+ finishPost({state:'saved',delivery_pending:false,detail_unavailable:true});
+ await flush();
+ const error=find(sequence ? '[data-unlink-error]' : '[data-'+edit+'-error]');
+ if(failedRead) check(!error.hidden && error.textContent==='Saved; the item could not refresh.',
+                      'The notice confirms the save when the read fails.');
+ else check(error.hidden,error.textContent);
+ if(sequence){
+  check(find('[data-link-add]').hidden,'The Add box closes.');
+  check(!find('[data-link-add-input]').value,'The Add box clears the number.');
+  const added=()=>find('[data-sequence]').textContent.includes('Publish the report');
+  if(failedRead){
+   refreshMarkup=after;
+   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+   await waitForAction(added);
+   check(find('[data-unlink-error]').hidden,'The new Sequence clears the notice.');
+  }else check(added(),'The Sequence shows the added item.');
+ }else{
+  const text=find(edit==='title' ? '[data-label="Item"] strong' : '[data-description-text]');
+  check(!text.hidden && text.textContent.includes(words),'The page shows the saved '+edit+'.');
+  if(edit==='description' && !failedRead)
+   check(text.querySelector('a')?.title==='Publish the report','The description links to the second item.');
+  check(find('[data-'+edit+'-editor]').hidden,'The editor closes.');
+  refreshMarkup=after;
+  find('.list-toggle').click();
+  await openItem();
+  check(find('[data-'+edit+'-editor]').hidden,'The draft stays closed when the item opens again.');
+ }
+"""
+                    steps = steps.replace("EDIT", json.dumps(edit)).replace("FAILED_READ", json.dumps(failed_read))
+                    steps = steps.replace("AFTER", json.dumps(after).replace("<", "\\u003c"))
+                    self.browser_action_sequence(steps, markup=before, add_item=False, reduced_motion=True)
+            before = after
+        with self.subTest(edit="start-delay", failed_read=True):
+            self.browser_action_sequence(r"""
+ const detail=recordDetails(row),choice=detail.querySelector('[data-start-delay-choice]');
+ const first=choice.value;
+ const choose=hours=>{
+  choice.value=hours;
+  choice.dispatchEvent(new Event('change',{bubbles:true}));
+ };
+ choose('24');
+ initialCards.delete(row.dataset.key);
+ finishPost({state:'saved',delivery_pending:false,detail_unavailable:true});
+ await flush();
+ const notice=detail.querySelector('[data-unlink-error]');
+ check(choice.checkVisibility() && choice.value==='24','The menu shows the saved delay.');
+ check(!notice.hidden && notice.textContent==='Saved; the item could not refresh.','The notice confirms the saved delay.');
+ choose(first);
+ check(requests[1]?.get('words')===JSON.stringify([24,Number(first)]),
+       'The second save changes the delay from 24 hours to the first choice.');
+""", markup=before, open_number=other.number, add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_failed_title_save_restores_the_editor_after_the_row_reopens(self) -> None:
         self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
  const toggle=()=>row.querySelector('.list-toggle').click();
