@@ -6295,8 +6295,9 @@ class _LockedListStore:
 
 @contextmanager
 def lock_work_questions(keeper: staff.StaffId, identity: str, ids: frozenset[str]) -> Generator[_LockedListStore]:
-    path = item_store(keeper).path(identity)
-    with _question_locks(path, ids), _LockedListStore.hold(keeper) as locked:
+    store = item_store(keeper)
+    path = store.path(identity)
+    with _question_locks(path, ids), _item_question_lock(store, identity), _LockedListStore.hold(keeper, store=store) as locked:
         locked.guarded_source = path
         locked.guarded_questions = ids
         yield locked
@@ -6536,7 +6537,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                         for entry in entries):
                 entries.append(ItemChange(moment, _action_words_feedback(item, request.request, item.producer, action_words),
                                           PAGE_SOURCE))
-        read_closes = question_move is QuestionMove.READ and changed.state is ItemState.CLOSED
+        read_closes = question_move is QuestionMove.READ and item.state is not ItemState.CLOSED and changed.state is ItemState.CLOSED
         ids = open_question_ids(item) if read_closes else frozenset[str]()
         holders = review_links.holders(review_keys) if isinstance(review_links, LockedReviewLinks) else None
         with (_question_locks(store.path(identity), ids, wait=False),

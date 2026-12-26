@@ -9861,11 +9861,17 @@ const questionFromNate=''' + json.dumps(list_records.QuestionItemKind.FROM_NATE)
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
 const closedItemNotes=''' + json.dumps(CLOSED_ITEM_TEXT) + r''';
 const closedItemText=closedItemNotes.closed;
-function showClosedNote(item,chip){
- const first=recordDetails(item)?.querySelector('[data-closed-note]')?.firstChild;
- if(!first || !first.nodeValue) return;
- const prior=Object.values(closedItemNotes).find(text=>first.nodeValue.startsWith(text));
- if(prior) first.nodeValue=closedItemNotes[chip]+first.nodeValue.slice(prior.length);
+function showClosedNotes(item){
+ const key=item.dataset.key;
+ const pending=[...pendingChangeVerdicts.values()].some(action=>
+  action.itemKey===key && action.outcome==='question' && !action.undone);
+ for(const copy of new Set([item,...studioCopies(key)])){
+  const first=recordDetails(copy)?.querySelector('[data-closed-note]')?.firstChild;
+  if(!first?.nodeValue) continue;
+  const prior=Object.values(closedItemNotes).find(text=>first.nodeValue.startsWith(text));
+  const text=pending ? closedItemNotes.answering : closedItemNotes[copy.dataset.replyChip] ?? closedItemText;
+  if(prior && prior!==text) first.nodeValue=text+first.nodeValue.slice(prior.length);
+ }
 }
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const itemMarks=data=>JSON.parse(data.marks || '[]');
@@ -11523,7 +11529,10 @@ function bindLinkedChange(card,view){
  };
  const showPending=()=>{
   const pending=pendingChangeVerdicts.get(card.dataset.studioChange);
-  if(pending) showPendingVerdict(card,pending);
+  if(pending){
+   showPendingVerdict(card,pending);
+   if(pending.outcome==='question') showClosedNotes(item);
+  }
  };
  const load=async()=>{
   if(!active() || !details.open) return;
@@ -11561,19 +11570,19 @@ function bindLinkedChange(card,view){
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
-  const action={outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const itemKey=item.dataset.key;
+  const action={itemKey,outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const shownReplies=answerRequest(itemKey,item);
-  const asking=action.outcome==='question' && item.dataset.state==='Closed';
+  const updateNotes=()=>{if(action.outcome==='question') showClosedNotes(item);};
   let refresh=false,saved=false;
   const showAll=(stored=true)=>{
    action.stored=stored;
+   action.undone=false;
    pendingChangeVerdicts.set(key,action);
-   if(asking) showClosedNote(item,'answering');
+   updateNotes();
    for(const shown of changeCards(key)) showPendingVerdict(shown,action);
   };
   const restoreVerdict=()=>{
-   if(asking) showClosedNote(item,listRowChip(item.dataset));
    if(!action.stored) return;
    for(const shown of changeCards(key)) showChangeVerdict(shown,action,true);
    action.stored=false;
@@ -11581,17 +11590,18 @@ function bindLinkedChange(card,view){
   const endPending=()=>{
    if(pendingChangeVerdicts.get(key)!==action) return;
    pendingChangeVerdicts.delete(key);
+   updateNotes();
    if(!saved) restoreVerdict();
   };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
-   answer.undo();restoreVerdict();
+   action.undone=true;
+   answer.undo();restoreVerdict();updateNotes();
    return ()=>{answer.repeat();showAll();};
   }});
   bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
   const focus=control===document.activeElement ? control : null;
   startListSave();
   const answer=startAnswerRead(data,itemKey,shownReplies);
-  if(asking) showClosedNote(item,'answering');
   showNotice('');
   const refused=async reason=>{
    refresh=true;
@@ -11676,18 +11686,19 @@ const itemStateFields=[...itemReplyFields,'needsMe','parked','askedAfterPark','u
  'undoPending','sortValues'];
 function showStateTime(item,html){
  if(typeof html!=='string') return;
- const row=rowIn(content,item.dataset.key);
- for(const target of new Set([item,row])){
-  const stamp=target?.querySelector('[data-list-state-time]');
+ const row=item.dataset.state==='Closed' && rowIn(content,item.dataset.key);
+ const targets=row && row!==item && row.dataset.state==='Closed' ? [item,row] : [item];
+ for(const target of targets){
+  const stamp=target.querySelector('[data-list-state-time]');
   if(stamp && stamp.innerHTML!==html) stamp.innerHTML=html;
  }
 }
 function copyRowFields(from,to,names){
- showStateTime(to,from.querySelector('[data-list-state-time]')?.innerHTML);
  for(const name of names){
   if(name in from.dataset) to.dataset[name]=from.dataset[name];
   else delete to.dataset[name];
  }
+ showListState(to,from.dataset.state,from.dataset.marks,from.querySelector('[data-list-state-time]')?.innerHTML);
 }
 async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){
  if(view.openItem!==item) return;
@@ -11718,13 +11729,14 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    (incoming.querySelector('[data-plan-items]') && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion) ||
    '''), r'''asks(shown)!==asks(incoming);
   if(!replaceDetails){
-   showStateTime(item,snapshot.querySelector('[data-list-state-time]')?.innerHTML);
+   if(item.dataset.state==='Closed' && snapshot.dataset.state==='Closed')
+    showStateTime(item,snapshot.querySelector('[data-list-state-time]')?.innerHTML);
    markSavedAnswers([item]);
   }
 ''', WorkPreview(r'''  if(!replaceDetails && snapshot.dataset.step!==item.dataset.step){
    if('step' in snapshot.dataset) item.dataset.step=snapshot.dataset.step;
    else delete item.dataset.step;
-   showListState(item,snapshot.dataset.state,snapshot.dataset.marks);
+   showListState(item,snapshot.dataset.state,snapshot.dataset.marks,snapshot.querySelector('[data-list-state-time]')?.innerHTML);
   }
 '''), r'''  if(!replaceDetails && !changesChanged && !linksChanged){
    refreshQueuedWork(item,snapshot);
@@ -11764,7 +11776,6 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     copyRowFields(snapshot,row,itemReplyFields);
-    showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
 ''', WorkPreview(r'''    if(detail.querySelector('[data-plan-items]')){
      showPlanCount(row.querySelector('.list-row [data-label="State"]'),snapshot.querySelector('[data-plan-count]')?.textContent);
     }
@@ -11813,7 +11824,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(!result.detail_closed && form?.applySavedState) form.applySavedState(result,{hasDetail:true});
  else if(typeof result.item_state==='string'){
   applyListReply(item,result);
-  showListState(item,result.item_state,result.item_marks);
+  showListState(item,result.item_state,result.item_marks,result.state_time_html);
  }
  installSavedListDetail(request,revision,text,{retainLinks:true},view);
  const control=focusID ? document.getElementById(focusID) :
@@ -11841,7 +11852,6 @@ async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason
 }
 
 function applyListReply(item,result){
- showStateTime(item,result.state_time_html);
  if(typeof result.needs_me==='string') item.dataset.needsMe=result.needs_me;
  if(typeof result.unpark_needs_me==='string') item.dataset.unparkNeedsMe=result.unpark_needs_me;
  if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
@@ -11851,9 +11861,10 @@ function applyListReply(item,result){
  if(typeof result.reply_pill==='string') item.dataset.replyPill=result.reply_pill;
 }
 
-function showListState(item,value,marks=item.dataset.marks){
+function showListState(item,value,marks=item.dataset.marks,time){
  item.dataset.state=value;
- if(value==='Closed') showClosedNote(item,listRowChip(item.dataset));
+ showStateTime(item,time);
+ if(value==='Closed') showClosedNotes(item);
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || ''', WorkPreview("item.dataset.itemType!=='plan' && "), r'''value==='Delivered') item.dataset.marks='[]';
  const cell=item.querySelector('.list-row [data-label="State"]');
@@ -13189,13 +13200,12 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
 ''', WorkPreview(r'''   if(typeof result.step==='string') item.dataset.step=result.step;
 '''), r'''   syncConfirmed(metadataOnly);
-   const stateCell=showListState(item,confirmed.state,confirmed.marks);
+   const stateCell=showListState(item,confirmed.state,confirmed.marks,result.state_time_html);
    if(typeof result.sequence_state_html==='string'){
     updateSequenceState(recordDetails(item),confirmed.state,result.sequence_state_html);
    }
 ''', WorkPreview(r'''   if(typeof result.plan_count==='string') showPlanCount(stateCell,result.plan_count);
 '''), r'''   const lastPill=lastStateBadge(stateCell);
-   showStateTime(item,result.state_time_html);
    const sortValues=JSON.parse(item.dataset.sortValues);
    let scheduledNote=item.querySelector('[data-scheduled-note]');
    if(typeof result.scheduled_note==='string'){
@@ -16325,7 +16335,6 @@ function listOverlayView(item,source){
   // A newer action on the item owns the row.
   if(!row || !request || latestListRequests.get(item.dataset.key)!==request) return;
   copyRowFields(item,row,itemStateFields);
-  showListState(row,item.dataset.state,item.dataset.marks);
   tableView.applyAction();
  };
  const current=()=>activeListCard()?.item===item;

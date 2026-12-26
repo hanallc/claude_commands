@@ -2,6 +2,7 @@
 from __future__ import annotations
 from scripts.review_links import review_save_bug
 import base64
+import fcntl
 import html
 import io
 import json
@@ -1513,6 +1514,66 @@ class ListPageTests(ListPageFixture):
  check(stamp(overlay)==='2026-11-16T18:00:00+00:00' && stamp(row(1))===stamp(overlay),'Saved question time');
 """)
 
+            self.reply_to_work_question(item, "C1", "Use the wide column.")
+            self.check_studio_linked_changes(r"""
+ const overlay=await readyLinkedItem();
+ turn();
+ await ready(()=>overlay.dataset.replyChip==='answered','the answer in the same dialog');
+ check(recordDetails(overlay).querySelector('[data-closed-note]').textContent.startsWith('This item was closed and has a new answer.'),
+       'The dialog shows the new answer note.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_refused_question_keeps_the_unread_answer_note(self) -> None:
+        item, _, status = self.closed_backfill()
+        asked = self.ask_about_backfill(item, status)
+        self.reply_to_work_question(asked, "C1", "Use blue.")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.check_studio_linked_changes(r"""
+ const detail=await openRow(row(1));
+ await openChange(2);
+ const note=()=>detail.querySelector('[data-closed-note]').textContent;
+ const before=note();
+ check(before.startsWith('This item was closed and has a new answer.'),'The answer starts unread.');
+ const post=window.fetch;
+ window.fetch=(url,options)=>url==='/console/studio/card' && options?.method==='POST'
+  ? Promise.resolve(Response.json({reason:'The change changed.'},{status:400})) : post(url,options);
+ try{
+  press(2,'question','Which width?');
+  check(note().startsWith('This item was closed and has an open question.'),'The press changes the note.');
+  await ready(()=>change(2).querySelector('[data-change-notice]').textContent==='The change changed.','the refusal');
+  check(row(1).dataset.replyChip==='answered' && note()===before,'The refusal restores the unread answer note.');
+ }finally{window.fetch=post;}
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_report_keeps_the_time_of_its_state(self) -> None:
+        report = self.file_repaired_report("Fix the filter")
+        working = the_list.check_report(MORTY.id, report.id, list_records.ReportVerdict.NOT_FIXED, "The filter resets.",
+                                        request="not-fixed", revision=report.repair_revision)
+        source = self.add("Check the linked report")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (report.number,)}, source="morty")
+        with self.studio_linked_changes_fixture(working):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(2));
+ const overlay=await openLinked(2);
+ check(overlay.dataset.state==='Working','The report starts in Working.');
+""")
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=10)):
+                _ = the_list.update(MORTY.id, report.id, {"state": list_records.ItemState.DELIVERED,
+                                    "next_step": report.next_step}, source="dwight")
+            self.check_studio_linked_changes(r"""
+ const overlay=await readyLinkedItem();
+ const stamp=item=>item.querySelector('[data-list-state-time] time').dateTime;
+ const before=stamp(overlay);
+ await refreshList();
+ for(const item of [overlay,row(1)]){
+  check(item.dataset.state==='Working' ? stamp(item)===before :
+        item.dataset.state==='Delivered' && stamp(item)==='2026-11-16T18:10:00+00:00','Since matches the state.');
+ }
+""")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_closed_note_follows_the_change(self) -> None:
         item, _, _ = self.closed_backfill()
@@ -1669,6 +1730,44 @@ class ListPageTests(ListPageFixture):
                                       words="Use 800 pixels.", request="native", reply_to=ask.id)
         assert saved is not None
         self.assertIs(saved.item.state, list_records.ItemState.ANSWERED)
+
+    def test_registered_closed_question_waits_for_the_owner_before_the_list(self) -> None:
+        prompt = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/width", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.QuestionWithoutAnswer.CLOSED)
+        item, page, status = self.closed_backfill(self.file_filter_prompt(prompt))
+        ask = list_exchange.Message(list_exchange.exchange_message_id(prompt), list_exchange.Nate.USER,
+                                    prompt.question, NOW, recipient=OWNER.id)
+        thread = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, ask.id,
+                                            list_exchange.ConversationTurn.CLOSED, (ask,), frozenset({ask.id}))
+        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(current, conversation=thread))
+        store = list_records.item_store(MORTY.id)
+        record = update_registration.QuestionRecord(store.path(item.id), OWNER.id, OTHER.id,
+            {"since": NOW.strftime("%Y-%m-%dT%H:%M"), "text": prompt.question}, "open")
+        fields, body = store.read(item.id)
+        fields["question_registration"] = update_registration.question_metadata(record)
+        store.write(item.id, fields, body)
+        path = update_registration.outstanding_path_for_owner(record.owner).with_suffix(".lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flock = fcntl.flock
+        with path.open("a") as holder:
+            flock(holder, fcntl.LOCK_EX)
+
+            def release_on_wait(stream: io.IOBase | int, flags: int) -> None:
+                fd = stream if isinstance(stream, int) else stream.fileno()
+                if os.path.samestat(os.fstat(fd), path.stat()) and flags == fcntl.LOCK_EX:
+                    self.assertFalse(record_store.holds_list_lock())
+                    flock(holder, fcntl.LOCK_UN)
+                flock(fd, flags)
+
+            with patch.object(fcntl, "flock", side_effect=release_on_wait):
+                delivery = self.press_change(item, status, 2, "question", "Which filter?").delivery
+            assert isinstance(delivery, change_page.PageQuestionSend)
+            assert isinstance(delivery.job, change_page.QuestionJob)
+            delivery.job.release()
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.CLOSED)
+        self.assertEqual(self.open_work_question(saved, "C2").words, "Which filter?")
 
     def test_ended_question_requires_its_answerer(self) -> None:
         prompt, item, page, _ = self.closed_filter_prompt()
@@ -1912,8 +2011,9 @@ class ListPageTests(ListPageFixture):
         with self.subTest(stage="history"):
             log = list_page.item_log(list_page.ListRecord(MORTY.id, second), NOW, staff_names.read(), frozenset()).markup
             self.assertIn("<strong>Question</strong> ended", log)
-        self.answer_old_question(second, old.question_id, status)
-        saved = the_list.mark_read(MORTY.id, item.id, source="nate")
+        with file_lock.exclusive(question_record.lock_path(store.path(item.id), "Q2")):
+            self.answer_old_question(second, old.question_id, status)
+            saved = the_list.mark_read(MORTY.id, item.id, source="nate")
         self.assertEqual(the_list.open_question_ids(saved), {"Q2"})
         self.assertEqual(self.open_work_question(saved, "C1").words, "Which width?")
 
@@ -3483,12 +3583,40 @@ class ListPageTests(ListPageFixture):
                 if verdict_press:
                     self.assertEqual(state["unread"], "false")
 
+    def script_with_open_copy(self) -> str:
+        setup = "window.openCopy=key=>showListCard(key,'Item',{key,restore:()=>{}});"
+        return list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_closed_question_undo_restores_both_copies(self) -> None:
+        _ = self.closed_backfill()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
+              patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.check_studio_linked_changes(r"""
+ await ready(()=>row(1),'the Closed row');
+ await openRow(row(1));
+ await openChange(1);
+ const note=item=>recordDetails(item).querySelector('[data-closed-note]').textContent;
+ const before=note(row(1));
+ press(1,'question','Which width?');
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ await ready(undo,'Undo',null);
+ await window.openCopy(row(1).dataset.key);
+ const copy=await readyLinkedItem();
+ for(const item of [row(1),copy])
+  check(note(item).startsWith('This item was closed and has an open question.'),'The pending question appears in each copy.');
+ undo().click();
+ for(const item of [row(1),copy]) check(note(item)===before,'Undo restores the note in each copy.');
+ await ready(()=>!thumb(1,'works').disabled,'the cancelled question',null);
+""")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_verdict_stays_in_place_during_the_save(self) -> None:
         # List 5921: a pressed change went away until its slow save ended.
-        setup = "window.openCopy=key=>showListCard(key,'Item',{key,restore:()=>{}});"
-        script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
-        with (patch.object(list_page, 'SCRIPT', script),
+        with (patch.object(list_page, 'SCRIPT', self.script_with_open_copy()),
               self.studio_linked_changes_fixture() as (_item, page, _status, _deliveries)):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
