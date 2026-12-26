@@ -859,6 +859,12 @@ class StateRootTests(unittest.TestCase):
                     self.fail("The pause operation accepted a removed home.")
                 self.assertFalse(home.exists())
 
+    def test_release_can_take_the_first_pause_lock_in_an_existing_home(self) -> None:
+        with (tempfile.TemporaryDirectory(dir=self.root) as home,
+              mock.patch.dict(os.environ, {"HOME": home, "XDG_STATE_HOME": str(self.root)}),
+              review_hold.without_new_state_roots(), review_hold.try_pause_lock(STAFF_ID) as acquired):
+            self.assertTrue(acquired)
+
     def test_pause_and_release_create_their_state_roots_on_first_use(self) -> None:
         with mock.patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state")}):
             with review_hold.try_pause_lock(STAFF_ID) as acquired:
