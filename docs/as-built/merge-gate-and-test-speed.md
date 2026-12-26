@@ -600,7 +600,8 @@ The supervisor uses the caller's staff ID to send the result message to the curr
 The log is beside the run record in `<run folder>/detached_runs/`.
 When a detached run ends, cleanup restores missing owner permissions on the user’s folders in its private `TMPDIR` before removal.
 Cleanup stops before removal if it finds another mount inside that folder.
-Pass close and the next start in that folder delete each delivered run's record and log.
+The record and the log of a finished run stay for `finished_director_run_keep_seconds` (24 hours) after the run ends, also for a run of a worker.
+After that time, pass close or the next start in that folder deletes each delivered run's record and log.
 The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
