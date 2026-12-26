@@ -5913,6 +5913,72 @@ def _closed_after_verdict(item: ListItem, key: str, attempt: str) -> bool:
     return False
 
 
+def _return_change_to_team(item: ListItem, moment: datetime) -> ListItem:
+    changed = item
+    if item.state is ItemState.CLOSED:
+        changed = replace(_reopened_item(item), log=(*item.log, ItemChange(moment, Reopened(), PAGE_SOURCE)))
+        conversation = changed.conversation
+        if (conversation is not None and conversation.origin is list_exchange.ConversationOrigin.TO_NATE
+                and conversation.turn is list_exchange.ConversationTurn.NATE):
+            changed = replace(changed, conversation=replace(conversation, turn=list_exchange.ConversationTurn.CLOSED))
+    if ItemMark.NEEDS_ME in item.marks:
+        changed = _record_marks(item, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+    elif item.state is not ItemState.WORKING:
+        changed = _start_working(changed, moment, PAGE_SOURCE)
+    return changed
+
+
+def save_change_feedback(keeper: staff.StaffId, item: ListItem, key: str, tag: str, words: str,
+                         moment: datetime) -> None:
+    """Save the change and the return to Working under the item write lock."""
+    store = item_store(keeper)
+    receipt = PageRequest("change-feedback:" + tag, "change-feedback", words, key)
+    if previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
+        sync_folder(store.folder())
+        return
+    changed = _return_change_to_team(item, moment)
+    if changed.state is not ItemState.WORKING:
+        changed = _start_working(changed, moment, PAGE_SOURCE)
+    changed = replace(changed, eta=EtaStatus.NO_ETA_YET, updated=moment,
+                      log=(*changed.log, ItemChange(moment, receipt, PAGE_SOURCE)))
+    _save(store, _work_change(store, item, changed, moment, PAGE_SOURCE))
+
+
+def pending_change_feedback(item: ListItem, *, needs_eta: bool = False) -> Iterator[tuple[datetime, PageRequest]]:
+    """Read the latest presses first. A delivery or closure ends all earlier presses."""
+    if item.state in (ItemState.DELIVERED, ItemState.CLOSED):
+        return
+    for entry in reversed(item.log):
+        event = entry.what
+        if isinstance(event, FieldChange):
+            if event.action == "Closed" or event.fields.get("state") in (ItemState.DELIVERED, ItemState.CLOSED):
+                return
+            if needs_eta and isinstance(event.fields.get("eta"), (date, EtaRange)):
+                return
+        elif isinstance(event, PageRequest) and event.action == "change-feedback":
+            yield entry.time, event
+
+
+def feedback_with_team(receipt: PageRequest, row: Mapping[str, str]) -> bool:
+    """Only a verdict or withdrawal after this press ends the feedback."""
+    from scripts.production import change_review
+    from scripts.review_links import review_events
+    tag = receipt.request.removeprefix("change-feedback:")
+    events = review_events.decode(row.get("Review log", ""))
+    for index, event in enumerate(events):
+        if event.feedback_request_id == tag:
+            later = events[index + 1:]
+            if any(e.words.startswith(change_review.WITHDRAWAL_PREFIX) for e in later):
+                return False
+            # A prior Works verdict can still occupy the cell when nate sends feedback.
+            if row.get("Verdict") == change_review.WITHDRAWN:
+                return False
+            if row.get("Verdict") and not any(e.words == row["Verdict"] for e in events[:index]):
+                return False
+            return not change_review.current_verdict({"Review log": review_events.encode(later)}).words
+    return False
+
+
 def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None:
     """Record the verdict words and return the linked item to Working once."""
     store = item_store(keeper)
@@ -5925,20 +5991,10 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
         if key not in item.reviews or item.state is ItemState.SCHEDULED:
             raise ActionChanged(f'{identity}: The change no longer belongs to an active item.')
         moment = now()
-        changed = item
-        if item.state is ItemState.CLOSED:
-            if _closed_after_verdict(item, key, attempt):
-                _save(store, replace(item, log=(*item.log, ItemChange(moment, receipt, PAGE_SOURCE))))
-                return
-            changed = replace(_reopened_item(item), log=(*item.log, ItemChange(moment, Reopened(), PAGE_SOURCE)))
-            conversation = changed.conversation
-            if (conversation is not None and conversation.origin is list_exchange.ConversationOrigin.TO_NATE
-                    and conversation.turn is list_exchange.ConversationTurn.NATE):
-                changed = replace(changed, conversation=replace(conversation, turn=list_exchange.ConversationTurn.CLOSED))
-        if ItemMark.NEEDS_ME in item.marks:
-            changed = _record_marks(item, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
-        elif item.state is not ItemState.WORKING:
-            changed = _start_working(changed, moment, PAGE_SOURCE)
+        if item.state is ItemState.CLOSED and _closed_after_verdict(item, key, attempt):
+            _save(store, replace(item, log=(*item.log, ItemChange(moment, receipt, PAGE_SOURCE))))
+            return
+        changed = _return_change_to_team(item, moment)
         log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
         if words.strip():
             log += (ItemChange(moment, ChangeVerdict(key, words), CHANGE_VERDICT_SOURCE),)
@@ -7750,7 +7806,7 @@ _ROUTED_REPORTS = frozenset({ReportKind.BUG, ReportKind.INVESTIGATION, ReportKin
 # The orders and the first message of a report on the List have this text.
 _REPORT_ANSWER_GUIDE = ("Answer with the result or a decision. Send no receipt: nate sees the item number, the owner and the producer. "
                         + "The first answer ends the wait. To take the item, set it to Working or Queued.")
-_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "question_registration", "report", "later_reports"})
+_QUESTION_WATCH_FIELDS = frozenset({"reviews", "eta", "parked_until", "questions", "conversation", "state", "question_registration", "report", "later_reports"})
 
 
 @dataclass(frozen=True)
@@ -8281,6 +8337,7 @@ class QuestionOrder:
     first: staff.StaffId
     second: staff.StaffId | NoSecondAgent
     answer_command: str
+    needs_eta: bool = False
 
 
 def _question_order_text(place: str, question: question_record.Question, waited: str, answer_command: str,
@@ -8307,7 +8364,11 @@ def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.St
             return
         waited = ("it has no answer" if order.reminder is QuestionReminder.FIRST
                   else f"it still has no answer from {first.name if first is not None else 'the first agent'}")
-        text = _question_order_text(order.place, order.question, waited, order.answer_command)
+        if order.needs_eta:
+            text = (f"nate sent feedback on a change of {order.subject} and the item has no finish time. "
+                    f"Set one now.\n{order.question.words}")
+        else:
+            text = _question_order_text(order.place, order.question, waited, order.answer_command)
         # Two orders of one question can go to two agents. The key names the agent and the first agent.
         key = ":".join(("list-question-late", receipt.name, target.id, order.first))
         _ = _send_assignment_notice(target, text, urgent=True, once_key=key)
@@ -8952,6 +9013,61 @@ def _item_question_order(item: ListItem, waiting: question_record.Question, remi
                          question_answer_command(keeper, item.id, waiting.question_id))
 
 
+def _feedback_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
+                     moment: datetime, headers: QuestionHeaders) -> Iterator[QuestionOrder]:
+    from scripts.production import change_review, item_changes
+    source_rows: dict[str, dict[str, dict[str, str]]] = {}
+
+    def still_with_team(item: ListItem, receipt: PageRequest) -> bool:
+        key = receipt.form_words
+        if item_changes.moved():
+            return key in item.record_details and feedback_with_team(receipt, item_changes.cells(item, key))
+        owner, _, number = key.rpartition("/")
+        if owner not in source_rows:
+            rows = change_review.review_rows(change_review.list_file(owner))
+            source_rows[owner] = {row["#"]: row for row in rows}
+        row = source_rows[owner].get(number)
+        return row is not None and feedback_with_team(receipt, row)
+
+    receipts = _question_receipts(store.folder())
+    for identity, fields in headers.items():
+        if (fields.get("state") != ItemState.WORKING or fields.get("parked_until")
+                or "/" not in fields.get("reviews", "") or fields.get("eta") != EtaStatus.NO_ETA_YET):
+            continue
+        operation_deadline.check()
+        try:
+            item = list_records.load(store.owner, identity)
+            if item.parked_until is not NoTimestamp.UNSET or isinstance(item.eta, (date, EtaRange)):
+                continue
+            seen: set[str] = set()
+            newer: list[PageRequest] = []
+            for pressed, receipt in pending_change_feedback(item, needs_eta=True):
+                key = receipt.form_words
+                if key in seen or key not in item.reviews:
+                    continue
+                seen.add(key)
+                request = "feedback-" + hashlib.sha256(receipt.request.encode()).hexdigest()
+                recipient = (item.owner if not isinstance(item.owner, UnassignedOwner) and _at_work(item.owner, members)
+                             else store.owner)
+                question = question_record.Question(request, pressed.isoformat(), receipt.words, recipient=recipient)
+                reminder = _question_reminder_due(identity, question, receipts, moment)
+                if reminder is None:
+                    newer.append(receipt)
+                    continue
+                # Defer row reads until an order is due. Newer feedback with the team blocks older orders.
+                if any(still_with_team(item, press) for press in newer):
+                    break
+                newer.clear()
+                if not still_with_team(item, receipt):
+                    continue
+                first, second = _question_agents(item, question, store.owner)
+                yield QuestionOrder(identity, key, question, reminder, first,
+                                    second if _at_work(second, members) else NoSecondAgent.RECEIPT_ONLY, "", needs_eta=True)
+                break
+        except (*RECORD_FAULTS, change_review.ChangeReviewError) as error:
+            print(f"the_list: {identity}: feedback reminder: {error}", file=sys.stderr)
+
+
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
     """Send the urgent orders for a question of nate with no answer, on a List item or on a change (List 2495).
 
@@ -8966,6 +9082,7 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
     headers = question_headers(store)
     _send_question_orders([_item_question_order(item, waiting, reminder, store.owner)
                            for item, waiting, reminder in due_question_reminders(store, moment, headers)], receipts, members)
+    _send_question_orders(_feedback_orders(store, members, moment, headers), receipts, members)
     _send_native_questions(store, members, moment, headers)
     try:
         changes = due_change_question_orders(store, members, moment, headers)
@@ -11471,6 +11588,8 @@ def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemCha
     event = entry.what
     if isinstance(event, ChangeVerdict):
         return replace(entry, what=ChangeVerdict(remap(event.evidence_key), event.words))
+    if isinstance(event, PageRequest) and event.action == "change-feedback":
+        return replace(entry, what=replace(event, form_words=remap(event.form_words)))
     if isinstance(event, ReviewLinksChanged):
         # original_question_link reads these keys, so they move with their rows.
         return replace(entry, what=ReviewLinksChanged(event.action, tuple(map(remap, event.keys))))

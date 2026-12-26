@@ -3534,10 +3534,14 @@ class ChangeSummary(NamedTuple):
     identity: str
     closed: bool
     marker: str
+    feedback: bool
 
 
 def review_disclosure(row: ChangeSummary | investigation.Investigation, content: str = "") -> str:
+    feedback = ""
     if isinstance(row, ChangeSummary):
+        if row.feedback:
+            feedback = '<small class="change-feedback">Your feedback is with the team.</small>'
         anchor = f' id="change-{row.identity}"'
         title_class = ' class="change-closed"' if row.closed else ''
         label = row.marker
@@ -3545,7 +3549,7 @@ def review_disclosure(row: ChangeSummary | investigation.Investigation, content:
         anchor = title_class = ""
         label = f'<span class="investigation-state">{row.state.value.capitalize()}</span>'
     return (f'<details><summary{anchor}><span class="list-chevron" aria-hidden="true">›</span>'
-            + f'<span{title_class}>{html.escape(row.title)}</span>' + label + '</summary>' + content + '</details>')
+            + f'<span{title_class}>{html.escape(row.title)}{feedback}</span>' + label + '</summary>' + content + '</details>')
 
 
 def investigation_text(report: investigation.Investigation) -> Iterator[str]:
@@ -3578,6 +3582,9 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
     closed = 0
     # One reader for the item reads each repo's main tip once (Opus read point 6).
     main = change_review.MainReader()
+    pending: dict[str, list_records.PageRequest] = {}
+    for _, receipt in the_list.pending_change_feedback(item):
+        _ = pending.setdefault(receipt.form_words, receipt)
     for change, target in changes.items:
         result = linked_validation_result(item, change)
         key = html.escape(change.key, quote=True)
@@ -3601,7 +3608,9 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
                   if browser is not None else '')
         verdict_cell = change_verdict_cell(state, action, verdict.words if backfill_closed else '', actions,
                                           identity, fault_route)
-        disclosure = review_disclosure(ChangeSummary(change.title, identity, is_closed, marker))
+        press = pending.get(change.key)
+        feedback = press is not None and the_list.feedback_with_team(press, source.row)
+        disclosure = review_disclosure(ChangeSummary(change.title, identity, is_closed, marker, feedback))
         rows.append(f'<li data-studio-change="{key}">' + disclosure + on_main + verdict_cell
                     + '<div data-change-card></div>'
                     + f'<form hidden data-change-quick="{fields}"></form>'
@@ -8818,6 +8827,7 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 :is(.list-changes,.list-investigations)>ul>li>details{margin:0;min-width:0}
 :is(.list-changes,.list-investigations) summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;
  box-sizing:border-box;cursor:pointer;font-weight:600;list-style:none;overflow-wrap:anywhere}
+.list-changes .change-feedback{display:block;color:var(--ink-3)}
 .list-changes .change-closed{color:var(--ink-3)}
 :is(.list-changes,.list-investigations) summary::-webkit-details-marker{display:none}
 :is(.list-changes,.list-investigations) details[open]>summary .list-chevron{transform:rotate(90deg)}
@@ -11566,13 +11576,38 @@ function bindLinkedChange(card,view){
   const action={outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const itemKey=item.dataset.key;
   const shownReplies=answerRequest(itemKey,item);
+  const sendsFeedback=action.outcome==='feedback' && !data.has('feedback_retry');
+  const previous=new Map();
+  const showWorking=()=>{
+   if(!sendsFeedback) return;
+   for(const row of new Set([item,rowIn(content,itemKey)])){
+    if(!row || previous.has(row)) continue;
+    previous.set(row,{state:row.dataset.state,marks:row.dataset.marks,needsMe:row.dataset.needsMe});
+    row.dataset.feedbackPending='true';
+    row.dataset.needsMe='false';
+    showListState(row,'Working',JSON.stringify(itemMarks(row.dataset).filter(mark=>mark!=='Needs me')));
+   }
+   tableView.applyAction();
+  };
+  const restoreItem=()=>{
+   if(!previous.size) return;
+   for(const [row,{state,marks,needsMe}] of previous){
+    delete row.dataset.feedbackPending;
+    if(needsMe===undefined) delete row.dataset.needsMe;else row.dataset.needsMe=needsMe;
+    showListState(row,state,marks);
+   }
+   previous.clear();
+   tableView.applyAction();
+  };
   let refresh=false,saved=false;
   const showAll=(stored=true)=>{
+   showWorking();
    action.stored=stored;
    pendingChangeVerdicts.set(key,action);
    for(const shown of changeCards(key)) showPendingVerdict(shown,action);
   };
   const restoreVerdict=()=>{
+   restoreItem();
    if(!action.stored) return;
    for(const shown of changeCards(key)) showChangeVerdict(shown,action,true);
    action.stored=false;
@@ -11581,6 +11616,7 @@ function bindLinkedChange(card,view){
    if(pendingChangeVerdicts.get(key)!==action) return;
    pendingChangeVerdicts.delete(key);
    if(!saved) restoreVerdict();
+   else for(const row of previous.keys()) delete row.dataset.feedbackPending;
   };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
    answer.undo();restoreVerdict();
@@ -11599,7 +11635,8 @@ function bindLinkedChange(card,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
-   filedReceipt:result=>result.sent_to && 'Sent to '+result.sent_to+'.',
+   filedReceipt:result=>result.sent_to && 'Sent to '+result.sent_to+'.'+
+    (action.outcome==='feedback' ? ' The change comes back to you with their answer.' : ''),
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
    sending:showAll,
    confirmedSave:result=>{
@@ -12470,7 +12507,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  // A pressed action sends the words with it, so its row can leave.
  // In Answered, words keep a row only while its answer is unread. Its draft stays saved.
- keepVisible:row=>row.dataset.undoPending!=='true' && row.dataset.sendHeld===undefined &&
+ keepVisible:row=>!row.dataset.feedbackPending && row.dataset.undoPending!=='true' && row.dataset.sendHeld===undefined &&
   (!selectedShowIs('answered') || listRowChip(row.dataset)==='answered') &&
   itemHasWords(row.dataset.key,{unsentOnly:true}),
  closeHiddenItem:changingFilters=>!rowHasWords(tableView.openItem) && (changingFilters || !saving),

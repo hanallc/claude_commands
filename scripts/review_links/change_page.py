@@ -1723,6 +1723,27 @@ class DeliveryStatus:
                 if any(event.feedback_request_id == intent.attempt for event in events):
                     return ReviewMessageSaveState.SAVED
             return ReviewMessageSaveState.NOT_SAVED
+        if row.startswith(prefix) and feedback and (identity := feedback.get("linked_item")):
+            # A separate change log can reach disk before the List item.
+            from scripts.production import the_list
+            key = row.removeprefix(prefix)
+            owner, _, number = key.rpartition("/")
+            path = change_review.list_file(owner)
+            with change_review.checked_review_write(path, self.root, lambda: None), record_store.list_destination_lock():
+                cells = next((r for r in change_review.review_rows(path) if r["#"] == number), None)
+                if cells is None:
+                    return ReviewMessageSaveState.UNKNOWN
+                event = next((e for e in review_events.decode(cells.get("Review log", ""))
+                              if e.feedback_request_id == intent.attempt and e.words.startswith("feedback: ")), None)
+                if event is None:
+                    return ReviewMessageSaveState.NOT_SAVED
+                destination = the_list.review_fallback_destination(key)
+                if not isinstance(destination, list_destination.ListDestination) or f"L{destination.number}" != identity:
+                    return ReviewMessageSaveState.UNKNOWN
+                with the_list.locked_item(destination.keeper, identity) as current:
+                    the_list.save_change_feedback(destination.keeper, current, key, intent.attempt,
+                                                  event.words.removeprefix("feedback: "), event.time)
+            return ReviewMessageSaveState.SAVED
         if proof is None:
             return ReviewMessageSaveState.UNKNOWN
         try:
@@ -4880,7 +4901,7 @@ def recover_review_messages(status: DeliveryStatus, *, paths: Iterable[Path] | N
                 if stopping():
                     return
                 deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
-                                        (staff.StaffId(saved['owner']),)), status)
+                                        intent.recipients), status)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
             status.report_delivery_error(path, error)
         finally:

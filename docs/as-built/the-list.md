@@ -327,7 +327,20 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - Only the four kinds get orders. An Enhancement, a Feature or a Task gets no order and no Late, but the same command answers it.
 - The orders for a Bug, an Investigation or a Proposal stop when an agent took the item. An agent took it when it has a first answer, or when its state is not New. A Proposal that has a decision gets no order. An item that nate did not request gets no order. A follow-up on a report gives no order. A report gets no order when nate asked a List question on its card, because that question replaces the report and gets its own orders.
 - The order names the kind. For a Bug, an Investigation or a Proposal it also says how to answer: with the result or a decision, and with no receipt. It says that the first answer ends the wait, and that the state Working or Queued takes the item. The first message of these kinds has the same text before its command when the report is on the List (`_REPORT_ANSWER_GUIDE`). The copy to the assignee also has it when the copy has the command. A question, a follow-up on a report and a report with no List item do not have this text. A report with no List item has no state to set.
-- A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
+- A question on a change gets no order when the change has a verdict or its List item is parked.
+- **Send feedback** on a linked change returns the whole item to **Working** with **No ETA yet**.
+  The item log holds a `change-feedback` request receipt for each press.
+  Only the newest feedback still with the team can cause urgent orders for a finish time.
+  A press does not count if the change later gets a verdict or someone withdraws it.
+  The owner gets the first order after `question_answer.owner_minutes`.
+  The producer gets the second order `question_answer.producer_minutes` after the first order.
+  If the owner is unavailable, the List producer gets the first order.
+  The job uses the List question rules for the second agent, including when one agent has both roles.
+  The job keeps receipts in `.question-reminders` and adds no Late mark.
+  A parked item gets no order.
+  A date or time for the ETA ends the orders for that press, even if the team clears the ETA later.
+  Delivery, closure, a verdict or withdrawal also ends the orders.
+  Feedback without an item receipt causes no state change and no order.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The first one then goes to the producer of the unit in the producer map, else to the List producer.
 - A fault in the change read does not stop the orders for List items. A damaged conversation stops only the orders of its own item.
 - `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order for a question on a List item or a change. The name with `owner` is for the first order, and the name with `producer` is for the second order. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.

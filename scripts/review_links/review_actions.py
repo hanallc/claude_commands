@@ -851,9 +851,8 @@ def retry_action_feedback(status: change_page.DeliveryStatus, key: str, action: 
         status.request_attempts[intent.attempt] = change_page.AttemptOwnership(status.path(stored, row), 'claimed')
         if not stored.saved['saved']:
             stored = replace(stored, saved={**stored.saved, 'saved': True})
-        owner = staff.StaffId(stored.saved['owner'])
         return change_page.MessageDelivery(stored, row, intent.recipients, stored.saved['message'],
-                                           intent.attempt, (owner,)), answer
+                                           intent.attempt, intent.recipients), answer
 
 
 def save_action_feedback(item: review_items.ReviewItem, action: str, label: str, words: str,
@@ -888,9 +887,13 @@ def save_unapplied_words(key: str, producer: staff.StaffId, title: str, label: s
 def _save_words(key: str, owner: staff.StaffId, title: str, action: str, label: str, words: str,
                 save: Callable[[ReviewActionWordsDelivery | NoReviewActionWordsDelivery], str],
                 status: change_page.DeliveryStatus, feedback: change_page.ReviewActionFeedback, *,
-                revision: str, until: str) -> ActionFeedbackResult:
+                revision: str, until: str, team: tuple[staff.StaffId, ...] = ()) -> ActionFeedbackResult:
     page = action_feedback_page(status, key, action, words, revision, until)
     message = new_item_dialog.append_feedback(f'Review: {label}\n{title}', words)
+    if team:
+        identity = feedback.get("linked_item", "")
+        message += (f"\nSet a finish time on {identity}. When the repair is on main, the producer sets {identity} to Delivered. "
+                    f"If no repair is necessary, answer nate; the producer then sets {identity} to Delivered.")
     record: change_page.StoredReviewMessage = {
         'saved': False, 'source': str(page.review_list), 'owner': owner, 'message': message,
         'row': page.rows[0], 'action_feedback': feedback,
@@ -904,7 +907,7 @@ def _save_words(key: str, owner: staff.StaffId, title: str, action: str, label: 
             return previous
         delivery = save_delivery(change_page.ReviewMessagePage(page.review_list, page.production, page.rows,
                                                                page.token, record),
-                                 owner, save_answer, status, change_page.NoQuestion())
+                                 owner, save_answer, status, change_page.NoQuestion(), team=team)
     return delivery, feedback['answer']
 
 
@@ -917,43 +920,89 @@ def later_action(item: review_items.ReviewItem, value: str, words: str, status: 
         revision=feedback_revision, until=value)
 
 
+def _with_change_feedback(item: list_records.ListItem, key: str, path: Path,
+                          event: review_events.ReviewLog) -> list_records.ListItem:
+    mapping = item_changes.mapping()
+    cells = item_changes.cells(item, key)
+    tag = event.feedback_request_id
+    if any(e.feedback_request_id == tag for e in review_events.decode(cells.get("Review log", ""))):
+        return item
+    details = dict(item.record_details[key])
+    details["feedback_ids"] = [*cast(list[str], details.get("feedback_ids", [])), tag]
+    changed = replace(item, record_details={**item.record_details, key: details},
+                      log=(*item.log, mapping.event(key, event)))
+    pairs = mapping.exchanges(key, path, cells, {}, (event,), changed, staff.snapshot())
+    return mapping.conversation(changed, pairs)
+
+
 def linked_change_feedback(item: review_items.ReviewItem, words: str, status: change_page.DeliveryStatus, *,
-                           revision: str, check: Callable[[], object]) -> ActionFeedbackResult:
+                           revision: str,
+                           check: Callable[[], review_items.ReviewItem | tuple[review_items.ReviewItem, change_page.LinkedChange]]
+                           ) -> ActionFeedbackResult:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     production = source.assignment.production
     assert isinstance(production, Path)
-    recipients = source.assignment.owner.showrunner_recipients
-    if not recipients or not words.strip():
+    identity = source.row.get(change_review.ITEM, "")
+    if not identity:
+        recipients = source.assignment.owner.showrunner_recipients
+        if not recipients or not words.strip():
+            raise question_record.AnswerRefused('Enter feedback for the showrunner.')
+
+        def standalone(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
+            assert isinstance(delivery, ReviewActionWordsDelivery)
+            with change_review.checked_review_write(source.path, status.root, check):
+                if item_changes.moved():
+                    tag = change_page.studio_request.get() or delivery.key
+                    event = review_events.ReviewLog(datetime.now(user_zone()), "nate", "feedback: " + words, tag)
+                    item_changes.edit_change(source.path, source.row["#"],
+                        lambda current, key: _with_change_feedback(current, key, source.path, event))
+                else:
+                    change_review.record_review_log(source.path, source.row['#'], 'feedback: ' + words, production,
+                                                    feedback_request_id=delivery.key)
+            return 'feedback sent'
+
+        return save_action_feedback(replace(item, owner=recipients[0]), 'feedback', 'Feedback', words,
+                                    standalone, status, revision=revision)
+
+    words = new_item_dialog.optional_feedback(words)
+    if not words:
         raise question_record.AnswerRefused('Enter feedback for the showrunner.')
+    with (status.locked(), change_review.checked_review_write(source.path, status.root, check) as checked,
+          record_store.list_destination_lock()):
+        if isinstance(checked, tuple):
+            keeper = checked[1].keeper
+        else:
+            destination = review_destination(item)
+            if not isinstance(destination, list_destination.ListDestination):
+                raise ReviewActionChanged('Open the change on its List item.')
+            keeper = destination.keeper
+        with the_list.locked_item(keeper, identity) as current:
+            target = linked_change_target(keeper, current, item)
+            if target is None:
+                raise ReviewActionChanged('The change is no longer on this List item.')
+            require_linked_fault_target(target)
+            team = target.fault_recipients
 
-    def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
-        assert isinstance(delivery, ReviewActionWordsDelivery)
-        with change_review.checked_review_write(source.path, status.root, check):
-            if item_changes.moved():
+            def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
+                assert isinstance(delivery, ReviewActionWordsDelivery)
                 tag = change_page.studio_request.get() or delivery.key
-                mapping = item_changes.mapping()
-                event = review_events.ReviewLog(datetime.now(user_zone()), "nate", "feedback: " + words, tag)
+                moment = the_list.now()
+                changed = current
+                key = item.key
+                if item_changes.moved():
+                    event = review_events.ReviewLog(moment, "nate", "feedback: " + words, tag)
+                    changed = _with_change_feedback(current, key, source.path, event)
+                else:
+                    change_review.record_review_log(source.path, source.row['#'], 'feedback: ' + words, production,
+                                                    feedback_request_id=tag, event_time=moment)
+                the_list.save_change_feedback(keeper, changed, key, tag, words, moment)
+                item_changes.drop_index()
+                return 'feedback sent'
 
-                def edit(current: list_records.ListItem, key: str) -> list_records.ListItem:
-                    cells = item_changes.cells(current, key)
-                    if any(e.feedback_request_id == tag for e in review_events.decode(cells.get("Review log", ""))):
-                        return current
-                    details = dict(current.record_details[key])
-                    details["feedback_ids"] = [*cast(list[str], details.get("feedback_ids", [])), tag]
-                    current = replace(current, record_details={**current.record_details, key: details},
-                                      log=(*current.log, mapping.event(key, event)))
-                    pairs = mapping.exchanges(key, source.path, cells, {}, (event,), current, staff.snapshot())
-                    return mapping.conversation(current, pairs)
-
-                item_changes.edit_change(source.path, source.row["#"], edit)
-            else:
-                change_review.record_review_log(source.path, source.row['#'], 'feedback: ' + words, production,
-                                                feedback_request_id=delivery.key)
-        return 'feedback sent'
-
-    return save_action_feedback(replace(item, owner=recipients[0]), 'feedback', 'Feedback', words,
-                                save, status, revision=revision)
+            return _save_words(item.key, team[0], item.title, "feedback", "Feedback", words, save, status,
+                               {"answer": "feedback sent", "delivered": False, "linked_item": identity},
+                               revision=revision, until="", team=team)
 
 
 def send(item: review_items.ReviewItem, path: Path, row: str, message: str, save: Callable[[], object],
@@ -1675,14 +1724,15 @@ def retry_submission_deliveries(status: change_page.DeliveryStatus, review_path:
 
 def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestionPage, owner: staff.StaffId,
                   save: Callable[[str], object], status: change_page.DeliveryStatus,
-                  question: change_page.NoQuestion | change_page.OpenQuestion) -> change_page.MessageDelivery:
+                  question: change_page.NoQuestion | change_page.OpenQuestion, *,
+                  team: tuple[staff.StaffId, ...] = ()) -> change_page.MessageDelivery:
     row = page.rows[0]
     with status.locked():
         source = change_page.ReviewPage(page.review_list, page.production, page.rows, page.token)
         previous_page = status.metadata_page(source)
         previous_slots = status.slots(page, row)
         attempt = change_page.studio_request.get() if row.startswith("change-feedback-") else secrets.token_hex()
-        intent = change_page.DeliveryIntent(attempt,'verdict',recipients=(owner,))
+        intent = change_page.DeliveryIntent(attempt,'verdict',recipients=team or (owner,))
         slots = change_page.DeliverySlots(change_page.NoDelivery(),intent,question)
         studio = isinstance(page, change_page.UserQuestionPage) and change_page.studio_review_delivery(page)
         if studio:
@@ -1700,11 +1750,13 @@ def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestion
             _ = status.request_attempts.pop(attempt, None)
             if studio:
                 status.discard_studio_delivery(page, row)
-            status.write_slots(previous_page, source.rows[0], previous_slots)
+            # Keep the claim if a stop can leave the change log ahead of the item.
+            if not (team and row.startswith("change-feedback-")):
+                status.write_slots(previous_page, source.rows[0], previous_slots)
             raise
         page = replace(page,saved={**page.saved,'saved':True})
         status.mark_review_saved(page, row, slots, intent)
-    return change_page.MessageDelivery(page,row,(owner,),page.saved['message'],attempt,(owner,))
+    return change_page.MessageDelivery(page,row,intent.recipients,page.saved['message'],attempt,intent.recipients)
 
 
 def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:

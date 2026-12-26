@@ -4310,7 +4310,10 @@ Words that the action does not send also keep the row. A row that stays keeps it
   After Turn into, the type icon, the Owner and the Producer of the row change at the refresh after the window closes.
 - A verdict or a check request on a linked change shows its result and the closed count at once. The change stays in its place.
   Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
-- A question or feedback on a linked change also leaves the change in its place.
+- A question on a linked change leaves the change in its place.
+- **Send feedback** on a linked change shows **Working** at once and takes the item out of **Delivered**.
+  The open item window keeps the item. Undo or a failed save restores the earlier state.
+  A failed save shows the reason.
 - An answer, a question or Later hides the Studio question. In the item window, this also changes the row in the List.
   After a saved Later in the item window, the row stays away until the refresh after the window closes.
 - Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
@@ -5881,7 +5884,7 @@ The verdict cell joins stripped, nonblank lines with one space.
 The message and a question keep the normalized line breaks.
 Works with text saves `works: <text>`.
 Does not work with text saves `not works: <text>`.
-Send feedback sends the words and transfers the change to the showrunner.
+On a standalone change, Send feedback sends the words and transfers the change to the showrunner.
 Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
 
@@ -5901,6 +5904,18 @@ The first reply or a late receipt clears the submitted words if the item box sti
 The item box keeps newer words. A thumbs-down receipt leaves the change draft in place.
 **Showrunner checks** opens the change card and puts the cursor in its comment box.
 The user can also open the Review card from the change title.
+**Send feedback** on this card sends the words once to each distinct owner and producer of the item.
+The button names the recipients. The server reads the current recipients under the item lock.
+The notice says “Sent to <owner> and <producer>. The change comes back to you with their answer.”
+If one agent has both roles, the notice names that agent once.
+The whole item returns to **Working** with **No ETA yet**, even if other changes need review.
+Feedback saves no verdict and selects no thumb.
+The line “Your feedback is with the team.” appears below the title until delivery, closure, a verdict or withdrawal.
+A later return to Working does not restore the line.
+The item receipt identifies the press. Feedback without that receipt shows no line.
+For a moved change, one item write saves the feedback, conversation, receipt and state.
+For a separate change log, the server saves the words there first.
+After a stop, delivery recovery uses the request ID in that log to complete the item write before sending.
 The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
 The studio icon stays blue until a verdict ends the check.
@@ -6055,7 +6070,7 @@ The all-list page sends to the row's current staff showrunner.
 Older selected-row pages use the same staff route.
 The saved verdict selects recipients when a new message attempt begins.
 An exact `works` verdict goes only to the showrunner.
-**Send feedback** and **Ask question** on an open change send the words to the showrunner.
+**Send feedback** and **Ask question** on an open standalone change send the words to the showrunner.
 The change moves to Waiting.
 When one staff unit owns the change, every other verdict also goes to that unit.
 The Producer cell identifies that unit through its fixed staff id.

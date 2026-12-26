@@ -385,7 +385,7 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+    action: Literal["change-feedback", "tell", "remove", "park", "unpark", "read", "question", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
@@ -4005,7 +4005,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         _validate_page_source(source)
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
-        if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
+        if action not in ("change-feedback", "read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                           "start-delay", "edit-title", "edit-description", "unpause",
                           "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom"):

@@ -310,6 +310,11 @@ class ListPageTests(ListPageFixture):
         assert isinstance(first, change_page.MessageDelivery)
         status.release_owned_claims((first.attempt,))
         saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual((saved.state, saved.eta, first.recipients),
+                         (list_records.ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET, (OTHER.id, MORTY.id)))
+        self.assertTrue(first.message.endswith(
+            f"Set a finish time on {item.id}. When the repair is on main, the producer sets {item.id} to Delivered. "
+            + f"If no repair is necessary, answer nate; the producer then sets {item.id} to Delivered."))
         again = send("b" * 32, {"feedback_retry": ["1"]}).delivery
         assert isinstance(again, change_page.MessageDelivery)
         self.assertEqual((again.attempt, again.message), (first.attempt, first.message))
@@ -548,8 +553,89 @@ class ListPageTests(ListPageFixture):
             self.assertIsInstance(repeated.delivery, change_page.NoMessageDelivery)
             with self.assertRaises(review_actions.ReviewActionChanged):
                 _ = review_page.submit_snapshot(status.root, snapshot, fields, status, request=uuid4().hex)
-            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_count, 2)
         self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+
+    def test_change_feedback_recovers_between_the_change_and_item_writes(self) -> None:
+        item, page, status = self.linked_change_records()
+        key, words = "sdlc/C1", "Keep the label visible."
+        snapshot = review_page.build_snapshot(status.root)
+        change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+        card = review_page.linked_change_fields(change, target, snapshot.browser)
+        fields = {name: [value] for name, value in {**card, "outcome": "feedback", "feedback": words,
+                                                    "receiver": "builds and morty"}.items()}
+        request = uuid4().hex
+        store = list_records.item_store(MORTY.id)
+        the_list.save_item(store, replace(list_records.load(MORTY.id, item.id), owner=MORTY.id))
+        with (patch.object(change_review, "_commit"),
+              patch.object(the_list, "save_change_feedback", side_effect=OSError("stop before item")),
+              self.assertRaisesRegex(OSError, "stop before item")):
+            _ = review_page.submit_snapshot(status.root, snapshot, fields, status, request=request)
+        status = change_page.DeliveryStatus(status.root)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            change_page.recover_pending(status)
+            saved = list_records.load(MORTY.id, item.id)
+            self.assertEqual((saved.state, saved.eta), (list_records.ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET))
+            repeated = review_page.submit_snapshot(status.root, snapshot, fields, status, request=request)
+            self.assertIsInstance(repeated.delivery, change_page.NoMessageDelivery)
+            self.assertEqual([call.args[0] for call in send.call_args_list], [MORTY.id])
+        self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+        row = change_page.answer_row(replace(page, rows=("C1",)), "C1")
+        self.assertEqual([event.words for event in review_events.decode(row["Review log"])], ["feedback: " + words])
+
+    def test_feedback_orders_end_with_the_first_finish_time(self) -> None:
+        item, page, status = self.linked_change_records()
+        with patch.object(change_review, "_commit"):
+            change_review.record_review_log(page.review_list, "C1", "feedback: Old words.", page.production,
+                                            feedback_request_id="old", event_time=NOW)
+        self.move_linked_changes(item, page)
+        store = list_records.item_store(MORTY.id)
+        members = staff.snapshot()
+        first, second = the_list.question_wait_minutes()
+        words = "Keep the filters."
+        orders: list[tuple[staff.StaffId, str, bool]] = []
+
+        def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+            self.assertTrue(once_key)
+            orders.append((recipient.id, text, urgent))
+
+        def run(moment: datetime) -> None:
+            with patch.object(the_list, "now", return_value=moment), patch.object(the_list, "_send_assignment_notice", record):
+                the_list.remind_unanswered_questions(store, members)
+
+        _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.WORKING}, source=OTHER.name)
+        run(NOW + timedelta(days=1))
+        self.assertEqual(orders, [])
+        for number, message in ((2, "Earlier words."), (3, words), (4, "Set the width.")):
+            action = self.press_change(item, status, number, "feedback", message)
+            assert isinstance(action.delivery, change_page.MessageDelivery)
+            status.record(action.delivery)
+            saved = list_records.load(MORTY.id, item.id)
+            assert isinstance(saved.updated, datetime)
+            due = saved.updated + timedelta(minutes=first)
+            if number == 2:
+                continue
+            text = f"nate sent feedback on a change of {item.id} and the item has no finish time. Set one now.\n{message}"
+            run(due - timedelta(seconds=1))
+            self.assertEqual(orders, [])
+            run(due)
+            self.assertEqual(orders, [(OTHER.id, text, True)])
+            if number == 4:
+                _ = the_list.update(MORTY.id, item.id, {"eta": due + timedelta(hours=1)}, source=OTHER.name)
+                _ = the_list.update(MORTY.id, item.id, {"eta": list_records.EtaStatus.NO_ETA_YET}, source=OTHER.name)
+            run(due + timedelta(minutes=second))
+            run(due + timedelta(days=1))
+            expected = [(OTHER.id, text, True)]
+            if number == 3:
+                expected.append((MORTY.id, text, True))
+            self.assertEqual(orders, expected)
+            orders.clear()
+            if number == 3:
+                _ = self.press_change(item, status, number, "works", "")
+                run(due + timedelta(days=1))
+                self.assertEqual(orders, [(OTHER.id, text.replace(words, "Earlier words."), True)])
+                orders.clear()
 
     def test_moved_feedback_uses_the_item_kind_and_answer(self) -> None:
         item, page, status = self.linked_change_records()
@@ -3178,6 +3264,45 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(check.recipients, (OWNER.id,))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_feedback_returns_the_item_to_working(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, _page, _status, deliveries):
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+            self.check_studio_linked_changes(r"""
+ document.querySelector('[data-filter-row="show"] [data-filter-value="delivered"]').click();
+ await openRow(row(1));
+ await openChange(1);
+ check(sendReceiver(button(1,'feedback'))==='builds and morty','Feedback names both recipients.');
+ press(1,'feedback','Keep the window open.');
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ await ready(undo,'Undo for feedback');
+ check(state()==='Working','The item shows Working before the save.');
+ check(!row(1).getClientRects().length,'Feedback hides the item before the save.');
+ undo().click();
+ await ready(()=>state()==='Delivered' && row(1).getClientRects().length,'Delivered after Undo');
+""")
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+            self.check_studio_linked_changes(r"""
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+ await openRow(row(1));
+ await openChange(1);
+ await ready(()=>!button(1,'feedback').form.elements.feedback.readOnly && !change(1).dataset.changeSaving,'the restored form');
+ press(1,'feedback','Keep the window open.');
+ await ready(()=>[...document.querySelectorAll('[data-report-receipt] span')].some(text=>
+   text.textContent==='Sent to builds and morty. The change comes back to you with their answer.'),'the team receipt');
+ await ready(()=>change(1)?.querySelector('summary')?.textContent.includes('Your feedback is with the team.'),'the team line');
+ check(!change(1).querySelector('[aria-pressed=true]'),'Feedback selects no thumb.');
+""")
+            self.assertEqual(len(deliveries), 1)
+            for state in (list_records.ItemState.DELIVERED, list_records.ItemState.WORKING):
+                _ = the_list.update(MORTY.id, item.id, {"state": state}, source=OTHER.name)
+                self.check_studio_linked_changes(r"""
+ await refreshList();
+ await openRow(row(1));
+ await ready(()=>change(1)?.querySelector('summary'),'the change row');
+ check(!change(1).textContent.includes('Your feedback is with the team.'),'Delivery ends the team line.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_linked_changes_use_review_actions(self) -> None:
         with self.studio_linked_changes_fixture() as (item, page, status, deliveries):
             browser = self.chrome()
@@ -3217,8 +3342,9 @@ class ListPageTests(ListPageFixture):
  press(5,'feedback','Make the window label clearer.');
  await ready(()=>change(5).querySelector('.studio-change-card')?.textContent.includes('Make the window label clearer.'),
              'the saved feedback');
- check(state()==='Working' && heading()==='Changes · 1 of 5 closed' && !!button(5,'question'),
-       'Feedback keeps the change and item states.');
+ check(state()==='Working' && heading()==='Changes · 1 of 5 closed' && !!button(5,'question') &&
+       change(5).querySelector('summary').textContent.includes('Your feedback is with the team.'),
+       'Feedback gives the team the item and leaves the change open.');
  press(5,'question','Does New item also work from the Images page?');
  await ready(()=>change(5).querySelector('[data-change-exchange]'),'the saved question');
 """)

@@ -3452,7 +3452,7 @@ def review_toast_routes(item: ReviewItem, members: staff.StaffSnapshot,
     """Keep stable recipients for a retry of an unsaved choice."""
     recipients = review_action_recipients(item, members)
     if linked is not None:
-        recipients['not works'] = linked.fault_recipients
+        recipients['feedback'] = recipients['not works'] = linked.fault_recipients
     labels: dict[str, str | None] = {}
     for action, route in recipients.items():
         if action == 'later':
@@ -3645,7 +3645,7 @@ def linked_change_receivers(item: ReviewItem, members: staff.StaffSnapshot,
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     return {**review_receivers(item, members),
-            'feedback': change_browser.receiver_names(members, source.assignment.owner.showrunner_recipients),
+            'feedback': change_browser.receiver_names(members, target.fault_recipients),
             'not works': change_browser.receiver_names(members, target.fault_recipients)}
 
 
@@ -4147,10 +4147,16 @@ def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrows
 def saved_change_feedback(status: change_page.DeliveryStatus, key: str, words: str,
                           revision: str) -> review_actions.ActionFeedbackResult | None:
     """Find the saved feedback of a form that sends again. The form has a new request; the change log has the first one."""
-    index = item_changes.index()
-    if key not in index.holders:
-        return None
-    log = review_events.decode(item_changes.cells(index.items[index.holders[key]].item, key).get('Review log', ''))
+    if item_changes.moved():
+        index = item_changes.index()
+        if key not in index.holders:
+            return None
+        cells = item_changes.cells(index.items[index.holders[key]].item, key)
+    else:
+        owner, _, number = key.rpartition("/")
+        cells = next((r for r in change_review.review_rows(change_review.list_file(owner))
+                      if r["#"] == number), dict[str, str]())
+    log = review_events.decode(cells.get('Review log', ''))
     requests = [event.feedback_request_id for event in reversed(log)
                 if event.who == 'nate' and event.words.split() == ('feedback: ' + words).split()]
     confirmed: review_actions.ActionFeedbackResult | None = None
@@ -4226,7 +4232,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
                 raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
             if outcome not in linked_change_actions(shown):
                 raise question_record.AnswerRefused('Choose an action on this change.')
-            if outcome == 'not works':
+            if outcome in ('not works', 'feedback'):
                 review_actions.require_linked_fault_target(current_target)
             elif 'receiver' in fields:
                 receivers = linked_change_receivers(shown, current_members, current_target)
@@ -4240,7 +4246,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         if not isinstance(retry, review_actions.NoActionFeedbackReceipt):
             return ReviewActionSave(*retry, words_saved=True)
     if 'feedback_retry' in fields:
-        if item_changes.moved() and (saved := saved_change_feedback(status, key, words, revision)) is not None:
+        if (saved := saved_change_feedback(status, key, words, revision)) is not None:
             return ReviewActionSave(*saved, words_saved=True)
         raise question_record.AnswerRefused('No saved Review words were found.')
     item, _ = validate()
@@ -4264,7 +4270,8 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                     status: change_page.DeliveryStatus, *,
                     reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED,
                     selected: ReviewItem | None = None, request: str = "") -> ReviewActionSave:
-    scoped = request if request and review_items.moved_change(fields["row"][0]) else ""
+    scoped = request if request and (review_items.moved_change(fields["row"][0]) or
+                                     "studio_item" in fields and fields["outcome"] == ["feedback"]) else ""
     token = change_page.studio_request.set(scoped)
     try:
         return save_snapshot_action(root, snapshot, fields, status, reserve_response_delivery, selected, request)

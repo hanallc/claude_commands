@@ -6156,13 +6156,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 print(f"review-links Review delivery preparation: {error}", file=sys.stderr)
         result: dict[str, object] = {'answer':saved.answer, 'version':saved.version, 'delivery_pending':pending}
-        if 'studio_item' in fields and fields['outcome'] == ['not works'] and isinstance(action_delivery, change_page.MessageDelivery):
+        if ('studio_item' in fields and fields['outcome'][0] in ('not works', 'feedback')
+                and isinstance(action_delivery, change_page.MessageDelivery)):
             try:
                 names = change_browser.receiver_field(change_browser.receiver_names(staff.snapshot(), action_delivery.recipients))
             except staff.StaffUnreadable:
                 # The verdict is saved. The delivery must continue without the message.
                 names = ''
-            if names and fields.get('receiver') != [names]:
+            if names and (fields['outcome'] == ['feedback'] or fields.get('receiver') != [names]):
                 result['sent_to'] = names
         if isinstance(saved.detail, review_page.ConfirmedReviewDetail):
             result.update(detail_html=saved.detail.body, detail_revision=saved.detail.revision)
