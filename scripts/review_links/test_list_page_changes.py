@@ -1901,6 +1901,56 @@ class ListPageTests(ListPageFixture):
         self.save_owner_answer(item.id, "Q9")
         self.assertIn("Q9", list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
+    def test_change_reply_leaves_the_bug_report_open(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_routes(folder, {list_settings.Family.INVESTIGATIONS: list_settings.Route.MOVED})
+        request = new_item_dialog.NewItemRequest(
+            f"r1-{uuid4().hex}-bug-{MORTY.id}", new_item_dialog.SubmissionKind.BUG, MORTY.id,
+            "The filter resets.", new_item_dialog.NoEvidence())
+        saved = review_submissions.submit(request)
+        _ = the_list.update(MORTY.id, saved.id, {"owner": OWNER.id, "state": list_records.ItemState.WORKING}, source="dwight")
+        report = the_list.update(MORTY.id, saved.id, {"state": list_records.ItemState.DELIVERED,
+                                 "next_step": "Check the filter."}, source="dwight")
+        item, page, status = self.linked_change_records(report)
+        self.move_linked_changes(item, page)
+        store = list_records.item_store(MORTY.id)
+        original = store.read(item.id)
+        old = question_record.Question("Q1", (NOW - timedelta(hours=3)).isoformat(), "Old question?",
+            answer=question_record.Answer("Yes.", (NOW - timedelta(hours=2)).isoformat()))
+        verdict = list_records.ReportVerdict
+        for earlier in ((), (old,)):
+            store.write(item.id, original.fields, original.body)
+            item_changes.edit_change(page.review_list, "C1", lambda current, _key: replace(
+                current, questions=earlier, conversation=None))
+            _ = self.ask_about_backfill(item, status)
+            self.reply_to_work_question(item, "C1", "Blue.")
+            current = list_records.load(MORTY.id, item.id)
+            fields, body = store.read(item.id)
+            for action in ("answer", "read", verdict.NOT_FIXED, verdict.WORKS):
+                with self.subTest(earlier=earlier, action=action):
+                    store.write(item.id, fields, body)
+                    if action == "read":
+                        _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+                    elif isinstance(action, list_records.ReportVerdict):
+                        words = "" if action is verdict.WORKS else "The filter still resets."
+                        with patch.object(change_review, "end_row_scratch", return_value=[]):
+                            _ = the_list.check_report(MORTY.id, item.id, action, words, request="check",
+                                                      revision=current.repair_revision)
+                        if action is verdict.WORKS:
+                            _ = the_list.reopen(MORTY.id, item.id, source="nate")
+                    before = review_submissions.sent_item(saved.key)
+                    answer = "The menu lost its selection."
+                    self.assertTrue(investigation.answer_submission(saved.path, new_item_dialog.read_submission_key(saved.key),
+                                                                    answer, OTHER.id, owner=saved.owner))
+                    self.assertTrue(before.awaiting_reply)
+                    self.assertIsNone(before.answer)
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                     review_submissions.SavedAnswer(OTHER.id, answer))
+                    after = list_records.load(MORTY.id, item.id)
+                    change, = list_question_delivery.work_questions(after, "sdlc/C1")
+                    assert change.answer is not None
+                    self.assertEqual(change.answer.text, "Blue.")
+
     def test_reopened_bug_saves_a_new_question_after_a_late_answer(self) -> None:
         report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.BUG)
         item, page, status = self.linked_change_records(report)

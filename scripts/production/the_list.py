@@ -594,7 +594,7 @@ def waiting_work_questions(conversation: list_exchange.Conversation, closed: Tim
     """Only questions that nate asked after the last close can still wait."""
     return frozenset(message.local_question for message in conversation.waiting()
                      if message.local_question and message.sender is list_exchange.Nate.USER
-                     and message.request.startswith("work/")
+                     and investigation.is_work_request(message.request)
                      and (not isinstance(closed, datetime) or isinstance(message.time, datetime) and message.time > closed))
 
 
