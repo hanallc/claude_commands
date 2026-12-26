@@ -11140,6 +11140,13 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual([member.name for member in accounts.workers_to_restart(staff.snapshot(), "claude1", frozenset(restart))],
                          ["implementer"])
         self.assertEqual(accounts.workers_to_restart(staff.snapshot(), "claude1", frozenset()), ())
+        # The Accounts page waits for this answer, so one read of the run folders serves all workers.
+        with patch.object(worker_panes, "parent_run_index", wraps=worker_panes.parent_run_index) as indexed:
+            self.assertEqual(len(accounts.workers_to_restart(staff.snapshot(), "claude2", frozenset(restart))), 1)
+        indexed.assert_called_once()
+        with patch.object(pane_moves, "preview_worker", wraps=pane_moves.preview_worker) as checked:
+            _ = accounts.workers_to_restart(staff.snapshot(), "claude1", frozenset(restart), same_account=True)
+        self.assertEqual([cast(staff.StaffRow, call.args[0]).name for call in checked.call_args_list], [row.name])
         result = accounts.restart_workers(restart, "claude1", why="the default changed")
         self.assertEqual(list(result), [row.id])
         self.assertEqual(self.world.launches, [herdr.ExistingPane("w1:p1", "terminal-w1:p1")])

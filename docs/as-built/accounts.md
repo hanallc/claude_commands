@@ -1956,6 +1956,7 @@ A document job keeps its saved profile and has no member row.
 The designer and reviewer rows have no button.
 The window has the model, the effort, the accounts of the selected program and the three times: **Now**, a reset or a percent.
 It names each live session that restarts. A session with its own profile is not named and does not change.
+The window keeps the height of its opening. It opens with room for the names of the sessions, and a long list scrolls.
 **Save** does these steps:
 
 1. It saves the role default one time.
@@ -1964,7 +1965,11 @@ It names each live session that restarts. A session with its own profile is not 
    Each session stops one time and continues its conversation.
 
 The list in the window is a preview. The sessions of the role can change while the window is open.
-**Save** does not ask for a new preview.
+**Save** uses the current preview or waits for it.
+After a preview fails, a press of **Save** asks for one new preview.
+**Save** is active as soon as the choice is complete, also before the preview comes.
+A press closes the window at once and the row shows **Moving**. The move starts when the preview comes.
+If the preview fails or gives no answer in its time limit, the row shows "Not moved:" and the reason.
 A new workers account applies to all workers. A named worker with its own profile then moves to that account and keeps its profile.
 **Save** refuses only if the selected model or account is not valid at that time.
 The page, the command and a scheduled move use the same rule.
@@ -2006,6 +2011,8 @@ If Accounts cannot read the pilot data, **Next** opens the account form and show
 
 For test members, **Move to** lists the Claude and Codex destinations together.
 Search **Model** across both families and select an effort.
+The Effort list goes from least to most: low, medium, high, xhigh, max, ultra, persistent. An effort that `MODEL_EFFORTS` does not name goes to the end.
+If a new model does not have the selected effort, the window selects **high**, or the first effort if the model has no **high**.
 The model determines the family. The dialog has no **Family** field.
 With the current profile selected, choosing an account in the other family selects a profile for that family.
 For a profile change set to **Now**, the dialog disables accounts that cannot run the selected model.

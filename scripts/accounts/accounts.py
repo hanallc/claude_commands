@@ -4881,6 +4881,8 @@ class WorkerResumePreview(Protocol):
 class WorkerMoveSelection:
     selected: tuple[staff.StaffRow, ...]
     empty: tuple[staff.StaffRow, ...]
+    # The primary run of each worker that the selection read. A preview uses it again.
+    runs: Mapping[staff.StaffId, Path] = field(default_factory=lambda: {}, compare=False)
 
 
 class PaneMoves(Protocol):
@@ -5277,26 +5279,32 @@ def _worker_move_preview(pane_moves: PaneMoves, row: staff.StaffRow, record: sta
     return f"kept open: {decision.kept_open_reason}; {preview}" if decision.kept_open_reason else preview
 
 
-def workers_to_restart(record: staff.StaffSnapshot, target: str, restart: frozenset[staff.StaffId]
-                       ) -> tuple[staff.StaffRow, ...]:
-    """Select the sessions that stop and resume when these workers restart and all workers use the target."""
+def workers_to_restart(record: staff.StaffSnapshot, target: str, restart: frozenset[staff.StaffId], *,
+                       same_account: bool = False) -> tuple[staff.StaffRow, ...]:
+    """Select the sessions that stop and resume when these workers restart and all workers use the target.
+
+    With the same account, only the workers that restart are checked."""
+    from scripts.herdr import herdr
     from scripts.production import staff
 
     pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
     family = "codex" if _label_is(target, "codex") else "claude"
 
-    def resumes(row: staff.StaffRow) -> bool:
+    def resumes(row: staff.StaffRow, runs: Mapping[staff.StaffId, Path]) -> bool:
         if base_kind(row.kind) != "worker":
             return isinstance(row.home, staff.SessionHome) and codex_home_label(row.home.path) != target
         try:
-            run = pane_moves.run_for_worker(row, record)
+            run = runs[row.id] if row.id in runs else pane_moves.run_for_worker(row, record)
             decision = pane_moves.preview_worker(row, record, target, "", run, restart=row.id in restart)
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure):
             return False
         return not isinstance(decision, (IdleWorkerPaneClose, KeepWorkerStopped, SessionMoveRefused, stop_results.ClaudeUp))
 
-    selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
-    return tuple(row for row in selection.selected if resumes(row))
+    # One pane, process and run read serves every worker. The Accounts page waits for this answer.
+    with herdr.observation_snapshot(), herdr.share_codex_scan(), models_registry.share_resolver_results():
+        rows = tuple(row for row in _workers_move_rows(record, family) if not same_account or row.id in restart)
+        selection = pane_moves.select_workers(rows, record)
+        return tuple(row for row in selection.selected if resumes(row, selection.runs))
 
 
 def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -7896,9 +7904,14 @@ class NamedSession:
     in_code_mode: bool = False
 
 
-MODEL_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+MODEL_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 MODEL_ROLES = ("producers", "showrunners", "units", "workers")
 DOCUMENT_ROLES = ("designer", "reviewer")
+
+
+def effort_rank(effort: str) -> int:
+    """Place an effort from least to most, with an unknown effort at the end."""
+    return MODEL_EFFORTS.index(effort) if effort in MODEL_EFFORTS else len(MODEL_EFFORTS)
 
 
 @dataclass(frozen=True)
@@ -8964,9 +8977,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
         return isinstance(model, ObservedSessionModel) == reverse, model_name(model)
 
     def effort_order(model: SessionModel) -> int:
-        if isinstance(model, ObservedSessionModel) and model.effort in MODEL_EFFORTS:
-            return MODEL_EFFORTS.index(model.effort)
-        return len(MODEL_EFFORTS)
+        return effort_rank(model.effort if isinstance(model, ObservedSessionModel) else "")
 
     def count_cells(counts: Counter[str]) -> dict[str, list[BoardSpan]]:
         values = {key: counts[key] for key in model_roles}
