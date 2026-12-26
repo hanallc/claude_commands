@@ -966,21 +966,20 @@ def held_reservation(request: QueueRequest, *,
     With a resume_key, a grant that this process held before it execed wait.sh is used again."""
     output = admission_client.WaitOutput()
     inherited = _inherited_grant(resume_key) if resume_key else None
-    unit = ""
+    last_step: list[wire.AdmitRequest] = []
     if isinstance(request, RefreshedRequest):
         build_request = request.refresh
 
         def refresh() -> wire.AdmitRequest:
-            nonlocal unit
-            step = build_request()
-            unit = step.identity.unit
-            return step
+            last_step[:] = [build_request()]
+            return last_step[0]
 
         request = RefreshedRequest(refresh)
     # service_admit sets the service estimate timing on the output.
     reply = inherited if inherited is not None else request_place(request, output, before_check=before_check)
     if isinstance(reply, wire.Refused):
-        if reply.reason == WITHDRAWN_REASON:
+        if reply.reason == WITHDRAWN_REASON and last_step:
+            unit = last_step[0].identity.unit
             raise QueuePlaceRefused(admission_client.replaced_line(reply.reason, unit) or reply.reason)
         raise QueuePlaceRefused(reply.reason)
     if not isinstance(reply, wire.Admitted):
