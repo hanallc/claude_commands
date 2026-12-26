@@ -13451,9 +13451,13 @@ done
             initial = self.system_evidence
             if not isinstance(initial, SystemEvidence):
                 initial = read_system(plan, self.readings, self.proc, self.clock)
-            traces = (memory_trace.TraceCapture(memory_trace.TraceStore(self.state_dir / "memory_traces", self.trace_policy),
-                        self.progress_captures.root, self.boot_id, self.clock, proc=self.proc.path)
-                      if isinstance(self.trace_policy, memory_trace.MemoryTracePolicy) else self.trace_policy)
+            if isinstance(self.trace_policy, memory_trace.MemoryTracePolicy):
+                restored = (memory_trace.RestoredLocalTrace(record.reservation_id, reservation_row(record), record.trace_sampling)
+                            for record in plan.reservations if record.sidecar and record.need >= 0)
+                traces = memory_trace.TraceCapture(memory_trace.TraceStore(self.state_dir / "memory_traces", self.trace_policy),
+                    self.progress_captures.root, self.boot_id, self.clock, proc=self.proc.path, restored=restored)
+            else:
+                traces = self.trace_policy
             self.system_reader = OperatingSystemReader(plan, initial, self.readings, self.proc, self.clock,
                                                        self.reading_events, traces=traces)
             for episode, key in self.current_assignments.items():
