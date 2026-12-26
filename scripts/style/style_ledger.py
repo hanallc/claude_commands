@@ -6275,7 +6275,7 @@ class Ledger:
         at a path, and it is called again under the write lock. The plan comes before the write lock; if a row it read
         changes before the lock, the step starts again. A git failure stops before any write.
 
-        Before this step takes the write lock to build a rename, the Mac asks natedev again.
+        Before this step takes the write lock to build a rename or withdraw a finding, the Mac asks natedev again.
         If selection holds the lock, the Mac uses the answers it got just before selection took the lock.
 
         Reuse reading for the first attempt. Under the lock, read only the findings this step writes.
@@ -6323,7 +6323,7 @@ class Ledger:
             if not changed:
                 return plan
             if (isinstance(approved, SavedApprovals) and not self._connection.in_transaction
-                    and any(isinstance(item, DeclarationRenamed) for item in changed)):
+                    and any(isinstance(item, (DeclarationRenamed, DeclarationRemoved)) for item in changed)):
                 approved.ask_again()
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:

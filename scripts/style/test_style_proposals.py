@@ -4636,7 +4636,7 @@ cat "$ANSWER"
                 0, f"follow {finding.finding_id} {self.rename} {path}:4 -> {destination}:3: fn check\n"
                 + "totals: follow 1, built 0, withdraw 0, left 0, kept 0, close 0\n"))
 
-    def test_mac_follows_an_unfiled_method_after_a_built_trait_rename(self) -> None:
+    def follow_after_a_built_trait_rename(self, *, built_in_request: bool) -> None:
         with self.ledger() as ledger:
             path = "alpha/src/a.rs"
             source = ("pub trait Trait {\n    fn old(&self);\n}\n"
@@ -4664,10 +4664,15 @@ cat "$ANSWER"
             answer_fields = approved.fields
 
             def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                nonlocal answer_fields
                 if arguments[0] == "all":
                     answer = {key: live_proposals.supplied(approved)}
                 elif key in arguments:
                     answer = {key: answer_fields}
+                    if built_in_request:
+                        # Another writer approves and builds the rename after natedev read the old answer.
+                        answer_fields = approved.fields
+                        mark_built(built.finding_id)
                 else:
                     # Another writer builds the trait rename after the Mac selects its first paths.
                     mark_built(built.finding_id)
@@ -4692,10 +4697,16 @@ cat "$ANSWER"
                 with closing(sqlite3.connect(ledger.database)) as connection, connection:
                     _ = connection.execute("UPDATE held_findings SET state='filed' WHERE finding_id=?", (built.finding_id,))
                 answer_fields = unanswered
-                with mock.patch.object(ledger, "declaration_reading", new=build_after_read):
+                with mock.patch.object(ledger, "declaration_reading", new=read if built_in_request else build_after_read):
                     _ = style_proposals.run_follow(writer, style_proposals.unfiled_and_filed(ledger), dry_run=False)
             row, = ledger.named_held((finding.finding_id,))
             self.assertEqual((row.state, row.follow), (style_ledger.Unfiled(), style_ledger.FollowedDeclaration(path, 6, tip)))
+
+    def test_mac_follows_an_unfiled_method_after_a_built_trait_rename(self) -> None:
+        self.follow_after_a_built_trait_rename(built_in_request=False)
+
+    def test_mac_follows_an_unfiled_method_after_a_trait_rename_built_during_the_request(self) -> None:
+        self.follow_after_a_built_trait_rename(built_in_request=True)
 
     def test_follow_refuses_a_decision_that_another_writer_adds_after_the_plan(self) -> None:
         with self.ledger() as ledger:
