@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import fcntl
 import json
 import os
 import re
@@ -15,10 +16,10 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, cast, override
+from typing import BinaryIO, ClassVar, cast, override
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
@@ -465,7 +466,7 @@ requestAnimationFrame(() => {
 class MarionetteFirefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, profile_locks: tuple[int, ...] = ()) -> None:
         profile = root / "firefox"
         profile.mkdir()
         _ = (profile / "user.js").write_text(
@@ -475,7 +476,8 @@ class MarionetteFirefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()))
+                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()),
+                pass_fds=profile_locks)
         super().__init__(process)
         with self.stop_on_error():
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
@@ -598,28 +600,68 @@ if (origin) {
         return firefox_probe_failure(problem, self.send, self.log)
 
 
-class _SharedFirefox:
-    """Hold the one Firefox that the browser checks of this test process share."""
-
-    browser: MarionetteFirefox | None = None
+FIREFOX_PROFILE_PREFIX = "shared-test-firefox-"
 
 
-def _close_shared_firefox(browser: MarionetteFirefox, root: Path) -> None:
-    browser.close()
-    shutil.rmtree(root, ignore_errors=True)
+@contextmanager
+def firefox_profile_lock(root: Path) -> Generator[int]:
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield descriptor
+    finally:
+        os.close(descriptor)
 
 
-def shared_firefox() -> MarionetteFirefox:
+def remove_left_firefox_profiles(parent: Path) -> None:
+    """A new folder stays empty until its owner holds the lock."""
+    for root in parent.glob(FIREFOX_PROFILE_PREFIX + "*"):
+        with suppress(OSError):
+            if (root / "firefox").is_dir():
+                with firefox_profile_lock(root):
+                    shutil.rmtree(root)
+
+
+class SharedFirefox(MarionetteFirefox):
+    """Keep the profile until the browser stops. Firefox inherits the folder lock."""
+
+    current: ClassVar[SharedFirefox | None] = None
+
+    def __init__(self, parent: Path) -> None:
+        remove_left_firefox_profiles(parent)
+        self._profile: ExitStack = ExitStack()
+        # Remove the folder before releasing the lock.
+        self.profile_lock: ExitStack = self._profile.enter_context(ExitStack())
+        try:
+            folder = tempfile.TemporaryDirectory(dir=parent, prefix=FIREFOX_PROFILE_PREFIX)
+            root = Path(self._profile.enter_context(folder))
+            lock = self.profile_lock.enter_context(firefox_profile_lock(root))
+            super().__init__(root, profile_locks=(lock,))
+        except BaseException:
+            self._profile.close()
+            raise
+
+    @override
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            if self.closed:
+                self._profile.close()
+
+
+def shared_firefox() -> SharedFirefox:
     """Return the shared Firefox; start it on first use and again after a failure closed it."""
-    browser = _SharedFirefox.browser
+    browser = SharedFirefox.current
     if browser is not None and not browser.closed and browser.process.poll() is None:
         return browser
     if browser is not None:
         browser.close()
-    root = Path(tempfile.mkdtemp(prefix="review-links-firefox-"))
-    browser = MarionetteFirefox(root)
-    _ = atexit.register(_close_shared_firefox, browser, root)
-    _SharedFirefox.browser = browser
+    # Firefox syncs its storage databases during each clear. Keep them in memory where possible.
+    memory = Path("/dev/shm")
+    browser = SharedFirefox(memory if os.access(memory, os.W_OK | os.X_OK) else Path(tempfile.gettempdir()))
+    _ = atexit.register(browser.close)
+    SharedFirefox.current = browser
     return browser
 
 
