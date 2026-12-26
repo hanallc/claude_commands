@@ -6877,12 +6877,7 @@ def saved_commit_recipient(unit: str) -> duty_alert.Recipient:
     """Find the live producer of a retired unit, or the holder of the kept-branches duty."""
     from scripts.production import producer_map
 
-    members = staff.snapshot()
-    if parent := retired_units.parent_of(unit):
-        mapped = producer_map.producer_for(parent, members)
-        if isinstance(mapped, producer_map.MappedProducer) and not isinstance(mapped.producer.exited, staff.Exited):
-            return duty_alert.Recipient(mapped.producer.id)
-    return duty_alert.recipient(staff.Duty.KEPT_BRANCHES, members)
+    return producer_map.kept_branch_recipient(retired_units.parent_of(unit), staff.snapshot())
 
 
 def send_saved_commits(recipient: duty_alert.Recipient, notices: Sequence[RescueNotice]) -> None:
