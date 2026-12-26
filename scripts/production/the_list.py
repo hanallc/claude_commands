@@ -5994,6 +5994,7 @@ def _changes_after_verdict(item: ListItem, key: str, attempt: str) -> tuple[bool
 
 
 CHANGE_FEEDBACK_STEP = "The team answers your feedback."
+CHANGE_REPAIR_STEP = "The team repairs the change."
 
 
 def _return_change_to_team(item: ListItem, moment: datetime, *, next_step: str) -> ListItem:
@@ -6086,7 +6087,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
         if item.state is ItemState.CLOSED and closed:
             _save(store, replace(item, log=(*item.log, ItemChange(moment, receipt, PAGE_SOURCE))))
             return
-        step = item.next_step if step_changed else "The team repairs the change."
+        step = item.next_step if step_changed else CHANGE_REPAIR_STEP
         changed = _return_change_to_team(item, moment, next_step=step)
         log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
         if words.strip():

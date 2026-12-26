@@ -4320,7 +4320,9 @@ Words that the action does not send also keep the row. A row that stays keeps it
   The item stays Working while another press is active or if any press saves.
   Each new or refreshed copy shows the same state.
   If no press saves, the last Undo or failure restores the original item state, next step and panel section.
-  Undo keeps the item Working if **Does not work** saved on another change.
+  If **Does not work** saved on another change, Undo keeps the item Working with “The team repairs the change.”
+  Active feedback shows “The team answers your feedback.” until the save or Undo.
+  After both actions save, the last reply sets the next step until Studio reads the item again.
   If delivery fails after a save, the item stays Working and the feedback line stays visible.
   The page shows the failure and **Retry**. The box keeps the words.
   A failed save shows the reason.

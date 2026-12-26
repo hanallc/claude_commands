@@ -11514,6 +11514,7 @@ const pendingChangeVerdicts=new Map();
 const feedbackRows=new Map();
 const changeFeedbackLine=''' + json.dumps(CHANGE_FEEDBACK_LINE) + r''';
 const changeFeedbackStep=''' + json.dumps(the_list.CHANGE_FEEDBACK_STEP) + r''';
+const changeRepairStep=''' + json.dumps(the_list.CHANGE_REPAIR_STEP) + r''';
 function showFeedbackStep(row,html,sort){
  const values=JSON.parse(row.dataset.sortValues);
  row.querySelector('[data-label="Next step"]').innerHTML=html;
@@ -11521,35 +11522,33 @@ function showFeedbackStep(row,html,sort){
  row.dataset.sortValues=JSON.stringify(values);
 }
 function syncFeedbackRows(item,action,saved=false){
- if(!action.sendsFeedback) return;
+ if(!action.sendsFeedback && action.outcome!=='not works') return;
  const key=action.itemKey;
- const active=[...pendingChangeVerdicts.values()].some(press=>
-  press.itemKey===key && press.sendsFeedback && !press.undone);
+ const pending=[...pendingChangeVerdicts.values()].filter(press=>
+  press.itemKey===key && (press.sendsFeedback || press.outcome==='not works'));
+ const active=pending.some(press=>press.sendsFeedback && !press.undone);
  let group=feedbackRows.get(key);
  if(!group){
   if(!active) return;
   const {state,marks,needsMe}=item.dataset;
   const step=item.querySelector('[data-label="Next step"]').innerHTML;
   const sort=JSON.parse(item.dataset.sortValues)[6];
-  group={before:{state,marks,needsMe,step,sort},rows:new Set(),saved:false};
+  group={before:{state,marks,needsMe,step,sort},rows:new Set(),savedStep:''};
   feedbackRows.set(key,group);
  }
- group.saved ||= saved;
- if(active){
-  for(const row of [item,rowIn(content,key),...studioCopies(key)]) if(row) group.rows.add(row);
-  for(const row of group.rows){
-   row.dataset.feedbackPending='true';
+ if(saved) group.savedStep=action.sendsFeedback ? changeFeedbackStep : changeRepairStep;
+ if(!pending.length) feedbackRows.delete(key);
+ const shownStep=active ? changeFeedbackStep : group.savedStep;
+ for(const row of [item,rowIn(content,key),...studioCopies(key)]) if(row) group.rows.add(row);
+ for(const row of group.rows){
+  if(active) row.dataset.feedbackPending='true';else delete row.dataset.feedbackPending;
+  if(shownStep){
    recordDetails(row)?.querySelector('.list-field-next_step')?.setAttribute('data-feedback-pending','');
    row.dataset.needsMe='false';
-   showFeedbackStep(row,'<p>'+changeFeedbackStep+'</p>',changeFeedbackStep.toLowerCase());
+   showFeedbackStep(row,'<p>'+shownStep+'</p>',shownStep.toLowerCase());
    showListState(row,'Working',JSON.stringify(itemMarks(row.dataset).filter(mark=>mark!=='Needs me')));
-  }
- }else{
-  feedbackRows.delete(key);
-  const {state,marks,needsMe,step,sort}=group.before;
-  for(const row of group.rows){
-   delete row.dataset.feedbackPending;
-   if(group.saved) continue;
+  }else{
+   const {state,marks,needsMe,step,sort}=group.before;
    recordDetails(row)?.querySelector('.list-field-next_step')?.removeAttribute('data-feedback-pending');
    showFeedbackStep(row,step,sort);
    if(needsMe===undefined) delete row.dataset.needsMe;else row.dataset.needsMe=needsMe;
@@ -11747,7 +11746,6 @@ function bindLinkedChange(card,view){
    confirmedSave:result=>{
     refresh=true;
     saved=true;
-    if(action.outcome==='not works' && feedbackRows.has(itemKey)) feedbackRows.get(itemKey).saved=true;
     endPending();
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },

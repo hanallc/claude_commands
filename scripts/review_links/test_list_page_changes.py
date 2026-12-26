@@ -4334,22 +4334,50 @@ class ListPageTests(ListPageFixture):
  undo().click();
  await ready(()=>state()==='Delivered' && row(1).getClientRects().length,'Delivered after Undo');
  await ready(()=>!undos().length && !change(1).dataset.changeSaving,'the confirmed Undo for C1');
- await openChange(5);
- const repair=Promise.withResolvers();
- window.fetch=(url,options)=>url==='/console/studio/card' && options?.method==='POST' &&
-  new URLSearchParams(options.body).get('row')==='sdlc/C4' ? repair.promise : post(url,options);
- try{
-  thumb(4,'not works').click();
-  const pending=window.fixturePendingChange;
-  press(5,'feedback','Keep the width.');
-  await ready(undo,'Undo while the repair saves',null);
-  const finished=ready(()=>true,'the saved repair',pending);
-  repair.resolve(Response.json({answer:'not works',words_saved:true}));
-  await finished;
-  undo().click();
-  check(state()==='Working','Undo keeps the saved repair in Working.');
-  await ready(()=>!undos().length && !change(5)?.dataset.changeSaving,'the confirmed Undo after the repair');
- }finally{window.fetch=post;}
+ for(const [number,order] of [[4,'repair first'],[3,'Undo first'],[2,'repair fails']]){
+  await openRow(row(1));
+  await openChange(5);
+  const repair=Promise.withResolvers();
+  const failed=order==='repair fails';
+  window.fetch=(url,options)=>{
+   if(url==='/console/studio/card' && options?.method==='POST'){
+    const key=new URLSearchParams(options.body).get('row');
+    if(key==='sdlc/C'+number) return repair.promise;
+    if(failed && key==='sdlc/C5') return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true}));
+   }
+   return post(url,options);
+  };
+  try{
+   thumb(number,'not works').click();
+   const pending=window.fixturePendingChange;
+   press(5,'feedback','Keep the width.');
+   if(!failed) await ready(undo,'Undo while the repair saves',null);
+   await window.openCopy(row(1).dataset.key);
+   const opened=await readyLinkedItem();
+   if(failed) await ready(()=>!row(1).dataset.feedbackPending && teamLine(5),'the saved feedback',null);
+   if(order==='Undo first'){
+    undo().click();
+    await ready(()=>!undos().length && !change(5)?.dataset.changeSaving,'Undo before the repair',null);
+   }
+   const finished=ready(()=>true,'the repair reply',pending);
+   repair.resolve(failed ? Response.json({reason:'The repair failed.'},{status:400}) :
+    Response.json({answer:'not works',words_saved:true}));
+   await finished;
+   if(order==='repair first'){
+    check(step(row(1))==='The team answers your feedback.','Pending feedback keeps its step.');
+    undo().click();
+    check(state()==='Working','Undo keeps the saved repair in Working.');
+   }
+   const expected=failed ? 'The team answers your feedback.' : 'The team repairs the change.';
+   for(const shown of [row(1),opened]){
+    check(shown.dataset.state==='Working',order+' keeps Working.');
+    check(step(shown)===expected,order+' shows '+expected);
+    check(JSON.parse(shown.dataset.sortValues)[6]===expected.toLowerCase(),order+' sorts by the saved step.');
+   }
+   if(!failed) await ready(()=>!undos().length && !change(5)?.dataset.changeSaving,'the confirmed Undo after the repair');
+  }finally{window.fetch=post;close();}
+  await refreshList();
+ }
 """)
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
             self.check_studio_linked_changes(r"""
