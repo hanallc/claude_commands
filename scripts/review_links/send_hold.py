@@ -533,6 +533,8 @@ class Holds:
         self.list_stopped: bool = False
         # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
         self._picture_waits: dict[str, float] = {}
+        # Take this lock before any hold turn or capture lock.
+        self.page_copy_turn: threading.Lock = threading.Lock()
         self._page_copy_keys: dict[str, str] = {}
         self.missing_copy: Callable[[str, str], None] = unbound_page_copy
         # Each applied press with its older presses, from its hold file.
@@ -1615,7 +1617,7 @@ class Holds:
     def picture_receipt_turn(self, hold_id: str, batch: PictureBatch) -> Generator[PictureBatch]:
         """Serialize the first screenshot receipt with the alert check and the page copy."""
         if "page_copy_key" in batch:
-            with self._turn(hold_id):
+            with self.page_copy_turn, self._turn(hold_id):
                 yield self.pictures(hold_id)
         else:
             yield batch

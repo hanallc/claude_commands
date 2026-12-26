@@ -1471,7 +1471,7 @@ The server records the arrival of the page copy in the picture batch before Fire
 It keeps the key so each attempt can find the items that still need the picture.
 If Firefox fails, each item shows the reason under **Attachments**, even if the page closes.
 An empty picture without `X-No-Page-Copy` keeps that reason.
-A new attempt clears the reason only for items that still need a picture.
+The item keeps its reason during a retry. A new failure replaces the reason. A stored picture removes it.
 Only the outbox sends the picture to the item.
 If a picture arrives during an attempt, a later failure of that attempt does not affect that item.
 The worker can report a queue timeout even after the preview expires.
