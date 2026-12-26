@@ -142,9 +142,13 @@ class HookWrapperTests(InstalledFrontEndFixture):
                 answer = after_command()
                 self.assertNotIn("decision", answer)
                 self.assertNotIn("continue", answer)
-                report = str(answer["hookSpecificOutput"])
-                self.assertIn("src/held.rs", report)
-                self.assertIn("Continue your work.", report)
+                if command == "write":
+                    report = str(answer["hookSpecificOutput"])
+                    self.assertIn("src/held.rs", report)
+                    self.assertIn("Continue your work.", report)
+                else:
+                    # The session got the notice for this holder. A read gives no second notice.
+                    self.assertEqual(answer, {})
                 self.assertEqual(reservations(), held)
 
         # Two reservations of the worktree can own the next file, so cargo-berth cannot attribute it. This stop stays.

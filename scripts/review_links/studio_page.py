@@ -11,7 +11,7 @@ from random import choice
 from scripts.production import list_records
 from scripts.lib import conf
 from scripts.production import staff
-from scripts.review_links import change_page, page_frame, pause_actions, record_table
+from scripts.review_links import change_page, page_frame, pause_actions, record_table, save_fault
 
 PAGE_PATH = page_frame.STUDIO_PAGE_PATH
 TITLE = "The Studio"
@@ -389,7 +389,8 @@ if(orgSwitch && orgView){{
   let ok=true,fault=navigator.onLine===false ? 'no_network' : 'no_answer';
   try{{
    const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
-   fault='other';
+   // The Mac names this cause in its reply. A proxy gives no name.
+   if(![502,503,504].includes(response.status) || (response.headers.get('{save_fault.HEADER}') ?? fault)!==fault) fault='other';
    if(!response.ok) throw new Error('HTTP '+response.status);
    const markup=await readCompleteDetail(response);
    if(read===orgRead && !orgDrag && !orgSaves && !orgPausing && orgShown()) applyOrgChart(markup);

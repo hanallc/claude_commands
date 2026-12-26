@@ -78,6 +78,28 @@ class ItemStepTests(unittest.TestCase):
                     self.assertEqual([(e.step, e.working_count, e.started) for e in events],
                                      [(step, item.working_count, datetime.fromtimestamp(started, UTC))])
 
+    def test_publication_steps_follow_the_workflow_and_current_step(self) -> None:
+        code = self.working_item()
+        study = the_list.add(KEEPER, "Study the page", owner=RUNNER.id, source="nate",
+                             changes={"item_type": ItemType.PROPOSAL, "state": ItemState.WORKING})
+        for offset, (item, step, event, expected) in enumerate((
+                (code, WorkStep.REPORTING, "draft", WorkStep.WRITING),
+                (code, WorkStep.DESIGN, "picture", WorkStep.DESIGN),
+                (code, WorkStep.WRITING, "pass", WorkStep.WRITING),
+                (code, WorkStep.DESIGN, "picture", WorkStep.WRITING),
+                (code, WorkStep.TESTING, "gate", WorkStep.TESTING),
+                (code, WorkStep.DESIGN, "later", WorkStep.TESTING),
+                (study, WorkStep.DESIGN, "study", WorkStep.INVESTIGATING),
+                (study, WorkStep.REPORTING, "report", WorkStep.REPORTING),
+                (study, WorkStep.REPORTING, "refresh", WorkStep.REPORTING)), 1):
+            with self.subTest(event=event):
+                started = test_the_list.START + timedelta(seconds=offset)
+                self.assertEqual(item_steps.main([item.id, step.value, event, started.isoformat(), "tool", "runner"]), 0)
+                self.assertIs(shown_step(list_records.load(KEEPER, item.id)), expected)
+        for item, step, expected_id in ((code, WorkStep.DESIGN, "picture"), (study, WorkStep.REPORTING, "report")):
+            self.assertEqual([row.what.event_id for row in list_records.load(KEEPER, item.id).log
+                              if isinstance(row.what, StepStarted) and row.what.step is step], [expected_id])
+
     def test_mac_step_goes_to_natedev(self) -> None:
         item = self.working_item()
         store = list_records.item_store(KEEPER)

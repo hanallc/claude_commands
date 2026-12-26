@@ -6368,9 +6368,10 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind,
     """
     try:
         record = worktree_records.checkout_record(path)
-        if record is None:
-            return StayingWorktree("the worktree has no record from worktrees.py make")
+        gone = StayingWorktree("the checkout is gone, and no started removal of a sweep is open")
         if os.path.lexists(path):
+            if record is None:
+                return StayingWorktree("the worktree has no record from worktrees.py make")
             row = FinishedWorktree(Path(record.repo), listed_unit_folder(path), path, kind)
             if reason := worktrees.head_branch_change(path, record.branch) or WorktreeEndCheck(row).keep_reason():
                 return StayingWorktree(removal_guard.single_line(reason))
@@ -6384,10 +6385,12 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind,
                     hung.add(row.source)
                 return StayingWorktree(removal_guard.single_line(checked.reason))
         else:
+            if record is None:
+                return gone
             try:
                 started = WorktreeEnd.read(worktree_end_marker(path)).kind
             except FileNotFoundError:
-                return StayingWorktree("the checkout is gone, and no started removal of a sweep is open")
+                return gone
             if started is not kind:
                 return StayingWorktree(f"a sweep started its removal as the kind {started.value}")
         output = worktrees.output_folder(record)
@@ -7390,7 +7393,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
                          judge_all: bool = False) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
 
-    Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
+    Output is finished at once when its worktree is removed. For numbered copies, check the use stamp and target times.
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     With judge_all, judge the parts of each output, also of one with no change since its last judgment.
     A sweep after a merge ends only the finished worktrees of the merged branches. It judges no build folder.
