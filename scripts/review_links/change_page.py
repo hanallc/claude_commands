@@ -4672,6 +4672,16 @@ def read_change_recovery(status: DeliveryStatus, only: change_review.PendingVerd
     return ChangeRecovery(snapshots, frozenset(unfinished))
 
 
+def recovered_fault(key: str, intent: DeliveryIntent) -> DeliveryIntent:
+    """Keep the saved owner and use the current producer of the item that holds the change."""
+    match item_changes.holder(key), intent.recipients:
+        case list_records.ScannedListRow(keeper=keeper, item=item), (owner, *_):
+            target = LinkedChange(keeper, item.id, owner, item.producer)
+            return replace(intent, recipients=target.fault_recipients)
+        case _:
+            return intent
+
+
 def recover_pending(status: DeliveryStatus, *,
                     only: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup = change_review.NO_VERDICT_CLEANUP,
                     stopping: Callable[[], bool] = lambda: False) -> None:
@@ -4717,16 +4727,15 @@ def recover_pending(status: DeliveryStatus, *,
                         continue
                     verdict = row.get('Verdict', '')
                     if isinstance(intent := decoded.verdict, DeliveryIntent) and intent.attempt.startswith('list-'):
-                        linked_row = answer_row(ReviewPage(listing, listing, (row['#'],), ''), row['#'])
+                        page = ReviewPage(listing, listing, (row['#'],), '')
+                        linked_row = answer_row(page, row['#'])
                         verdict = change_review.linked_verdict_for_attempt(linked_row, intent.attempt)
                         if not verdict:
-                            page = ReviewPage(listing, listing, (row['#'],), '')
                             status.clear_locked(page, row['#'], decoded, 'verdict')
                             decoded = decoded.updated('verdict', NoDelivery())
                         elif not change_review.lands(verdict):
-                            holder, = list_records.scan_list_records(only_items=frozenset({linked_row[change_review.ITEM]}))
-                            target = LinkedChange(holder.keeper, holder.item.id, intent.recipients[0], holder.item.producer)
-                            decoded = decoded.updated('verdict', replace(intent, recipients=target.fault_recipients))
+                            key = item_changes.row_key(listing, row['#'])
+                            decoded = decoded.updated('verdict', recovered_fault(key, intent))
                     elif isinstance(decoded.verdict, DeliveryIntent) and not verdict:
                         row_id = row["#"]
                         current = change_review.review_snapshot(listing)
