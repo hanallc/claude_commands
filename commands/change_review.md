@@ -211,7 +211,9 @@ Change images use `change-images/` and never appear on the Mockups page.
 `| image <id>` accepts a change image id or a Mockups page id.
 An Mockups page id copies its file into `change-images/` and uses the new id in the row.
 For a pair, it copies the after image. The source stays on the Mockups page.
-The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
+The hourly sweep deletes no change picture.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list unclaimed pictures older than `change_image_unclaimed_days`.
+The default is 14 days.
 
 ## list-ready and live
 
