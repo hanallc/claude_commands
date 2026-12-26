@@ -10,7 +10,7 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, NotRequired, TypedDict, cast
 
@@ -102,7 +102,7 @@ def stop_mailbox(mailbox: str) -> list[CourierMessage]:
         if code == 0:
             try:
                 return _read_list(mailbox, output)
-            except (ValueError, LookupError, TypeError, AttributeError) as error:
+            except (ValueError, LookupError, TypeError, AttributeError, OverflowError) as error:
                 cause = f"the list of {mailbox} is not complete: {error}"
         elif code == PENDING_EXIT:
             cause = f"a delivery of {mailbox} did not end"
@@ -159,4 +159,4 @@ def _read_line(line: _WaitingLine | _OpenLine) -> CourierMessage:
         identity, sender, text = line["id"], line["from"] or _read_sender_key(line["sender_key"]), ""
     return CourierMessage(MessageState(line["kind"]), uuid.UUID(identity).hex, sender["name"],
                           sender["identity"].get("staff_id", ""), sender["identity"].get("native_id", ""),
-                          datetime.fromisoformat(fields["sent_at"]).astimezone(), fields["priority"] == "urgent", text)
+                          datetime.fromisoformat(fields["sent_at"]).astimezone(UTC), fields["priority"] == "urgent", text)

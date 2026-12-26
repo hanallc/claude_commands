@@ -26,8 +26,8 @@ import subprocess
 import sys
 import uuid
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
@@ -36,7 +36,7 @@ from typing import NamedTuple, cast
 
 from scripts.accounts import moves
 from scripts.agents import remote, stop_resume
-from scripts.lib import conf, models_registry, peer_reach
+from scripts.lib import conf, file_lock, models_registry, peer_reach
 from scripts.message import courier_move, mailbox_guard, postmaster, review_hold, send, sessions, switch_queue
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER
 from scripts.production import courier_index, staff
@@ -343,9 +343,21 @@ def _removal_step(file: str, fields: Mapping[str, object], host: str) -> str:
     return f"Read the message in {file}, then run: {command}{scope}"
 
 
+@contextmanager
+def _transfer(name: str) -> Generator[staff.StaffRow]:
+    """Resolve the lock by staff ID. Read the member again after the previous transfer ends."""
+    identity = _member(name).id
+    with file_lock.exclusive(staff.record_path().with_name(f"staff.courier.transfer-{identity}.lock")):
+        yield _member(identity)
+
+
 def start(name: str) -> str:
     """Give the mailbox to cargo-courier and return the result for the user."""
-    member = _member(name)
+    with _transfer(name) as member:
+        return _start(member)
+
+
+def _start(member: staff.StaffRow) -> str:
     _require_transferable(member)
     is_owned = member.mailbox_owner is staff.MailboxOwner.CARGO_COURIER
     if not is_owned:
@@ -414,22 +426,27 @@ def _mail_without_member(messages: list[MessageWithoutMember]) -> str:
 
 def rollback(name: str) -> str:
     """Give the mailbox back to send.py and return the result for the user."""
-    member = _member(name)
-    # cargo-courier delivers nothing from a stopped mailbox, so its mail stays there only if cargo-courier cannot give it back.
-    if _has_open_stop(member):
-        return take_back(name, needs_all=False)
-    already = "already " if member.mailbox_owner is staff.MailboxOwner.SEND_PY else ""
-    _ = staff.set_mailbox_owner(member, staff.MailboxOwner.SEND_PY)
-    return f"{member.name} ({member.id}): send.py {already}owns the mailbox\n{_mail_that_stays(member)}"
+    with _transfer(name) as member:
+        if _has_open_stop(member):
+            return _take_back(member, needs_all=False)
+        already = "already " if member.mailbox_owner is staff.MailboxOwner.SEND_PY else ""
+        _ = staff.set_mailbox_owner(member, staff.MailboxOwner.SEND_PY)
+        _ = review_hold.request_kept_delivery(member.id)
+        return f"{member.name} ({member.id}): send.py {already}owns the mailbox\n{_mail_that_stays(member)}"
 
 
-def take_back(name: str, *, needs_all: bool = True) -> str:
+def take_back(name: str) -> str:
+    with _transfer(name) as member:
+        return _take_back(member, needs_all=True)
+
+
+def _take_back(member: staff.StaffRow, *, needs_all: bool) -> str:
     """Take the waiting mail out of cargo-courier, give the mailbox back to send.py and return the result for the user.
 
     A run that stops at any line is complete after one more run. Without `needs_all`, the mail of a mailbox that cargo-courier
     cannot stop stays there, and send.py owns the mailbox of the member.
     """
-    member = _member(name)
+    _require_local_machine(member)
     stopped = _stop_mailboxes(member)
     if stopped.faults and needs_all:
         step = (f". If this fault stays, `mailbox_transfer.py rollback {member.name}` gives the mailbox to send.py without this mail"
@@ -440,14 +457,26 @@ def take_back(name: str, *, needs_all: bool = True) -> str:
     counts = Counter(message.state for message in stopped.messages)
     text = ("send.py owns the mailbox\nMessages from cargo-courier: "
             + ", ".join(f"{state}: {counts[state]}" for state in courier_move.MessageState)
-            + ". send.py delivers the waiting messages. Each sender of an uncertain message gets one notice")
+            + ". send.py delivers the waiting messages. Each uncertain or failed message gives one notice")
     if failed := [f"{uuid.UUID(message.id)} from {message.sender}" for message in stopped.messages
                   if message.state is courier_move.MessageState.FAILED]:
         text += f"\nNo program sends a failed message again: {', '.join(failed)}"
+    if uncertain := [f"{uuid.UUID(message.id)} from {message.sender}" for message in stopped.messages
+                     if message.state is courier_move.MessageState.UNCERTAIN]:
+        text += f"\nThe member can have an uncertain message, and no program sends it again: {', '.join(uncertain)}"
     if stopped.faults:
         text += (f"\nMail can stay in cargo-courier, and no program delivers it: {'; '.join(stopped.faults.values())}. "
                  + "When cargo-courier works again, "
                  + f"`mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
+    current = staff.courier_mailboxes(*staff.local_snapshot().rows)
+    try:
+        former = courier_index.waiting_conversations_without_owner(staff.record_path(), current)
+    except OSError as error:
+        former = set[str]()
+        text += f"\nThe mailboxes of former conversations are not readable, so mail can also wait there: {error}"
+    if former:
+        text += (f"\nMail stays in cargo-courier in {', '.join(sorted(former))}. "
+                 + "The owner of each of these conversations is unknown.")
     return f"{member.name} ({member.id}): {text}"
 
 
@@ -485,8 +514,8 @@ def _stop_mailboxes(member: staff.StaffRow) -> StoppedMail:
         else:
             stopped.mailboxes.append(mailbox)
     for message in stopped.messages:
-        if message.state is courier_move.MessageState.UNCERTAIN:
-            send.report_courier_unknown(member.id, message)
+        if message.state in (courier_move.MessageState.UNCERTAIN, courier_move.MessageState.FAILED):
+            send.report_courier_problem(member.id, message)
     return stopped
 
 
@@ -495,7 +524,10 @@ def _store(member: staff.StaffRow, stopped: StoppedMail) -> None:
     waiting = [message for message in stopped.messages if message.state is courier_move.MessageState.WAITING]
     with review_hold.pause_lock(member.id), send.locked():
         # A send can make the mailbox of a new conversation, and nothing stopped that one.
-        if staff.courier_mailboxes(_member(member.id)) != staff.courier_mailboxes(member):
+        current = _member(member.id)
+        if current.mailbox_owner != member.mailbox_owner:
+            raise TransferRefused(member, "the mailbox owner changed during the stop. Run the command again")
+        if staff.courier_mailboxes(current) != staff.courier_mailboxes(member):
             raise TransferRefused(member, "the session changed during the stop. Run the command again")
         send.keep_courier_mail(member.id, waiting)
         for mailbox in stopped.mailboxes:
@@ -505,7 +537,10 @@ def _store(member: staff.StaffRow, stopped: StoppedMail) -> None:
 
 def _mail_that_stays(member: staff.StaffRow) -> str:
     """Tell how a person finds the mail that cargo-courier still has. It has no command that lists waiting mail."""
-    mailboxes = staff.courier_mailboxes(member)
+    taken = courier_index.find_taken(staff.record_path())
+    mailboxes = [name for name in staff.courier_mailboxes(member) if name not in taken]
+    if not mailboxes:
+        return "send.py has the mail that waited in cargo-courier, and delivers it"
     folders = " and ".join(str(courier_index.pending_folder(name)) for name in mailboxes)
     wakes = "; ".join(shlex.join(["cargo-courier", "wake", "--mailbox", name]) for name in mailboxes)
     return ("Mail that is already in cargo-courier stays there. cargo-courier delivers it when the member is active and the route is "
@@ -527,11 +562,15 @@ def _require_transferable(member: staff.StaffRow) -> None:
         raise TransferRefused(member, "the row is a worker")
     if isinstance(member.mailbox_owner, staff.UnknownMailboxOwner):
         raise TransferRefused(member, mailbox_guard.owner_fault(member.mailbox_owner))
+    _require_local_machine(member)
+
+
+def _require_local_machine(member: staff.StaffRow) -> None:
     machine = staff.member_machine(member)
     if not machine:
         raise TransferRefused(member, "the row names no machine")
     if not staff.same_worktree_host(machine, remote.local_machine()):
-        raise TransferRefused(member, f"the member is on another machine: {machine}")
+        raise TransferRefused(member, f"the member is on another machine: {machine}. Run the command on {machine}")
 
 
 def _resume_step(member: staff.StaffRow) -> str:
