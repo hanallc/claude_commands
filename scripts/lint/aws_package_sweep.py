@@ -22,9 +22,9 @@ KEY = re.compile("[0-9a-f]{64}")
 
 
 def cache_folder() -> Path:
-    from scripts.aws_target.gpu_size_trial import trial_target
+    from scripts.aws_target.config import gpu_trial_target
 
-    return build_folders.build_folder_path(trial_target("closure-cache"))
+    return build_folders.build_folder_path(gpu_trial_target("closure-cache"))
 
 
 @contextmanager

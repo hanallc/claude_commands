@@ -756,14 +756,9 @@ def _trial_entry(folder: Path, path: Path) -> Path:
     return path
 
 
-def trial_target(name: str) -> build_folders.BuildFolderSpec:
-    return build_folders.BuildFolderSpec(kind='target', parent=aws_config.gpu_trial_build_folder(),
-                                        purpose=name, suffix_length=0)
-
-
 def trial_input_folder(folder: Path, record: Mapping[str, object]) -> Path:
     if record.get('schema') == 3:
-        return build_folders.build_folder_path(trial_target('trial-' + folder.name))
+        return build_folders.build_folder_path(aws_config.gpu_trial_target('trial-' + folder.name))
     return folder
 
 
@@ -987,7 +982,7 @@ def is_cached_closure(folder: Path, inputs: Path, status: os.stat_result) -> boo
     cache = folder.parent / CLOSURE_CACHE
     try:
         if inputs != folder:
-            cache = build_folders.build_folder_path(trial_target('closure-cache'))
+            cache = build_folders.build_folder_path(aws_config.gpu_trial_target('closure-cache'))
         closure = read_json(folder / 'closure.json')
         paths = string_list(closure['export_paths'] if 'export_paths' in closure else closure['roots'])
         entry = cache / closure_root_key(paths)
@@ -1113,7 +1108,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
         resolved = checked(['git', 'rev-parse', '--verify', commit + '^{commit}'], repo)
         if not re.fullmatch('[0-9a-f]{40}', resolved):
             raise ValueError('The trial needs a resolved Git commit')
-        with build_folders.leased_build_folder(trial_target('trial-' + folder.name)) as inputs:
+        with build_folders.leased_build_folder(aws_config.gpu_trial_target('trial-' + folder.name)) as inputs:
             build_folders.mark_folder_use(inputs)
             source = export_source(repo, resolved, inputs)
             nextest = isinstance(mode, HanaGpuRequest)
@@ -1355,7 +1350,7 @@ def cache_closure_export(folder: Path, nix_store: str, export_paths: Sequence[st
     with control_lock(state), ExitStack() as lease:
         cache = state
         if work != folder:
-            cache = lease.enter_context(build_folders.leased_build_folder(trial_target('closure-cache')))
+            cache = lease.enter_context(build_folders.leased_build_folder(aws_config.gpu_trial_target('closure-cache')))
             build_folders.mark_folder_use(cache)
         entry = cache / closure_root_key(export_paths)
         present = os.path.lexists(entry)
@@ -1603,7 +1598,7 @@ def prepare_worker_locked(folder: Path) -> None:
     folder = host_trial_folder(folder)
     request = read_json(folder / 'request.json')
     inputs = (folder if (folder / 'source').is_dir()
-              else build_folders.build_folder_path(trial_target('trial-' + folder.name)))
+              else build_folders.build_folder_path(aws_config.gpu_trial_target('trial-' + folder.name)))
     repo, commit = Path(str(request['repo'])), str(request['commit'])
     tools = {name: str(path) for name, path in mapping(request['tools']).items()}
     environment = trial_environment()
@@ -3076,7 +3071,7 @@ def shared_inputs_cover_stop(online: dict[str, object], stop_at: int) -> bool:
 def trial_upload_folder(folder: Path, inputs: Path, prefix: str) -> Generator[Path]:
     with ExitStack() as lease:
         if inputs != folder:
-            spec = trial_target('trial-' + folder.name)
+            spec = aws_config.gpu_trial_target('trial-' + folder.name)
             scope = (build_folders.leased_build_folder(spec) if os.path.lexists(inputs)
                      else build_folders.temporary_build_folder(spec))
             inputs = lease.enter_context(scope)
@@ -5843,7 +5838,7 @@ def remove_unstarted_inputs(folder: Path, *, require_manifest: bool = False) -> 
     except FileNotFoundError:
         if require_manifest:
             return
-        inputs = build_folders.build_folder_path(trial_target('trial-' + folder.name))
+        inputs = build_folders.build_folder_path(aws_config.gpu_trial_target('trial-' + folder.name))
         if os.path.lexists(inputs) and not build_folders.remove_build_folder(inputs, repair_access=True):
             raise OSError(f'Could not remove GPU trial inputs at {inputs}')
         return

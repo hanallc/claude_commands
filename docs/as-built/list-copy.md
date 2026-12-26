@@ -65,7 +65,7 @@ The copy reads its private staff file once. It includes each local showrunner's 
 Paused and exited showrunners count. The copy skips producer folders and documents on other machines.
 It skips documents that another store holds. A missing document or a nested store stops the copy.
 The proof checks the real document paths for the marker of the run.
-The copy leaves out each credential and the reply key. The server of the copy makes its own key.
+The copy leaves out each credential and an old reply key file.
 Each `checkout.<name>` row names one main Git checkout.
 Before the box starts, `production_merge_git` reads the **Merge checkout** field and the real Git branch.
 The box creates each empty main checkout and adds each distinct merge worktree once on its branch.

@@ -462,6 +462,35 @@ class ClaimComparisons(LedgerTestCase):
             "decide-claim-staff-tree", "decide-claim-branch", "decide-claim-live", "decide-claim-release-peer",
             "decide-claim-release-match", "decide-claim-release-next"))
 
+    def test_the_mac_keeps_the_claim_of_a_ticket_that_moved_after_the_first_staff_read(self) -> None:
+        seed = self.queued()
+        seed.ticket_assign("1", "main")
+        seed.ticket_add("2", ticket_owner_id("modules"), "read", "names", "crates/beta",
+                        [self.sources[2]], [self.rule("peer")])
+        _ = self.git("branch", "peer")
+        seed.ticket_assign("2", "peer")
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET state='merged' WHERE id='1'")
+            _ = db.execute("DELETE FROM ticket_berth_worktrees WHERE ticket='2'")
+            _ = db.execute("CREATE TABLE ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT, worktree TEXT)")
+            _ = db.execute("INSERT INTO ticket_berth_releases VALUES (?, '1', ?)", (CLAIM, str(self.repo.resolve())))
+        record = staff.snapshot()
+        unit = ticket_owner_id("modules")
+
+        def record_with(folder: Path) -> staff.StaffSnapshot:
+            tree = staff.PresentWorktree("natedev", folder)
+            return replace(record, rows=tuple(replace(row, worktree=tree) if row.id == unit else row for row in record.rows))
+
+        with (closing(style_ledger.open_ledger(self.repo)) as ledger, mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", side_effect=[record_with(self.root), record_with(self.repo.resolve())]) as reads,
+              mock.patch.object(phase_reservation, "phase_claim_holders", return_value={}),
+              mock.patch.object(ledger, "_release_berth_claim",
+                                return_value=style_ledger.HeldReservationRelease("released", False)) as release):
+            _ = ledger.staff_resolver()
+            self.assertEqual(ledger.release_merged_reservations(), ())
+        self.assertEqual(reads.call_count, 2)
+        release.assert_not_called()
+
     def test_phase_exclusions(self) -> None:
         seed = self.queued()
         seed.ticket_assign("1", "main")

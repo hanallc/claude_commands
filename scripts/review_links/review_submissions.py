@@ -310,10 +310,6 @@ class SavedSubmission(NativeSubmissionDestination):
     def awaiting_reply(self) -> bool:
         return _awaiting_reply(self.record)
 
-    @property
-    def reply_token(self) -> str:
-        return self.details.reply_token if self.awaiting_reply else ""
-
 
 def _awaiting_reply(record: NativeSubmittedRecord) -> bool:
     match record:
@@ -2080,8 +2076,12 @@ def _file_question_in_owner_store(recipient: staff.StaffRow, title: str, members
     record = update_registration.QuestionRecord(path, owner, owner, item, "open")
     with staff.supplied_snapshot(members), update_registration.outstanding_lock(
             update_registration.outstanding_path_for_owner(owner)):
-        return update_registration._file_question(  # pyright: ignore[reportPrivateUsage]
-            record, outgoing.before_write, reply_proof=outgoing.details.reply_proof)
+        return update_registration._file_question(record, outgoing.before_write)  # pyright: ignore[reportPrivateUsage]
+
+
+def answer_reason(name: str) -> str:
+    """Return the waiting reason that New item saves for what nate sent."""
+    return f"{name} answers this"
 
 
 def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
@@ -2090,7 +2090,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: 
           route: ListFilingRoute | NoListFiling,
           *, moved_question: bool = False) -> NativeSubmittedRecord:
     title = title_for_kind(kind, words)
-    why = f"{recipient.name} answers this"
+    why = answer_reason(recipient.name)
     match kind:
         case SubmissionKind.QUESTION:
             outgoing = update_registration.QuestionFromReview(words, why, details, before_write)
@@ -2999,10 +2999,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 raise OSError(f"Cannot file {request_id} on the List: {route.reason}")
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
-            proof = reply_tokens.mint()
             details = ReviewSubmission(request_id, payload_hash, evidence, images,
                                        page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
-                                       reply_proof=proof, notice=notice, assignment=request.assignment,
+                                       notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
             destinations: list[NativeSubmissionDestination] = []
             staging_started = False
@@ -3160,60 +3159,111 @@ def _located_reply(key: str) -> LocatedSubmission:
     address = _request_address(scoped.kind, scoped.recipient_id, scoped.request_id)
     located = locate_native_submission(address, _request_hint(address))
     if not isinstance(located, LocatedSubmission) or located.destination.id != scoped.item_id:
-        raise reply_tokens.UnavailableReplyToken("Cannot find the note for this reply token.")
+        raise reply_tokens.UnavailableReplyWait("Cannot find the note for this item.")
     return located
 
 
 @dataclass(frozen=True)
-class QuestionReply:
-    """The first agent that can answer a New item question, and its answer command. It has no reply code."""
-    receiver: staff.StaffId
+class SavedAnswer:
+    """The newest answer of an agent to a New item, with its real author."""
+    sender: staff.StaffId
+    words: str
+
+
+@dataclass(frozen=True)
+class SentItem:
+    """What the native record says about the answer of a New item.
+
+    Nate opens the first wait with the New item. Each follow-up of nate on its card opens the next wait.
+    A Proposal has only the day when nate sent it.
+    The asked agent is the assignee that nate chose, or else the owner.
+    """
+    owner: staff.StaffId
+    asked: staff.StaffId
+    filed: str
+    filed_day: str
+    awaiting_reply: bool
+    answer: SavedAnswer | None
+    record_key: str
+    wait: int
+    reply_hash: str
+
+
+def sent_item(key: str) -> SentItem:
+    """Read the owner, the wait and the newest answer of a New item, on the List or in its source store."""
+    located = _located_reply(key)
+    record, owner = located.record, located.destination.owner
+    filed = filed_day = record_key = ""
+    match record:
+        case update_registration.QuestionRecord():
+            log = review_events.decode(record.item.get("review_log", ""))
+        case Issue():
+            log, filed_day = proposal_issue.review_log(record), record.value("date_created")
+            record_key = cast(Callable[[Issue], str], import_module("scripts.review_links.review_items").proposal_key)(record)
+        case investigation.Investigation():
+            log, filed, record_key = record.log, record.filed, investigation.investigation_record_key(record)
+    answer = next((SavedAnswer(staff.StaffId(event.who), event.words.removeprefix("Answer: "))
+                   for event in reversed(log) if event.words.startswith("Answer: ")), None)
+    if answer is None and isinstance(record, investigation.Investigation) and record.answered:
+        answer = SavedAnswer(owner, record.answer)
+    follow_ups = sum(event.who == "nate" and event.words.startswith("question: ") for event in log)
+    asked = new_item_dialog.asked_agent(located.details.assignment, owner)
+    return SentItem(owner, asked, filed, filed_day, _awaiting_reply(record), answer, record_key, 1 + follow_ups, located.details.reply_token_sha256)
+
+
+def list_place(key: str) -> tuple[staff.StaffId, str] | None:
+    """Return the List producer and the item ID of a New item. With no active List producer it has no List item."""
+    located = _located_reply(key)
+    return record_place(located.destination.path, located.record, located.details)
+
+
+def record_place(path: Path, record: NativeSubmittedRecord, details: ReviewSubmission) -> tuple[staff.StaffId, str] | None:
+    """Return the List producer and the item ID of the native record of a New item."""
+    if isinstance(record, update_registration.QuestionRecord):
+        if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
+            return None
+        return list_records.question_store(path).owner, list_records.load_question_item(path).id
+    if isinstance(record, investigation.Investigation):
+        place = record.list_destination
+    elif proposal_issue.on_list(path):
+        row = proposal_issue.list_row(path)
+        return row.keeper, row.item.id
+    else:
+        reservation = cast(Callable[[Path], object], import_module("scripts.production.the_list").review_reservation)
+        place = reservation(list_filing_reservation(details))
+    return (place.keeper, f"L{place.number}") if isinstance(place, list_destination.ListDestination) else None
+
+
+@dataclass(frozen=True)
+class ListReply:
+    """The agents that can answer a New item on the List, in order, and its answer command. No open wait gives no command.
+
+    The guide tells how to answer a Bug, an Investigation or a Proposal.
+    """
+    route: tuple[staff.StaffId, ...]
     command: str
+    guide: str
+
+    @property
+    def receiver(self) -> staff.StaffId:
+        return self.route[0]
+
+    @property
+    def text(self) -> str:
+        """Return the end of a message to an agent on the route. The command stays last."""
+        return "\n".join(line for line in (self.guide, self.command) if line)
 
 
-def list_question_reply(key: str) -> QuestionReply | None:
-    """Return the reply of a question that waits on the List. Each other item type keeps its reply code."""
-    if read_submission_key(key).kind is not SubmissionKind.QUESTION:
-        return None
-    path = _located_reply(key).destination.path
-    # With no active List producer the question has no List item, so the answer command cannot find it.
-    if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
-        return None
-    newest_reply = cast(Callable[[Path], tuple[staff.StaffId, str] | None],
-                        import_module("scripts.production.the_list").newest_question_reply)
-    found = newest_reply(path)
-    return QuestionReply(*found) if found is not None else None
+def list_reply(key: str) -> ListReply | None:
+    """Return the reply of a New item on the List. Return None when it has no List item."""
+    reply = cast(Callable[[str], tuple[tuple[staff.StaffId, ...], str, str] | None],
+                 import_module("scripts.production.the_list").sent_item_reply)(key)
+    return ListReply(*reply) if reply is not None else None
 
 
-def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
-    """Get the proof of the current native note."""
-    proof = _located_reply(key).details.reply_proof
-    if not isinstance(proof, reply_tokens.ReplyTokenProof):
-        raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
-    return proof
-
-
-def renew_legacy_reply(located: LocatedSubmission) -> SavedSubmission:
-    """Give a waiting legacy item a new proof while the caller holds its recipient locks."""
-    saved = located.saved()
-    if not saved.awaiting_reply or not isinstance(saved.details.reply_proof, reply_tokens.LegacyReplyProof):
-        return saved
-    target = located.destination
-    lock = (update_registration.wrap_question_locks(target.owner) if target.kind == SubmissionKind.QUESTION
-            else proposal_issue.issue_lock(target.path) if target.kind == SubmissionKind.PROPOSAL
-            else nullcontext())
-    with lock:
-        current = _read_native_submission(target.address, target.path, target.owner)
-        if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
-            raise reply_tokens.UnavailableReplyToken("Cannot find the note for this reply token.")
-        if _awaiting_reply(current.record) and isinstance(current.details.reply_proof, reply_tokens.LegacyReplyProof):
-            identity = current.details.proof_identity(target.id)
-            with reply_proofs.publishing(identity, reply_proofs.NoteProof(reply=reply_tokens.mint())):
-                pass
-            current = _read_native_submission(target.address, target.path, target.owner)
-            if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
-                raise reply_tokens.UnavailableReplyToken("Cannot read the renewed reply proof.")
-        return replace(saved, path=target.path, owner=target.owner, record=current.record, details=current.details)
+def current_reply_details(key: str) -> ReviewSubmission:
+    """Get the current wait of a New item from its native note."""
+    return _located_reply(key).details
 
 
 def attach_picture(scoped: ScopedSubmissionKey, number: int, source: Path) -> None:
@@ -3536,8 +3586,12 @@ def sent_question_path(scoped: ScopedSubmissionKey, members: staff.StaffSnapshot
         yield located.destination.path
 
 
-def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapshot | None = None) -> bool:
-    """Apply the scoped reply to the native record."""
+def answer(key: str, words: str, answerer: staff.StaffId, *, members: staff.StaffSnapshot | None = None,
+           wait: int | None = None) -> bool:
+    """Save the answer in the native record with its real author. the_list checks that this agent can answer.
+
+    With a wait number, a follow-up that opens a new wait before the save refuses the answer.
+    """
     scoped = read_submission_key(key)
     words = read_words(words.strip(), "Answer")
     try:
@@ -3546,13 +3600,15 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
             owner = located.destination.owner
         match scoped.kind:
             case SubmissionKind.QUESTION:
-                save = update_registration.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
+                save = update_registration.prepare_submission_reply(path, scoped, words, answerer, owner=owner)
             case SubmissionKind.PROPOSAL:
-                save = proposal_issue.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
+                save = proposal_issue.prepare_submission_reply(path, scoped, words, answerer, owner=owner)
             case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
-                save = investigation.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
-        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(reply_token)))
-        with exclusive(question_record.lock_path(path, reference)), scoped_submission(scoped, members=members) as current:
+                save = investigation.prepare_submission_reply(path, scoped, words, answerer, owner=owner)
+        # The save refuses a record that changed after its preparation, so this read covers the time before it.
+        if wait is not None and sent_item(key).wait != wait:
+            raise SubmissionError("The selected item changed.")
+        with exclusive(question_record.lock_path(path, scoped.request_id)), scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()
@@ -3630,6 +3686,12 @@ def _proof_move_header(path: Path) -> Issue:
     if legacy and not header.closing:
         raise reply_proofs.ProofMoveRefusal("The Review note has no closing header fence.")
     return issue if legacy else Issue(path, {})
+
+
+def reply_proof_waits_for_move(saved: SavedSubmission) -> bool:
+    """Tell whether the note still holds the proof of an old wait that the proof store does not have."""
+    return (isinstance(saved.details.reply_proof, reply_tokens.MissingReplyProof)
+            and bool(_proof_move_header(saved.path).fields))
 
 
 def _require_legacy_transfers_finished(root: Path) -> None:

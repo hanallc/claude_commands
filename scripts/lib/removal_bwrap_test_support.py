@@ -21,6 +21,7 @@ from typing import override
 from unittest import mock
 
 from scripts.lib import build_folders, conf, conf_fixture, prompt_ledger, removal_approval, removal_proof
+from scripts.lib.python_startup import sitecustomize
 from scripts.worktree.worktree_links import project_folder
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
@@ -374,14 +375,18 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
 
     def python(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         """Run one Python command in the platform sandbox."""
-        return self.run(str(Path(sys.executable).resolve()), "-B", *arguments)
+        # Direct Python skips the startup hook. Its children can run a live tmp sweep.
+        return self.run(str(Path(sys.executable).resolve()), "-B", *arguments, use_cache=False)
 
     def script(self, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         """Run the installed script command with the checkout copy."""
         checkout = self.checkout if sys.platform == "darwin" else LINUX_CHECKOUT
-        return self.run(str(checkout / "scripts/lib/py"), str(checkout / script), *arguments)
+        # The tmp sweep must never list old entries from the caller's cache. These options also start it.
+        sweeps_tmp = Path(script).name == "tmp_sweep.py" or not {"--all-machines", "--floor-only"}.isdisjoint(arguments)
+        return self.run(str(checkout / "scripts/lib/py"), str(checkout / script), *arguments,
+                        use_cache=not sweeps_tmp)
 
-    def run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def run(self, *arguments: str, use_cache: bool = True) -> subprocess.CompletedProcess[str]:
         git = shutil.which("git")
         if git is None:
             raise AssertionError("removal proof requires git on PATH")
@@ -415,6 +420,13 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
         command = [bubblewrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/",
                    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run/user",
                    "--hostname", "natedev", "--clearenv"]
+        if use_cache:
+            root = sitecustomize.dataclass_code_root()
+            if sitecustomize.dataclass_code_usable(root, os.getuid()):
+                cache = "/run/user/dataclass-code"
+                command.extend(("--ro-bind", root, cache))
+                del env["CLAUDE_DISABLE_DATACLASS_CODE_CACHE"]
+                env[sitecustomize.DATACLASS_CODE_ROOT_ENV] = cache
         for location in LINUX_PRIVATE_PATHS:
             folder = self.host_path(location)
             folder.mkdir(parents=True, exist_ok=True)
