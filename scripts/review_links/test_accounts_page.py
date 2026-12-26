@@ -7748,6 +7748,9 @@ window.fetch=async(path,options)=>{
 (async()=>{
  const failures=[];
  try{
+  frameElement.style.width='1440px';
+  document.querySelector('[data-profile-resets]').dataset.profileResets=JSON.stringify(
+   Object.fromEntries(['claude1','claude2','codex1'].map(name=>[name,['reset','Mon 12-28 13:00 +07']])));
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   document.querySelector('[data-pilot-role=producer] [data-move-profile-entry=role]').click();
   const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
@@ -7758,6 +7761,8 @@ window.fetch=async(path,options)=>{
   const starts=[left(range),left(radios[1].nextElementSibling),left(field('.move-when')),left(field('.move-measures'))];
   if(new Set(radios.map(left)).size!==1) failures.push('Radio positions '+radios.map(left));
   if(new Set(starts).size!==1) failures.push('Text positions '+starts);
+  const heights=radios.slice(0,2).map(radio=>radio.closest('.move-choice').offsetHeight);
+  if(new Set(heights).size!==1) failures.push('The reset time uses a second line '+heights+' '+radios[1].closest('.move-choice').textContent);
   const head=field('.move-head').getBoundingClientRect();
   for(const name of ['target','when']){
    const row=field('[name='+name+']:checked').closest('.move-choice').getBoundingClientRect();
