@@ -347,7 +347,7 @@ class RecordedUnitNameProofTests(unittest.TestCase):
         self.assertIn(f"the lint copy {yard}/linked/package/.verify-lint-copy holds changes "
                       + "that are in no other place: outside", printed)
         self.assertTrue(sandbox.host_path(sandbox.home / "worktrees/proof/yard/linked").is_dir())
-        link = sandbox.host_path(yard / "linked/package/.verify-lint-copy/tree/outside")
+        link = sandbox.host_path(yard / "linked/package/.verify-lint-copy/tree") / "outside"
         neighbor = yard / "other/package/verify-lint-copy/tree"
         self.assertEqual(link.readlink(), neighbor)
         self.assertEqual(sandbox.host_path(neighbor / "code.txt").read_text(), "neighbor fix")
