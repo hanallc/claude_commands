@@ -82,6 +82,7 @@ class NativeQuestionTests(unittest.TestCase):
                 item, = (row for row in the_list.records(keeper)
                          if row.native_question == r.NativeQuestionItem(r.QuestionItemKind.TO_NATE, key))
                 self.assertEqual((item.state, item.marks), (r.ItemState.WORKING, {r.ItemMark.NEEDS_ME}))
+                self.assertEqual([entry.source for entry in item.log], [sources.ASKER.id] * 3)
                 self.assertIs(r.shown_step(item), r.NoStep.ABSENT)
                 self.assertEqual(the_list.late_reason(item, START), "")
                 with self.assertRaisesRegex(r.ListError, "You cannot set a question's state directly"):
@@ -119,6 +120,7 @@ class NativeQuestionTests(unittest.TestCase):
         retry = replace(prompt, exchange_id="refusal:2", answer=list_exchange.QuestionWithoutAnswer.OPEN)
         reopened = file(prompt, retry)
         self.assertEqual((reopened.state, reopened.marks), (r.ItemState.WORKING, {r.ItemMark.NEEDS_ME}))
+        self.assertEqual([entry.source for entry in reopened.log[-2:]], [sources.ASKER.id] * 2)
         ask = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "How long?", sources.SECOND_ASK, list_exchange.Nate.USER,
             sources.ASKER.id, list_exchange.QuestionWithoutAnswer.OPEN)
@@ -135,10 +137,27 @@ class NativeQuestionTests(unittest.TestCase):
         pending = update_registration.QuestionRecord(private.path("L1"), sources.OWNER.id, sources.ASKER.id,
             {"text": "Select a runner", "question": "Which runner?", "since": sources.FILED,
              "asked_by": sources.ASKER.id, "review_id": "Q1"}, "open")
+        public = replace(pending, path=the_list.allocate_question(sources.ASKER.id, members),
+                         item={**pending.item, "review_id": "Q2"})
+        answer_sources.create_question(public, members)
         answer_sources.create_question(pending, members)
         original = r.load_question_item(pending.path)
         self.assertIs(original.state, r.ItemState.WORKING)
         the_list.allocate_saved_question(pending, members)
+        allocated, = (row for row in the_list.records(keeper) if row.native_question == original.native_question)
+        offline = staff.StaffSnapshot((replace(sources.ASKER, name="nate via Studio"), sources.OWNER))
+        delayed = replace(pending, path=private.path("L2"), item={**pending.item, "review_id": "Q3"})
+        answer_sources.create_question(delayed, offline)
+        waiting = r.load_question_item(delayed.path)
+        self.assertIs(waiting.state, r.ItemState.NEW)
+        the_list.allocate_saved_question(delayed, members)
+        published, = (row for row in the_list.records(keeper) if row.native_question == waiting.native_question)
+        self.assertIs(published.state, r.ItemState.WORKING)
+        saved = r.load_question_item(public.path)
+        for stage, question in (("public", saved), ("private", original), ("allocated", allocated),
+                                ("published", published)):
+            with self.subTest(stage=stage):
+                self.assertEqual([entry.source for entry in question.log], [sources.ASKER.id] * 3)
         # Restore the private copy as if the link write stopped after the public save.
         conversation = original.conversation
         assert conversation is not None
