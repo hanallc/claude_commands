@@ -221,7 +221,8 @@ A commit permits removal if any of these conditions applies.
 
 - `origin/main` contains the commit or Git proves equal changes on `origin/main`.
 - A shared ref holds the commit. This includes local branches, origin branches, tags and rescue refs.
-  The check ignores `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes those refs with the copy.
+  The check ignores refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
+  It also ignores refs under `refs/mac-linux` because each transfer deletes its refs when it ends.
 - The owner names the commit with `copies.py remove --copy <path> --not-needed <full hash> ...`.
   The hash of a commit does not discard its ancestors. The sweep supplies no hashes.
 

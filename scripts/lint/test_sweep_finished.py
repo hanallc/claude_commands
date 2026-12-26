@@ -3404,14 +3404,14 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 with mock.patch.object(sweep, "send_sweep_keep") as send:
                     status, printed = self.run_sweep("remove")
                 self.assertEqual(status, 0, printed)
-                reason = (finished_worktrees.WorktreeKeepReason.IGNORED_FILES if case == "ignored"
-                          else finished_worktrees.WorktreeKeepReason.DIRTY)
-                self.assertIn(f"kept {str(path)!r}: {reason.value}", printed)
+                reason = ("the worktree has ignored files that no build or tool makes again" if case == "ignored"
+                          else "the worktree has tracked or untracked changes")
+                self.assertIn(f"kept {str(path)!r}: {reason}", printed)
                 self.assertNotIn(f"listed for removal: {path}", printed)
                 if autostash:
                     _ = git(path, "stash", "apply", marker.read_text().strip())
                 self.assertEqual((path / name).read_text(), "unsaved work\n")
-                send.assert_called_once_with(((path, reason.value),), mock.ANY)
+                send.assert_called_once_with(((path, reason),), mock.ANY)
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_a_lint_copy_stays(self) -> None:
@@ -3442,17 +3442,19 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_commits_outside_main_stays(self) -> None:
-        path = self.idle_copy(1)
-        _ = (path / "source.txt").write_text("unpublished work\n")
-        head = commit_repository(path, "Save unpublished work")
-        with mock.patch.object(sweep, "send_sweep_keep") as send:
-            status, printed = self.run_sweep("remove")
-        self.assertEqual(status, 0, printed)
-        reason = finished_worktrees.WorktreeKeepReason.OWN_COMMITS.value
-        self.assertIn(f"kept {str(path)!r}: {reason}: {head[:12]}; owner: unit; ", printed)
-        send.assert_called_once_with(((path, reason),), mock.ANY)
-        self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
-        self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
+        for number, ref in enumerate(("", "refs/mac-linux/run/target"), 1):
+            with self.subTest(ref=ref):
+                path, head = self.unpublished_copy(number)
+                if ref:
+                    _ = worktree_records.git(self.source, "update-ref", ref, head)
+                with mock.patch.object(sweep, "send_sweep_keep") as send:
+                    status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 0, printed)
+                reason = finished_worktrees.WorktreeKeepReason.OWN_COMMITS.value
+                self.assertIn(f"kept {str(path)!r}: {reason}: {head[:12]}; owner: unit; ", printed)
+                send.assert_called_once_with(((path, reason),), mock.ANY)
+                self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
+                self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_whose_checkout_alone_names_a_commit_stays(self) -> None:

@@ -437,7 +437,8 @@ It checks the copy lease before it asks Git about unsaved work.
 The checks for leases, locks, mounts, keep files, staff homes, borrowers and processes still apply.
 A build folder or a numbered copy that holds a lint copy stays.
 A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
-Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
+The sweep removes a copy of an active unit only if its commits pass the check in `copies.md`.
+If HEAD fails that check for a retired unit, the sweep can still remove the copy after it saves HEAD.
 The list and the dry run show the commit count and the proposed ref.
 Before the first removal, the sweep saves each tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
 It checks the ref and all reachable objects. It checks HEAD, the checkout and the retirement again under the removal locks.

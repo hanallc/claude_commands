@@ -290,8 +290,8 @@ class ReflogCheck:
 
 
 _COMMIT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-# These refs belong to one worktree, so they go with the copy.
-_WORKTREE_REFS = ("refs/bisect/*", "refs/worktree/*", "refs/rewritten/*")
+# Git removes these refs with the copy, or the transfer deletes them when it ends.
+_TEMPORARY_REFS = ("refs/bisect/*", "refs/worktree/*", "refs/rewritten/*", "refs/mac-linux/*")
 
 
 def _head_reflog_commits(registration: int) -> list[str]:
@@ -341,7 +341,7 @@ def _copy_commits(checkout: git_files.HeldGitCheckout, child: git_files.GitChild
         listed = subprocess.run(
             [*command, "rev-list", "--single-worktree", "--topo-order", "--no-commit-header", "--encoding=UTF-8",
              "--format=%H%x09%P%x09%cI%x09%s", *sorted(logged | outside_heads), "--not",
-             *(f"--exclude={name}" for name in _WORKTREE_REFS), refs],
+             *(f"--exclude={name}" for name in _TEMPORARY_REFS), refs],
             cwd=child.work_tree, env=env, pass_fds=checkout.descriptors, capture_output=True,
             timeout=timeout, check=True)
         # Git lists each unshared ancestor too, and children before parents. The copy can hold the last name of each.
