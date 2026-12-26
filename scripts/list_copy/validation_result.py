@@ -147,6 +147,8 @@ class Names:
                 return self._time(moment, key)
             return self.items.get(int(match["number"]), match[0])
 
+        # Plan results give the item number before its title.
+        text = re.sub(r"#(\d+)(?= Validate the )", lambda match: self.items.get(int(match[1]), match[0]), text)
         if key in _ITEM_FIELDS and text.isdecimal():
             return self.items.get(int(text), text)
         if key in _PLANNED and re.fullmatch(r"\d{4}-\d\d-\d\d", text):
@@ -156,7 +158,7 @@ class Names:
         if key == "repeat":
             text = re.sub(r"(?<=UNTIL=)\d{8}T\d{6}Z",
                           lambda match: self._time(datetime.fromisoformat(match[0]), key), text)
-        if key in ("related_to", "blocked_by", "schedule", "exceptions") and text.lstrip().startswith(("[", "{")):
+        if key in ("related_to", "blocked_by", "schedule", "exceptions", "agent_questions") and text.lstrip().startswith(("[", "{")):
             fields = cast(object, json.loads(text))
             return json.dumps(self._value(fields, key), ensure_ascii=False)
         if self.questions:
@@ -440,9 +442,7 @@ def compare_reports(approved: Path, new: Path) -> Comparison:
                 changes.append((name, part))
     changes.extend((key[0], "removed") for key in before if key not in after)
     changes.extend((key[0], "added") for key in after if key not in before)
-    distances = [values.distance_note(part) for (part, _), values in run_values.items()]
-    return Comparison([f"{name}: {part}" for name, part in changes],
-                      [*(late or ["Late notices: no such producer."]), *distances])
+    return Comparison([f"{name}: {part}" for name, part in changes], list(late) or ["Late notices: no such producer."])
 
 
 def compare(approved: Path, new: Path) -> int:

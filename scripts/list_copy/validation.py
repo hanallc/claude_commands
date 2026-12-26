@@ -34,6 +34,7 @@ from scripts.list_copy import manifest
 from scripts.list_copy.box import (
     CLOCK_OFFSET, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, same_start, set_clock,
 )
+from scripts.list_copy.compare_rules import late_recipient
 from scripts.list_copy.inside import (
     OutboxLine, PageServer, ScriptedRole, ToolStart, box_browser, sends_with, start_together, start_tool,
 )
@@ -992,6 +993,7 @@ class Validation:
         # The store and the outbox position that the last operation read.
         self.baseline: StoreSnapshot = StoreSnapshot(SEALED / "work/before", {})
         self.outbox_read: int = 0
+        self.late_days: set[str] = set()
 
     def placeholders(self, operation: Operation, at: datetime) -> Placeholders:
         return Placeholders(self.items, self.roles, at, f"run-{operation.name}", self.runs)
@@ -1217,6 +1219,43 @@ class Validation:
         for name, fields in without_projections(self.baseline.diff(now, self.names)).items():
             yield f"{when} this operation: {name} changed: {', '.join(fields)}."
 
+    def check_late_notices(self, lines: Sequence[OutboxLine], at: datetime, failures: list[str]) -> None:
+        """Check each copied item once per day. Mark only the lines that agree with the copy."""
+        notices = [(producer, line) for line in lines if (producer := late_recipient(line))]
+        if not notices:
+            return
+        zone = user_zone()
+        day = at.astimezone(zone).date().isoformat()
+        missing: set[tuple[str, str]] = set()
+        if day not in self.late_days:
+            members = staff.local_snapshot()
+            for row in the_list.display_list_records(include_closed=False):
+                item = row.item
+                if item.number in self.names.items or members.by_id(item.producer) is None:
+                    continue
+                if reason := the_list.late_reason(item, at, zone=zone):
+                    missing.add((item.producer, f"L{item.number} {item.title[:80]} — {reason}"))
+            self.late_days.add(day)
+        seen: set[str] = set()
+        for producer, notice in notices:
+            heading, *items = notice["text"].split("\n")
+            arguments = notice["arguments"]
+            if (producer in seen or arguments[:2] != ["--to", producer] or f"list-late:{day}:{producer}" not in arguments
+                    or heading != f"Late Working items for {day} ({len(items)})" or not items):
+                failures.append(f"Wrong late notice for {producer} on {day}. {notice['text']}")
+            seen.add(producer)
+            for index, text in enumerate(items):
+                number = re.match(r"L(\d+) ", text)
+                if number and int(number[1]) in self.names.items:
+                    continue
+                if (producer, text) in missing:
+                    missing.remove((producer, text))
+                    items[index] = f"Copied {text}"
+                else:
+                    failures.append(f"Unexpected late line for {producer}. {text}")
+            notice["text"] = "\n".join((heading, *items))
+        failures.extend(f"Missing late line for {producer}. {text}" for producer, text in sorted(missing))
+
     def late_sends(self, end: int, when: str) -> Generator[str]:
         """Name each message after the last operation. Leave out the fault messages of the copied List."""
         for line in read_outbox(self.outbox_read, end):
@@ -1285,6 +1324,7 @@ class Validation:
                 self.outbox_read = end
                 if isinstance(action, FileQuestion):
                     self.reply_command = question_reply(lines)
+                self.check_late_notices(lines, at, failures)
                 sent = self.names.normalize(one_failure_each(lines) if isinstance(action, FailedSend) else lines)
         with collect("work", failures):
             work = self.names.normalize(work_read(self.items, self.roles, self.owners))

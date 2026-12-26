@@ -228,12 +228,17 @@ A missing result does not change the exit code. Read the page to see if the run 
 3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
 
 The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.
-The error stream has the notes. A note does not change the exit code:
+Only `scripts/list_copy/compare_rules.py` defines which differences the comparison accepts.
+The report uses test item names in plan results and found work answers.
+Each run checks the late notices against the copied List. It marks each matching line with `Copied`.
+A missing, wrong or extra line fails the operation.
 
-- Each real producer that gets a late notice in only one report.
-- The distance of the item numbers in each part.
+The error stream reports each real producer who gets a late notice in only one report.
+The notes identify differences between the two copies. They do not change the exit code.
 
-Read the notes, because `compare` cannot tell if a notice is lost or if all numbers have the same error.
+- `Late notice only in approved: <producer>, part <part>.`
+- `Late notice only in new: <producer>, part <part>.`
+- `Late notices: no such producer.` means that no producer meets this condition.
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It makes a fresh sealed copy. It then gives each part its own copy with the same start.

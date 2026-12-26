@@ -411,9 +411,9 @@ def save_item(number: int, title: str, owner: str) -> None:
     list_records.item_store(RUNNER.id).write(identity, fields, body)
 
 
-def add_outbox_line(root: Path, arguments: Sequence[str], answer: str) -> None:
+def add_outbox_line(root: Path, arguments: Sequence[str], answer: str, *, text: str = "") -> None:
     """Add one send to the outbox of `temporary_run`."""
-    line: inside.OutboxLine = {"time": 0.0, "program": "send", "arguments": list(arguments), "text": "", "answer": answer}
+    line: inside.OutboxLine = {"time": 0.0, "program": "send", "arguments": list(arguments), "text": text, "answer": answer}
     with (root / "work/outbox.jsonl").open("a", encoding="utf-8") as stream:
         _ = stream.write(json.dumps(line) + "\n")
 
@@ -788,6 +788,48 @@ class RunTests(unittest.TestCase):
                     result = run.run(Operation("take", (), action), validation.START)
                     self.assertEqual(bool(result.failures), failed, result.failures)
                     self.assertEqual(result.refusal, reason if not failed else "")
+
+    def test_the_run_checks_each_copied_late_notice(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keeper, first, second = test_the_list.MORTY.id, test_the_list.BOB.id, OTHER.id
+        with (temporary_run(root) as run, patch.object(staff, "list_keeper_id", return_value=keeper),
+              patch.object(validation, "work_read", return_value={})):
+            run.roles = {KEEPER: ScriptedRole(test_the_list.MORTY)}
+            run.names = Names({4: "timer"}, {keeper: KEEPER}, validation.START)
+            for title, producer in (("One", first), ("Two", first), ("Three", second), ("Check the timer", keeper)):
+                _ = fixture.add(title, changes={"state": list_records.ItemState.WORKING, "producer": producer,
+                                                "item_type": list_records.ItemType.BUG})
+            one, two, three = ("L1 One — Late: no ETA", "L2 Two — Late: no ETA", "L3 Three — Late: no ETA")
+            timer = "L4 Check the timer — Late: no ETA"
+
+            def fire(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+                day = at.date().isoformat()
+                for recipient, lines in ((role.row.id, (timer,)), (first, north), (second, south)):
+                    if lines:
+                        words = f"Late Working items for {day} ({len(lines)})\n" + "\n".join(lines)
+                        add_outbox_line(root, ("--to", recipient, "--key", f"list-late:{day}:{recipient}"), "SENT", text=words)
+                return subprocess.CompletedProcess([str(program), *arguments], 0, stdout="ok", stderr="")
+
+            cases = (("correct", (two, one), (three,), ""),
+                     ("one notice lost", (one, two), (), "L3"),
+                     ("all real notices lost", (), (), "L3"),
+                     ("one line lost", (one,), (three,), "L2"),
+                     ("extra line", (one, two, two), (three,), "L2"),
+                     ("wrong reason", (one, two.replace("no ETA", "the ETA passed")), (three,), "L2"))
+            for day_offset, (case, north, south, problem) in enumerate(cases):
+                with self.subTest(case=case), patch.object(ScriptedRole, "tool", fire):
+                    at = validation.START + timedelta(days=day_offset)
+                    result = run.run(Operation("wake", (), Tool(KEEPER, ("fire-scheduled",))), at)
+                    if problem:
+                        self.assertIn(problem, str(result.failures))
+                        self.assertIn(second if problem == "L3" else first, str(result.failures))
+                    else:
+                        self.assertEqual(result.failures, ())
+                        self.assertIn("timer Check the timer", str(result.outbox))
+                        self.assertIn("Copied L1 One", str(result.outbox))
 
     def test_a_waiting_notice_of_a_copied_item_is_not_in_the_first_operation(self) -> None:
         fixture = test_the_list.TheListTests()

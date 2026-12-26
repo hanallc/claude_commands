@@ -7,11 +7,12 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from scripts.list_copy.validation_result import (
-    Comparison, OperationResult, PartResult, compare, compare_reports, read_report, write_joined_report, write_report,
+    Comparison, Names, OperationResult, PartResult, compare, compare_reports, read_report, write_joined_report, write_report,
 )
 
 PICTURE, NEW_PICTURE, OTHER_PICTURE = "0a1b2c3d4e5f", "f5e4d3c2b1a0", "111122223333"
@@ -22,7 +23,7 @@ NORTH, SOUTH = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-
 READY = "work.ready Validate the work.ready item — Late: no ETA"
 HELD = "work.held Validate the work.held item — Late: no ETA"
 NUMBERED = "L80 Validate the work.held item — Late: no ETA"
-COPIED = ("L12 The first copied item — Late: no ETA", "L34 The second copied item — Late: the ETA passed")
+COPIED = ("Copied L12 The first copied item — Late: no ETA", "Copied L34 The second copied item — Late: the ETA passed")
 
 
 def sent(text: str, *arguments: str) -> dict[str, object]:
@@ -88,6 +89,7 @@ class CompareRulesTest(unittest.TestCase):
         self.assert_records(words(PICTURE, PICTURE, OTHER_PICTURE), words(NEW_PICTURE, NEW_PICTURE, NEW_PICTURE),
                             "3: records\n")
         self.assert_records(approved, words("missing", NEW_PICTURE, NEW_PICTURE), "1: records\n")
+        self.assert_records(approved, words("<picture>", NEW_PICTURE, NEW_PICTURE), "1: records\n")
 
     def test_random_characters_without_the_words_of_a_picture_are_a_difference(self) -> None:
         self.assert_records([{"note": f"Color {PICTURE}"}], [{"note": f"Color {NEW_PICTURE}"}], "1: records\n")
@@ -101,30 +103,33 @@ class CompareRulesTest(unittest.TestCase):
         self.assert_records(approved, [request("W1", NEW_REQUEST), request("W1", REQUEST)], "2: records\n")
         self.assert_records(approved, [request("W2", NEW_REQUEST), request("W1", NEW_REQUEST)], "1: records\n")
 
-    def test_new_items_have_one_distance_between_the_runs(self) -> None:
-        approved = [found_work(80), found_work(80, 81), rank(87)]
-        self.assert_records(approved, [found_work(62), found_work(62, 63), rank(69)])
-        self.assert_records(approved, [found_work(62), found_work(62, 62), rank(69)], "2: records\n")
-        self.assert_records(approved, [found_work(62), found_work(62, 63), rank(70)], "3: records\n")
-        self.assert_records(approved, [found_work(62), found_work(62, 63), rank(69, "other")], "3: records\n")
+    def test_each_wrong_item_names_only_its_operation(self) -> None:
+        def records(first: int, *rows: object) -> list[object]:
+            names = Names({first: "now", first + 1: "later", first + 7: "plan"}, {}, datetime(2030, 1, 1, tzinfo=UTC))
+            return [names.normalize(row) for row in rows]
 
-    def test_each_part_has_its_own_distance(self) -> None:
-        def add(name: str, number: int) -> OperationResult:
-            return OperationResult(name, found_work(number), [], {}, {})
+        approved = records(80, found_work(80), found_work(80, 81), rank(87))
+        for wrong, rows in (
+            (0, (found_work(62), found_work(62, 63), rank(69))),
+            (1, (found_work(63), found_work(62, 63), rank(69))),
+            (2, (found_work(62), found_work(62, 62), rank(69))),
+            (3, (found_work(62), found_work(62, 63), rank(70))),
+            (3, (found_work(62), found_work(62, 63), rank(69, "other"))),
+        ):
+            with self.subTest(rows=rows):
+                new = records(62, *rows)
+                self.assert_records(approved, new, f"{wrong}: records\n" if wrong else "")
+                if not wrong:
+                    self.assertEqual(approved, new)
 
-        no_producer = "Late notices: no such producer."
+    def test_unnamed_numbers_remain_differences_in_each_part(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             approved, new = Path(name, "approved"), Path(name, "new")
-            no_number = OperationResult("read", {}, [], {}, {})
-            write_parts(approved, ("base", [add("add", 80)]), ("work", [add("queue", 80)]), ("plans", [no_number]))
-            write_parts(new, ("base", [add("add", 62)]), ("work", [add("queue", 67)]), ("plans", [no_number]))
-            self.assertEqual(compare_reports(approved, new), Comparison([], [
-                no_producer, "Item numbers of part base: distance -18.", "Item numbers of part work: distance -13.",
-                "Item numbers of part plans: no number compared."]))
-            write_parts(approved, ("base", [add("add", 80), add("queue", 80)]))
-            write_parts(new, ("base", [add("add", 62), add("queue", 67)]))
+            for folder, number in ((approved, 80), (new, 62)):
+                write_parts(folder, ("flow", [OperationResult("add", found_work(number), [], {}, {})]),
+                            ("plans", [OperationResult("queue", rank(number), [], {}, {})]))
             self.assertEqual(compare_reports(approved, new), Comparison(
-                ["queue: records"], [no_producer, "Item numbers of part base: distance -18, -13."]))
+                ["add: records", "queue: records"], ["Late notices: no such producer."]))
 
     def test_a_note_names_each_real_producer_with_a_late_notice_in_one_report(self) -> None:
         north, south, producer = notice(NORTH, *COPIED), notice(SOUTH, COPIED[0]), notice("producer", READY)
@@ -134,12 +139,11 @@ class CompareRulesTest(unittest.TestCase):
             write_parts(approved, ("work", wake([north, producer], NORTH, "producer") * 2))
             write_parts(new, ("work", wake([producer, south], "producer", SOUTH) * 2))
             notes = [f"Late notice only in approved: {NORTH}, part work.", f"Late notice only in new: {SOUTH}, part work."]
-            numbers = "Item numbers of part work: no number compared."
-            self.assertEqual(compare_reports(approved, new), Comparison([], [*notes, numbers]))
+            self.assertEqual(compare_reports(approved, new), Comparison([], notes))
             with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(compare(approved, new), 0)
-            self.assertEqual((output.getvalue(), errors.getvalue().splitlines()), ("", [*notes, numbers]))
-            self.assertEqual(compare_reports(approved, approved).notes, ["Late notices: no such producer.", numbers])
+            self.assertEqual((output.getvalue(), errors.getvalue().splitlines()), ("", notes))
+            self.assertEqual(compare_reports(approved, approved).notes, ["Late notices: no such producer."])
 
     def test_other_numbers_are_a_difference(self) -> None:
         for name, old, new in (
@@ -172,6 +176,7 @@ class CompareRulesTest(unittest.TestCase):
             ("wrong count", notice("producer", READY, HELD, COPIED[0], count=2)),
             ("wrong day", notice("producer", READY, HELD, COPIED[0], day="2030-01-05")),
             ("test item with its number", notice("producer", READY, HELD, COPIED[0], NUMBERED)),
+            ("raw timer number", notice("producer", READY, HELD, COPIED[0], "L6400 Check the timer — Late: no ETA")),
             ("copied item with no reason", notice("producer", READY, HELD, "L12 The first copied item")),
         ):
             north = notice("north", *COPIED, *((HELD,) if name == "test item in the wrong notice" else ()))
@@ -205,7 +210,12 @@ class CompareRulesTest(unittest.TestCase):
         north, producer = notice(NORTH, *COPIED), notice("producer", READY)
         approved = wake([north, producer], NORTH, "producer")
         wrong_target = {**north, "arguments": ["--to", SOUTH, *cast(list[str], north["arguments"])[1:]]}
+        wrong_folder = {"other/.late-working/" + NORTH: {"text": DAY + "\n"}}
+        without_text = {key: value for key, value in north.items() if key != "text"}
         for name, new, expected in (
+            ("no text", wake([without_text, producer], NORTH, "producer"), "wake: records\nwake: outbox\n"),
+            ("other folder", [OperationResult("wake", {**wrong_folder, "keeper/list/.late-working/producer": {
+                "text": DAY + "\n"}}, [north, producer], {}, {})], "wake: records\nwake: outbox\n"),
             ("no notice", wake([producer], NORTH, "producer"), "wake: records\n"),
             ("no record", wake([north, producer], "producer"), "wake: outbox\n"),
             ("two notices", wake([north, north, producer], NORTH, "producer"), "wake: outbox\n"),
