@@ -6193,11 +6193,12 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     `closer` names the staff member that closes the item. Its source can be a sentence.
     `keep_changes_open` closes the item without a verdict for its linked changes.
     """
-    result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
-                            assigned_to=assigned_to, question_move=question_move, action_words=action_words,
-                            follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
-                            read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
-                            closer=closer, keep_changes_open=keep_changes_open)
+    save = partial(_change_locked, keeper, identity, edit, what, source, unread=unread, page_action=page_action,
+                   assigned_to=assigned_to, question_move=question_move, action_words=action_words,
+                   follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
+                   read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
+                   closer=closer, keep_changes_open=keep_changes_open)
+    result = save_with_answer_recovery(save)
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -6282,8 +6283,6 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                 + "A producer can change only its own items.")
             item = read_item(store, identity, fields, body)
         request = page_action
-        if not allocate:
-            _check_found_claims(keeper, item)
         if isinstance(page_action, _AllocateFoundWork):
             request = PageRequest(page_action.request, page_action.action, page_action.words)
         if isinstance(page_action, PageItemNotice):
@@ -6297,6 +6296,10 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
+        # The child inherits the owner and producer. A Sequence edit leaves the claim intact.
+        if not allocate and (changed.state is ItemState.CLOSED or changed.agent_questions != item.agent_questions
+                             or changed.owner != item.owner or changed.producer != item.producer):
+            _check_found_claims(keeper, item)
         direct = isinstance(what, _FollowerStart)
         removed = item.blocked_by != changed.blocked_by and followers.removed_link(item, changed)
         if removed:
@@ -12497,7 +12500,11 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
     # For you already holds these question locks and the owner lock.
     acquire = guarded is None
     if guarded is None:
-        guarded = open_question_ids(list_records.load(keeper, identity))
+        current = list_records.load(keeper, identity)
+        if (isinstance(assigned_to, ListCloseCaller) and not studio_remove
+                and current.question_kind is QuestionItemKind.TO_NATE):
+            _finish_item_answers(keeper, current)
+        guarded = open_question_ids(current)
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
         refusal_prompt = _refusal_prompt(list_records.load(keeper, identity)) if source == PAGE_SOURCE else None
@@ -12570,7 +12577,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                                      else ""))
         return _record_decision(result).item
 
-    with _question_locks(item_store(keeper).path(identity), guarded) if acquire else nullcontext():
+    with _question_locks(item_store(keeper).path(identity), guarded) if acquire and guarded else nullcontext():
         if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
             current = list_records.load(keeper, identity)
             native = question_item_exchanges(current)
@@ -12853,11 +12860,30 @@ def _finish_item_answers(keeper: staff.StaffId, item: ListItem) -> None:
             _finish_found_answer(keeper, item.id, q.question_id)
 
 
+class FoundClaimConflict(ListError):
+    """A pending answer conflicts with the edit."""
+
+    def __init__(self, row: ScannedListRow) -> None:
+        super().__init__(f"Retry the change after the saved answer for {row.item.id}.")
+        self.row: ScannedListRow = row
+
+
+def save_with_answer_recovery[T](save: Callable[[], T]) -> T:
+    """Finish a conflicting answer outside all lock scopes and retry the save once."""
+    try:
+        return save()
+    except FoundClaimConflict as conflict:
+        if after_locks.scope_open():
+            raise
+        recover_item_answers(conflict.row)
+    return save()
+
+
 def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     """Refuse a concurrent change if an answer stopped after the first check."""
     for q in list_questions.open_questions(item):
         if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
-            raise ListError(f"Retry the change after the saved answer for {item.id}.")
+            raise FoundClaimConflict(ScannedListRow(keeper, item))
 
 
 def recover_item_answers(row: ScannedListRow) -> None:

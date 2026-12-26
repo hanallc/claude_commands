@@ -1772,15 +1772,10 @@ class ScheduledWorkersMove:
 type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorkersTarget | next_moves.WorkersToClaude
 
 
-def _worker_default_profiles() -> tuple[models_registry.RoleProfile, ...]:
-    text = models_registry.registry_text()
-    profiles = registry_rows.role_values(text).get(("roles", "worker.model"))
-    return models_registry.parse_role_profiles(profiles) if profiles is not None else ()
-
-
 def _worker_family() -> str:
-    profiles = _worker_default_profiles()
-    return profiles[0].family if profiles else ""
+    from scripts.accounts import accounts
+
+    return accounts.default_worker_family()
 
 
 @dataclass(frozen=True)
@@ -1813,7 +1808,9 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 
 
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
-    profiles = _worker_default_profiles()
+    from scripts.accounts import accounts
+
+    profiles = accounts.default_worker_profiles()
     if profiles and all(profile.family != family for profile in profiles):
         return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for worker.implement")
     return None

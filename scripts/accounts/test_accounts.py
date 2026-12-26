@@ -2228,6 +2228,39 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(set(self.home.rglob("*")), paths)
         self.assertEqual({path: path.read_bytes() for path in self.home.rglob("*") if path.is_file()}, before)
 
+    def test_workers_role_follows_codex_default_with_named_claude_route(self) -> None:
+        self.login_directory("claude1", "first@example.invalid", note_label="claude1")
+        self.write_note("codex1", "second@example.invalid")
+        self.codex_login("second@example.invalid", self.home / ".codex1")
+        routes = role_map.RoleMap({}, "codex1", workers_claude=role_map.NamedWorkersClaudeAccount(
+            "claude1", datetime.now(timezone.utc) + timedelta(days=1)))
+        sessions = accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
+        with (patch.object(role_map, "read_role_map", return_value=routes),
+              patch.object(accounts, "_read_local_role_sessions", return_value=sessions),
+              patch.object(models_registry, "registry_text", return_value="[roles]\nworker=codex:sol:high, claude:opus:high\n") as registry):
+            reading = accounts.read_status(source=accounts.StoredUsageOnly())
+            rows = {row.label: row for row in reading.rows}
+            self.assertIn("workers", rows["codex1"].roles)
+            self.assertNotIn("workers", rows["claude1"].roles)
+
+            sessions.counts[(accounts.account_dir("claude1"), "workers")] = {"one": "busy"}
+            reading = accounts.read_status(source=accounts.StoredUsageOnly())
+            rows = {row.label: row for row in reading.rows}
+            self.assertIn("workers", rows["codex1"].selected_roles)
+            self.assertNotIn("workers", rows["claude1"].selected_roles)
+            table = accounts.render_status_table(reading)
+            self.assertIn("workers ✓ 0", table)
+            self.assertIn("workers 1 (busy 1", table)
+
+            registry.return_value = "[roles]\nworker=claude:opus:high, codex:sol:high\n"
+            for error in (None, OSError(), ValueError()):
+                with self.subTest(error=error):
+                    registry.side_effect = error
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    rows = {row.label: row for row in reading.rows}
+                    self.assertIn("workers", rows["claude1"].selected_roles)
+                    self.assertNotIn("workers", rows["codex1"].selected_roles)
+
     def test_local_role_counts_preserve_role_order_for_codex(self) -> None:
         now = datetime.now(timezone.utc)
         row = replace(SharedStatusDocumentTests().row(), label="codex1", tool="codex",

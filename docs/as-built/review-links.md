@@ -1455,7 +1455,11 @@ Closing the draft aborts the preview upload and polling. The browser asks the se
 Expiry removes an unfiled capture if the discard request reaches the server before it reserves the key.
 A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
-Send uses page data if the preview is still pending.
+If you select a screenshot and it fits, the preview determines what Send includes.
+For a ready preview, Send uses only the capture key for the screenshot.
+For a pending or failed preview, Send keeps the page data and includes the prepared copy and its capture key.
+After a failed preview, the server tries again for the saved item.
+The item shows the picture or the reason that this attempt failed.
 If you press Send while the browser still compresses the copy of the page, the words go first.
 The words give the capture key in `X-Save-Page-Copy`. The last picture in the batch is the screenshot.
 The outbox keeps the compressed copy in IndexedDB.
@@ -1464,6 +1468,14 @@ A failed image gets one more try.
 If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
 The browser marks the empty picture with `X-No-Page-Copy` only if it has no copy.
 The server records the arrival of the page copy in the picture batch before Firefox starts.
+It keeps the key so each attempt can find the items that still need the picture.
+If Firefox fails, each item shows the reason under **Attachments**, even if the page closes.
+An empty picture without `X-No-Page-Copy` keeps that reason.
+The item keeps its reason during a retry. A new failure replaces the reason. A stored picture removes it.
+Only the outbox sends the picture to the item.
+If a picture arrives during an attempt, a later failure of that attempt does not affect that item.
+The worker can report a queue timeout even after the preview expires.
+After a restart, the server resumes unfinished copies that have not expired.
 The receipt survives a restart and the expiry of the preview.
 At the picture alert time, the server checks the batch for a missing last picture and a missing page copy.
 The alert stays the same.
@@ -3434,6 +3446,8 @@ The owner corner shows the page owner.
 Ask question and Tell sit below the box at its right edge, beside the send status.
 Both buttons stay disabled until the box contains words.
 Clearing the box disables both buttons.
+Disabled buttons on item and review forms look grey and show the default cursor.
+This includes the buttons on a question card while the page sends the answer.
 Record text uses the shared review formatter for bold text, headings, lists, code spans, and links.
 Code spans take priority over links and bold text.
 URLs keep unmatched backticks and interior `*` characters, but a URL never ends with `*`.

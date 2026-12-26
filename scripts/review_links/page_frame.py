@@ -1358,7 +1358,7 @@ COPY_STYLE = '''
 .code-block [data-copy-code]{position:absolute;top:6px;right:6px;display:grid;place-items:center;
 box-sizing:border-box;width:28px;min-height:28px;height:28px;padding:4px;margin:0;border:0;border-radius:4px;
 background:transparent;color:inherit;opacity:.55;cursor:pointer;user-select:none}
-.code-block:hover [data-copy-code],.code-block [data-copy-code]:focus-visible{opacity:1}
+.code-block:hover [data-copy-code]:where(:enabled),.code-block [data-copy-code]:focus-visible{opacity:1}
 .code-block [data-copy-code]:focus-visible{background:#8882}
 [data-copy-code] [hidden]{display:none}
 '''
