@@ -15,7 +15,7 @@ from scripts.review_links import (
     change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, serve, studio_page,
     waiting_presses,
 )
-from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
+from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture, complete_studio_detail
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.waiting_presses import WaitingPress
 
@@ -483,7 +483,7 @@ class SavedAnswerTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=all")
             records: dict[str, str] = {}
             for action, words in (("edit-title", '["Old","New title"]'), ("edit-description", '["","New description"]'),
-                                  ("bad", "{"), ("tell", "Read it again.")):
+                                  ("bad", "{"), ("tell", "Read it again."), ("retry-words", "")):
                 body = urlencode({"keeper": MORTY.id, "id": item.id, "action": "edit-title" if action == "bad" else action,
                                   "words": words})
                 records["console-refused:" + action] = json.dumps({
@@ -494,6 +494,9 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_review_check(f"await openRow(row({item.number}));")
             self.studio_wait("['edit-title','edit-description','tell'].every(action=>"
                              + "document.body.innerText.includes('Cannot save '+action))")
+            text = str(self.studio_evaluate("document.body.innerText"))
+            for action in ("tell", "retry-words"):
+                self.assertEqual(text.count("Cannot save " + action), 1, action)
             self.assertEqual(self.studio_evaluate("""[...document.querySelectorAll('input,textarea')]
  .filter(box=>box.getClientRects().length).map(box=>box.value).filter(value=>value.startsWith('New ') || value==='Read it again.').sort()"""),
                              ["New description", "New title", "Read it again."])
@@ -882,12 +885,48 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
  if(checkClosed) check(onceAbove(),'Show the reason once above the rows before opening.');
  const detail=await openRow(item);
  const lines='[data-feedback-form],[data-send-status],.go-failure';
- await until(()=>[...detail.querySelectorAll(lines)].some(line=>line.innerText.includes(reason)));
+ await until(()=>[...detail.querySelectorAll(lines)].some(line=>line.checkVisibility() && line.innerText.includes(reason)));
  check(document.body.innerText.split(reason).length===2,'Show the reason only once when the item opens.');
  if(checkClosed){{
   item.querySelector('.list-toggle').click();
   check(onceAbove(),'Show the reason once above the rows after closing.');
  }}
+""")
+
+    def test_a_refusal_stays_above_the_rows_until_the_question_card_loads(self) -> None:
+        item = self.studio_team_question()
+        exchange, = the_list.displayed_exchanges(item)
+        record = {"path": review_page.PAGE_PATH,
+                  "body": urlencode({"outcome": "answer", "list_item": f"{MORTY.id}/{item.id}", "row": exchange.source_key}),
+                  "reply": {"status": 400, "body": json.dumps({"reason": "Answer refused."})}}
+        root = self.root / "reviews"
+        page = self.root / "question.html"
+        _ = page.write_bytes(self.render_card_fixture(root, include_counts=False))
+        card = review_page.build_snapshot(root).body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                                     studio_item=f"{MORTY.id}/{item.id}")
+        self.chrome().navigate(page.as_uri() + "#show=all")
+        _ = self.studio_evaluate(f"localStorage.setItem('console-refused:answer',JSON.stringify({json.dumps(record)}))")
+        self.reload_studio()
+        self.studio_review_check(f"""
+ const read=window.fetch,release=Promise.withResolvers(),requested=Promise.withResolvers();
+ window.fetch=(url,options)=>{{
+  const target=new URL(url,location.href);
+  if(target.pathname==={json.dumps(list_page.STUDIO_CARD_PATH)} &&
+     target.searchParams.get('body')==={json.dumps(exchange.source_key)}){{
+   requested.resolve();
+   return release.promise;
+  }}
+  return read(url,options);
+ }};
+ const detail=await openRow(row({item.number}));
+ await requested.promise;
+ const reason='Answer refused.',once=()=>document.body.innerText.split(reason).length===2;
+ const above=document.querySelector('[data-hidden-action-status]');
+ check(above.checkVisibility() && above.innerText.includes(reason) && once(),'Show the reason once while the question loads.');
+ release.resolve(new Response({json.dumps(complete_studio_detail(card.decode()))}));
+ await until(()=>detail.querySelector('[data-studio-question-card] [data-review-form]'));
+ const line=detail.querySelector('[data-studio-question-card] [data-send-status]');
+ check(line.checkVisibility() && line.innerText.includes(reason) && once(),'Show the reason once in the question.');
 """)
 
     def test_an_item_with_no_composer_says_that_a_change_is_not_saved(self) -> None:

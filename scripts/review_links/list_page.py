@@ -10087,20 +10087,20 @@ function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
   // An item with no composer shows the text at its status line.
   const status=!forms.length && actionNoticeStatus(item);
   if(status) showSavedAnswer(status,full,line=>status.before(line));
+  if(item===tableView.openItem) tableView.showHiddenActionResults();
  }
 }
-/** Say above the rows why a press is not saved, while its item is not open. */
+/** Give the reason and the full message for the line above the rows. */
 function* unsavedReasons(){
- for(const [key,{hiddenMessage}] of tagErrors) if(hiddenMessage) yield {key,message:hiddenMessage};
+ const notice=(key,reason,text=reason)=>({key,reason,hiddenMessage:'Item '+key.split('/L').at(-1)+': '+text});
+ for(const [key,{message,hiddenMessage}] of tagErrors) if(hiddenMessage) yield {key,reason:message,hiddenMessage};
  for(const key of waitingRows.unsavedItems()){
   const press=waitingRows.unsaved(key);
-  if(!press.ids.every(id=>stops.showsPress?.(id)))
-   yield {key,message:'Item '+key.split('/L').at(-1)+': '+savedAnswerText(press)};
+  if(!press.ids.every(id=>stops.showsPress?.(id))) yield notice(key,savedAnswerText(press));
  }
- for(const [key,draft] of drafts) if(draft.error)
-  yield {key,message:'Item '+key.split('/L').at(-1)+': '+draft.error};
+ for(const [key,draft] of drafts) if(draft.error) yield notice(key,draft.error);
  for(const edits of [failedTitles,failedDescriptions]) for(const [key,edit] of edits)
-  yield {key,message:'Item '+key.split('/L').at(-1)+': '+edit.message+' You wrote: “'+edit.draft+'”'};
+  yield notice(key,edit.message,edit.message+' You wrote: “'+edit.draft+'”');
 }
 
 // Each pending row has a position in the sorted table and the same filter data as its rendered row.
@@ -11397,7 +11397,6 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   markSavedAnswers([item]);
   const old=detail.querySelector('[data-old-detail]');
   if(old) void replaceOldDetail(key,view,old);
-  if(view===tableView) tableView.showHiddenActionResults();
 }
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
@@ -11992,7 +11991,10 @@ async function loadStudioQuestion(item,card,view){
   markSavedAnswers([item]);
   if(card.hasAttribute('data-focus-pending')) focusQuestionAnswer(card);
  }catch(error){
-  if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
+  if(current()){
+   showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
+   if(view===tableView) tableView.showHiddenActionResults();
+  }
  }finally{
   if(card.dataset.loaded==='loading') delete card.dataset.loaded;
  }
@@ -12217,7 +12219,10 @@ async function loadListDetail(item,view){
   if(!current()) return;
   loading.className='record-row-status';
   showActionFailure(loading,error.message);
-  if(view===tableView) view.itemError(error.message);
+  if(view===tableView){
+   view.itemError(error.message);
+   tableView.showHiddenActionResults();
+  }
  }
 }
 // installListDetail starts the read of the current detail.
@@ -12274,7 +12279,10 @@ async function replaceOldDetail(key,view,old){
    status.dataset.listLoading='';status.role='status';status.className='record-row-status';
    showActionFailure(status,error.message);
    recordDetails(item).replaceChildren(status);
-   if(view===tableView) view.itemError(error.message);
+   if(view===tableView){
+    view.itemError(error.message);
+    tableView.showHiddenActionResults();
+   }
   }
  }finally{if(oldDetailReads.get(old)===session) oldDetailReads.delete(old);}
 }
@@ -14135,7 +14143,7 @@ function bindFeedbackForm(form,view=tableView){
       view.applyAction();
       // The open item shows the reason in its note.
       const label='Item '+item.dataset.number;
-      const notice={kind:'success',message:'',hiddenMessage:result.reason ? label+': '+result.reason : undefined};
+      const notice={kind:'success',message:'',reason:result.reason,hiddenMessage:result.reason ? label+': '+result.reason : undefined};
       view.showActionResult(item,submission,label,notice);
       if(listed) tableView.showActionResult(listed,undefined,label,notice);
      });
