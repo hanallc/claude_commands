@@ -75,6 +75,10 @@ ACCOUNT_FOR_UNSCOPED_LAUNCH = accounts.account_for_unscoped_launch
 LAUNCH_SETTINGS: dict[str, subprocess.CompletedProcess[str]] = {}
 
 
+def claude_paste(text: str) -> str:
+    return f'\n\n<pasted_content id="dff4">\n{script_prompt(text)}\n</pasted_content id="dff4">\n'
+
+
 def private_folders(root: Path, environment: dict[str, str]) -> tuple[tuple[str, str], ...]:
     """Name the test's private folders and their marks: the test root and the staff config folder."""
     folders = [(str(root), "<test-root>")]
@@ -2162,6 +2166,17 @@ class WorkerCommandTests(unittest.TestCase):
                               + '{"type":"assistant","message":{"content":"Finished.\\nDONE test"}}\n')
         self.assertEqual(receipt(), worker.DispatchComplete("Finished.\nDONE test"))
         self.assertEqual(worker_lifecycle.read_json_object(path)["pending_runs"], [])
+
+    def test_claude_pastes_preserve_the_dispatch_and_detached_result_receipt(self) -> None:
+        line = "End your final reply with DONE phase-28d."
+        result = "Detached run: check\nResult: PASS"
+        reply = "assistant:\nComplete.\nDONE phase-28d"
+        done = worker.DoneReply("phase-28d")
+        plain = worker.transcript_receipt(
+            ["user:\n" + script_prompt(line), "user:\n" + script_prompt(result), reply], line, done)
+        pasted = worker.transcript_receipt(
+            ["user:\n" + claude_paste(line), "user:\n" + claude_paste(result), reply], line, done)
+        self.assertEqual(pasted, plain)
 
     def test_claude_done_reply_after_an_api_request_blob_completes_the_receipt(self) -> None:
         dispatch_id = "phase-28d"
@@ -5824,6 +5839,27 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertIn(f"; pass {active.instance_id}", self.agent.notices[-1])
             self.assertIn(f"DONE {delivery.completion_id}", self.reply.read_text())
             self.assertEqual(status.read_text(), "done\n")
+
+    def test_answer_after_a_pasted_claude_answer_requires_a_reply(self) -> None:
+        self.use_claude_workers()
+        pane = self.answerable_worker().pane
+        append = self.agent.append
+
+        def record_paste(target: str, role: str, text: str) -> None:
+            append(target, role, claude_paste(text))
+
+        with patch.object(self.agent, "append", new=record_paste):
+            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        second = ("answer", "impl", "--text", "Use two spaces.")
+        self.assertEqual(self.command(*second)[0], worker.ExitCode.BUSY)
+        self.assertEqual(len(self.agent.answers), 1)
+
+        question = "How much indentation must I use?"
+        self.agent.questions[pane] = question
+        self.agent.append(pane, "assistant", question)
+        self.assertEqual(self.command(*second), (0, "done\n", ""))
+        self.assertEqual(len(self.agent.answers), 2)
 
     def test_answer_keeps_prompt_for_a_blocked_claude_worker(self) -> None:
         _ = write_registry(self.fixture.root / "conf/models.conf", {

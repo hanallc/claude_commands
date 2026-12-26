@@ -281,6 +281,7 @@ Other answers include the saved completion ID in the DONE instruction.
 A retry for the same request sends no input.
 A transport error keeps the submission pending if input could have reached the pane.
 The transcript must show acceptance and a new question or an ended turn before the next answer.
+When one Claude paste tag encloses the entire message, the worker compares the text inside the tag with the expected answer or prompt.
 The normal hook handles DONE for the same pass.
 If the reply ends with a different DONE ID, the no DONE notice names both IDs.
 The pass stays active and the pane stays open until the reply contains the matching DONE.
