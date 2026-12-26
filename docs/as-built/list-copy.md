@@ -223,11 +223,12 @@ A missing result does not change the exit code. Read the page to see if the run 
 
 ## Validate the List
 
-1. Run each part in its own detached run, from a worktree. Give each part its own report folder.
-   The command is `./scripts/lib/py scripts/list_copy/list_copy.py validate --part <part> --report <folder>`.
-   A detached run has a memory limit of 8 GiB, and the four parts together need more.
-2. Read `<folder>/report.json` of each part.
+1. Run `./scripts/lib/py scripts/list_copy/list_copy.py validate --report <folder>` in one detached run from a worktree.
+2. Read `<folder>/report.json` for all four parts.
 3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
+
+All four parts take about 95 minutes.
+To run one part, add `--part <part>` to the validation command.
 
 The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.
 Only `scripts/list_copy/compare_rules.py` defines which differences the comparison accepts.
@@ -248,7 +249,8 @@ The notes identify differences between the two copies. They do not change the ex
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It makes a fresh sealed copy. It then gives each part its own copy with the same start.
-With `--part all`, the parts run at the same time.
+With `--part all`, the driver runs the parts in table order.
+It waits for each process to end and removes its copy before it starts the next part.
 Each part has its own process, producer, two units, page server and browser.
 Before the page server starts, the driver removes each copied `first-message.json` marker.
 It keeps the other files in each request folder.
@@ -307,6 +309,7 @@ The driver requests a current Studio render before it opens a tab.
 The browser uses the open card for the next press. It reads the saved item in a new tab because a press can close the card.
 In `config/list_copy.conf`, `validation.operation_seconds` limits each operation. `validation.limit_seconds` is one limit for all parts together.
 If the run reaches the limit, the report keeps the completed operations of each part.
+The command names each part that did not start and returns a nonzero exit code.
 It starts a new browser after a page failure.
 It waits for the current card and the saved log entry before it reads the badges.
 The report uses the fixed names in `workflow.conf`. It keeps other visible action labels as `shown: <word>`.

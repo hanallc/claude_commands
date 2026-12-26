@@ -67,50 +67,8 @@ def clear_report(folder: Path) -> None:
     (folder / "report.json").unlink(missing_ok=True)
 
 
-@dataclass(frozen=True)
-class PartRun:
-    """One part that runs in its own copy."""
-    part: Part
-    expected: int
-    copy: SealedCopy
-    process: subprocess.Popen[bytes]
-    start: float
-
-    def result(self) -> PartResult:
-        """Wait for the end of the part. Its report holds the operations that are complete."""
-        exit_code = self.process.wait()
-        return PartResult(self.part.name, exit_code, self.expected, time.monotonic() - self.start,
-                          read_report(self.copy.work / REPORT.name))
-
-
-@contextmanager
-def part_run(copy: SealedCopy, part: Part, revision: str, first: int) -> Generator[PartRun]:
-    """Start one part from the starting records of `copy`. Stop it and remove its own copy at the end of the block."""
-    with same_start(copy) as own:
-        command = own.validation_command([
-            str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
-            revision, "--part", part.name, "--first", str(first)], START)
-        with subprocess.Popen(command, stdin=subprocess.DEVNULL) as process:
-            try:
-                yield PartRun(part, len(first_operations(part, first)), own, process, time.monotonic())
-            finally:
-                process.kill()
-
-
-def save_parts(folder: Path, revision: str, parts: Sequence[Part], waiting: Sequence[PartRun],
-               ended: dict[str, PartResult]) -> list[PartResult]:
-    """End the parts that still run. Save the complete operations of each part in one report."""
-    for run in waiting:
-        if run.part.name not in ended:
-            run.process.kill()
-            ended[run.part.name] = run.result()
-    results = [ended[entry.name] for entry in parts if entry.name in ended]
-    write_joined_report(folder, revision, results)
-    return results
-
-
 def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int = ALL_OPERATIONS) -> int:
-    """Run the parts at the same time, each on its own copy of an unused copy, and save one report.
+    """Run the parts in order, each in its own process and copy. Save one report.
 
     The result is 0 when each part is complete and no operation failed.
     """
@@ -118,39 +76,49 @@ def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int =
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
     parts = selected_parts(part)
     limit = conf.read(manifest.CONFIG).number("validation.limit_seconds")
-    ended: dict[str, PartResult] = {}
-    with ExitStack() as cleanup:
-        waiting: list[tuple[PartRun, ExitStack]] = []
+    deadline = time.monotonic() + limit
+    timed_out = False
+    results: list[PartResult] = []
+    with cancellation.deferred_stops():
         try:
-            with cancellation.deferred_stops():
-                for entry in parts:
+            for entry in parts:
+                if time.monotonic() >= deadline:
+                    break
+                with ExitStack() as resources:
+                    own = cancellation.interruptible(partial(resources.enter_context, same_start(copy)))
+                    command = own.validation_command([
+                        str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
+                        revision, "--part", entry.name, "--first", str(first)], START)
                     cancellation.check()
-                    resources = cleanup.enter_context(ExitStack())
-                    start = partial(resources.enter_context, part_run(copy, entry, revision, first))
-                    waiting.append((cancellation.interruptible(start), resources))
-                deadline = time.monotonic() + limit
-                while waiting and time.monotonic() < deadline:
-                    cancellation.check()
-                    for run, resources in [entry for entry in waiting if entry[0].process.poll() is not None]:
-                        cancellation.check()
-                        ended[run.part.name] = run.result()
-                        resources.close()
-                        waiting.remove((run, resources))
-                    cancellation.interruptible(partial(time.sleep, 0.2))
-            if waiting:
-                print(f"The time limit of {limit:g} seconds ended the run.", file=sys.stderr)
+                    if time.monotonic() >= deadline:
+                        break
+                    with subprocess.Popen(command, stdin=subprocess.DEVNULL) as process:
+                        start = time.monotonic()
+                        try:
+                            while process.poll() is None:
+                                if time.monotonic() >= deadline:
+                                    timed_out = True
+                                    break
+                                cancellation.interruptible(partial(time.sleep, 0.2))
+                        finally:
+                            process.kill()
+                            results.append(PartResult(entry.name, process.wait(), len(first_operations(entry, first)),
+                                                      time.monotonic() - start, read_report(own.work / REPORT.name)))
         finally:
-            # A stop keeps the complete operations of each part. A stop during the save takes effect after it.
-            with cancellation.deferred_stops():
-                results = save_parts(folder, revision, parts, [run for run, _ in waiting], ended)
+            write_joined_report(folder, revision, results)
+    missing = parts[len(results):]
+    if timed_out or missing:
+        print(f"The time limit of {limit:g} seconds ended the run.", file=sys.stderr)
     for result in results:
         words = f"{result.name}: {result.count} of {result.expected_count} operations in {result.seconds:.0f}s"
         if result.exit_code or result.incomplete:
             print(f"RED {words}, exit code {result.exit_code}", file=sys.stderr)
         else:
             print(words)
+    for entry in missing:
+        print(f"RED {entry.name} did not start.", file=sys.stderr)
     return next((result.exit_code for result in results if result.exit_code),
-                int(any(result.incomplete for result in results)))
+                int(bool(missing) or any(result.incomplete for result in results)))
 
 
 def make_roles(units: Sequence[str]) -> dict[str, ScriptedRole]:

@@ -1612,25 +1612,28 @@ class RunTests(unittest.TestCase):
             status = validation.validate(copy, folder)
         self.assertEqual((status, [path.name for path in folder.iterdir()]), (9, ["notes"]))
 
-    def test_the_parts_run_at_one_time_and_give_one_report_in_a_fixed_order(self) -> None:
+    def test_the_parts_run_in_sequence_and_give_one_report_in_a_fixed_order(self) -> None:
         copy = self.unused_copy()
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         meeting = folder / "meeting"
         meeting.mkdir()
         parts = tuple(Part(name, (), tuple(Operation(f"{name}.{index}", (), NotBuilt("")) for index in (1, 2)))
                       for name in ("slow", "fast"))
-        # Each part saves its report and waits for the other part.
-        # The slow part also waits until the copy of the fast part is gone.
         script = """
-import signal, sys, time
+import os, sys, time
 from pathlib import Path
 work, meeting, name, status = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-_ = signal.alarm(50)
+observation = f"{os.getpid()} {work.parent}"
+if name == "fast" and (meeting / "slow").is_file():
+    pid, folder = (meeting / "slow").read_text().split(" ", 1)
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        if not Path(folder).exists():
+            observation = "first process and copy gone"
 if (work / f"prepared-{name}/report.json").exists():
     (work / f"prepared-{name}").rename(work / "report")
-(meeting / name).write_text(str(work))
-while len(list(meeting.iterdir())) < 2 or name == "slow" and Path((meeting / "fast").read_text() or "/").exists():
-    time.sleep(0.02)
+(meeting / name).write_text(observation)
 if status == 99:
     time.sleep(50)
 raise SystemExit(status)
@@ -1639,7 +1642,7 @@ raise SystemExit(status)
 
         def stop(seconds: float) -> None:
             real_sleep(seconds)
-            if len(list(meeting.iterdir())) == 2:
+            if (meeting / "fast").exists():
                 raise SystemExit(15)
 
         for name, count, status, expected_status, detail in (
@@ -1677,6 +1680,7 @@ raise SystemExit(status)
                 except SystemExit as error:
                     result = error.code
                 report = read_report(folder)
+                self.assertEqual((meeting / "fast").read_text(), "first process and copy gone")
                 self.assertEqual(result, expected_status)
                 self.assertEqual([row["name"] for row in report["operations"]],
                                  ["slow.1", "slow.2", "fast.1", "fast.2"][:2 + count])
@@ -1715,15 +1719,15 @@ raise SystemExit(status)
 
             def read(path: Path, moment: str = moment, events: list[str] = events,
                      stop: Callable[[], None] = stop) -> Report:
-                if moment == "save" and not events:
+                if moment == "save" and len(copies) == 2 and not events:
                     stop()
                 return read_report(path)
 
             with (self.subTest(moment=moment), patch.object(subprocess, "check_output", return_value="revision"),
                   patch.object(validation, "PARTS", parts), patch.object(validation, "same_start", start),
-                  patch.object(validation, "read_report", read), patch.object(conf.ConfigRead, "number", return_value=0),
+                  patch.object(validation, "read_report", read),
                   patch.object(SealedCopy, "validation_command",
-                               return_value=[sys.executable, "-c", "import time; time.sleep(50)"]),
+                               return_value=[sys.executable, "-c", "pass"]),
                   redirect_stderr(io.StringIO())):
                 with self.assertRaises(SystemExit):
                     _ = validation.validate(copy, folder)
@@ -1731,6 +1735,22 @@ raise SystemExit(status)
                 rows = cast(JoinedReport, read_report(folder))["parts"]
                 self.assertEqual([(row["name"], row["count"]) for row in rows], [(name, 1) for name in saved])
                 self.assertEqual([own.folder.exists() for own in copies], [False, False])
+
+    def test_the_limit_keeps_complete_operations_and_names_the_part_that_did_not_start(self) -> None:
+        parts = tuple(Part(name, (), (Operation(name, (), NotBuilt("")),)) for name in ("first", "second"))
+        copy = self.unused_copy()
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_report(copy.work / "report", "revision", [OperationResult("done", {}, [], {}, {})], expected=1)
+        with (patch.object(subprocess, "check_output", return_value="revision"),
+              patch.object(validation, "PARTS", parts), patch.object(conf.ConfigRead, "number", return_value=1),
+              patch.object(SealedCopy, "validation_command",
+                           return_value=[sys.executable, "-c", "import time; time.sleep(50)"]),
+              redirect_stderr(io.StringIO()) as errors):
+            result = validation.validate(copy, folder)
+        self.assertNotEqual(result, 0)
+        self.assertIn("second did not start", errors.getvalue())
+        self.assertEqual([row["name"] for row in read_report(folder)["operations"]], ["done"])
+        self.assertEqual(list(copy.folder.parent.iterdir()), [copy.folder])
 
     def test_saved_add_survives_tool_and_work_read_errors_and_the_next_operation_runs(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
