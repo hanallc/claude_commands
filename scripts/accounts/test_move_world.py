@@ -23,6 +23,7 @@ from scripts.accounts.move_test_support import MoveWorld
 from scripts.agents import shutdown_record, stop_resume
 from scripts.message import sessions
 from scripts.lib import unit_runs
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.production import staff, worker
 
 
@@ -254,16 +255,16 @@ print("released", flush=True)
                 done += 1
                 return start(*arguments, **options)
 
-        child = os.fork()
-        if child == 0:
-            try:
-                # A real mover is a new process: it reads its own claim owner, not the one that the test process kept.
-                stop_resume._own_claim_owner.cache_clear()  # pyright: ignore[reportPrivateUsage]
-                resume.side_effect = start_or_die
-                self.scheduled_move(world)
-            finally:
-                os._exit(0)
-        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 9)
+        def move() -> int:
+            # A real mover is a new process: it reads its own claim owner, not the one that the test process kept.
+            stop_resume._own_claim_owner.cache_clear()  # pyright: ignore[reportPrivateUsage]
+            resume.side_effect = start_or_die
+            self.scheduled_move(world)
+            return 0
+
+        with ForkChildren() as children:
+            ended = children.start(move).result()
+        self.assertEqual(ended.returncode, 9, ended.stderr)
         world.read_processes("claude1")
 
     def test_a_session_that_stays_down_after_the_move_program_dies_reaches_the_move_faults_duty(self) -> None:
@@ -327,8 +328,11 @@ print("released", flush=True)
             self.assertEqual(len(refusal_watch.send_ended_move_faults()), 1)
             sender.assert_called_once()
             # An error in one row is a line of the pass, and the other row still gets its alert.
-            with patch.object(sessions, "session_liveness",
-                              side_effect=[staff.StaffRefused("fixture error"), sessions.SessionNotLive()]):
+            # The move saves its request for the second session at an unknown time, so each session gets one here.
+            with (patch.object(moves, "read_latest_request",
+                               return_value=moves.LatestMoveRequest(progress.batch_id, "claude1")),
+                  patch.object(sessions, "session_liveness",
+                               side_effect=[staff.StaffRefused("fixture error"), sessions.SessionNotLive()])):
                 lines = refusal_watch.send_ended_move_faults()
             self.assertIn("fixture error", lines[0])
             self.assertIn("alert 82 sent", lines[1])
