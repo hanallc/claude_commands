@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Protocol, cast, final, override
 from unittest import mock
 
-from scripts.berth import work_name
+from scripts.berth import holders, work_name
 from scripts.direct import phase_reservation
 from scripts.direct.test_phase_reservation import isolate_fixture_git
 from scripts.hooks import berth_edit_check
@@ -145,6 +145,20 @@ class ClaudeBerthTests(unittest.TestCase):
     def payload(self, session: str = "fixture-session", *, cwd: Path | None = None, path: Path | None = None) -> str:
         return json.dumps({"session_id": session, "cwd": str(cwd or self.repo), "tool_name": "Edit",
                            "tool_input": {"file_path": str(path or self.repo / "example.txt")}})
+
+    def test_claude_groups_only_the_new_holders_even_without_a_board(self) -> None:
+        def edit(paths: list[str], *ids: str) -> str:
+            orders = holders.default_orders(self.repo, paths, answered=ids, after=())
+            answer = berth_edit_check.EditCheck(default_orders=tuple(orders))
+            output = io.StringIO()
+            with mock.patch.object(berth_edit_check, "check_edit", return_value=answer), redirect_stdout(output):
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+            return output.getvalue()
+
+        self.assertIn("reservation r2", edit(["a"], "r2"))
+        self.assertIn("reservation r3", edit(["b"], "r3"))
+        self.assertIn("a: held by reservation r3. b: held by reservation r2.", edit(["a", "b"], "r2", "r3"))
+        self.assertEqual(edit(["a", "b"], "r2", "r3"), "")
 
     def test_the_edit_uses_the_open_work_in_its_folder(self) -> None:
         other = self.folder / "other"
