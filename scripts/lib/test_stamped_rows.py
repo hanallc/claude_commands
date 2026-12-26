@@ -32,16 +32,20 @@ class StampedRowsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             saved = root / "rows.json"
-            folders = {root / str(i): {"item": stamped_rows.StampedRow((i,) * 6, i)} for i in range(12)}
+            folders = {root / str(i): {"item": stamped_rows.StampedRow((i, i, i, i, i, i), i)} for i in range(12)}
             stamped_rows.save(saved, HEAD, folders)
             load = stamped_rows.FolderLoad()
             with patch.object(json, "loads", wraps=json.loads) as parses:
                 self.assertEqual({folder: load.read(saved, HEAD, folder) for folder in folders}, folders)
                 self.assertEqual(parses.call_count, 1)
             first = next(iter(folders))
+            retry = stamped_rows.FolderLoad()
+            with patch.object(Path, "read_text", side_effect=PermissionError):
+                self.assertEqual(retry.read(saved, HEAD, first), {})
+            self.assertEqual(retry.read(saved, HEAD, first), folders[first])
             _ = saved.write_text("{")
             self.assertEqual(load.read(saved, HEAD, first), {})
-            changed = {"other": stamped_rows.StampedRow((4,) * 6, "new")}
+            changed = {"other": stamped_rows.StampedRow((4, 4, 4, 4, 4, 4), "new")}
             stamped_rows.save(saved, HEAD, {first: changed})
             self.assertEqual(load.read(saved, HEAD, first), changed)
             self.assertEqual(load.read(saved, {"version": 2}, first), {})

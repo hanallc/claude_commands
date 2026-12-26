@@ -1517,9 +1517,11 @@ An answer starts no work.
 
 ## Go requests
 
-For you checks the open asks in each current Studio index entry before it decodes the item.
-It skips an entry without a Go request and keeps the file in the page sources.
-The skip adds no item to the cache. Older, stale, missing or damaged entries use the usual List reader.
+For you uses the shared List links to find items with open asks.
+It skips an item only when the link row matches the file stamp and shows no open ask.
+It keeps the file in the page sources. The skip adds no item to the cache.
+An open ask of any kind or an unproved link row requires the usual List read.
+Studio then shows only open Go requests in For you.
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
 The request keeps `ask_id`, `target`, `opened`, `what`, `why`, and the `config` flag.

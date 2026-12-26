@@ -43,7 +43,7 @@ class FolderLoad:
             return {}
         if revision != self._revision:
             self._folders = _folders(_text(path), head)
-            self._revision = revision
+            self._revision = revision if self._folders else None
         return _rows(self._folders.get(str(folder)))
 
 

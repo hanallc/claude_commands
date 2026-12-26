@@ -1727,9 +1727,11 @@ A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery at once, before the snapshot worker.
 For changes on the List, recovery matches delivery files to the change keys in the List links and the review tables.
-A native key omits the review list name. Recovery reads that name from the item header, even when the table file is absent.
-Recovery decodes only the holders of changes with delivery files. It keeps the complete table text for production routing.
-A delivery can need a send because of the file, a pending validation on the item or an open question on the item.
+The link rows keep the review list names for native changes, including lists without a table file.
+Recovery reads each review table once. The same revision supplies the rows and the complete text for production routing.
+For each matching delivery file, recovery checks the file for pending sends and the item header for a pending validation.
+An item can supply missing text for a question whose delivery attempt remains in the file.
+Recovery reads the full item only for possible sends or when it cannot read the delivery file or the change details.
 Change recovery ignores delivery files that match no change.
 It reads the full List if the links cannot identify the holders or it cannot read a review list.
 It checks each unfinished delivery again under the delivery lock before it claims the send.
@@ -6294,9 +6296,11 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     The thread checks for a stop between picture folders and before the List scan.
     The thread prepares the links of each Studio List folder with the same reader as an item detail.
     All folders share one parse of the saved file. The reader keeps one revision and reads the file again when its stamp changes.
+    After a failed read or parse, the next folder tries again.
     A detail that arrives during this read uses the result when the folder version still matches.
     The server can save the rows for the next restart even if nobody opens an item.
-    A row holds the item number, After numbers, Related numbers, tags, dependencies, the keys of the changes that the item holds, the Plan number, the state and the answers that name a new item.
+    A row holds the item number, After numbers, Related numbers, tags, dependencies, Plan number, state and answers that name a new item.
+    It also holds the change keys, the native review list names and a flag for open asks.
     The detail of a List item and a linked change card read only the items that hold their changes. The rows name these items.
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.

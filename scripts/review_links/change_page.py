@@ -1721,10 +1721,10 @@ class DeliveryStatus:
         prefix = feedback_row("", intent.attempt)
         if row.startswith(prefix) and item_changes.moved():
             key = row.removeprefix(prefix)
-            index = item_changes.index()
-            if key in index.holders:
-                item = index.items[index.holders[key]].item
-                events = review_events.decode(item_changes.cells(item, key).get("Review log", ""))
+            with item_changes.named((key,)):
+                holder = item_changes.holder(key)
+            if holder is not item_changes.NoChangeHolder.ABSENT:
+                events = review_events.decode(item_changes.cells(holder.item, key).get("Review log", ""))
                 if any(event.feedback_request_id == intent.attempt for event in events):
                     return ReviewMessageSaveState.SAVED
             return ReviewMessageSaveState.NOT_SAVED
@@ -4646,14 +4646,50 @@ class ChangeRecovery:
 
 @dataclass(frozen=True)
 class RecoverySelection:
-    """Keep the full text for routing and select only rows with a delivery file."""
+    """Use the same table revision for routing and for the selected changes."""
 
-    texts: dict[Path, str]
-    numbers: dict[Path, frozenset[str]]
+    tables: dict[Path, change_review.ReviewListSnapshot]
+    numbers: dict[Path, set[str]]
+
+    def snapshot(self, listing: Path) -> change_review.ReviewListSnapshot:
+        table = self.tables[listing]
+        numbers = self.numbers[listing]
+        if not numbers:
+            return change_review.ReviewListSnapshot(table.text, [], [])
+        rows = item_changes.selected_rows(listing, numbers)
+        pending = [row for row in rows if not row.get("Verdict")]
+        reviewed = [row for row in rows if row.get("Verdict")]
+        # After the move, only rows without a holder come from the table. They belong to history.
+        for row in (*table.pending, *table.reviewed):
+            if row["#"] in numbers:
+                key = item_changes.row_key(listing, row["#"])
+                if item_changes.holder(key) is item_changes.NoChangeHolder.ABSENT:
+                    reviewed.append(row)
+        return change_review.ReviewListSnapshot(table.text, pending, reviewed)
 
 
 class FullRecovery(Enum):
     REQUIRED = "the delivery files need a full review read"
+
+
+def _needs_recovery(path: Path) -> bool:
+    try:
+        fields = delivery_state.read_fields(path)
+        if decode_change_delivery(fields).intents():
+            return True
+        # An exchange can supply missing question text. Only the file can supply its delivery attempt.
+        question = fields.get("question")
+        if isinstance(question, dict):
+            saved = cast(dict[str, object], question)
+            if (not isinstance(saved.get("answer"), str)
+                    and isinstance(delivery_state.decode_slot(saved.get("delivery"), "question"), DeliveryIntent)):
+                return True
+        # Removing a closed question or a completed validation can expose a legacy attempt.
+        if fields.get("kind") == "validation":
+            return isinstance(delivery_state.decode_validation(fields), DeliveryIntent)
+        return fields.get("kind") == "verdict" and isinstance(delivery_state.decode_slot(fields, "verdict"), DeliveryIntent)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return True
 
 
 def recovery_selection(root: Path, folder: Path, paths: frozenset[Path], unreadable: set[Path],
@@ -4662,27 +4698,40 @@ def recovery_selection(root: Path, folder: Path, paths: frozenset[Path], unreada
 
     if unreadable:
         return FullRecovery.REQUIRED
-    rows = the_list.change_review_rows()
-    if not isinstance(rows, dict):
+    tables: dict[Path, change_review.ReviewListSnapshot] = {}
+    numbers: dict[Path, set[str]] = {}
+    resolved: dict[str, Path] = {}
+    checked: dict[Path, bool] = {}
+
+    def has_delivery(name: str, number: str) -> bool:
+        listing = folder / name
+        if name not in resolved:
+            resolved[name] = listing.resolve()
+        path = root / change_routing.delivery_name(resolved[name], number)
+        if path not in paths or path.is_symlink():
+            return False
+        if path not in checked:
+            checked[path] = _needs_recovery(path)
+        if checked[path]:
+            numbers.setdefault(listing, set()).add(number)
+        return True
+
+    validations = the_list.change_review_rows(has_delivery)
+    if not isinstance(validations, dict):
         return FullRecovery.REQUIRED
-    listings = dict.fromkeys([*folder.glob(change_review.PREFIX+"*.md"), *(folder / name for name in rows)])
-    texts: dict[Path, str] = {}
-    numbers: dict[Path, frozenset[str]] = {}
+    listings = dict.fromkeys([*folder.glob(change_review.PREFIX+"*.md"), *(folder / name for name in validations)])
     for listing in listings:
         if stopping():
             return RecoverySelection({}, {})
         try:
-            source = change_review.source_snapshot(listing)
-            resolved = listing.resolve()
+            source = tables[listing] = change_review.source_snapshot(listing)
+            numbers.setdefault(listing, set()).update(validations.get(listing.name, ()))
+            for row in (*source.pending, *source.reviewed):
+                _ = has_delivery(listing.name, row["#"])
         except (OSError, ValueError, change_review.ChangeReviewError):
             # The full read prints the fault once, in list order.
             return FullRecovery.REQUIRED
-        texts[listing] = source.text
-        candidates = set(rows.get(listing.name, ()))
-        candidates.update(row["#"] for row in (*source.pending, *source.reviewed))
-        numbers[listing] = frozenset(number for number in candidates
-                                     if root / change_routing.delivery_name(resolved, number) in paths)
-    return RecoverySelection(texts, numbers)
+    return RecoverySelection(tables, numbers)
 
 
 def read_change_recovery(status: DeliveryStatus, only: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup,
@@ -4711,7 +4760,7 @@ def _read_recovery_rows(status: DeliveryStatus, paths: frozenset[Path],
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
     unfinished: set[Path] = set()
     if isinstance(selection, RecoverySelection):
-        listings: Iterable[Path] = selection.texts
+        listings: Iterable[Path] = selection.tables
     elif isinstance(selection, change_review.PendingVerdictCleanup):
         listings = (selection.path,)
     else:
@@ -4725,15 +4774,8 @@ def _read_recovery_rows(status: DeliveryStatus, paths: frozenset[Path],
         if listing in unreadable:
             continue
         try:
-            if isinstance(selection, RecoverySelection):
-                numbers = selection.numbers[listing]
-                text = selection.texts[listing]
-                if not numbers:
-                    snapshots[listing] = change_review.ReviewListSnapshot(text, [], [])
-                    continue
-                snapshot = replace(change_review.review_snapshot(listing, selected_rows=numbers), text=text)
-            else:
-                snapshot = change_review.review_snapshot(listing)
+            snapshot = (selection.snapshot(listing) if isinstance(selection, RecoverySelection)
+                        else change_review.review_snapshot(listing))
             snapshots[listing] = snapshot
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
             print(f"review-links recovery {listing}: {error}", file=sys.stderr)

@@ -2971,24 +2971,36 @@ const savedStudioTop=""", 1)
                              what="Publish.", why="Check the page.", config=False, requester=MORTY.id, source="morty")
         folder = list_records.folder(MORTY.id)
         requests = ("Current", "Stale", "Missing", "Damaged")
+        need_file: list[str] = []
         for title in requests:
             item = self.add(title)
             entry = folder.with_name(".list-projection") / f"{item.id}.json.z"
             before = entry.read_bytes()
+            if title == "Stale":
+                _ = the_list.folder_links(MORTY.id)
+                the_list.save_link_rows()
             _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what=title,
                                  why="Check the page.", config=False, requester=MORTY.id, source="morty")
             if title == "Stale":
                 _ = entry.write_bytes(before)
             elif title == "Missing":
                 entry.unlink()
+                need_file.append(item.id)
             elif title == "Damaged":
                 _ = entry.write_bytes(b"bad index")
+                need_file.append(item.id)
         failures = record_store.RecordReadFailures()
         decode = cast(Callable[..., object], getattr(the_list, "_load_list_projection"))
-        with (patch.object(the_list, "_decoded_projections", {}),
+        load = cast(Callable[..., object], getattr(the_list, "_load"))
+        with (patch.object(the_list, "_decoded_projections", dict[Path, object]()),
+              patch.object(the_list, "_after_indexes", dict[Path, object]()),
+              patch.object(the_list, "_load", wraps=load) as full,
               patch.object(the_list, "_load_list_projection", wraps=decode) as reads):
             self.assertCountEqual([go.row.title for go in list_page.go_rows(root, failures=failures)], requests)
-            self.assertEqual(reads.call_count, 2)
+            decoded = [cast(dict[str, dict[str, str]], call.args[1])["fields"]["title"] for call in reads.call_args_list]
+            self.assertCountEqual(decoded, ["Approval", "Current", "Stale"])
+            self.assertEqual(len([title for title in decoded if title in requests]), 2)
+            self.assertCountEqual([call.args[1] for call in full.call_args_list], need_file)
             sources = record_store.RecordReadFailures()
             self.assertEqual(len(the_list.studio_request_items(sources)), len(requests) + 2)
             self.assertEqual((failures, failures.unavailable), (sources, sources.unavailable))
@@ -3014,16 +3026,23 @@ const savedStudioTop=""", 1)
         def send(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
             sent.append(message)
 
-        with patch.object(change_page, "send_to_staff", send), patch.object(list_records, "_kept_items", {}):
+        with patch.object(change_page, "send_to_staff", send), patch.object(list_records, "_kept_items", dict[str, object]()):
             for number in ("C1", native):
                 attempt = status.begin(page, number, "validation", "Check the page.", recipients=(OWNER.id,))
                 if number == native:
                     page.review_list.unlink()
                     _ = status.path(page, number).write_text("{}")
-                with patch.object(list_records, "load", wraps=list_records.load) as reads:
+                load = cast(Callable[..., object], getattr(the_list, "_load"))
+                with (patch.object(list_records, "load", wraps=list_records.load) as reads,
+                      patch.object(the_list, "_load", wraps=load) as loaded,
+                      patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as full):
                     change_page.recover_pending(recovered)
+                    self.assertNotIn(other.id, [call.args[1] for call in reads.call_args_list])
+                    reads.reset_mock()
                     change_page.recover_pending(recovered)
-                self.assertNotIn(other.id, [call.args[1] for call in reads.call_args_list])
+                    reads.assert_not_called()
+                    loaded.assert_not_called()
+                    full.assert_not_called()
                 self.assertEqual(sum(attempt in message for message in sent), 1)
             question = replace(page, review_list=self.root / "question-old.md")
             unknown = status.begin(question, "question-old", "validation", "Other request.", recipients=(OWNER.id,))

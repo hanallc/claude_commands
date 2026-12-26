@@ -2645,7 +2645,7 @@ def go_rows(root: Path, members: staff.StaffSnapshot | None = None, *,
     if members is None:
         members = staff.snapshot()
     items = the_list.studio_request_items(failures if failures is not None else record_store.RecordReadFailures(),
-                                          go_only=True)
+                                          open_asks_only=True)
     requesters = Requesters(members)
     secret = form_secret(root)
     rows: list[for_you_page.GoRow] = []
