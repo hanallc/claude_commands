@@ -6641,14 +6641,14 @@ addEventListener('load',async()=>{
 """.replace('KEEPER', MORTY.id)
         script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
         script = script.replace(' void loadStudioRows(savedStudioTop)', ' test.done=loadStudioRows(savedStudioTop)', 1)
-        script = script.replace('restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
+        script = script.replace('if(!studioCardHost) restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
  const refreshPage=pageRefresh.refresh;
  pageRefresh.refresh=(...args)=>{
   const request=refreshPage(...args);
   test.requests.push(request);
   return request;
  };
- restorePictureDeletes();
+ if(!studioCardHost) restorePictureDeletes();
 function refreshAfterNewItem""", 1)
         adjust = r"""
  check(recordIsOpen(row(4)),'Studio opens the saved card.');
