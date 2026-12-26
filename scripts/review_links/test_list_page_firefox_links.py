@@ -1470,6 +1470,9 @@ frame.addEventListener('load',async()=>{
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             list_page.deliver(list_page.submit(root, urlencode(self.fields(
                 target, "question", words="Which check passed?"))))
+        receipts = list_records.folder(MORTY.id) / ".question-reminders"
+        receipts.mkdir(exist_ok=True)
+        _ = (receipts / f"{target.id}-Q1-producer").write_text(NOW.isoformat())
         with patch.object(list_page, "counts_strip", return_value=""):
             before = self.render_card_fixture(root).decode()
             with (
@@ -1529,6 +1532,8 @@ window.fetch=async(_url,options)=>{
   source.querySelector('.list-toggle').click();
   recordDetails(source).querySelector('a[data-record-jump]').click();
   const waiting=row();
+  check(waiting.querySelector('[data-open-question-note]') && waiting.querySelector('[data-question-late]'),
+   'The open table card shows the agent and Late.');
   check(linked(waiting) && chip('answering').dataset.filterCount==='1',
    'The link opens the waiting item outside Working and counts it in Answering.');
   const list=document.querySelector('[data-list]');
@@ -1543,6 +1548,8 @@ window.fetch=async(_url,options)=>{
   await refreshed;
   const answered=row();
   check(answered===waiting,'The refresh keeps the open linked row node.');
+  check(!answered.querySelector('[data-open-question-note],[data-question-late]'),
+   'The open table card clears the agent and Late.');
   check(linked(answered) &&
    recordDetails(answered).querySelector('[data-question="Q1"]')?.textContent.includes('The gate passed.'),
    'The refresh displays the answer and keeps the linked item open.');

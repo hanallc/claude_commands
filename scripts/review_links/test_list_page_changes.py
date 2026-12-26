@@ -1090,6 +1090,87 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_refreshes_question_names_and_late_mark(self) -> None:
+        item = self.add("Check the layout")
+        link = self.add("Read the layout answers", number=2)
+        link = the_list.update(MORTY.id, link.id, {"related_to": (item.number,)}, source=MORTY.name)
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        for words in ("Does the phone fit?", "Does the tablet fit?"):
+            current = list_records.load(MORTY.id, item.id)
+            _ = list_page.submit(root, urlencode(self.fields(current, "question", words=words)), status)
+        receipts = list_records.folder(MORTY.id) / ".question-reminders"
+        receipts.mkdir(exist_ok=True)
+        _ = (receipts / f"{item.id}-Q2-producer").write_text(NOW.isoformat())
+
+        def page() -> str:
+            current = list_records.load(MORTY.id, item.id)
+            phone, tablet = current.questions
+            target = replace(current, conversation=None, questions=(replace(phone, recipient=OWNER.id),
+                                                                     replace(tablet, recipient=DWIGHT.id)))
+            note = list_page.question_answering_note(list_page.ListRecord(MORTY.id, target),
+                                                     staff_names.StaffNames(staff.snapshot()), followup=True)
+            with patch.object(list_page, "question_answering_note", return_value=note):
+                return self.render_card_fixture(root, include_counts=False, status=status).decode()
+
+        initial = page()
+        with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The phone fits."]), 0)
+            partial = page()
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q2", "--text", "The tablet fits."]), 0)
+            complete = page()
+        press = r"""
+ recordDetails(row).querySelector('[data-list-linked-card]').click();
+ await flush();
+ const item=document.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const note=()=>item.querySelector('[data-open-question-note]')?.textContent;
+ const late=()=>item.querySelector('[data-question-late]');
+ const refreshPage=async page=>{
+  refreshMarkup=page;
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await flush();
+ };
+ check(note()?.includes('FIRST_NAME') && note().includes('SECOND_NAME') && late(),'Both agents start with Late: '+note());
+ const partial=PARTIAL_PAGE;
+ await refreshPage(partial);
+ await waitForAction(()=>recordDetails(item).textContent.includes('The phone fits.'));
+ check(note()==='SECOND_NAME answering','Only the second agent still answers: '+note());
+ check(late(),'The second question stays Late.');
+ const feedback=()=>recordDetails(item).querySelector('[data-feedback-form]');
+ submit('read',feedback());
+ check(late(),'Mark read keeps Late at the press.');
+""".replace("FIRST_NAME", OWNER.name).replace("SECOND_NAME", DWIGHT.name)
+        press = press.replace("PARTIAL_PAGE", json.dumps(partial).replace("</", "<\\/"))
+        answered_at_save = r"""
+ finishPost({item_state:'Working',unread:'true',unread_answer:'true',open_question:'false',reply_chip:'answered'});
+ await flush();
+ check(!note() && !late(),'Mark read clears the note and Late before the next refresh.');
+"""
+        answered_at_refresh = r"""
+ finishPost({item_state:'Working',unread:'false',open_question:'true',reply_chip:'answering'});
+ await flush();
+ check(late(),'Mark read keeps Late after the save.');
+ await refreshPage(COMPLETE_PAGE);
+ await waitForAction(()=>recordDetails(item).textContent.includes('The tablet fits.'));
+ check(!note() && !late(),'The last answer clears the note and Late.');
+ feedback().elements.words.value='Check the width.';
+ feedback().elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ const reads=pageReads;
+ submit('tell',feedback());
+ await refreshPage(partial);
+ check(pageReads>reads,'The older page arrives during the save.');
+ check(item.querySelector('.list-state').textContent==='Answering' && !note() && !late(),
+       'The pending Tell keeps Answering without the old question.');
+ finishPost({item_state:'Working',unread:'false',reply_chip:'answering'});
+ await flush();
+""".replace("COMPLETE_PAGE", json.dumps(complete).replace("</", "<\\/"))
+        for size, result in (((1280, 900), answered_at_refresh), ((390, 844), answered_at_refresh),
+                             ((1280, 900), answered_at_save)):
+            with self.subTest(size=size, answered_at_save=result == answered_at_save):
+                self.browser_action_sequence(press + result, add_item=False, reduced_motion=True, markup=initial,
+                                             open_number=link.number, window_size=size)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_both_states_when_an_answer_arrives(self) -> None:
         target = self.add("Check the change answers", list_records.ItemState.NEW)
         source = self.add("Check the linked item")
@@ -1495,12 +1576,23 @@ class ListPageTests(ListPageFixture):
  words.value='Keep this draft.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
 """)
-            asked = self.ask_about_backfill(item, status)
+
+            def ask_late_question() -> list_records.ListItem:
+                asked = self.ask_about_backfill(item, status)
+                question = self.open_work_question(asked, "C1")
+                receipts = list_records.folder(MORTY.id) / ".question-reminders"
+                receipts.mkdir(exist_ok=True)
+                _ = (receipts / f"{item.id}-{question.question_id}-producer").write_text(NOW.isoformat())
+                return asked
+
+            asked = ask_late_question()
             self.check_studio_linked_changes(r"""
  const overlay=await readyLinkedItem();
  await refreshList();
  check(overlay.querySelector('[data-closed-note]').textContent.startsWith('This item was closed and has an open question.'),
        'The remote question changes the note.');
+ check(overlay.querySelector('[data-open-question-note]') && overlay.querySelector('[data-question-late]'),
+       'The closed report shows the agent and Late for the change question.');
  const stamp=item=>item.querySelector('[data-list-state-time] time')?.dateTime;
  check(stamp(overlay)==='2026-11-16T18:00:00+00:00' && stamp(row(1))===stamp(overlay),'Question time');
  check(change(2).querySelector('[data-review-form]').elements.feedback.value==='Keep this draft.','The draft stays.');
@@ -1512,9 +1604,40 @@ class ListPageTests(ListPageFixture):
  await refreshList();
  const stamp=item=>item.querySelector('[data-list-state-time] time')?.dateTime;
  check(overlay.dataset.replyChip==='answered','The answer arrives.');
+ check(!overlay.querySelector('[data-open-question-note],[data-question-late]'),
+       'The change answer clears the agent and Late.');
  check(stamp(overlay)==='2026-11-16T18:02:00+00:00' && stamp(row(1))===stamp(overlay),'Answer time');
  overlay.querySelector('[data-feedback-form] [value="read"]').click();
  await ready(()=>stamp(overlay)==='2026-11-16T17:00:00+00:00' && stamp(row(1))===stamp(overlay),'original close time');
+""")
+
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=3)):
+                asked = ask_late_question()
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.check_studio_linked_changes(r"""
+ await ready(()=>row(1) && row(2),'both rows');
+ await openRow(row(2));
+ const overlay=await openLinked(2);
+ await openChange(2);
+ check(overlay.querySelector('[data-open-question-note]') && overlay.querySelector('[data-question-late]'),
+       'The second question starts with the agent and Late.');
+""")
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=4)):
+                self.reply_to_work_question(asked, "C1", "Use green.")
+            with (patch.object(change_page, "feature_review_id", return_value=""),
+                  patch.object(change_review, "_commit"), patch.object(change_review, "end_row_scratch", return_value=[]),
+                  patch.object(change_page, "deliver_with_outcome", return_value=change_page.DeliveryConfirmed()),
+                  patch.object(change_page, "deliver", return_value=change_page.DeliveryConfirmed())):
+                self.check_studio_linked_changes(r"""
+ const overlay=await readyLinkedItem();
+ const fetchPage=window.fetch;
+ window.fetch=(url,options)=>String(url)===location.pathname ? Promise.resolve(new Response('',{status:503})) : fetchPage(url,options);
+ try{
+  thumb(2,'works').click();
+  await ready(()=>overlay.dataset.replyChip==='answered','the answer from the verdict');
+  check(overlay.dataset.openQuestion==='false' && !overlay.querySelector('[data-open-question-note],[data-question-late]'),
+        'The verdict clears the question, agent and Late before the page refresh.');
+ }finally{window.fetch=fetchPage;}
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

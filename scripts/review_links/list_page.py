@@ -11741,11 +11741,34 @@ function showStateTime(item,html){
   if(stamp && stamp.innerHTML!==html) stamp.innerHTML=html;
  }
 }
+function showQuestionNote(cell,open,html){
+ const note=cell.querySelector('[data-open-question-note]');
+ if(!open){
+  note?.remove();
+  cell.querySelector('[data-question-late]')?.remove();
+ }else if(note && typeof html==='string') note.outerHTML=html;
+ else if(!note){
+  const notes=cell.querySelectorAll('[data-list-waits]:not([hidden]),[data-new-answer],'
+   +'[data-state-note]:not([hidden]),[data-list-state-time]');
+  const anchor=Array.from(notes).at(-1) ?? lastStateBadge(cell);
+  if(typeof html==='string') anchor.insertAdjacentHTML('afterend',html);
+  else anchor.after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
+ }
+}
+function copyQuestionFields(from,to){
+ const cell=to.querySelector('.list-row [data-label="State"]');
+ const note=from.querySelector('[data-open-question-note]');
+ showQuestionNote(cell,Boolean(note),note?.outerHTML);
+ const late=from.querySelector('[data-question-late]');
+ cell.querySelector('[data-question-late]')?.remove();
+ if(late) lastStateBadge(cell).after(late.cloneNode(true));
+}
 function copyRowFields(from,to,names){
  for(const name of names){
   if(name in from.dataset) to.dataset[name]=from.dataset[name];
   else delete to.dataset[name];
  }
+ copyQuestionFields(from,to);
  showListState(to,from.dataset.state,from.dataset.marks,from.querySelector('[data-list-state-time]')?.innerHTML);
 }
 async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){
@@ -11777,6 +11800,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    (incoming.querySelector('[data-plan-items]') && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion) ||
    '''), r'''asks(shown)!==asks(incoming);
   if(!replaceDetails){
+   copyQuestionFields(snapshot,item);
    if(item.dataset.state==='Closed' && snapshot.dataset.state==='Closed')
     showStateTime(item,snapshot.querySelector('[data-list-state-time]')?.innerHTML);
    markSavedAnswers([item]);
@@ -11872,7 +11896,11 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(!result.detail_closed && form?.applySavedState) form.applySavedState(result,{hasDetail:true});
  else if(typeof result.item_state==='string'){
   applyListReply(item,result);
-  showListState(item,result.item_state,result.item_marks,result.state_time_html);
+  const cell=showListState(item,result.item_state,result.item_marks,result.state_time_html);
+  if(result.detail_closed && result.open_question==='false'){
+   item.dataset.openQuestion=result.open_question;
+   showQuestionNote(cell,false);
+  }
  }
  installSavedListDetail(request,revision,text,{retainLinks:true},view);
  const control=focusID ? document.getElementById(focusID) :
@@ -11941,7 +11969,7 @@ function showListState(item,value,marks=item.dataset.marks,time){
   pill.dataset.itemMark='';
   pills.append(pill);
  }
- cell.querySelectorAll(':scope > .list-state').forEach(pill=>pill.remove());
+ cell.querySelectorAll(':scope > .list-state:not([data-question-late])').forEach(pill=>pill.remove());
  cell.querySelector('small[data-late-reason]')?.remove();
  if(value==='Working' && item.dataset.lateReason){
   const late=document.createElement('small');
@@ -13291,18 +13319,7 @@ function bindFeedbackForm(form,view=tableView){
    if(['true','false'].includes(result.open_question)) item.dataset.openQuestion=result.open_question;
    if(['true','false'].includes(result.open_followup)) item.dataset.openFollowup=result.open_followup;
    if(['true','false'].includes(result.asked_after_park)) item.dataset.askedAfterPark=result.asked_after_park;
-   const questionNote=item.querySelector('[data-open-question-note]');
-   if(item.dataset.openQuestion==='true'){
-    if(questionNote && typeof result.question_note_html==='string'){
-     questionNote.outerHTML=result.question_note_html;
-    }else if(!questionNote){
-     const notes=stateCell.querySelectorAll('[data-list-waits]:not([hidden]),[data-new-answer],'
-      +'[data-state-note]:not([hidden]),[data-list-state-time]');
-     const anchor=Array.from(notes).at(-1) ?? lastPill;
-     if(typeof result.question_note_html==='string') anchor.insertAdjacentHTML('afterend',result.question_note_html);
-     else anchor.after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
-    }
-   }else questionNote?.remove();
+   showQuestionNote(stateCell,item.dataset.openQuestion==='true',result.question_note_html);
    // List 680: the note names who has the delivered Tell words, and since when.
    if(typeof result.words_note_html==='string'){
     const wordsNote=item.querySelector('[data-words-note]');
@@ -13310,7 +13327,7 @@ function bindFeedbackForm(form,view=tableView){
     else if(result.words_note_html){
      const notes=stateCell.querySelectorAll('[data-open-question-note],[data-list-waits]:not([hidden]),'
       +'[data-new-answer],[data-state-note]:not([hidden]),[data-list-state-time]');
-     (Array.from(notes).at(-1) ?? lastPill).insertAdjacentHTML('afterend',result.words_note_html);
+     (Array.from(notes).at(-1) ?? lastStateBadge(stateCell)).insertAdjacentHTML('afterend',result.words_note_html);
     }
    }
    if(typeof result.check_html==='string'){
@@ -13319,7 +13336,7 @@ function bindFeedbackForm(form,view=tableView){
     else if(result.check_html){
      const notes=stateCell.querySelectorAll('[data-open-question-note],[data-words-note],[data-list-waits]:not([hidden]),'
       +'[data-new-answer],[data-state-note]:not([hidden]),[data-list-state-time]');
-     (Array.from(notes).at(-1) ?? lastPill).insertAdjacentHTML('afterend',result.check_html);
+     (Array.from(notes).at(-1) ?? lastStateBadge(stateCell)).insertAdjacentHTML('afterend',result.check_html);
     }
    }
    const waiting=result.waiting_for_answer==='true';

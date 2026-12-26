@@ -4051,6 +4051,32 @@ window.scheduleChecks=(async function*(){
         self.browser_action_sequence(steps.replace("SAVED_UNPARK", saved), reduced_motion=True,
                                      add_item=False, markup=markup)
 
+        root = self.root / "reviews"
+        late = self.add("Check the layout", number=3, next_check=NOW - timedelta(hours=1))
+        _ = the_list.park(MORTY.id, late.id, NOW + timedelta(days=2), source="nate")
+        current = list_records.load(MORTY.id, late.id)
+        _ = list_page.submit(root, urlencode(self.fields(current, "question", words="Does the layout fit?")))
+        receipts = list_records.folder(MORTY.id) / ".question-reminders"
+        receipts.mkdir(exist_ok=True)
+        _ = (receipts / f"{late.id}-Q1-producer").write_text(NOW.isoformat())
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", late.id, "--question", "Q1", "--text", "It fits."]), 0)
+        _ = the_list.mark_read(MORTY.id, late.id, source=list_records.PAGE_SOURCE)
+        _ = the_list.unpark(MORTY.id, late.id, source="nate")
+        saved = json.dumps({**list_page.saved_action_state(MORTY.id, late.id), "unpark_outcome": "cleared"})
+        self.browser_action_sequence(r"""
+ const box=row.querySelector('.list-row [data-label="State"]');
+ check(box.querySelector('[data-question-late]') && !box.querySelector('[data-list-check]'),
+       'The parked item shows Late and hides the check.');
+ submit('unpark');
+ finishPost(SAVED_UNPARK);
+ await flush();
+ check(!box.querySelector('[data-open-question-note],[data-question-late]'),'Unpark clears the answered question.');
+ check(box.querySelector('[data-list-check]')?.textContent.startsWith('Check overdue '),
+       'Unpark shows the overdue check in the State cell after Late disappears.');
+""".replace("SAVED_UNPARK", saved), reduced_motion=True, add_item=False, markup=markup, open_number=late.number)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_unpark_controls_layout_and_focus(self) -> None:
         parked = self.add("Parked item", number=1, next_check=NOW + timedelta(hours=1))
