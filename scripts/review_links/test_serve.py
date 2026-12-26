@@ -255,6 +255,30 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertFalse(mac.delivery_status.read_view().paths)
         self.assertFalse(list(mac.root.rglob("Q*.md")))
 
+    def test_server_start_applies_an_interrupted_clear(self) -> None:
+        from scripts.for_you.action import ActionStore
+
+        store = ActionStore()
+        action = store.add(title="Check the release", command="./check-release", machine="natedev", cwd="/work/release",
+                           requested_by="release", reason="Check the release before publication.", waits="Release",
+                           concerns="tools", dedupe_key="release-check")
+        root = self.root.parent / "restart"
+        root.mkdir()
+        with started_review_server(("127.0.0.1", 0), root) as previous:
+            address = (previous.bound_address, previous.server_port)
+            host = f"{previous.bound_address}:{previous.server_port}"
+            headers = {"Host": host, "Origin": f"http://{host}", "Content-Type": "application/x-www-form-urlencoded"}
+            body = urlencode({"token": previous.new_item_token, "card": for_you.action_row(action, "release").clear_id}).encode()
+            # Stop after the server stores the action and before the handler applies it.
+            with previous.send_holds.direct(for_you_page.CLEAR_PATH, headers, body, send_hold.new_hold_id()) as save:
+                self.assertIsInstance(save, send_hold.DirectSave)
+            # The stored action names this port. The next server takes the open socket, as in a restart.
+            listener = os.dup(previous.socket.fileno())
+        self.assertEqual(store.get(action.key).status, "open")
+        with (patch.dict(os.environ, {serve.LISTEN_FD: str(listener)}),
+              patch.object(serve, "tailscale_ip", return_value=address[0]), started_review_server(address, root)):
+            self.assertEqual(store.get(action.key).status, "done")
+
     def test_mac_held_press(self) -> None:
         root = self.root.parent / "mac"
         root.mkdir()
