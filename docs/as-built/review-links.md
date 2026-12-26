@@ -4351,7 +4351,7 @@ An accepted click does these steps in this order:
 
 The green line stays while the Go ask is given, also after a reload.
 When the target runs the Go check, the ask becomes running and the line goes away.
-The Log shows “Go request is running — <agent>”. It then shows “Go request is done: <result>” or the refusal.
+The Log shows “Go request is running — <agent>”. It then shows “Go request is done — <agent>: <result>” or the refusal.
 The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
