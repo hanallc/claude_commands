@@ -432,6 +432,7 @@ class AccountMoveTests(ShutdownTestCase):
         for reason, short in (
                 ("session has several live processes", "Session has several live processes."),
                 ("anomaly: the pane is gone", "Anomaly: the pane is gone."),
+                (accounts.no_capacity_refusal("claude3", "opus"), "claude3: no capacity for opus."),
                 ("codex1 has 0% left this week", "codex1 has 0% left this week."),
                 ("morty: the pane changed", "morty: the pane changed."),
                 ("w1:p1: the terminal changed", "w1:p1: the terminal changed."),

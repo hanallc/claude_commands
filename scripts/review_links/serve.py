@@ -6730,7 +6730,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             window = 0 if result.window is models_registry.AutomaticWindow.AUTO else result.window
             self.json_response(200, {"state": "saved", "window": window, "notice": result.notice})
         elif isinstance(result, accounts_page.MoveCapacityRefused):
-            self.accounts_post_failure(400, result.reason, {"state": "capacity-refused", "reason": result.reason})
+            refusal = {"state": "capacity-refused", "reason": result.reason}
+            short = accounts.move_reason_sentence(result.reason)
+            if short != result.reason:
+                refusal["short_reason"] = short
+            self.accounts_post_failure(400, result.reason, refusal)
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             # The server repeats a kept action after a 503. An action that runs one time keeps its failure as the reply.
             fault = isinstance(result, accounts_page.SaveFailed) and accounts_page.runs_once(fields)

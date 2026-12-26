@@ -4052,6 +4052,7 @@ function updateMoveHint(){
   label===undefined ? 'Choose an account or '+moveClearLabel()+'.' : refusal;
  moveHint.classList.toggle('error',Boolean(refusal));
  moveSubmit.disabled=Boolean(reason);
+ moveHint.removeAttribute('title');
  if(reason){saveUnavailable(reason);return;}
  if(!label){
   moveHint.replaceChildren(moveAccountButton.hasAttribute('data-move-auto')
@@ -4638,6 +4639,7 @@ function moveWhenFault(when){
 // A complete choice can be saved before its preview comes.
 function showMoveBeforePreview({target}){
  const fault=moveWhenFault(profileWhen(target));
+ moveHint.removeAttribute('title');
  moveHint.textContent=fault || (target.remove_override ? 'Save removes the override.' : '');
  moveSubmit.disabled=Boolean(fault);
 }
@@ -4651,8 +4653,12 @@ function showWorkerStart(start=''){
 }
 function sessionCount(count){return count+(count===1 ? ' session' : ' sessions');}
 function restartCount(count){return sessionCount(count)+(count===1 ? ' restarts' : ' restart');}
-function saveUnavailable(reason){
- moveHint.textContent='Save is not available. '+reason;
+function saveUnavailable(reason,fallback){
+ const full=typeof reason==='string' ? reason : reason.reason || fallback;
+ const short=reason.short_reason || full;
+ moveHint.textContent='Save is not available. '+short;
+ if(short!==full) moveHint.title=full;
+ else moveHint.removeAttribute('title');
 }
 function describePilotMove(preview){
  const {members,target}=preview, destination=members[0];
@@ -4665,6 +4671,7 @@ function describePilotMove(preview){
  const profile=profileDisplay(destination?.desired_profile ?? '').join(' · ');
  const startsNow=!liveWorker(pilotEntry.member) || destination?.change_start==='now';
  showWorkerStart(destination?.eligible ? destination.change_start : '');
+ moveHint.removeAttribute('title');
  const noChange=unchangedRoleAccount(preview);
  const when=profileWhen(target);
  const measure=when?.measure==='fable' ? 'Fable' : 'all models';
@@ -4675,11 +4682,11 @@ function describePilotMove(preview){
  if(noChange) moveHint.textContent='There are no changes to save.';
  else if(members.length===1 && !eligible){
   const member=destination.member_id.startsWith('role:') ? name : moveMemberName(destination);
-  saveUnavailable(destination.reason || member+' cannot move.');
+  saveUnavailable(destination,member+' cannot move.');
  }
  else if(refused) moveHint.textContent='Save is not available, because '+refused+(refused===1 ? ' member' : ' members')+' cannot move.';
  else if(!eligible) moveHint.textContent=destination?.reason || 'No member can move.';
- else if(eligible!==members.length) saveUnavailable(members.find(member=>!member.eligible).reason || 'Some members cannot move.');
+ else if(eligible!==members.length) saveUnavailable(members.find(member=>!member.eligible),'Some members cannot move.');
  else if(invalid) moveHint.textContent=invalid;
  else if(pilotEntry.liveRole) moveHint.textContent='Save sets '+name+' to '+profileDisplay(target.profile).slice(1).join(' · ')+
   (rows.length ? ' and restarts '+sessionCount(rows.length) : '')+' on '+account+timing+'.'+
@@ -4758,7 +4765,7 @@ function clearSessionPreview(label){
 }
 async function previewMove(){
  if(!pilotEntry || moveSaving) return;
- moveHint.classList.remove('error');
+ moveHint.classList.remove('error');moveHint.removeAttribute('title');
  const sequence=++movePreviewRequest;
  const selection=pilotSelection();
  const {profileMembers,scope,liveRole,sessions,capacityReason}=pilotEntry;
@@ -4825,7 +4832,7 @@ async function previewMove(){
   if(sessions) clearSessionPreview('');
   else if(liveRole) movePreview.hidden=true;
   const message=error.message || 'The preview could not be read.';
-  if(moveSubmit.disabled) saveUnavailable(message);
+  if(moveSubmit.disabled) saveUnavailable(error,message);
   else{
    moveError.textContent=message;
    moveError.hidden=false;
@@ -5403,7 +5410,8 @@ async function applyAfterPreview(move,reply){
   const preview=await reply;
   if(unchangedRoleAccount(preview)){pressedMoves.delete(key);return;}
   const refused=preview.members.find(member=>!member.eligible);
-  if(refused || !preview.members.length) throw new PageSaveRefusal(refused?.reason || 'No member can move.');
+  if(refused || !preview.members.length) throw Object.assign(new PageSaveRefusal(refused?.reason || 'No member can move.'),
+   {short_reason:refused?.short_reason});
   return applyMove(move,preview.preview_id);
  }finally{pendingMoves.delete(move);updates.changed();}
 }
@@ -5491,7 +5499,7 @@ async function submitMoveDialog(){
   if(!response.ok && typeof result?.reason==='string'){
    reason=result.reason;
    capacityRefused=now && result.state==='capacity-refused';
-   if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
+   if(capacityRefused) (moveRefusals[target] ??= {})[group]=result;
   }
   if(accepted) noteAccountSuccess('Accounts');
   else if(response.ok || result?.fault) fault=new Error(result?.reason || 'The server did not confirm the save.');

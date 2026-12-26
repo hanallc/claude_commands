@@ -258,9 +258,6 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                        request_id=request_id or report["request_id"], preview_id=preview_id)
             if state == "pending" and status == "confirmed" and not item["reason"]:
                 row["reason"] = "The page cannot confirm the selected model and account."
-            short = accounts.move_reason_sentence(item.get("short_reason") or str(row["reason"]))
-            if short != row["reason"]:
-                row["short_reason"] = short
             if proved:
                 row["proof"] = dict(profile=desired, account=observed_account, revision=revision)
             if target is not None:
@@ -273,12 +270,15 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                                  {key: value for key, value in (("account", target.account),
                                   ("profile", f"{item['profile']['family']}:{target.model}:{target.effort}"
                                    if target.model else "")) if value})
+        short = accounts.move_reason_sentence(item.get("short_reason") or str(row["reason"]))
+        if short != row["reason"] or (not admitted and not item["eligible"]):
+            row["short_reason"] = short
         result_rows.append(row)
     pending = admitted and (report.get("status") == "pending" or any(row.get("state") == "pending" for row in result_rows))
     return dict(state="pending" if pending else "saved" if admitted else "preview", members=result_rows,
                 preview_id=preview_id, request_id=request_id or report["request_id"],
                 operation_id=report.get("operation_id", ""), source=report["source"],
-                revision=report["revision"], reason=report["reason"],
+                revision=report["revision"], reason=report["reason"], short_reason=accounts.move_reason_sentence(report["reason"]),
                 actual_account=report.get("actual_account", ""))
 
 

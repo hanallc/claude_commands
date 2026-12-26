@@ -5122,7 +5122,7 @@ _PLAIN_FIRST_WORD = re.compile(r"[a-z]+(?=[ ,]|$)|(?:anomaly|unconfirmed)(?=:)")
 
 def move_reason_sentence(reason: str) -> str:
     """Start the reason with a capital and end it with a period. A name such as codex1 keeps its first letter."""
-    text = _COMMAND_PREFIX.sub("", reason.strip())
+    text = _COMMAND_PREFIX.sub("", reason.strip()).removesuffix(OTHER_ACCOUNT_STEP).rstrip()
     first = _PLAIN_FIRST_WORD.match(text)
     if first is not None and first[0] not in _COMMAND_NAMES:
         text = text[0].upper() + text[1:]

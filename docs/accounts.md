@@ -126,6 +126,8 @@ Run `accounts.py next list` to find the keys for set-aside profile rows.
 Use `accounts.py next remove profile-moves <key>` to remove one of these rows.
 **Move** shows the current model, effort and account. The start time is **Now**.
 A failure or pending message opens the window only when the message is a button.
+When **Save** is unavailable, the Move window shows the short reason above **Save**.
+Hold the pointer over the short reason to see the full reason.
 **Save** closes an unchanged member window without a request.
 If the current account of a running Codex worker has no capacity, **Save** needs a selection.
 On a test role row, **Move** shows the saved **Next** setting when it uses the program of that role.

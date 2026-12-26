@@ -2012,7 +2012,8 @@ Its open pane takes a new model or effort of the same program at once.
 An account change alone is also saved for a worker that has no open pane.
 For a change that waits, the window does not show **When**.
 Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
-When **Save** is not active, the Move window shows the reason above **Save**.
+When **Save** is unavailable, the Move window shows the short reason above **Save**.
+Hold the pointer over the short reason to see the full reason.
 For a live worker, the window does not show **When** and does not say "now" in these cases:
 
 - The selection has no change or is not ready.

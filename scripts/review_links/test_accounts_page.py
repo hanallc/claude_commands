@@ -6961,7 +6961,8 @@ const posts=[];
 window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve(Response.json({})) : options?.method==='POST'
  ? (posts.push(options),Promise.resolve(Response.json({
   state:'capacity-refused',
-  reason:'claude4 has 0% left this week. The showrunners cannot move to it now.'
+  reason:'claude4: no capacity for opus. To see the accounts, run `agents status`. Then move again with a different account.',
+  short_reason:'claude4: no capacity for opus.'
  },{status:400}))) : realFetch(path,options);
 </script>"""
         probe = """<script>
@@ -6996,12 +6997,14 @@ window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve
   save.click();
   for(const end=performance.now()+5000;performance.now()<end && !hint.textContent.startsWith('Save is not available. claude4');)
    await new Promise(resolve=>setTimeout(resolve,20));
-  blocked('claude4 has 0% left this week. The showrunners cannot move to it now.',
+  blocked('claude4: no capacity for opus.',
    'a stale page shows the server refusal in the hint');
+  check(hint.title==='claude4: no capacity for opus. To see the accounts, run `agents status`. Then move again with a different account.',
+   'The title gives the full reason.');
   check(posts.length===1 && field('[data-move-error]').hidden,'the server refusal appears once');
   save.click();check(posts.length===1,'Save does not repeat the refused request');
   timing('reset').click();
-  check(!save.disabled && field('[data-move-error]').hidden && hint.textContent.includes('resets.'),
+  check(!save.disabled && !hint.hasAttribute('title') && field('[data-move-error]').hidden && hint.textContent.includes('resets.'),
    'changing timing clears the refusal for the same target');
   timing('now').click();check(save.disabled,'the refusal applies when returning to Move now');
   field('[data-move-cancel]').click();start('producers');
