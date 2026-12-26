@@ -2202,7 +2202,7 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
                                      evidence=studio_card_place(update_registration.staff_question_source_key(record)),
                                      source_name=route["source"])
             return
-    the_list.create_question(record, members, exchange)
+    the_list.create_question(record, members, exchange, source_name=the_list.question_filing_source((exchange,)))
 
 
 def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
