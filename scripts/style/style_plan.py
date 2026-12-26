@@ -3715,10 +3715,12 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                        "rules": {key: item.family for key, item in definitions.items()},
                        "approved": [str(key) for key, approved in decisions.items() if approved],
                        "selected": {str(issue.path): issue.value("style_rule") for issue in selected}}, ledger))
-    pending = tuple(findings[identity] for identity, _, _ in requested)
-    reading = (ledger.declaration_reading((finding.finding_id for finding in pending),
-                                          style_proposals.approval_check(style_proposals.filed_decisions(pending)))
-               if pending else style_ledger.DeclarationReading(tip, ()))
+    ids = tuple(identity for identity, _, _ in requested)
+    if ids:
+        approved = style_proposals.approval_check(lambda: style_proposals.follow_decisions(ledger, ids))
+        reading = ledger.declaration_reading(ids, approved)
+    else:
+        reading = style_ledger.DeclarationReading(tip, ())
     outcomes = {outcome.finding.finding_id: outcome for outcome in reading.outcomes}
     skipped: set[Path] = set()
     proposals = ProposalReader(style_proposals.filed_decisions(

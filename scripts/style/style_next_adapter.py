@@ -392,7 +392,7 @@ def selection_proposals(ledger: style_ledger.Ledger, effects: Sequence[Mapping[s
         return SelectionProposals()
     ids = {identity for effect in effects if effect["kind"] == "follow_declarations"
            for identity in _texts(effect["finding_ids"])}
-    return SelectionProposals(tuple(style_proposals.filed_decisions(ledger.named_held(ids))) if ids else ())
+    return SelectionProposals(tuple(style_proposals.follow_decisions(ledger, tuple(ids))))
 
 
 @dataclass(frozen=True)

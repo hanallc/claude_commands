@@ -24,7 +24,7 @@ from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum
-from functools import cached_property, partial
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import TYPE_CHECKING, Literal, cast, overload
@@ -2146,20 +2146,34 @@ def is_approved(issue: Path, proposals: ProposalReader) -> bool:
     return proposals.exists(issue) and isinstance(decision_answer(proposals.read(issue)), ApprovedDecision)
 
 
-def approval_check(issues: Iterable[Path]) -> Callable[[Path], bool]:
-    """Tell which of these decisions the user approved. natedev reads the decision at each call.
-
-    The Mac saves the answers now. A separate follow step can ask again before it takes the lock.
-    Selection uses the answers it gets just before selection_write.
-    """
+def approval_check(issues: Callable[[], Iterable[Path]]) -> Callable[[Path], bool]:
+    """natedev reads each decision live. The Mac gets the current ledger paths before each request."""
     if staff.is_owner():
         return approved_decision
-    paths = tuple(issues)
-    return SavedApprovals(lambda: partial(is_approved, proposals=ProposalReader(paths)))
+
+    def ask() -> Callable[[Path], bool]:
+        paths = frozenset(issues())
+        proposals = ProposalReader(paths)
+
+        def approved(issue: Path) -> bool:
+            if issue not in paths:
+                raise style_ledger.MissingApproval(f"no approval answer for {issue}; rerun")
+            return is_approved(issue, proposals)
+
+        return approved
+
+    return SavedApprovals(ask)
 
 
 def filed_decisions(findings: Iterable[style_ledger.HeldFinding]) -> Iterator[Path]:
     return (finding.state.proposal for finding in findings if isinstance(finding.state, style_ledger.Filed))
+
+
+def follow_decisions(ledger: style_ledger.Ledger, ids: tuple[str, ...]) -> Iterator[Path]:
+    """Include built renames even when no filed finding shares their decision."""
+    if ids:
+        yield from filed_decisions(ledger.named_held(ids))
+        yield from ledger.built_rename_decisions()
 
 
 def open_decision(issue: Path, proposals: ProposalReader) -> bool:
@@ -2261,11 +2275,8 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
     writes nothing. The step refuses when the synced tip moves after its reading.
     """
     ledger = writer.ledger
-    findings = tuple(findings)
     ids = tuple(finding.finding_id for finding in findings)
-    filed = frozenset(filed_decisions(findings))
-    del findings
-    approved = approval_check(filed)
+    approved = approval_check(lambda: follow_decisions(ledger, ids))
     with ledger.follow_outcomes():
         planned = ledger.declaration_reading(ids, approved)
     actions = _follow_plan(planned)

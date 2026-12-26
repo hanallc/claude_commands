@@ -938,7 +938,7 @@ cat "$ANSWER"
                 self.assertEqual(found[key], path)
                 self.assertIsInstance(found[missing], proposal_issue.DecisionNotFiled)
                 self.assertEqual(asked, ["records"] * 2 + ["store", "find"])
-                approved = style_proposals.approval_check((path, absent))
+                approved = style_proposals.approval_check(lambda: (path, absent))
                 self.assertEqual([approved(path), approved(absent), approved(path)], [True, False, True])
                 self.assertEqual(asked, ["records"] * 2 + ["store", "find", "records"])
                 self.assertFalse(live_proposals.ProposalReader(()).exists(path))
@@ -4630,6 +4630,48 @@ cat "$ANSWER"
             self.assertEqual(self.follow(), (
                 0, f"follow {finding.finding_id} {self.rename} {path}:4 -> {destination}:3: fn check\n"
                 + "totals: follow 1, built 0, withdraw 0, left 0, kept 0, close 0\n"))
+
+    def test_mac_follows_an_unfiled_method_after_a_built_trait_rename(self) -> None:
+        with self.ledger() as ledger:
+            path = "alpha/src/a.rs"
+            source = ("pub trait Trait {\n    fn old(&self);\n}\n"
+                      "pub struct Type;\nimpl Trait for Type {\n    fn old(&self) { 7 }\n}\n")
+            _ = self.commit_tip(ledger, {path: source})
+            built, = self.judge(ledger, ((path, 2, "fn old(&self);"),), before="Trait::old", after="Trait::new")
+            issue, = self.file(ledger)
+            self.approve(issue)
+            finding, = self.judge(ledger, ((path, 6, "7"),), kind="restructure")
+            earlier = self.hold(ledger, before="Other", after="Earlier")
+            ledger.file_held(earlier.finding_id, self.proposals / "earlier.md")
+
+            def mark_built(identity: str) -> None:
+                with closing(sqlite3.connect(ledger.database, timeout=0)) as connection, connection:
+                    _ = connection.execute("UPDATE held_findings SET state='built' WHERE finding_id=?", (identity,))
+
+            mark_built(earlier.finding_id)
+            tip = self.commit_tip(ledger, {path: source.replace("fn old", "fn new")})
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            approved = proposal_issue.read_proposal(issue)
+            key = staff.owner_path(issue)
+
+            def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                if arguments[0] == "all":
+                    answer = {key: live_proposals.supplied(approved)}
+                elif key in arguments:
+                    answer = {key: approved.fields}
+                else:
+                    # Another writer builds the trait rename after the Mac selects its first paths.
+                    mark_built(built.finding_id)
+                    answer = {}
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+            with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "owner_read", new=natedev)):
+                preview = style_proposals.run_follow(writer, (finding,), dry_run=True)
+                self.assertIsInstance(preview.reading.outcomes[0], style_ledger.DeclarationMoved)
+                _ = style_proposals.run_follow(writer, style_proposals.unfiled_and_filed(ledger), dry_run=False)
+            row, = ledger.named_held((finding.finding_id,))
+            self.assertEqual((row.state, row.follow), (style_ledger.Unfiled(), style_ledger.FollowedDeclaration(path, 6, tip)))
 
     def test_a_built_trait_member_site_without_qualified_tokens_follows_from_its_header(self) -> None:
         with self.ledger() as ledger:
