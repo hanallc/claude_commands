@@ -38,7 +38,7 @@ from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.lib import urgency
-from scripts.review_links import family_routes
+from scripts.review_links import family_routes, item_details
 from scripts.review_links import change_browser, change_page, console, for_you, full_cleanup, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content
 from scripts.nightly_review import candidates
@@ -1221,8 +1221,15 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         title = origin.page_state.title or (page_data.title if page_data else '') or 'the page'
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
-    if images:
+    reason = ""
+    intent = origin.capture_intent
+    if screenshot not in origin.images and isinstance(intent, new_item_dialog.DeferredCaptureIntent):
+        reason = item_details.screenshot_reason(intent.capture_key)
+    if images or reason:
         links: list[str] = []
+        if reason:
+            links.append('<p class="description-empty">There is no screenshot of the page that you sent this from. '
+                         + html.escape(reason) + '</p>')
         for at, image in enumerate(images, 1):
             url = attachment_url(key, image, list_copy=list_copy)
             links.append(f'<a href="{url}" target="_blank" rel="noopener"><img loading="lazy" '

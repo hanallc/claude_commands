@@ -215,6 +215,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "# whole: 1..524288\nnew_item.max_bug_page_state_bytes=524288\n"
         + "# whole: 1..8192\nnew_item.max_page_url_chars=8192\n"
         + f"# whole: 1..{FIXTURE_CAPTURE_LIMIT}\npage_capture.max_active={FIXTURE_CAPTURE_LIMIT}\n"
+        + "# whole: 1..120\npage_capture.limit_seconds=15\n"
         + "undo_seconds_slider_min=1\nundo_seconds_slider_max=10\n"
         + "undo_seconds.remove=5\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")

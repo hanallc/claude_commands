@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -18,6 +18,69 @@ from scripts.review_links.sequence_unlinks import HeldSequenceUnlinks
 
 # A detail that takes longer gets a line in the server log.
 SLOW_DETAIL_SECONDS = 1.0
+
+
+class ScreenshotFailure(StrEnum):
+    UNKNOWN = ""
+    TIMEOUT = "timeout"
+    FIREFOX = "firefox"
+    QUEUE = "queue"
+    FULL = "full"
+    START = "start"
+    OUTPUT = "output"
+
+    def sentence(self, seconds: int) -> str:
+        match self:
+            case ScreenshotFailure.TIMEOUT:
+                return f"natedev did not finish it in {seconds} seconds."
+            case ScreenshotFailure.FIREFOX:
+                return "Firefox on natedev stopped with an error."
+            case ScreenshotFailure.QUEUE:
+                return "Too many screenshots waited before it."
+            case ScreenshotFailure.FULL:
+                return "Too many screenshots were open at that time."
+            case ScreenshotFailure.START:
+                return "The screenshot program did not start on natedev."
+            case ScreenshotFailure.OUTPUT:
+                return "Firefox on natedev gave no usable screenshot."
+            case ScreenshotFailure.UNKNOWN:
+                return ""
+
+
+@dataclass(frozen=True)
+class UnavailableScreenshot:
+    cause: ScreenshotFailure = ScreenshotFailure.UNKNOWN
+    seconds: int = 0
+
+
+@dataclass
+class DetailScreenshots:
+    """Keep the outcomes that this detail uses, including captures that can still fail."""
+    failures: Mapping[str, UnavailableScreenshot]
+    used: dict[str, UnavailableScreenshot] = field(default_factory=dict)
+
+
+_screenshots: ContextVar[DetailScreenshots | None] = ContextVar("detail_screenshots", default=None)
+
+
+@contextmanager
+def detail_screenshots(item: list_records.ListItem, failures: Mapping[str, UnavailableScreenshot]
+                       ) -> Generator[DetailScreenshots]:
+    detail = DetailScreenshots(failures)
+    token = _screenshots.set(None if list_records.is_question_type(item) else detail)
+    try:
+        yield detail
+    finally:
+        _screenshots.reset(token)
+
+
+def screenshot_reason(key: str) -> str:
+    detail = _screenshots.get()
+    if detail is None:
+        return ""
+    outcome = detail.failures.get(key, UnavailableScreenshot())
+    detail.used[key] = outcome
+    return outcome.cause.sentence(outcome.seconds)
 
 
 class DetailSource(StrEnum):
@@ -103,6 +166,7 @@ class ItemDetail:
     linked: bool
     held_unlinks: HeldSequenceUnlinks
     steps: DetailSteps
+    screenshots: Mapping[str, UnavailableScreenshot]
 
     def body(self) -> bytes:
         """Give new form values to each reader, so that two saves from two devices never count as one save."""
