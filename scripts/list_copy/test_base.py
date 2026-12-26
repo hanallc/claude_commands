@@ -206,6 +206,12 @@ with base.acquire(manifest.BaseSettings(Path(sys.argv[2]), 1, (store,)), box.cop
                     # A base and its lock file stay only for the other run.
                     self.assertEqual(len(list(self.settings.folder.glob("base-*"))), 2 if held else 0)
 
+    def test_a_missing_tmpdir_stops_the_copy(self) -> None:
+        settings = manifest.CopySettings("", 5, (), base=self.settings)
+        with (patch.dict(os.environ, TMPDIR=str(self.root / "missing")), self.assertRaises(FileNotFoundError),
+              box.fresh_copy(settings, with_library=False)):
+            self.fail("The copy used another folder")
+
     def test_stop_during_the_removal_waits_for_its_end(self) -> None:
         settings = manifest.CopySettings("", 5, (), base=self.settings)
 

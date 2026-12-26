@@ -228,12 +228,13 @@ def fresh_copy(settings: CopySettings, *, code: Path = CODE, with_library: bool 
                new_base: bool = False) -> Generator[SealedCopy]:
     """Make a copy from the manifest and remove it at the end of the block.
 
-    The copy is in TMPDIR, so the end step of a detached run removes the copy of a killed run.
+    The copy is in TMPDIR, so the end step of a detached run removes the copy of a killed run. The explicit folder
+    stops the run when TMPDIR has no space or is missing. Without it, tempfile would use /tmp.
     """
     run = ExitStack()
     try:
         shared = run.enter_context(base.acquire(settings.base, copy_store, new_base=new_base))
-        name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-"))
+        name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-", dir=os.environ.get("TMPDIR")))
         copy = SealedCopy(Path(name), code)
         for folder in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
             folder.mkdir(parents=True)

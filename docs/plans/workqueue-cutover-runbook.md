@@ -95,10 +95,9 @@ Rules for the five runs, in this row and in row 1B:
    Start it again when rule 3 permits it. Before a second start of a part, move its old report folder away, as in step 3.
 5. Look for a waiting notice two times for each part: directly before its start and about 3 minutes after it.
 
-Set the two values of this row:
+Set the report folder of this row:
 
 ```sh
-STAGE=1A
 OUT="$REPORT/validation"
 ```
 
@@ -145,6 +144,7 @@ done
 ```
 
 Expect `rc=0`. With `rc=2`, the copy is not there yet: look again after one minute.
+If `$COPIES` is `null/null/tmp`, the part ended. Its copy is removed, so this step cannot check it.
 With `rc=1`, the copy took a waiting notice, and the compare of this part would show a false difference.
 Stop only that part and give the reason. Then move its report folder away, and do steps 1 to 4 for it again:
 
@@ -299,10 +299,9 @@ git rev-parse HEAD
 printf '%s\n' "$R"
 ```
 
-Stop if the three commits are not the same. Set the two values of this row:
+Stop if the three commits are not the same. Set the report folder of this row:
 
 ```sh
-STAGE=1B
 OUT="$REPORT/validation-R"
 ```
 

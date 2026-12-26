@@ -10,6 +10,7 @@ The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`
 Start each long run through `detached_runs.py start`. Its `TMPDIR` belongs to that run.
 The end step of the run then removes the copy that a hard stop or the memory limit left.
 After a machine restart, the next recovery of detached runs removes it.
+That recovery reads the folder of each open run and of each staff member. Use no other `--session-dir`.
 Each `store.<name>` row selects a file or folder.
 The run copies private stores into `root`. The folder `work` holds the outbox and the results.
 For each store in `shared_copy.stores`, the run makes empty write and work folders in `layers`.

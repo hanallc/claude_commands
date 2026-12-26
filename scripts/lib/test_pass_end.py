@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import select
 import shutil
 import subprocess
@@ -118,7 +119,7 @@ class PassEndListTests(unittest.TestCase):
             folder.mkdir(parents=True)
         stores = manifest.Store("repository", repository), manifest.Store("shared", shared)
         settings = manifest.CopySettings("", 5, stores, base=manifest.BaseSettings(home / "bases", 1, stores[1:]))
-        with (mock.patch.object(tempfile, "tempdir", str(run / "tmp")),
+        with (mock.patch.dict(os.environ, TMPDIR=str(run / "tmp")),
               box.fresh_copy(settings, code=code, with_library=False) as copy):
             lock, = (home / "bases").glob("base-*.lock")
             self.assertIs(probe_existing_exclusive(lock), LockAvailability.HELD)
