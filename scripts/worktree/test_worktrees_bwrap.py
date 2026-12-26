@@ -210,25 +210,29 @@ assert command("finish", "--discard", trees / "trial") == 0
 
 
 YARD_LINT = """
-trial = make("trial")
-linked = make("linked")
+names = "trial", "linked", "wrong", "third"
+for name in names:
+    # make refuses a new worktree while the unit has one that finish can remove.
+    (make(name) / "open").touch()
+for name in names:
+    (trees / name / "open").unlink()
+
 neighbor = outputs / "other/package/verify-lint-copy/tree"
 neighbor.mkdir(parents=True)
 (neighbor / "code.txt").write_text("neighbor fix")
 link = outputs / "linked/package/.verify-lint-copy/tree/outside"
 link.parent.mkdir(parents=True)
 link.symlink_to(neighbor, target_is_directory=True)
-assert command("finish", linked) == 1
+assert command("finish", trees / "linked") == 1
 copy = outputs / "trial/package/verify-lint-copy"
 (copy / "tree").mkdir(parents=True)
 (copy / "tree/code.txt").write_text("partial copy")
 (copy / "owner").write_text("2147483647")
-assert command("finish", trial) == 0
+assert command("finish", trees / "trial") == 0
 
 # This record names the build folder of another worktree.
-record = worktree_records.record_file(make("wrong"))
+record = worktree_records.record_file(trees / "wrong")
 fields = json.loads(record.read_text())
-make("third")
 third = outputs / "third/package/verify-lint-copy/tree"
 third.mkdir(parents=True)
 fields.update(short_name="third", output=str(outputs / "third"))
