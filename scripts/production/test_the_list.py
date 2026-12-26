@@ -563,9 +563,12 @@ class TheListTests(unittest.TestCase):
         folder = list_records.folder(MORTY.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
+        current_version = 20
         for version, change, decodes in (
-            (19, "copy", 0), (19, "same", 0), (19, "published change", 0), (19, "item number", 0), (19, "tag", 0),
-            (19, "report", 0), (19, "change question", 0), (19, "title", 1),
+            (current_version, "copy", 0), (current_version, "same", 0), (current_version, "published change", 0),
+            (current_version, "item number", 0), (current_version, "tag", 0), (current_version, "report", 0),
+            (current_version, "change question", 0), (current_version, "title", 1),
+            (19, "same", 1), (19, "ended question", 1),
             (18, "copy", 1), (18, "same", 1), (18, "report", 1), (18, "change question", 1),
             (17, "range", 1), (16, "range", 1),
             (16, "copy", 1), (16, "same", 1), (16, "published change", 1), (16, "item number", 1), (16, "tag", 1), (16, "title", 1),
@@ -673,9 +676,13 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 19:
+                if version < current_version:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
+                    if change == "ended question":
+                        old = question_record.Question("Q1", START.isoformat(), "Old question?")
+                        cast(dict[str, str], data["studio_fields"])["questions"] = json.dumps([question_record.stored(old)])
+                        cast(dict[str, str], data["studio_fields"])["nate_waits_for_team"] = "true"
                     if change == "report":
                         del cast(dict[str, str], data["studio_fields"])["waiting_question_ids"]
                     if change == "change question":
@@ -713,11 +720,13 @@ class TheListTests(unittest.TestCase):
                 if change == "title":
                     _ = path.write_text(path.read_text().replace("Old title", "New title"))
                 expected = "New title" if change == "title" else item.title
-                # A page shows an unchanged row from version 14 on, and the repair reads its record later.
-                early = version < 14 or change == "title"
+                # The page can show an older row only if its questions still apply.
+                early = version < 14 or change in ("title", "ended question")
                 with patch.object(the_list, "read_item", wraps=list_records.read_item) as decode:
                     for scan in (the_list.list_projections(), the_list.list_projections()):
                         row, = (row for row in scan.rows if row.number == item.number)
+                        if change == "ended question":
+                            self.assertFalse(row.studio.display.questions)
                         self.assertEqual(row.summary.title, expected)
                         self.assertEqual(row.studio.display.design, item.design)
                         self.assertEqual(row.summary.design, item.design)
@@ -735,7 +744,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 19)
+                self.assertEqual(repaired["version"], current_version)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "report":
@@ -952,6 +961,24 @@ class TheListTests(unittest.TestCase):
             with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [])
+
+    def test_a_reminder_checks_the_item_again_after_the_first_send(self) -> None:
+        item = self.add("Review the filter")
+        store = list_records.item_store(MORTY.id)
+        questions = (question_record.Question("Q1", START.isoformat(), "Which filter?"),
+                     question_record.Question("Q2", START.isoformat(), "Which width?"))
+        the_list.save_item(store, replace(item, questions=questions))
+        moment = START + timedelta(days=1)
+        due = the_list.due_question_reminders(store, moment)
+        self.assertEqual([question.question_id for _, question, _ in due], ["Q1", "Q2"])
+
+        def park(*_args: object, **_kwargs: object) -> None:
+            _ = the_list.park(MORTY.id, item.id, moment + timedelta(days=1), source="nate")
+
+        with (patch.object(the_list, "now", return_value=moment),
+              patch.object(the_list, "_send_assignment_notice", side_effect=park) as send):
+            the_list.remind_unanswered_questions(store, staff.snapshot())
+        send.assert_called_once()
 
     def test_each_agent_with_a_part_in_a_change_can_answer_it(self) -> None:
         self.assertEqual(staff.snapshot().by_id(OTHER.id), OTHER)
@@ -7985,8 +8012,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(closed.log[-2].what, archived)
                     self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                                 (1, "", "the_list: This item has no open question.\n"
-                                  + new_item_answer.refused_answer("The report.", ()) + "\n"))
+                                 (0, f"answered {item.id}\n", ""))
+                answered = list_records.load(MORTY.id, item.id)
+                self.assertIs(answered.state, list_records.ItemState.CLOSED)
+                self.assertIn("Q2", list_records.unread_answer_ids(answered))
                 self.assertIsInstance(list_question_delivery.ask_question(MORTY.id, item.id, pending, status),
                                       change_page.NoMessageDelivery)
                 with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed") as refusal:
@@ -8008,7 +8037,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 _ = the_list.reopen(MORTY.id, item.id, source="nate")
                 _ = list_question_delivery.ask_question(MORTY.id, item.id, replace(pending, request="new"), status)
                 self.assertEqual([question.question_id for question in list_records.load(MORTY.id, item.id).questions],
-                                 ["Q1", "Q3"])
+                                 ["Q1", "Q2", "Q3"])
 
     def test_close_cannot_take_the_question_lock_during_a_send_and_preserves_the_result(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
