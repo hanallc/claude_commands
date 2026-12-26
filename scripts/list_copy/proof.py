@@ -460,6 +460,56 @@ class Page:
     def picture(self, name: str) -> None:
         self.browser.screenshot(REPORT / f"{name}.png")
 
+    def picture_of(self, name: str, selector: str) -> None:
+        """Keep the picture only if the header and the subject stay in view."""
+        path = REPORT / f"{name}.png"
+        try:
+            for attempt in range(2):
+                _ = self.browser.command("WebDriver:ExecuteAsyncScript", {"args": [selector], "script": """
+                    const [selector, done] = arguments;
+                    const target = document.querySelector(selector);
+                    const header = document.querySelector('.page-top');
+                    if (target && header) {
+                        if (target === document.body) {
+                            scrollTo({top: 0, behavior: 'instant'});
+                            scrollBy({top: header.getBoundingClientRect().top, behavior: 'instant'});
+                        } else {
+                            target.scrollIntoView({block: 'start', behavior: 'instant'});
+                            const gap = target.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
+                            if (gap < 0) scrollBy({top: Math.floor(gap), behavior: 'instant'});
+                        }
+                    }
+                    requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+                """})
+                reason = self.picture_problem(selector)
+                if not reason:
+                    self.browser.screenshot(path)
+                    reason = self.picture_problem(selector)
+                    if not reason:
+                        return
+                if attempt == 1:
+                    raise RuntimeError(reason)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+
+    def picture_problem(self, selector: str) -> str:
+        return cast(str, self.script("""
+            const header = document.querySelector('.page-top');
+            const visible = {visibilityProperty: true, opacityProperty: true};
+            if (!header?.checkVisibility(visible) || header.getBoundingClientRect().top !== 0)
+                return 'The header is not at the top of the page.';
+            const target = document.querySelector(arguments[0]);
+            if (!target?.checkVisibility(visible)) return 'The subject is not visible.';
+            const box = target.getBoundingClientRect();
+            const bottom = header.getBoundingClientRect().bottom;
+            if (Math.max(box.left, 0) >= Math.min(box.right, innerWidth)
+                || Math.max(box.top, bottom) >= Math.min(box.bottom, innerHeight)
+                || (target !== document.body && box.top < bottom - 1))
+                return 'The subject is not in view below the header.';
+            return '';
+        """, selector))
+
     def workflow_picture(self, word: str, name: str) -> None:
         address = self.server.address + workflow_page.PAGE_PATH + "#code/normal/1"
         with self.tab(address, 1500):

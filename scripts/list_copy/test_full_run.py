@@ -11,12 +11,12 @@ from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_st
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest.mock import Mock, patch
 
 from scripts.lib import cancellation
 from scripts.lib.user_zone import shown_time
-from scripts.list_copy import box, full_run, list_copy, manifest, validation
+from scripts.list_copy import box, full_run, list_copy, manifest, proof, validation
 from scripts.list_copy.box import OUTBOX, REPORT, SealedCopy
 from scripts.list_copy.full_run import PlanEntry
 from scripts.list_copy.proof import Page
@@ -31,6 +31,7 @@ from scripts.production.list_records import FieldChange, ItemChange, ItemState
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_cutover_plan import BLOCKED, MOMENT
 from scripts.production.test_step_events import START, WORKING
+from scripts.review_links.browser_test_support import shared_firefox
 
 CUTOVER_REPORT = """# List cutover
 
@@ -129,6 +130,58 @@ class FullRunTests(unittest.TestCase):
         self.assertEqual(copy.path(document).read_text(encoding="utf-8"), "- Read the page.")
         self.assertEqual((copy.folder / "outside-home").read_text(encoding="utf-8"), str(document))
 
+    def test_the_picture_shows_the_queue_below_the_header(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        document = folder / "console/studio.html"
+        document.parent.mkdir()
+        _ = document.write_text(f"""<!doctype html>
+<style>
+html {{scroll-padding-top:60px}}
+body {{margin:0; height:3500px}}
+.page-top {{position:sticky; top:0; height:60px; background:white}}
+</style>
+<div class="page-top"><button data-studio-view-button="org-chart">Org</button>
+<button data-org-person="{RUNNER.id}">Owner</button></div>
+<div style="height:1200px"></div>
+<section data-org-owner="{RUNNER.id}"><div data-org-row>Work</div></section>""", encoding="utf-8")
+
+        class DocumentServer(IndependentServer):
+            @override
+            def page(self, path: str, remaining: float = 0) -> bytes:
+                return (folder / path.lstrip("/")).read_bytes()
+
+        server = DocumentServer()
+        server.address = folder.as_uri()
+        browser = shared_firefox()
+        screenshot = browser.screenshot
+        page = Page(browser, server)
+        camera = full_run.Camera(server, deepcopy(EMPTY_FULL_RUN))
+        self.addCleanup(camera.close)
+        for case in ("queue", "header", "moves twice"):
+            with self.subTest(case=case):
+                shots: list[object] = []
+
+                def capture(path: Path) -> None:
+                    if case == "moves twice" or (case == "header" and not shots):
+                        _ = page.script("document.body.style.paddingTop = '400px'; scrollTo(0, 0);")
+                    screenshot(path)
+                    shots.append(page.script("""
+                        return [document.querySelector('.page-top').getBoundingClientRect().top,
+                                document.elementFromPoint(10, 70)?.textContent];
+                    """))
+
+                camera.page = page
+                with patch.object(proof, "REPORT", folder), patch.object(browser, "screenshot", capture):
+                    camera.take(case, "The queue.", full_run.queue_view(RUNNER.id))
+                picture = camera.data["pictures"][-1]
+                if case == "moves twice":
+                    self.assertIn("The picture failed:", picture["caption"])
+                    self.assertEqual(len(shots), 2)
+                    self.assertNotIn(folder / picture["file"], folder.glob("*.png"))
+                else:
+                    self.assertEqual(picture["caption"], "The queue.")
+                    self.assertEqual(shots[-1], [0, "Work"])
+
     def test_a_picture_gives_the_studio_page_the_wait_limit(self) -> None:
         limits: list[float] = []
 
@@ -140,7 +193,7 @@ class FullRunTests(unittest.TestCase):
         camera = full_run.Camera(IndependentServer(), data)
         camera.page = Mock(spec=Page)
         with patch.object(cutover, "read_page", read_page), patch.object(manifest, "wait_seconds", return_value=77):
-            camera.take("full-studio", "The Studio page.", lambda _page: nullcontext())
+            camera.take("full-studio", "The Studio page.", lambda _page: nullcontext("body"))
         self.assertEqual(limits, [77])
         self.assertEqual(data["pictures"], [{"file": "full-studio.png", "caption": "The Studio page."}])
 
