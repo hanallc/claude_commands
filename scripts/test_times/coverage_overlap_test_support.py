@@ -248,7 +248,8 @@ class CoverageOverlapFixture(unittest.TestCase):
                 **sources,
             }
             if macos:
-                sources["config/build_folders.conf"] = (TOOL.parents[2] / "config/build_folders.conf").read_text()
+                for path in ("config/build_folders.conf", "config/waits.conf"):
+                    sources[path] = (TOOL.parents[2] / path).read_text()
             for relative, source in sources.items():
                 destination = root / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)

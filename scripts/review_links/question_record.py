@@ -22,6 +22,11 @@ def lock_path(source: Path, question_id: str) -> Path:
     return folder / f".question-{key}.lock"
 
 
+def wait_id(first: str, number: int) -> str:
+    """Return the ID of one wait of a New item. A follow-up adds its number."""
+    return first if number == 1 else f"{first}-{number}"
+
+
 @dataclass(frozen=True)
 class Answer:
     text: str

@@ -26,9 +26,18 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 
 
-PRIVATE_DELIVERY = """import json, os, sys
-with open(os.environ["TEST_DETACHED_PACKAGE"] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
+PRIVATE_DELIVERY = """import atexit, json, os, sys
 from pathlib import Path
+
+status = 1
+
+def mark_failure() -> None:
+    # The waiter can retry after FINISH_RETRY (75) or FINISH_WITHOUT_SCOPE (79).
+    if sys.argv[1] == "finish" and status not in (0, 75, 79):
+        Path(sys.argv[2]).with_suffix(".failed").touch()
+
+atexit.register(mark_failure)
+with open(os.environ["TEST_DETACHED_PACKAGE"] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
 from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.message import review_hold, send
@@ -49,7 +58,8 @@ def deliver(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool
 
 with (patch.object(review_hold, "request_kept_delivery"),
       patch.object(send, "queue_run_result", side_effect=deliver)):
-    raise SystemExit(detached_runs.main(sys.argv[1:]))
+    status = detached_runs.main(sys.argv[1:])
+raise SystemExit(status)
 """
 
 
@@ -111,7 +121,13 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
     def finished_record(self, path: Path) -> detached_runs.RunRecord:
         def finished() -> bool:
             record = cast(dict[str, object], json.loads(path.read_text()))
-            return record.get("status") == "finished"
+            if record.get("status") == "finished":
+                return True
+            if path.with_suffix(".failed").exists():
+                log = path.with_suffix(".log").read_text(errors="replace")
+                supervisor = path.with_suffix(".supervisor").read_text(errors="replace")
+                self.fail(f"Finish failed.\n{log}\n{supervisor}")
+            return False
 
         # The finisher saves the message before it marks the run finished.
         wait_until(finished, path.parent, timeout=TEST_HANG_GUARD_SECS)
@@ -128,6 +144,8 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
         register_fixture_class_cleanup(self.addCleanup, VerifyTreeCancelFixture).setUpClass()
         other = set_up_fixture(self.addCleanup, VerifyTreeCancelFixture())
         self.addCleanup(other.tearDown)
+        # Release the stable caller before teardown if the test fails early.
+        self.addCleanup((other.control / "release").touch)
         first_identity, second_identity = "edited-worker", "stable-worker"
         # Both callers use the same scripts. Each keeps its own workspace, board and inbox.
         waiter = private_waiter(self.root / "detached-tools/scripts", PRIVATE_DELIVERY)

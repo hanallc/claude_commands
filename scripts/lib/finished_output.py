@@ -2392,7 +2392,7 @@ class CopyCheckoutKept(build_copies.BuildFolderInUse):
     """The sweep cannot prove the copy checkout is safe to remove."""
 
 
-# A copy kept for one of these reasons holds work that only a person can save or drop.
+# Notify a person about unsaved files, unshared commits or a change to HEAD during the check.
 PERSON_KEEP_REASONS = frozenset({
     checkout_safety.WorktreeKeepReason.DIRTY,
     checkout_safety.WorktreeKeepReason.AWAITING_MAIN,
@@ -2412,8 +2412,8 @@ def check_numbered_checkout(path: Path, location: Path,
     A started delete renamed the checkout to its stage and can have deleted files in it.
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check,
     because the checkout can have changed since.
-    The owner must name HEAD in not_needed if HEAD is outside origin/main for ordinary removal.
-    on_commit gets each remaining commit from the reflog or HEAD that no shared ref holds.
+    Ordinary removal checks HEAD and the reflog together. The owner can discard commits with not_needed.
+    on_commit gets each commit that still keeps the copy.
     """
     read = read_directories or (checkout_safety.process_directories if retired else _numbered_copy_directories)
     if delete_started:

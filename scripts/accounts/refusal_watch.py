@@ -47,7 +47,7 @@ from scripts.whoami.run_out import WEEK
 from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next_move_line, blocked_next_move_reason_key, notify_blocked_next_move,  # pyright: ignore[reportPrivateUsage]
                          BlockedHeadReason as BlockedHeadReason, NoTargetReading as NoTargetReading,
                          TargetReadingUnavailable as TargetReadingUnavailable,
-                         TargetLoginExpired,
+                         TargetLoginExpired as TargetLoginExpired,
                          TargetLoginRenewalFailed as TargetLoginRenewalFailed,
                          TargetAtOrBelowThreshold as TargetAtOrBelowThreshold,
                          TargetUnresolvedRefusal as TargetUnresolvedRefusal,
@@ -548,6 +548,9 @@ class LockedNextMoveEdit:
             with quota_alert.state_file() as quota_state:
                 for entry_id in discarded:
                     _ = quota_state.get("workers_move_notices", {}).pop(entry_id, None)
+                for entry in self.before:
+                    if isinstance(entry, next_moves.WorkersMove) and entry.id in discarded:
+                        _ = quota_state.get("waiting_move_faults", {}).pop(entry.id, None)
         next_moves.write_next_moves(entries)
 
     def commit_rule_replacement(self, entries: tuple[next_moves.NextMove, ...], previous_id: str) -> None:
@@ -967,7 +970,8 @@ class RefusalOwner(TypedDict):
 
 
 @herdr.process_action()
-def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwner]:
+def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER,
+                workers: dict[str, RefusalOwner] | None = None) -> list[RefusalOwner]:
     registry = sessions.read_registry()
     home_state = account.home_account_state()
     attributed: list[tuple[str, Path, sessions.RegistryObservation]] = []
@@ -1006,9 +1010,12 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
             continue
         worker = (row.kind == "worker" if row is not None and row.kind != "session"
                   else observation.details.get("kind") == "bg")
+        owner = RefusalOwner(session_id=session_id, name=row.name if row is not None else "",
+                             config_dir=str(directory), pid=session["pid"], proc_start=proc_start)
         if not worker:
-            owners[session_id] = RefusalOwner(session_id=session_id, name=row.name if row is not None else "",
-                                              config_dir=str(directory), pid=session["pid"], proc_start=proc_start)
+            owners[session_id] = owner
+        elif workers is not None and row is not None and row.kind == "worker" and not staff.is_paused_or_exited(row):
+            workers[session_id] = owner
     return list(owners.values())
 
 
@@ -1054,21 +1061,38 @@ def _sessions_on_account(members: Iterable[accounts.LiveGroupMember], account_la
 def _blocked_head_fault(rule: AutoMoveRule, account_label: str, targets: tuple[str, ...], cause: str,
                         members: GroupMembers, *, happened: str = "the queued move did not start.") -> move_faults.MoveFault:
     names = _sessions_on_account(members.get(rule.group, ()), account_label)
+    return _queue_fault(rule.group, account_label, targets, cause, names, happened)
+
+
+def _queue_fault(group: str, account_label: str, targets: tuple[str, ...], cause: str,
+                 names: tuple[str, ...] = (), happened: str = "the queued move did not start.") -> move_faults.MoveFault:
     return move_faults.MoveFault(
-        happened, cause, f"Start the move by hand: accounts.py move {rule.group} <claudeN>",
-        group=rule.group, accounts_to_leave=(account_label,), next_account=", ".join(targets), sessions=names)
+        happened, cause, f"Start the move by hand: accounts.py move {group} <claudeN>",
+        group=group, accounts_to_leave=(account_label,), next_account=", ".join(targets), sessions=names)
+
+
+def _target_cause(target: str, reason: BlockedHeadReason) -> str:
+    if isinstance(reason, TargetReadingUnavailable):
+        return target + type(reason).__name__
+    if isinstance(reason, TargetPreparationRefused) and reason.quota_summary:
+        reason = TargetPreparationRefused(reason.quota_summary)
+    return target + blocked_next_move_reason_key(reason)
 
 
 def _fault_cause(blocked: Iterable[tuple[AutoMoveRule, BlockedHeadReason]]) -> str:
-    """Identify the cause for alert 82. A newer reading time or quota reset time of a target is the same cause."""
-    def cause(reason: BlockedHeadReason) -> str:
-        if isinstance(reason, TargetReadingUnavailable):
-            return type(reason).__name__
-        if isinstance(reason, TargetPreparationRefused) and reason.quota_summary:
-            return blocked_next_move_reason_key(TargetPreparationRefused(reason.quota_summary))
-        return blocked_next_move_reason_key(reason)
+    return "|".join(_target_cause(rule.to, reason) for rule, reason in blocked)
 
-    return "|".join(rule.to + cause(reason) for rule, reason in blocked)
+
+def workers_move_fault(source: str, target: str, entry_id: str, reason: BlockedHeadReason, happened: str) -> str:
+    """Return the duty address to omit from the ordinary notice."""
+    cause = _target_cause(target, reason)
+    if not _quota_check_sent(entry_id, cause):
+        line = blocked_next_move_line("workers", target, entry_id, reason)
+        fault = _queue_fault("workers", source, (target,), line, happened=happened)
+        if move_faults.send(fault, _fault_key(entry_id, cause)):
+            with quota_alert.state_file() as state:
+                state.setdefault("waiting_move_faults", {})[entry_id] = cause
+    return move_faults.receiver()
 
 
 def _fault_key(entry_id: str, cause: str) -> str:
@@ -1425,6 +1449,159 @@ def _stays_on_its_account(session: accounts.LiveGroupMember, latest: dict[str, t
     return isinstance(pin, NumberedAccountLabel) and pin.label != target
 
 
+RefusedGroup = list[tuple[RefusalOwner, TranscriptRefusal | ProofRefusal, refusals.AccountRefusal]]
+
+
+def _no_room_fault(state: WatchState, group_name: str, source: str, selected_by: str,
+                   group: RefusedGroup, text: str, names: tuple[str, ...]) -> None:
+    key = f"move-fault:{group_name}"
+    windows = sorted({refusals.window_name(refused.window) for _, _, refused in group})
+    cause = ":".join((source, selected_by, *windows))
+    if state["notices"].get(key) == cause:
+        return
+    _ = state["notices"].pop(key, None)
+    fault = move_faults.MoveFault(
+        "a refused group did not move.", text,
+        f"When an account has quota, start the move by hand: accounts.py move {group_name} <claudeN>",
+        group=group_name, accounts_to_leave=(source,), sessions=names)
+    if move_faults.send(fault, f"{key}:{cause}"):
+        state["notices"][key] = cause
+
+
+def _journaled_waits(other_owners: Iterable[RefusalOwner], detected: SessionRefusals, state: WatchState,
+                     entries: list[moves.MoveEntry], dry_run: bool) -> dict[str, moves.WaitedMove]:
+    journaled_waits: dict[str, moves.WaitedMove] = {}
+    for session in other_owners:
+        session_id = session["session_id"]
+        refusal = detected[session_id]
+        previous = state["sessions"].get(session_id)
+        if (isinstance(refusal, NoSessionRefusal) or not previous or previous["entry_id"] != refusal.entry_id
+                or previous["state"] not in ("retry", "no room", "waited")):
+            continue
+        wait_reset = refusal.reset
+        if isinstance(wait_reset, refusals.NoResetKnown) and "refusal" in previous and "reset" in previous["refusal"]:
+            wait_reset = refusals.KnownReset(datetime.fromisoformat(previous["refusal"]["reset"]))
+        if not isinstance(wait_reset, refusals.KnownReset):
+            continue
+        journaled_wait = next((entry for entry in entries if entry["tool"] == "claude"
+            and entry["kind"] == "waited" and entry["subject"].split(": ", 1)[0] == session_id
+            and entry["reset"] == wait_reset.at.isoformat()
+            and datetime.fromisoformat(entry["at"]) >= refusal.refused_at.at), None)
+        if journaled_wait is not None:
+            journaled_waits[session_id] = journaled_wait
+            if previous["state"] in ("retry", "no room") and not dry_run:
+                # Restore the saved wait before destination preparation can block its continuation.
+                _set_transition(state, session_id, refusal.entry_id, "waited", journaled_wait["move_id"])
+    return journaled_waits
+
+
+def _wait_for_reset(session: RefusalOwner, refusal: TranscriptRefusal | ProofRefusal, window: refusals.RefusalWindow,
+                    reset: refusals.KnownReset | refusals.NoResetKnown, state: WatchState, now: datetime,
+                    reset_wait: timedelta, lines: list[str], *, pending_head: bool, journaled: bool, dry_run: bool) -> bool:
+    if not isinstance(reset, refusals.KnownReset) or not (pending_head
+            or isinstance(window, refusals.KnownWindow) and window.name == "five_hour"
+            and timedelta(0) < reset.at - now < reset_wait):
+        return pending_head
+    lines.append(f"{session['name']}: refused; wait until {reset.at.astimezone(refusal_zone()).isoformat()}")
+    if not dry_run and not journaled:
+        move_id = uuid4().hex
+        moves.append_move(moves.WaitedMove(kind="waited", at=now.isoformat(), tool="claude",
+            subject=session["session_id"] + ": " + session["name"], move_id=move_id,
+            window=refusals.window_name(window), reset=reset.at.isoformat()))
+        _set_transition(state, session["session_id"], refusal.entry_id, "waited", move_id)
+    return True
+
+
+def _refused_before_start(owner: RefusalOwner, refusal: TranscriptRefusal | ProofRefusal | NoSessionRefusal) -> bool:
+    """A restarted process keeps the old refusal in its transcript."""
+    if not isinstance(refusal, TranscriptRefusal):
+        return False
+    started = accounts.session_started_at(owner["pid"], owner["proc_start"])
+    return isinstance(started, accounts.NoRunningSessionStart) or refusal.refused_at.at < started
+
+
+def _request_refused_workers(workers: dict[str, RefusalOwner], detected: SessionRefusals, state: WatchState,
+                             entries: list[moves.MoveEntry], now: datetime, stale_after: timedelta,
+                             reset_wait: timedelta, dry_run: bool) -> list[str]:
+    """Save one request for the quota pass. Only a live worker on the current route can trigger it."""
+    if not role_map.is_role_map_host():
+        return []
+    route = role_map.read_role_map().workers_claude
+    if not workers or not isinstance(route, role_map.NamedWorkersClaudeAccount) or route.until <= now:
+        _ = state["notices"].pop("move-fault:workers", None)
+        return []
+    source = route.label
+    changes = [move.started for move in moves.read_move_progress() if move.group == "workers"
+               and move.scope == moves.MoveScope.GROUP and move.target == source and not move.machine]
+    confirmed = {row["move_id"] for row in entries if row["kind"] == "confirmed"}
+    changes.extend(datetime.fromisoformat(row["at"]) for row in entries if row["kind"] == "requested"
+                   and row["subject"] == "workers" and row["to"] == source and row["move_id"] in confirmed)
+    changed = max(changes, default=datetime.min.replace(tzinfo=timezone.utc))
+    family = accounts.group_family("workers")
+    directory = accounts.account_dir(source)
+    login = accounts.claude_login(directory)
+    lines: list[str] = []
+    group: RefusedGroup = []
+    waiting = False
+    for identity, worker in workers.items():
+        event = detected[identity]
+        if Path(worker["config_dir"]) != directory:
+            continue
+        if isinstance(event, NoSessionRefusal):
+            # The continuation is still due even if the refusal left the transcript.
+            waiting = True
+            continue
+        if not isinstance(event, TranscriptRefusal):
+            continue
+        if not changed < event.refused_at.at <= now:
+            continue
+        waits = _journaled_waits((worker,), detected, state, entries, dry_run)
+        observed = _observe_refusal(state, identity, event, login, now, stale_after, dry_run=dry_run)
+        if observed.login.casefold() != login.casefold() or not refusals.applies_to_family(observed.family, family):
+            continue
+        previous = state["sessions"].get(identity)
+        if previous and previous["entry_id"] == event.entry_id and previous["state"] == "waited":
+            waiting = True
+            if any(row["kind"] == "waited" and row["move_id"] == previous["move_id"]
+                   and datetime.fromisoformat(row["reset"]) <= now for row in entries):
+                lines.append(_continue_wait(state, identity, worker["name"], previous, dry_run=dry_run))
+                continue
+        reset = event.reset if isinstance(event.reset, refusals.KnownReset) else observed.reset
+        if _wait_for_reset(worker, event, observed.window, reset, state, now, reset_wait, lines,
+                           pending_head=False, journaled=identity in waits, dry_run=dry_run):
+            waiting = True
+        group.append((worker, event, observed))
+    if waiting or not group:
+        return lines
+    with next_moves.next_moves_lock(wait=False):
+        if role_map.read_role_map(fresh=True).workers_claude != route:
+            return lines
+        if (any(isinstance(entry, next_moves.WorkersMove) for entry in next_moves.read_next_moves())
+                and isinstance(quota_alert.workers_move_trigger(now), role_map.NamedWorkersClaudeAccount)):
+            return lines
+        excluded = accounts.account_labels_for_logins(frozenset({login.casefold()})) | {source}
+        placed = accounts.placement("workers", now, exclude=excluded, family=family,
+                                    reading_age_minutes=int(stale_after.total_seconds() / 60))
+        if isinstance(placed.reason, accounts.GroupNoRoom):
+            text = source + " refused; " + accounts.no_room_line("claude", placed.reason.outcome)
+            if not dry_run:
+                _no_room_fault(state, "workers", source, route.until.isoformat(), group, text,
+                               tuple(owner["name"] for owner, _, _ in group))
+            return [text]
+        assert isinstance(placed.label, str)
+        window = refusals.window_name(group[0][2].window)
+        why = f"{source} refused: {window} limit"
+        if dry_run:
+            return [f"workers: {why}; would move to {placed.label}"]
+        if not quota_alert.request_refused_workers_move(source, placed.label, why, window, now):
+            return ["workers: busy"]
+        for owner, event, _ in group:
+            _set_transition(state, owner["session_id"], event.entry_id, "group selected", "")
+        _ = state["notices"].pop("move-fault:workers", None)
+        _save_state(state)
+        return [f"workers: {why}; requested move to {placed.label}"]
+
+
 def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_FILTER, *,
          refresh_usage: Callable[[], None] = lambda: None, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     account_config = accounts.read_account_settings(account_config)
@@ -1443,7 +1620,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 and datetime.fromisoformat(entry["reset"]) <= now and not dry_run):
             moves.append_move(moves.WaitEndedMove(kind="wait ended", at=now.isoformat(), tool="claude",
                 subject=entry["subject"], move_id=entry["move_id"]))
-    groups: dict[str, list[tuple[RefusalOwner, TranscriptRefusal | ProofRefusal, refusals.AccountRefusal]]] = {}
+    groups: dict[str, RefusedGroup] = {}
     lines: list[str] = []
     selected_groups = accounts.GroupAccounts() if proof_group else accounts.group_accounts()
     selection_checks = {group: _group_selection(selected_groups, group) for group in
@@ -1471,14 +1648,19 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     step_times: dict[moves.MoveStep, float] = {}
     owner_started = monotonic()
     owners: list[RefusalOwner] = []
+    workers: dict[str, RefusalOwner] = {}
     if refused_ids:
-        for owner in live_owners(only=refused_ids):
+        waiting_ids = {identity for identity, saved in state["sessions"].items()
+                       if saved["state"] == "waited" and isinstance(detected.get(identity), NoSessionRefusal)}
+        for owner in live_owners(only=refused_ids | waiting_ids,
+                                 workers=workers if not proof_group and role_map.is_role_map_host() else None):
+            if owner["session_id"] not in refused_ids:
+                continue
             refusal = detected[owner["session_id"]]
-            if isinstance(refusal, TranscriptRefusal):
-                started = accounts.session_started_at(owner["pid"], owner["proc_start"])
-                if isinstance(started, accounts.NoRunningSessionStart) or refusal.refused_at.at < started:
-                    continue
-            owners.append(owner)
+            if not _refused_before_start(owner, refusal):
+                owners.append(owner)
+        workers = {identity: worker for identity, worker in workers.items()
+                   if not _refused_before_start(worker, detected[identity])}
         step_times[moves.MoveStep.OWNER_LOOKUP] = monotonic() - owner_started
     discovery_started = monotonic()
     all_members: dict[accounts.ClaudeGroup, list[accounts.LiveGroupMember]] = (
@@ -1543,7 +1725,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         and not accounts.group_completion_paused(group)
         and any(not accounts.session_on_account(member, target) for member in members)
         for group, members in all_members.items() if group not in weekly_groups)
-    if owners and not dry_run and (other_owners or heads.keys() - weekly_groups or other_completion):
+    if not dry_run and (workers or other_owners or owners and (heads.keys() - weekly_groups or other_completion)):
         refresh_usage()
         now = max(now, datetime.now(timezone.utc))
     waiting_groups: set[accounts.ClaudeGroup] = set()
@@ -1552,28 +1734,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         if isinstance(identity := accounts.account_identity(Path(session.get("config_dir", str(accounts.main_config_dir())))),
                       agent_accounts.NumberedAccount))
     tick_excluded = accounts.account_labels_for_logins(tick_logins)
-    journaled_waits: dict[str, moves.WaitedMove] = {}
-    for session in other_owners:
-        session_id = session["session_id"]
-        refusal = detected[session_id]
-        previous = state["sessions"].get(session_id)
-        if (isinstance(refusal, NoSessionRefusal) or not previous or previous["entry_id"] != refusal.entry_id
-                or previous["state"] not in ("retry", "no room", "waited")):
-            continue
-        wait_reset = refusal.reset
-        if isinstance(wait_reset, refusals.NoResetKnown) and "refusal" in previous and "reset" in previous["refusal"]:
-            wait_reset = refusals.KnownReset(datetime.fromisoformat(previous["refusal"]["reset"]))
-        if not isinstance(wait_reset, refusals.KnownReset):
-            continue
-        journaled_wait = next((entry for entry in entries if entry["tool"] == "claude"
-            and entry["kind"] == "waited" and entry["subject"].split(": ", 1)[0] == session_id
-            and entry["reset"] == wait_reset.at.isoformat()
-            and datetime.fromisoformat(entry["at"]) >= refusal.refused_at.at), None)
-        if journaled_wait is not None:
-            journaled_waits[session_id] = journaled_wait
-            if previous["state"] in ("retry", "no room") and not dry_run:
-                # Restore the saved wait before destination preparation can block its continuation.
-                _set_transition(state, session_id, refusal.entry_id, "waited", journaled_wait["move_id"])
+    journaled_waits = _journaled_waits(other_owners, detected, state, entries, dry_run)
     # A short reset wait applies to the whole group.
     for session in other_owners:
         group_name = owner_groups.get(session["session_id"], "ungrouped")
@@ -1648,27 +1809,21 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             continue
         if isinstance(refusal, TranscriptRefusal):
             refusing_logins.add(login.casefold())
-        subject = session_id + ": " + session["name"]
         if group_name in moved_groups:
             continue
-        pending_head = group_name in heads
-        if (isinstance(wait_reset, refusals.KnownReset) and (pending_head
-                or isinstance(window, refusals.KnownWindow) and window.name == "five_hour"
-                and timedelta(0) < wait_reset.at - now < reset_wait)):
-            lines.append(f"{session['name']}: refused; wait until {wait_reset.at.astimezone(refusal_zone()).isoformat()}")
-            if not dry_run and journaled_wait is None:
-                move_id = uuid4().hex
-                moves.append_move(moves.WaitedMove(kind="waited", at=now.isoformat(), tool="claude",
-                    subject=subject, move_id=move_id,
-                    window=refusals.window_name(window),
-                    reset=wait_reset.at.isoformat()))
-                _set_transition(state, session_id, refusal.entry_id, "waited", move_id)
-            continue
-        if pending_head:
+        if _wait_for_reset(session, refusal, window, wait_reset, state, now, reset_wait, lines,
+                           pending_head=group_name in heads, journaled=journaled_wait is not None, dry_run=dry_run):
             continue
         key = ("proof group" if proof_group else "proof:" + session_id if isinstance(refusal, ProofRefusal)
                else login.casefold()) if group_name == "ungrouped" else "group:" + group_name
         groups.setdefault(key, []).append((session, refusal, account_refusal))
+    if not proof_group and (workers or "move-fault:workers" in state["notices"]):
+        try:
+            lines.extend(_request_refused_workers(workers, detected, state, entries, now, stale_after, reset_wait, dry_run))
+        except next_moves.NextMovesBusy:
+            lines.append("workers: busy")
+        except (OSError, ValueError) as error:
+            lines.append(f"workers: move refused: {error}")
     fingerprint = _reading_values_fingerprint()
     if dry_run:
         lines.insert(0, accounts.group_status_line(selected_groups))
@@ -1768,20 +1923,10 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                         _ = state["notices"].pop(notice_key, None)
                         if _notify_no_room(text, now, left_out="" if group_name == "ungrouped" else move_faults.receiver()):
                             state["notices"][notice_key] = fingerprint
-                    fault_key = f"move-fault:{group_name}"
-                    # A changed use number is the same fault. A move, another account or another window is a new one.
-                    selected_by = selection_checks[group_name].move_id if group_name != "ungrouped" else ""
-                    fault_cause = ":".join((source, selected_by if isinstance(selected_by, str) else "",
-                                            *sorted({refusals.window_name(refused.window) for _, _, refused in group})))
-                    if group_name != "ungrouped" and state["notices"].get(fault_key) != fault_cause:
-                        _ = state["notices"].pop(fault_key, None)
-                        fault = move_faults.MoveFault(
-                            "a refused group did not move.", text,
-                            f"When an account has quota, start the move by hand: accounts.py move {group_name} <claudeN>",
-                            group=group_name, accounts_to_leave=(source,),
-                            sessions=_sessions_on_account(all_members.get(group_name, ()), source))
-                        if move_faults.send(fault, f"{fault_key}:{fault_cause}"):
-                            state["notices"][fault_key] = fault_cause
+                    if group_name != "ungrouped":
+                        selected_by = selection_checks[group_name].move_id
+                        _no_room_fault(state, group_name, source, selected_by if isinstance(selected_by, str) else "",
+                                       group, text, _sessions_on_account(all_members.get(group_name, ()), source))
                     if state != before_decision:
                         _save_state(state)
                 continue
@@ -2030,140 +2175,23 @@ class BlockedAutoMoveTargets:
     reasons: tuple[tuple[AutoMoveRule, BlockedHeadReason], ...]
 
 
-@dataclass(frozen=True)
-class RefreshedTargetReading:
-    reading: refusals.FreshReading
-    checked_at: datetime
-
-
-def _usage_matches_claim(usage: usage_store.StoredUsage, claimed_at: datetime) -> bool:
-    return (usage.get("attempt_outcome") == agent_accounts.UsageReadOutcome.OK
-            and usage.get("attempted_at") == claimed_at.isoformat()
-            and "weekly" in usage and usage["weekly"]["at"] == claimed_at.isoformat(timespec="seconds"))
-
-
-def _target_read_completed_in_pass(usage: usage_store.StoredUsage, pass_started_at: datetime, checked_at: datetime) -> bool:
-    try:
-        claimed_at = datetime.fromisoformat(usage.get("attempted_at", ""))
-    except ValueError:
-        return False
-    return (claimed_at.tzinfo is not None and pass_started_at <= claimed_at <= checked_at
-            and _usage_matches_claim(usage, claimed_at))
-
-
-def _refresh_target_reading(destination: agent_accounts.NumberedAccount, earliest: datetime,
-                            now: datetime, stale_after: timedelta) -> RefreshedTargetReading | refusals.NoReading:
-    try:
-        report = agent_accounts.claude_live(destination)
-    except (OSError, ValueError, RuntimeError):
-        return refusals.NoReading()
-    claim = report.usage_read_claim
-    if (report.usage_read_outcome != agent_accounts.UsageReadOutcome.OK
-            or not isinstance(claim, agent_accounts.UsageReadClaim) or claim.at < earliest):
-        return refusals.NoReading()
-    usage = usage_store.load().get(usage_store.key("Claude", destination.login), {})
-    if not _usage_matches_claim(usage, claim.at):
-        return refusals.NoReading()
-    checked_at = max(now, datetime.now(timezone.utc))
-    if claim.at > checked_at:
-        return refusals.NoReading()
-    reading = refusals.usage_reading_with_age("claude", usage, checked_at, stale_after)
-    if not isinstance(reading, refusals.FreshReading):
-        return refusals.NoReading()
-    next_reset = reading.weekly.reset
-    if isinstance(next_reset, refusals.KnownReset) and next_reset.at <= checked_at:
-        return refusals.NoReading()
-    return RefreshedTargetReading(reading, checked_at)
-
-
 def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: datetime,
                              account_config: conf.ConfigRead, *, dry_run: bool = False,
                              weekly_limit: bool = False) -> AutoMoveRule | BlockedAutoMoveTargets:
     held_refusals = refusals.load()
     families = accounts.group_model_families(rule.group)
-    family = next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
-    needs_fable = refusals.FABLE_FAMILY in families
-    measures_fable = rule.when.measure is next_moves.QuotaMeasure.FABLE
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
     blocked: list[tuple[AutoMoveRule, BlockedHeadReason]] = []
     for label in (rule.to, *rule.fallback_targets):
         candidate = replace(rule, to=label)
         if current_account == label:
             return candidate
-        try:
-            destination = accounts.NamedAccount(label, accounts.claude_account_dir(label))
-        except accounts.AccountsError as error:
-            blocked.append((candidate, TargetAccountUnavailable(str(error).splitlines()[0])))
-            continue
-        checked_at = max(now, datetime.now(timezone.utc))
-        sign_in = accounts.move_target_sign_in(destination, checked_at)
-        if isinstance(sign_in, accounts.MoveRefused):
-            blocked.append((candidate, TargetPreparationRefused(sign_in.reason)))
-            continue
-        login = sign_in.identity.login
-        target_usage = usage_store.load().get(usage_store.key("Claude", login), {})
-        checked_at = max(checked_at, datetime.now(timezone.utc))
-        outcome = usage_store.latest_read_outcome(target_usage)
-        target = refusals.usage_reading_with_age("claude", target_usage, checked_at, stale_after)
-        weekly = target.weekly if not isinstance(target, refusals.NoReading) else refusals.NoWindow()
-        last_read = weekly.at if isinstance(weekly, refusals.ReadingWindow) else NoTargetReading()
-        fable = (target.weekly_fable if (needs_fable or measures_fable) and not isinstance(target, refusals.NoReading)
-                 else refusals.NoWindow())
-        passed_resets = [window.reset.at for window in (weekly, fable)
-                         if isinstance(window, refusals.ReadingWindow)
-                         and isinstance(window.reset, refusals.KnownReset) and window.reset.at <= checked_at]
-        if passed_resets or weekly_limit and not isinstance(target, refusals.FreshReading):
-            if dry_run or _target_read_completed_in_pass(target_usage, now, checked_at):
-                blocked.append((candidate, TargetReadingUnavailable(last_read)))
-                continue
-            earliest = max(passed_resets) if passed_resets else now
-            refreshed = _refresh_target_reading(sign_in.identity, earliest, checked_at, stale_after)
-            if isinstance(refreshed, RefreshedTargetReading):
-                target, checked_at = refreshed.reading, refreshed.checked_at
-                outcome = agent_accounts.UsageReadOutcome.OK
-            elif passed_resets:
-                blocked.append((candidate, TargetReadingUnavailable(last_read)))
-                continue
-        reason: BlockedHeadReason
-        if outcome in accounts.CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
-            attempt = accounts.login_renewal_attempts().get(label)
-            stored_end = agent_accounts.login_end_from_iso(target_usage.get("login_ends_at"))
-            login_end = (stored_end if isinstance(stored_end, agent_accounts.LoginEndKnown)
-                         and stored_end.at > sign_in.login_end.at else sign_in.login_end)
-            expiry = accounts.claude_login_expiry(label, login, login_end, outcome, attempt, checked_at)
-            if expiry is not accounts.ClaudeLoginExpiry.UNPROVEN:
-                reason = TargetLoginExpired()
-            elif (attempt is not None and isinstance(attempt.result, accounts.LoginRenewalFailed)
-                  and not isinstance(attempt.result, accounts.LoginProbeExpired)):
-                reason = TargetLoginRenewalFailed(attempt.result.detail)
-            else:
-                reason = TargetReadingUnavailable(last_read)
-        elif not isinstance(target, refusals.FreshReading):
-            reason = TargetReadingUnavailable(last_read)
-        else:
-            if measures_fable or needs_fable:
-                fable = accounts.fable_weekly_reading(target, checked_at, stale_after)
-            window = fable if measures_fable else target.weekly
-            if isinstance(window, refusals.NoWindow):
-                reason = TargetAccountUnavailable("no readable Fable weekly window")
-            elif window.left <= rule.when.percent:
-                reason = TargetAtOrBelowThreshold(window.left, rule.when.percent)
-            elif target.weekly.left <= 0:
-                reason = TargetAtOrBelowThreshold(0, 0)
-            elif refusals.blocking(held_refusals, "claude", login, family, target, checked_at) is not None:
-                reason = TargetUnresolvedRefusal()
-            elif isinstance(usage := accounts.claude_move_usage_refusal(label, target, checked_at), accounts.MoveRefused):
-                reason = TargetPreparationRefused(usage.reason, usage.quota_summary)
-            elif needs_fable:
-                if isinstance(fable, refusals.NoWindow):
-                    reason = TargetAccountUnavailable("no readable Fable weekly window")
-                elif fable.left <= 0 or isinstance(target.five_hour, refusals.ReadingWindow) and target.five_hour.left <= 0:
-                    reason = TargetAtOrBelowThreshold(0, 0)
-                else:
-                    return candidate
-            else:
-                return candidate
-        blocked.append((candidate, reason))
+        result = quota_alert.check_claude_move_target(
+            label, families, rule.when.percent, rule.when.measure, now, stale_after, held_refusals,
+            clock=lambda: datetime.now(timezone.utc), dry_run=dry_run, weekly_limit=weekly_limit)
+        if isinstance(result, accounts.TargetCanWork):
+            return candidate
+        blocked.append((candidate, result))
     return BlockedAutoMoveTargets(tuple(blocked))
 
 

@@ -7680,7 +7680,7 @@ window.fetch=async(path,options)=>{
   }
   canMove=false;
   field('[name=target][value=claude1]').click();await flush();
-  check(hint()==='No member can move.' && !shown(note()) && !shown(field('[data-move-when]')),
+  check(hint()==='Save is not available, because 1 member cannot move.' && !shown(note()) && !shown(field('[data-move-when]')),
    'Promise no start for a worker that cannot move: '+hint());
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -8754,11 +8754,11 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
               patch.object(accounts, "read_status", return_value=reading)):
             models = Path(os.environ["MODELS_CONFIG_FILE"])
             _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
-            rendered = accounts_page.page(serve_move_form=True, profile_revision=1)
+            rendered = accounts_page.page(serve_move_form=True)
             _ = models.write_text(profiles.format(effort="medium"), encoding="utf-8")
-            saved_settings = accounts_page.page(serve_move_form=True, profile_revision=2).decode()
+            saved_settings = accounts_page.page(serve_move_form=True).decode()
             _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
-            later_settings = accounts_page.page(serve_move_form=True, profile_revision=3).decode()
+            later_settings = accounts_page.page(serve_move_form=True).decode()
         initial = accounts_page.AccountsRender(rendered, 0.5, 200).with_recent_times((0.5,)).decode()
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
         adapter = r"""<script>
@@ -8882,8 +8882,45 @@ window.fetch=async(path,options)=>{
   check(same(previews.at(-1).scope,{role:'unit'}) &&
    same(previews.at(-1).target,{profile:desired,account:'claude2'}),
    'The role preview binds the changed profile and account.');
-  check(preview.textContent.includes('16 of 18 eligible') && preview.textContent.includes('The peer is stale.') &&
-   preview.textContent.includes('The unit is stopped.') && submit.disabled,'The preview shows refusals.');
+  check(preview.textContent.includes('16 of 18 members can move') &&
+   preview.textContent.includes('Cannot move: The peer is stale.') &&
+   preview.textContent.includes('Cannot move: The unit is stopped.') && submit.disabled,'The preview shows refusals.');
+  check(preview.innerText.split('The peer is stale.').length===2,'The preview shows each reason one time.');
+  check(field('[data-move-hint]').textContent==='Save is not available, because 2 members cannot move.','The line tells why Save is disabled.');
+  previewRows[2].eligible=true;
+  target('claude1').click();target('claude2').click();await flush();
+  check(field('[data-move-hint]').textContent==='Save is not available, because 1 member cannot move.','The line counts one member.');
+  const profileLines=()=>[...preview.querySelectorAll('[data-move-member-id="'+unitMembers[1].id+'"] .move-row-values p')]
+   .map(line=>line.textContent).filter(text=>/^(Current|Destination) · /.test(text));
+  const destination='Destination · claude2 · fable · medium';
+  for(const [actual_profile,actual_account,...expected] of [
+   [actual,'claude1','Current · claude1 · opus · high',destination],
+   ['codex:sol:medium','codex1','Current · Codex · codex1 · sol · medium','Destination · Claude · claude2 · fable · medium'],
+   [actual,'','Current · Claude · opus · high',destination],
+   ['','claude1','Current · claude1',destination],['','',destination],
+  ]){
+   Object.assign(previewRows[1],{actual_profile,actual_account});
+   target('claude1').click();target('claude2').click();await flush();
+   check(same(profileLines(),expected),'The member lines use the form of the window head: '+profileLines().join(', '));
+  }
+  Object.assign(previewRows[1],{actual_profile:actual,actual_account:'claude1'});
+  check([...dialog.querySelectorAll('.move-group legend,.move-head span')].every(
+   heading=>getComputedStyle(heading).textTransform==='none'),'The headings use normal case.');
+  const canvas=document.createElement('canvas'),context=canvas.getContext('2d');
+  const luminance=value=>{
+   context.clearRect(0,0,1,1);context.fillStyle=value;context.fillRect(0,0,1,1);
+   const [r,g,b]=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255)
+    .map(value=>value<=.04045 ? value/12.92 : ((value+.055)/1.055)**2.4);
+   return .2126*r+.7152*g+.0722*b;
+  };
+  const shownTheme=document.documentElement.dataset.theme;
+  for(const theme of ['light','dark','contrast']){
+   document.documentElement.dataset.theme=theme;
+   const pair=[getComputedStyle(cancel).borderTopColor,getComputedStyle(dialog).backgroundColor].map(luminance);
+   check((Math.max(...pair)+.05)/(Math.min(...pair)+.05)>=3,theme+' Cancel outline meets 3:1.');
+  }
+  if(shownTheme===undefined) delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme=shownTheme;
   const scroller=field('[data-move-preview-rows]');
   scroller.scrollTop=scroller.scrollHeight;
   check(scroller.scrollTop>0 && !field('[data-move-scroll-cue]').hidden,'The member list scrolls.');
@@ -8907,12 +8944,11 @@ window.fetch=async(path,options)=>{
   await send(accountPreview);
   check(previews.length===beforeRetry && !dialog.open && receipt(unitMembers[0],'pending') &&
    counts()==='1 pending · 1 proved' && mark(unitMembers[3])==='proved','The retry keeps its IDs and requires exact proof.');
-  const details=receipt(unitMembers[3],'proved').querySelector('details');
-  check(!details.open && !receipt(unitMembers[3],'proved').innerText.includes(failed.revision),
-   'Move details start closed.');
-  details.querySelector('summary').click();
-  check(details.innerText.includes(failed.revision) && details.innerText.includes(failure.operation_id),
-   'Move details show the revision and operation ID.');
+  const provedText=receipt(unitMembers[3],'proved').textContent;
+  check(provedText.includes('Before move · claude1 · opus · high') && !provedText.includes('Current') &&
+   receipt(unitMembers[0],'pending').textContent.includes('Current'),'Only a moved member shows its old account as Before move.');
+  check(!provedText.includes(failed.revision) && !provedText.includes(failure.operation_id),
+   'The result shows no revision and no operation ID.');
 
   const added=row(producer,desired,producer.account,'producer.'+producer.id,'add-rev');
   previewRows=[added];openMember(producer);selectModel('fable');await flush();
@@ -8967,7 +9003,8 @@ window.fetch=async(path,options)=>{
   field('[data-pilot-effort]').dispatchEvent(new Event('change',{bubbles:true}));await flush();
   const jobPreview=previews.at(-1);
   check(jobPreview.scope.profile_key==='designer' && jobPreview.target.profile===nextJob.desired_profile &&
-   preview.textContent.includes('Next job') && preview.textContent.includes(designer.profile),
+   preview.textContent.includes('Current · Codex · astra · xhigh') &&
+   preview.textContent.includes('Next job · Codex · astra · medium'),
    'The job preview shows the current and next profile.');
   resultRows=[{...nextJob,operation_id:prefix+'-job-op',state:'saved'}];await send(jobPreview);
   check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===designer.profile,
@@ -8987,7 +9024,7 @@ window.fetch=async(path,options)=>{
   check(mark(moved)==='pending' && receipt(moved,'pending') && history?.querySelector('summary').textContent===
    'Earlier moves for this member' && !history.open,'The earlier proved result stays in history.');
   history?.querySelector('summary').click();
-  check(previous?.textContent.includes(pending.operation_id),'The earlier result keeps its operation ID.');
+  check(previous?.textContent.includes('Before move'),'The earlier result shows the account before the move.');
 
   openMember(unit);selectModel('opus');selectModel('fable');await flush();
   resultRows=[];moving=true;
@@ -9371,7 +9408,7 @@ window.fetch=async(path,options)=>{
         markup = models[0]
         for role, member, model in (("designer", designer, astra), ("reviewer", reviewer, astra),
                                     ("workers", ordinary, sol)):
-            with self.subTest(finding="F004", role=role):
+            with self.subTest(role=role):
                 name = membership.name_with_runner(member)
                 self.assertIn(f'data-model-sort="{role}"', markup)
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
@@ -9389,7 +9426,7 @@ window.fetch=async(path,options)=>{
                           + f'<span data-job-setting title="{setting}">codex:astra:xhigh</span>', available)
         roles = no_capacity.split('aria-label="Roles"', 1)[1].split("</table>", 1)[0]
         for role in ("workers", "designer", "reviewer"):
-            with self.subTest(finding="F005", role=role):
+            with self.subTest(role=role):
                 cells = roles.partition(f">{role}</span>")[2].partition("</tr>")[0]
                 self.assertIn("no capacity", cells)
         total = roles.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]

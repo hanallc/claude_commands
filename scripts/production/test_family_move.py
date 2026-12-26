@@ -26,7 +26,7 @@ from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
 from scripts.production.test_change_move import ANSWER, ASK, PICTURE, QUESTION, SLOT, row, table
 from scripts.for_you.action import ActionListItem
-from scripts.review_links import change_page, for_you, image_store, list_page, moved_saves, new_item_dialog, reply_tokens
+from scripts.review_links import change_page, for_you, image_store, list_page, moved_saves, new_item_dialog
 from scripts.review_links import review_events, review_items, review_submissions, send_hold
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OWNER, ListPageFixture
 
@@ -385,8 +385,7 @@ class FamilyMoveTests(ListPageFixture):
                 origin: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
                 if index == 2:
                     request = f"r6-{len(cases):032x}-bug-{keeper}"
-                    origin = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
-                                                             reply_proof=reply_tokens.mint())
+                    origin = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), ())
                 record = investigation.write_record(keeper, f"Check menu {index}", "Which menu?", kind=kind,
                                                      waiting_why="Choose a menu.", submission=origin)
                 item = self.add(record.title, item_type=list_records.ItemType(kind.value.capitalize()))
@@ -410,7 +409,7 @@ class FamilyMoveTests(ListPageFixture):
                     for first in (True, False):
                         if isinstance(record.submission, new_item_dialog.ReviewSubmission):
                             self.assertEqual(review_submissions.answer(record.submission_scope, answer,
-                                             record.submission.reply_token), first)
+                                             keeper), first)
                         else:
                             _ = investigation.answer(keeper, record.id, answer)
                         current = list_records.load(keeper, identity)
@@ -449,13 +448,12 @@ class FamilyMoveTests(ListPageFixture):
             expected: set[list_records.UnreadAnswerId] = set()
             for index in range(2 if case == "two answers" else 1):
                 request = f"r6-{item.number * 2 + index:032x}-bug-{owner}"
-                submission = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
-                                                              reply_proof=reply_tokens.mint())
+                submission = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), ())
                 record = investigation.write_record(owner, case, f"Which menu {index}?", waiting_why="Check it.",
                                                      kind=investigation.InvestigationKind.BUG, submission=submission)
                 path = investigation.review_record_path(owner, record.id)
                 scoped = new_item_dialog.read_submission_key(record.submission_scope)
-                _ = investigation.answer_submission(path, scoped, f"Use menu {index}.", submission.reply_token, owner=owner)
+                _ = investigation.answer_submission(path, scoped, f"Use menu {index}.", owner, owner=owner)
                 record = investigation.load(owner, record.id)
                 key = investigation.investigation_record_key(record)
                 item = replace(item, reviews=(*item.reviews, key))
@@ -528,13 +526,12 @@ class FamilyMoveTests(ListPageFixture):
         keys: list[str] = []
         for index in range(2):
             request = f"r6-{index:032x}-bug-{owner}"
-            submission = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
-                                                          reply_proof=reply_tokens.mint())
+            submission = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), ())
             record = investigation.write_record(owner, "Menu", f"Which menu {index}?", waiting_why="Check it.",
                                                  kind=investigation.InvestigationKind.BUG, submission=submission)
             path = investigation.review_record_path(owner, record.id)
             scoped = new_item_dialog.read_submission_key(record.submission_scope)
-            _ = investigation.answer_submission(path, scoped, f"Menu {index}.", submission.reply_token, owner=owner)
+            _ = investigation.answer_submission(path, scoped, f"Menu {index}.", owner, owner=owner)
             keys.append(investigation.investigation_record_key(record))
         with store.locked():
             the_list.save_item(store, replace(item, reviews=tuple(keys)))
@@ -568,8 +565,7 @@ class FamilyMoveTests(ListPageFixture):
         assert isinstance(destination, ListDestination)
         study = f"L{destination.number}"
         request = f"r6-{'a' * 32}-bug-{owner}"
-        submission = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
-                                                      reply_proof=reply_tokens.mint())
+        submission = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), ())
         bug = investigation.write_record(owner, "Fix the menu", "Fix the width.", waiting_why="Check it.",
                                          kind=investigation.InvestigationKind.BUG, submission=submission)
         path = investigation.review_record_path(owner, bug.id)

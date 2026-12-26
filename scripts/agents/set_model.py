@@ -1354,7 +1354,8 @@ def _select_account_of_role(prepared: PreparedRoleMove) -> None:
     if prepared.role.kind == "worker":
         # Claude workers can use the account of the showrunners now. Save gives them their own account.
         if family == "claude" or account != prepared.current_account:
-            _select_workers_account(family, account, why)
+            # A retry can see the new route before the authority clears the pins.
+            _select_workers_account(family, account, why, changed=account != prepared.preview.get("actual_account"))
     elif family == "claude" and account != prepared.preview.get("actual_account"):
         _select_role_account(prepared, account, why)
 
@@ -1439,14 +1440,11 @@ def _switch_role_worker(switch: Callable[[staff.StaffRow], ProfileMemberResult],
         return _profile_switch_outcome(result, stop_resume.ProfileSwitchPending(str(error)))
 
 
-def _select_workers_account(family: staff.NativeFamily, account: str, why: str) -> None:
-    from scripts.whoami import quota_alert
-
+def _select_workers_account(family: staff.NativeFamily, account: str, why: str, *, changed: bool) -> None:
     if family == "codex":
         _ = accounts.swap("workers", account, why=why, user_command=True, worker_moves="none")
-        return
-    role_map.write_role_map(role_map.WorkersClaudeRouteChange(
-        quota_alert.claude_workers_route(account), why, datetime.now(timezone.utc).isoformat()))
+    else:
+        accounts.select_claude_workers_account(account, why, clear_pins=changed)
 
 
 def _select_role_account(prepared: PreparedRoleMove, account: str, why: str) -> None:
@@ -1842,7 +1840,7 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                 home = destination.home if isinstance(destination, accounts.CodexWorkersAccount) else destination.dir
                 client = herdr.Herdr(herdr.shared_session())
                 pane = previous["applied_pane"] if previous is not None else ""
-                if saved is not None and previous is None:
+                if saved is not None and previous is None and (applied or base_kind(row.kind) != "worker"):
                     candidates = [entry["pane_id"] for entry in client.panes() if entry["session_id"] == applied_id]
                     if len(candidates) == 1:
                         candidate, = candidates
@@ -1876,7 +1874,8 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                     observed_home = _account_process_home(client, pane, applied_id, family)
                     if observed_home.resolve() != home.resolve():
                         raise ValueError("the destination native account is unproved")
-                    result["observed_profile"] = _account_pane_profile(client, pane, applied_id, family, observed_home)
+                    verify_live_pane_profile(client, pane, applied_id, settings_from_profile(item["profile"]))
+                    result["observed_profile"] = item["profile"]
                     result["observed_account"] = destination.label
                     result["status"], result["reason"] = "confirmed", ""
             except (OSError, ValueError, staff.StaffRefused, accounts.AccountsError, HerdrFailure) as error:
@@ -2280,7 +2279,8 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                         return result
                 moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
                                                       expected.get("actual_account", ""))
-                if isinstance(moved, (accounts.SessionIdlePaneClosed, stop_results.WorkerKeptStopped)):
+                if (isinstance(moved, accounts.SessionIdlePaneClosed)
+                        or isinstance(moved, stop_results.WorkerKeptStopped) and moved.saved_account == expected["account"]):
                     save_idle_account_move(row.id)
                     idle_account_move = True
                 elif not isinstance(moved, stop_results.ClaudeUp):

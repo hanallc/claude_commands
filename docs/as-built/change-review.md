@@ -1,7 +1,6 @@
 # Change review at merge
 
-The `source` route gives each new change a C number in the Markdown change list.
-The `moved` route uses the L number of the item that the change serves.
+Each new change uses only the L number of the item that the change serves.
 If no item applies, the List creates a Task.
 With the new model, a live change starts as Delivered with the check instructions.
 Before the push, the Task starts in Working at Proving.

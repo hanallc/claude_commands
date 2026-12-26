@@ -66,6 +66,10 @@ class ConsoleTextCheckTests(unittest.TestCase):
                     check.require(too_long, "reply", identity=key)
                 with self.assertRaisesRegex(ValueError, "omit-file-path"):
                     check.require("Read /tmp/proof.", "reply", identity=key)
+            self.assertEqual(check.check_corrected_list_field(too_long), review.QuestionAccepted(too_long))
+            mixed = too_long + " Read /tmp/proof.txt."
+            path = review.RuleFailure("omit-file-path", "/tmp/proof.txt")
+            self.assertEqual(check.check_corrected_list_field(mixed), review.QuestionReviewFailed(mixed, (), (path,)))
             check.require("The display check passed.", "reply", identity=key)
             reader.assert_called_once()
 

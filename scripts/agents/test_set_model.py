@@ -27,12 +27,13 @@ from scripts.accounts import accounts, moves, next_moves, pane_moves, role_map, 
 from scripts.accounts.test_role_map import set_fixture_test_route as set_fixture_test_route
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
+from scripts.agents.profile_switch_journal import settings_from_profile
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import pane_reader, herdr, herdr_types, worker_panes
 from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
-from scripts.lib.test_models_registry import write_registry
+from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
@@ -40,7 +41,7 @@ from scripts.production.staff_test_support import LIVE_DIRECTOR_KINDS, fixture_m
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.review_links.accounts_move_test_support import program_move, save_program_move
 from scripts.statusline import codex_footer
-from scripts.whoami import note_file, quota_alert
+from scripts.whoami import note_file
 
 REGISTRY = """[roles]
 producer=claude:fable:high
@@ -1195,8 +1196,12 @@ unit.director=flex
                     with (patch.object(set_model, "_account_process_home", return_value=destination.dir),
                           patch.object(stop_resume, "move_sessions", return_value=[moved]),
                           patch.object(pane_moves, "move_worker", return_value=moved),
-                          patch.object(set_model, "_account_pane_profile", return_value=preview["actual_profile"])):
+                          patch.object(set_model, "verify_live_pane_profile") as verified):
                         result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=account, pilot=True)
+                    verified.assert_called_once()
+                    self.assertEqual(verified.call_args.args[1:],
+                                     ("w1:p1", row.current_session, settings_from_profile(preview["profile"])))
+                    self.assertEqual(result.report.get("observed_profile"), preview["profile"])
                     self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
                     self.assertEqual(self.registry.read_bytes(), before)
                     request = uuid4().hex
@@ -1762,7 +1767,7 @@ unit.director=flex
         self.assertEqual(result.exit_code, 0, result)
         # The workers do not follow a later move of the showrunners.
         [change] = [cast(role_map.WorkersClaudeRouteChange, call.args[0]) for call in written.call_args_list]
-        self.assertEqual(change.account, quota_alert.claude_workers_route("claude1"))
+        self.assertEqual(change.account, role_map.claude_workers_route("claude1"))
 
     def test_live_account_preview_requires_the_running_family_and_model_capacity(self) -> None:
         row = self.member("desk", "showrunner")
@@ -3838,6 +3843,42 @@ class AccountProfileRetryTests(unittest.TestCase):
         self.assertEqual((launch.account.label, launch.effort), ("claude2", "medium"))
         self.assertEqual(fixture.world.launches, [])
 
+    def test_retry_saves_the_running_account_after_a_worker_row_hold(self) -> None:
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = set_up_pane_move(self, folder / "move-templates", test_roles=False)
+        worker = fixture.worker()
+        fixture.dispatch(worker)
+        _ = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        home = fixture.account_home("claude1")
+        _ = staff.set_home(worker.id, staff.SessionHome(home))
+        fixture.world.locations["w1:p1"]["agent_session"] = {"value": worker.current_session}
+        pid = fixture.world.foreground["w1:p1"][0]
+        fixture.world.processes[pid].environment["CLAUDE_CONFIG_DIR"] = str(home)
+        _ = checked_groups_file(role_map.groups_file())
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture group.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        scope = moves.ProfileMoveScope("workers", worker.id)
+        target = moves.ProfileMoveTarget(account="claude1")
+        request = uuid4().hex
+        ready = accounts.PickReason("claude1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with (patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude1", (ready,))),
+              patch.object(accounts, "check_profile_switch_account", return_value=accounts.NamedAccount("claude1", home)),
+              patch.object(set_model, "verify_live_pane_profile")):
+            preview = accounts.preview_move(scope, target, request)
+            with patch.object(worker_panes, "check_worker_lock", return_value=worker_panes.Kept("row held")):
+                first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(first.report.get("status"), "pending")
+            self.assertIn("row held", first.report["reason"])
+            self.assertIsInstance(moves.member_pin(worker.id, "showrunners", test_member=False), moves.FollowMemberGroup)
+            retry = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(retry.report.get("status"), "confirmed", retry.report)
+            self.assertEqual(moves.member_pin(worker.id, "showrunners", test_member=False),
+                             note_file.NumberedAccountLabel("claude", 1))
+        fixture.stop.assert_not_called()
+        self.assertEqual(fixture.world.launches, [])
+
     def test_retry_finishes_the_peer_claim_without_moving_the_worker_again(self) -> None:
         from scripts.accounts.test_moves import WorkerGroupAdmissionTests
         from scripts.herdr.test_worker_panes import PaneWorld
@@ -3855,6 +3896,8 @@ class AccountProfileRetryTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {"worker.implement": "claude:opus:high"}},
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")
+        catalog = claude_catalog_environment(fixture.account_home("claude2"), {"opus": "claude-opus-4-8"})
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": catalog["PATH"]})))
         source = fixture.account_home("claude1")
         _ = staff.set_home(worker.id, staff.SessionHome(source))
         _ = staff.set_home(fixture.owner.id, staff.SessionHome(source))

@@ -700,8 +700,11 @@ function closeSequencePicker(detail){
  const button=detail.querySelector('[data-sequence-add][aria-expanded="true"]');
  if(!button) return null;
  const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
+ const input=add.querySelector('[data-link-add-input]');
+ // A copy for a dialog starts with an empty box. Only a live box can keep a row visible.
+ if(input.isConnected) queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
  button.setAttribute('aria-expanded','false');
- add.hidden=true;add.querySelector('[data-link-add-input]').value='';
+ add.hidden=true;input.value='';
  hideLinkMatches(add);sequenceError(section,'');
  return button;
 }

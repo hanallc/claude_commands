@@ -14,7 +14,9 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, redire
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from threading import Barrier, Event
 from typing import cast, override
@@ -26,7 +28,7 @@ from scripts.agents import detached_results, detached_runs, member_launch, resta
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader, pass_notices, turn_end, worker_panes
-from scripts.lib import models_registry, unit_runs
+from scripts.lib import file_lock, models_registry, unit_runs
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.recorder_snapshot import OldRecorderState
@@ -39,7 +41,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production.worker_codes import ExitCode
 from scripts.review_links import accounts_page, console, serve
 from scripts.review_links.accounts_move_test_support import program_move, save_program_move
-from scripts.whoami import note_file, quota_state
+from scripts.whoami import note_file, quota_alert, quota_state
 
 NO_HOLD = staff.Active()
 HOLDS: tuple[staff.Paused | staff.Exited, ...] = (staff.Paused("now", "user", "Fixture pause."), staff.Exited("now", "user", "Fixture exit."))
@@ -547,11 +549,75 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertFalse(first.active or again.active)
 
     def test_a_workers_move_with_nothing_to_move_leaves_no_record(self) -> None:
+        cases: tuple[tuple[staff.NativeFamily, bool], ...] = (("claude", True), ("claude", False), ("codex", False))
+        for family, pinned in cases:
+            for found in ("idle pane", "no pane"):
+                with self.subTest(family=family, pinned=pinned, found=found), ExitStack() as scope:
+                    case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                    source = case.worker(family, open_task=False)
+                    world, pane = case.fixture.world, case.pane(source)
+                    role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.",
+                                                                   datetime.now(timezone.utc).isoformat()))
+                    if pinned:
+                        self.assertTrue(moves.pin_member(source.id, "showrunners", "claude1", test_member=False))
+                    if found == "no pane":
+                        world.end_agent(pane)
+                        _ = world.locations.pop(pane)
+                    target = f"{family}2"
+                    with case.connected(source):
+                        if family == "claude":
+                            preview = accounts.move_workers(target, dry_run=True)
+                            assert isinstance(preview, accounts.GroupMoveDryRun)
+                            if found == "no pane":
+                                self.assertEqual(preview.lines, (f"1 workers: nothing to move now; their next task starts on {target}",))
+                            else:
+                                self.assertIn(f"the next assign starts it on {target}", preview.lines[0])
+                        result = case.fixture.move(target)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(moves.read_move_progress(), ())
+                        outcome, = result.outcomes
+                        if family == "claude":
+                            self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route(target))
+                        case.check_next_assignment(source, target, found, pane, outcome, follows_route=True)
+
+    def test_an_individual_move_overrides_the_claude_workers_route(self) -> None:
         source = self.worker("claude", open_task=False)
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.",
+                                                      datetime.now(timezone.utc).isoformat()))
+        self.assertTrue(moves.pin_member(source.id, "showrunners", "claude2", test_member=False))
         with self.connected(source):
-            result = self.fixture.move("claude2")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(moves.read_move_progress(), ())
+            preview = accounts.move_workers("claude1", dry_run=True)
+            assert isinstance(preview, accounts.GroupMoveDryRun)
+            self.assertEqual(preview.lines, ("1 workers: nothing to move now; their next task starts on claude1",))
+            self.assertEqual(moves.member_pin(source.id, "showrunners", test_member=False),
+                             note_file.NumberedAccountLabel("claude", 2))
+            self.assertEqual(self.fixture.move("claude1").returncode, 0)
+            self.assertEqual(moves.member_pin(source.id, "showrunners", test_member=False), moves.FollowMemberGroup())
+            pane = self.pane(source)
+            outcome = pane_moves.move_worker(source, staff.authority_snapshot(), "claude2", "by hand", self.fixture.run_dir)
+            self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude1"))
+            self.check_next_assignment(source, "claude2", "idle pane", pane, outcome)
+
+    def test_a_queued_claude_move_replaces_the_old_claude_account_of_an_idle_codex_worker(self) -> None:
+        source = self.fixture.worker("writer", family="codex")
+        self.fixture.dispatch(source, status="completed")
+        source = staff.set_home(source.id, staff.SessionHome(self.fixture.account_home("codex1")))
+        pane = self.pane(source)
+        self.fixture.world.end_agent(pane)
+        _ = self.fixture.world.locations.pop(pane)
+        _ = write_registry(self.registry, {"roles": {"worker": "codex:gpt-test:high, claude:opus:high",
+                                                     "worker.implement": None}}, update=True)
+        now = datetime.now(timezone.utc)
+        self.set_workers_role("codex1")
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.", now.isoformat()))
+        self.assertTrue(moves.pin_member(source.id, "showrunners", "claude1", test_member=False))
+        with (self.fixture.root / "conf/accounts.conf").open("a") as config:
+            _ = config.write("\n# whole: 1..\nquota_edit_timeout_seconds=30\n")
+        queued = quota_alert.ScheduledWorkersMove(uuid4().hex, now, "codex1", [], {})
+        with (self.connected(source), patch.object(quota_alert, "STATE", self.fixture.root / "quota-state.json"),
+              patch.object(quota_alert, "notify_blocked_next_move", return_value=False)):
+            quota_alert.move_workers_now("claude2", queued)
+            self.check_assignment_account(source, "claude2", follows_route=True)
 
     def test_the_move_of_one_worker_with_nothing_to_move_writes_no_empty_record(self) -> None:
         source = self.worker("codex")
@@ -1503,16 +1569,17 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         else:
             self.check_next_assignment(source, account, found, pane, outcome)
 
-    def check_next_assignment(self, source: staff.StaffRow, account: str, found: str, pane: str, outcome: object) -> None:
+    def check_next_assignment(self, source: staff.StaffRow, account: str, found: str, pane: str, outcome: object, *,
+                              follows_route: bool = False) -> None:
         world = self.fixture.world
         expected = (accounts.SessionIdlePaneClosed(source.id) if found == "idle pane"
                     else accounts.SessionMoveRefused(source.id, "nothing to move", 0))
         self.assertEqual(outcome, expected)
         self.assertNotIn(pane, world.locations)
         self.assertEqual((world.requests, self.prompts), ([], []))
-        self.check_assignment_account(source, account)
+        self.check_assignment_account(source, account, follows_route=follows_route)
 
-    def check_assignment_account(self, source: staff.StaffRow, account: str) -> None:
+    def check_assignment_account(self, source: staff.StaffRow, account: str, *, follows_route: bool = False) -> None:
         """Assign one task without an account override and check the launch."""
         world = self.fixture.world
         codex = account == "codex2"
@@ -1544,8 +1611,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertIs(result, worker.DispatchSubmission.SUBMITTED, (pin, errors.getvalue()))
         (_, _, environment), = world.requests
         home = environment["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"]
-        self.assertEqual((pin, home), (moves.FollowMemberGroup() if codex else note_file.NumberedAccountLabel("claude", 2),
-                                       str(self.fixture.account_home(account))))
+        expected = moves.FollowMemberGroup() if codex or follows_route else note_file.NumberedAccountLabel("claude", 2)
+        self.assertEqual((pin, home), (expected, str(self.fixture.account_home(account))))
 
     def test_an_idle_move_leaves_the_next_task_to_the_assignment(self) -> None:
         for event in ("interruption", "assignment", "task in another run"):
@@ -1858,6 +1925,42 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(result.outcomes, (accounts.SessionIdlePaneClosed(source.id),), result.stderr)
         self.assertEqual(moves.read_member_move_claims(source.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
+    def test_the_second_group_move_selects_the_next_account_when_the_first_task_ends(self) -> None:
+        source = self.worker("claude")
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.",
+                                                      datetime.now(timezone.utc).isoformat()))
+        pin = cast(Callable[..., bool], moves.pin_member)
+        lock = cast(Callable[[], AbstractContextManager[None]], vars(accounts)["_worker_moves_run"])
+        saving, competing = Event(), Event()
+
+        def finish_task(*args: object, **options: object) -> bool:
+            saving.set()
+            _ = competing.wait()
+            saved = pin(*args, **options)
+            self.fixture.dispatch(source, status="completed")
+            return saved
+
+        @contextmanager
+        def second_lock() -> Generator[None]:
+            with accounts.hold_workers_move_for_stop() as held:
+                self.assertIs(held, file_lock.LockResult.BUSY)
+            competing.set()
+            with lock():
+                yield
+
+        with self.connected(source), ThreadPoolExecutor(1) as pool, patch.object(moves, "pin_member", side_effect=finish_task):
+            first = pool.submit(copy_context().run, self.fixture.move, "claude2")
+            first.add_done_callback(lambda _: saving.set())
+            _ = saving.wait()
+            try:
+                with patch.object(accounts, "_worker_moves_run", new=second_lock):
+                    second = self.fixture.move("claude1")
+            finally:
+                competing.set()
+            self.assertEqual(first.result().outcomes, (accounts.SessionIdlePaneClosed(source.id),))
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.check_assignment_account(source, "claude1", follows_route=True)
+
     def test_role_and_profile_moves_of_an_idle_worker(self) -> None:
         for change in ("group role", "profile without pane", "profile with pane"):
             with self.subTest(change=change), ExitStack() as scope:
@@ -1872,11 +1975,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                             world.end_agent(pane)
                             _ = world.locations.pop(pane)
                         outcome = accounts.move_profile_account(source, staff.authority_snapshot(), "claude2", "edit", "claude1")
-                expected = (accounts.SessionMoveRefused(source.id, "nothing to move", 0) if change == "profile without pane"
-                            else accounts.SessionIdlePaneClosed(source.id))
-                self.assertEqual(outcome, expected)
+                self.assertEqual(outcome, accounts.SessionIdlePaneClosed(source.id))
                 self.assertEqual(moves.member_pin(source.id, "showrunners", test_member=False),
-                                 note_file.NumberedAccountLabel("claude", 2) if change == "profile with pane" else moves.FollowMemberGroup())
+                                 note_file.NumberedAccountLabel("claude", 2) if change != "group role" else moves.FollowMemberGroup())
                 self.assertEqual(moves.read_member_move_claims(source.id).admitted, moves.NoAdmittedMemberMove.NONE)
                 self.assertEqual((world.requests, case.prompts), ([], []))
 
@@ -2866,6 +2967,16 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             start = self.change_start(row, "unread", moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1"))
         self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
 
+    def test_a_worker_without_a_conversation_takes_the_saved_account_at_its_next_task(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with (self.connected(row), patch.object(pane_moves, "_source_account",
+                                                side_effect=restart.NoConversationToResume("Fixture transcript."))):
+            self.close_pane(row)
+            start = self.change_start(row, "no-conversation", moves.ProfileMoveTarget("", "", "claude2"))
+            self.assertEqual(start, pane_moves.ChangeStart.NEXT_TASK)
+            self.save_idle_account(row, "claude2")
+            self.assert_account_saved(row, "claude2")
+
     def test_the_accounts_preview_promises_no_next_task_during_an_open_move(self) -> None:
         row = self.worker("claude", open_task=False)
         program = moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1")
@@ -2880,8 +2991,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertEqual(self.change_start(row, "open-claim", program), pane_moves.ChangeStart.NOT_KNOWN)
             self.assertEqual(self.change_start(row, "open-claim-account", account), pane_moves.ChangeStart.NOT_KNOWN)
 
-    def test_a_worker_with_a_closed_pane_opens_beside_its_director(self) -> None:
-        source = self.worker("claude")
+    @contextmanager
+    def new_split(self) -> Generator[list[herdr.SplitPane]]:
+        """Open the next worker pane as w1:p9. Give the places that the code selected."""
         world = self.fixture.world
         splits: list[herdr.SplitPane] = []
 
@@ -2892,7 +3004,181 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                                         "terminal_id": "terminal-w1:p9", "cwd": str(directory), "agent_status": "idle"}
             return "w1:p9"
 
-        with self.connected(source), patch.object(herdr, "open_split", side_effect=open_split):
+        with patch.object(herdr, "open_split", side_effect=open_split):
+            yield splits
+
+    def post_account(self, row: staff.StaffRow, account: str, request: str,
+                     action: dict[str, object]) -> tuple[dict[str, object], object]:
+        """Post only an account for a worker, as the page does. Give the reply for the worker and the preview id."""
+        ready = accounts.PickReason(account, accounts.NoWindow(), accounts.NoWindow(), "ready")
+        move = {"scope": {"group": "workers", "member": row.id}, "target": {"account": account}, "request_id": request}
+        with patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(account, (ready,))):
+            reply = console.accounts_move(console.accounts_move_request({**move, **action}))
+        [member] = cast(list[dict[str, object]], reply["members"])
+        return member, reply.get("preview_id")
+
+    def preview_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:
+        """Preview an account for a worker without a task. Give the submit action for that preview."""
+        shown, preview_id = self.post_account(row, account, request, {"action": "preview"})
+        self.assertEqual((shown["eligible"], shown["change_start"]), (True, pane_moves.ChangeStart.NEXT_TASK), shown)
+        return {"action": "submit", "preview_id": preview_id}
+
+    def submit_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:
+        saved, _ = self.post_account(row, account, request, self.preview_account(row, account, request))
+        return saved
+
+    def save_account(self, row: staff.StaffRow, account: str, request: str) -> None:
+        saved = self.submit_account(row, account, request)
+        self.assertEqual((saved["state"], saved["reason"]), ("saved", ""), saved)
+
+    def save_idle_account(self, row: staff.StaffRow, account: str) -> None:
+        """Save the account through the move itself, also for a paused worker."""
+        worker = self.current(row)
+        record = staff.StaffSnapshot((self.fixture.owner, worker))
+        moved = pane_moves.move_worker(worker, record, account, "account move by hand", self.fixture.run_dir,
+                                       operation="a" * 32, idle_account=accounts.IdleWorkerAccount.SAVE)
+        self.assertEqual(moved, accounts.SessionIdlePaneClosed(row.id))
+
+    def end_session(self, row: staff.StaffRow) -> str:
+        """End the session of a worker and keep its pane. Give the pane."""
+        [pane] = [name for name, place in self.fixture.world.locations.items() if place["label"] == row.name]
+        self.fixture.world.end_agent(pane)
+        return pane
+
+    def close_pane(self, row: staff.StaffRow) -> None:
+        _ = self.fixture.world.locations.pop(self.end_session(row))
+
+    @contextmanager
+    def after_account_pin(self, action: Callable[[], object]) -> Generator[None]:
+        """Run the action once after the pin write and before the next worker lock."""
+        pin = moves.pin_member
+        actions = [action]
+
+        def pin_and_act(member: staff.StaffId, group: role_map.Role, target: str, *, test_member: bool,
+                        expected_revision: str) -> bool:
+            pinned = pin(member, group, target, test_member=test_member, expected_revision=expected_revision)
+            if actions:
+                _ = actions.pop()()
+            return pinned
+
+        with patch.object(moves, "pin_member", side_effect=pin_and_act):
+            yield
+        self.assertEqual(actions, [], "The save did not reach its pin.")
+
+    def assert_account_saved(self, row: staff.StaffRow, account: str) -> None:
+        """The account is pinned, no claim stays and no pane opened."""
+        self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        self.assertEqual(moves.member_pin(row.id, moves.member_group(row), test_member=False),
+                         note_file.NumberedAccountLabel("claude", int(account.removeprefix("claude"))))
+        self.assertEqual((self.fixture.world.stops, self.fixture.world.requests, self.prompts), ([], [], []))
+
+    def test_an_account_save_that_an_assignment_interrupts_opens_no_pane(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with self.connected(row), self.new_split() as splits, ExitStack() as assignment:
+            self.close_pane(row)
+
+            def hold_worker() -> None:
+                hold = assignment.enter_context(worker_panes.worker_lock(self.fixture.owner.id, staff.WorkerName.parse(row.name)))
+                self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+
+            with self.after_account_pin(hold_worker):
+                interrupted = self.submit_account(row, "claude2", "interrupted")
+            assignment.close()
+            self.assertIn("dispatch lock is held", str(interrupted["reason"]))
+            self.assert_account_saved(row, "claude2")
+            self.save_account(row, "claude2", "retry")
+            self.assert_account_saved(row, "claude2")
+            moved = self.fixture.move("claude2")
+            self.assertEqual(moved.returncode, 0, moved.stderr)
+            # The group move clears the saved account. The worker follows the route to the same account.
+            self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            self.assertEqual(moves.member_pin(row.id, moves.member_group(row), test_member=False), moves.FollowMemberGroup())
+            self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route("claude2"))
+            self.assertEqual((self.fixture.world.stops, self.fixture.world.requests, self.prompts), ([], [], []))
+        self.assertEqual(splits, [])
+
+    def assign_task(self, row: staff.StaffRow) -> None:
+        """Open the pane of the worker and give it a task."""
+        with patch.object(herdr, "launch_prepared_agent", side_effect=self.fixture.world.launch):
+            opened = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
+        self.assertIsInstance(opened, worker_panes.OpenWorker, opened)
+        self.fixture.dispatch(self.current(row))
+
+    def test_an_account_save_of_a_worker_that_pauses_or_exits_saves_the_account_and_starts_nothing(self) -> None:
+        for hold in HOLDS:
+            with self.subTest(hold=hold), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                row = case.worker("claude", open_task=False)
+                with case.connected(row):
+                    case.close_pane(row)
+                    with case.after_account_pin(partial(staff.set_hold, row.id, hold)):
+                        case.save_account(row, "claude2", "held")
+                    case.assert_account_saved(row, "claude2")
+
+    def test_an_account_save_of_a_worker_that_resumes_saves_the_account_and_starts_nothing(self) -> None:
+        for hold, end in product(HOLDS, (WorkerSwitchCommandTests.close_pane, WorkerSwitchCommandTests.end_session)):
+            with self.subTest(hold=hold, end=end.__name__), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                row = case.worker("claude", open_task=False)
+                with case.connected(row):
+                    _ = end(case, row)
+                    _ = staff.set_hold(row.id, hold)
+                    with case.after_account_pin(partial(staff.set_hold, row.id, NO_HOLD)):
+                        case.save_idle_account(row, "claude2")
+                    case.assert_account_saved(row, "claude2")
+
+    def test_an_account_save_gives_the_reason_until_the_pane_shows_the_saved_model(self) -> None:
+        row = self.worker("claude", open_task=False)
+        world = self.fixture.world
+        with self.connected(row), ExitStack() as different_model:
+            self.close_pane(row)
+
+            def assign() -> None:
+                self.assign_task(row)
+                _ = different_model.enter_context(patch.object(world, "command_footer", return_value=("Opus 4.8 high",)))
+
+            submit = self.preview_account(row, "claude2", "different-model")
+            with self.after_account_pin(assign):
+                pending, _ = self.post_account(row, "claude2", "different-model", submit)
+            self.assertEqual(pending["state"], "pending", pending)
+            self.assertIn("the live profile does not match", str(pending["reason"]))
+            self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            different_model.close()
+            proved, _ = self.post_account(row, "claude2", "different-model", submit)
+        self.assertEqual((proved["state"], proved["reason"]), ("proved", ""), proved)
+        self.assertEqual((world.stops, len(world.requests)), ([], 1))
+
+    def test_an_account_save_leaves_a_worker_that_got_a_task_during_the_save(self) -> None:
+        row = self.worker("claude", open_task=False)
+        world = self.fixture.world
+        with self.connected(row):
+            self.close_pane(row)
+            with self.after_account_pin(lambda: self.assign_task(row)):
+                saved = self.submit_account(row, "claude2", "assigned")
+        self.assertEqual((saved["state"], saved["reason"]), ("proved", ""), saved)
+        self.assertEqual((world.stops, len(world.requests)), ([], 1))
+        self.assertEqual(world.requests[0][2]["CLAUDE_CONFIG_DIR"], str(self.fixture.account_home("claude2")))
+        self.assertEqual(self.prompts, [], "The worker already has its task.")
+        self.assertEqual(self.task(row)["status"], "active")
+        self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+
+    def test_an_account_alone_waits_for_the_next_task_of_a_worker_without_a_pane(self) -> None:
+        row = self.worker("claude", open_task=False)
+        world = self.fixture.world
+        with self.connected(row):
+            self.close_pane(row)
+            for request, account in (("first", "claude2"), ("back", "claude1"), ("again", "claude2")):
+                self.save_account(row, account, request)
+        self.assertEqual((world.stops, world.requests, self.prompts), ([], [], []))
+        with self.new_split():
+            _ = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
+        self.assertEqual(world.requests[-1][2]["CLAUDE_CONFIG_DIR"], str(self.fixture.account_home("claude2")))
+        self.assertEqual(self.current(row).current_session, row.current_session)
+
+    def test_a_worker_with_a_closed_pane_opens_beside_its_director(self) -> None:
+        source = self.worker("claude")
+        world = self.fixture.world
+        with self.connected(source), self.new_split() as splits:
             stop = cast(Callable[..., stop_resume.Stopped], stop_resume.stop)
 
             def stop_and_close(identity: str, family: str, **options: object) -> stop_resume.Stopped:
@@ -2959,6 +3245,50 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertNotIn(f"worker.{current.id}=", self.registry.read_text())
         for name in ("free", "own"):
             self.assertEqual(self.current(rows[name]).current_session, rows[name].current_session, name)
+
+    def test_a_role_save_selects_the_account_for_the_next_assignment(self) -> None:
+        cases: tuple[tuple[staff.NativeFamily, str, str, bool], ...] = (
+            ("claude", "claude1", "claude2", False), ("claude", "claude2", "claude1", False),
+            ("codex", "claude1", "claude2", False), ("claude", "claude1", "claude2", True))
+        for family, pin, target, active in cases:
+            with self.subTest(family=family, target=target, active=active), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                source = case.fixture.worker("writer", family=family)
+                case.fixture.dispatch(source, status="active" if active else "completed")
+                source = staff.set_home(source.id, staff.SessionHome(case.fixture.account_home(f"{family}1")))
+                pane = case.pane(source)
+                if not active:
+                    case.fixture.world.end_agent(pane)
+                    _ = case.fixture.world.locations.pop(pane)
+                role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.",
+                                                               datetime.now(timezone.utc).isoformat()))
+                self.assertTrue(moves.pin_member(source.id, "showrunners", pin, test_member=False))
+                choice = accounts.PickReason(target, accounts.NoWindow(), accounts.NoWindow(), "ready")
+                with (case.connected(source), patch.object(accounts, "profile_account_capacity",
+                                                           return_value=accounts.ProfileAccountCapacity(target, (choice,)))):
+                    if family == "codex" or active:
+                        # Lose the reply after the route changes. Save must finish the original request.
+                        select = role_map.write_role_map
+
+                        def interrupt(change: role_map.WorkersClaudeRouteChange) -> None:
+                            select(change)
+                            raise InterruptedError("Fixture interruption.")
+
+                        with patch.object(role_map, "write_role_map", side_effect=interrupt), self.assertRaises(InterruptedError):
+                            _ = case.save_role("opus", target, "idle-role")
+                    if active:
+                        case.end_task(source)
+                        case.fixture.world.end_agent(pane)
+                        _ = case.fixture.world.locations.pop(pane)
+                        _ = scope.enter_context(patch.object(set_model, "_profile_account_proof",
+                            return_value=set_model.SessionResult(set_model.SessionState.NO_PANE)))
+                    _, result = case.save_role("opus", target, "idle-role")
+                    self.assertEqual(result.exit_code, 0, result.report)
+                    if active:
+                        self.assertEqual([(row["owner"], row["status"]) for row in result.report.get("members", [])],
+                                         [(source.id, "scheduled")])
+                    self.assertEqual(role_map.read_role_map().workers_claude, role_map.claude_workers_route(target))
+                    case.check_assignment_account(source, "claude2", follows_route=target == "claude2")
 
     def test_a_role_save_to_codex_changes_each_running_claude_worker(self) -> None:
         self.check_role_save("gpt-test", "codex1", "writer", "coder")

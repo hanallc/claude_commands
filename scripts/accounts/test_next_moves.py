@@ -1527,7 +1527,7 @@ class WorkersNextMoveTests(unittest.TestCase):
             self.assertEqual(next_moves.read_next_moves(), ())
             self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
             self.assertEqual(role_map.read_role_map().workers_claude,
-                             role_map.NamedWorkersClaudeAccount("claude2", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
+                             role_map.NamedWorkersClaudeAccount("claude2", role_map.OPERATOR_CLAUDE_ROUTE_END))
 
             _ = quota_alert.run_workers_next_moves(fixture.readings(fixture.now, left=1), fixture.now)
 

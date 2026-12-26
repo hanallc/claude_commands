@@ -66,12 +66,13 @@ from scripts.review_links.setting_controls_test_support import (
 )
 from scripts.production.issues import Issue
 from scripts.review_links import (
-    test_change_page, for_you_page, go_ledger, new_item_dialog, page_frame, record_table, reply_proofs,
-    reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
+    test_change_page, for_you_page, go_ledger, new_item_dialog, page_frame, record_table,
+    review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     pasted_image, settings_page, studio_page, staff_names,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
@@ -402,7 +403,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.root.mkdir()
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults",
                                            return_value=(temporary / "vault",)))
-        _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=temporary / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=temporary / "moves.jsonl"))
         staff_file = temporary / "staff.json"
@@ -1314,8 +1314,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             if answered_marker:
                 waiting = case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id)
                 answered = review_submissions.submit(waiting, initial_delivery=review_submissions.InitialDelivery())
-                self.assertTrue(review_submissions.answer(answered.key, "The check passed.",
-                                                          answered.details.reply_token))
+                self.assertTrue(review_submissions.answer(answered.key, "The check passed.", answered.owner))
                 answered_rows = the_list.records(morty.id, include_closed=True)
                 answered_row, = answered_rows
                 self.assertEqual(answered_row.number, 2)
@@ -1408,6 +1407,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(review_submissions, "local_machine", return_value=mac),
               patch.object(record_store, "local_machine", return_value=mac),
               patch.object(remote, "local_machine", return_value=mac),
+              # With no List item the message has the full key command, as each old message does.
+              patch.object(review_submissions, "list_reply", return_value=None),
               patch.object(change_page, "send_to_staff", side_effect=note_delivery) as deliver):
             options = self.new_item_http(query="?page=review")
             self.assertEqual(options.status, 200, options.body)
@@ -1432,24 +1433,28 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--machine") + 1], mac)
         words = "The owner's reply includes 'quotes'.\nThe second line reached Review."
         arguments[-1] = words
+        # An old message still has a reply code.
+        arguments[1:1] = ["--question", "old-reply-code"]
         sender_environment = {key: os.environ[key] for key in ("REVIEW_LINKS_ROOT", "SHOWRUNNER_STATE_DIR")}
 
         def on_mac(ssh: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(ssh[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
             command = shlex.split(ssh[4])
-            forwarded = command[3:command.index(")")]
-            self.assertEqual(forwarded[0], "answer-question")
+            start = command.index("answer-question")
+            forwarded = command[start:command.index(")")]
             self.assertNotIn("--machine", forwarded)
+            self.assertNotIn("old-reply-code", forwarded)
+            caller = dict(word.split("=", 1) for word in command[1:start - 2])
             output = StringIO()
-            with (patch.dict(os.environ, sender_environment), patch.object(remote, "local_machine", return_value=mac),
-                  patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
+            with (patch.dict(os.environ, sender_environment | caller), patch.object(remote, "local_machine", return_value=mac),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
             # SSH to the Mac ends with 0 for each command.
             return subprocess.CompletedProcess(ssh, 0, output.getvalue() + f"\nrc={status}\n", "")
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(natedev / "review"),
-                                    "SHOWRUNNER_STATE_DIR": str(natedev / "state")}),
+                                    "SHOWRUNNER_STATE_DIR": str(natedev / "state"),
+                                    "CODEX_THREAD_ID": owner.current_session}),
               patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(remote, "this_machine", return_value="natedev"),
               patch.object(subprocess, "run", side_effect=on_mac) as transport, redirect_stdout(StringIO())):
@@ -1464,23 +1469,21 @@ class ReviewLinksServerFixture(unittest.TestCase):
             answered = rebuilt.records[saved["key"]]
             self.assertEqual(review_items.source_path(answered), path)
             self.assertEqual(answered.state, review_items.ReviewState.OPEN)
-            if kind != new_item_dialog.SubmissionKind.QUESTION:
-                self.assertNotIn(saved["key"], {entry["key"] for entry in rebuilt.entries})
+            self.assertNotIn(saved["key"], {entry["key"] for entry in rebuilt.entries})
             self.assertIn("Answer: " + words, [event.words for event in answered.log])
             with patch.object(cache, "get", return_value=rebuilt):
                 card = self.request(review_page.PAGE_PATH + "?" + urlencode({"body": saved["key"]}))
-            if kind in (new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.INVESTIGATION):
-                self.assertNotIn(answered.key, {entry["key"] for entry in rebuilt.entries})
-                handoff = answered.exchange_handoff
-                assert isinstance(handoff, review_items.FiledReviewExchange)
-                self.assertEqual((card.status, card.headers.get("location")),
-                                 (303, review_page.report_url(handoff.destination)))
-                row = list_records.load(handoff.destination.keeper, f"L{handoff.destination.number}")
+            handoff = answered.exchange_handoff
+            assert isinstance(handoff, review_items.FiledReviewExchange)
+            self.assertEqual((card.status, card.headers.get("location")),
+                             (303, review_page.report_url(handoff.destination)))
+            row = list_records.load(handoff.destination.keeper, f"L{handoff.destination.number}")
+            if kind == new_item_dialog.SubmissionKind.QUESTION:
+                assert row.conversation is not None
+                self.assertEqual([reply.words for reply in row.conversation.replies().values()], [words])
+            else:
                 self.assertEqual([exchange.answer.text for exchange in row.filed_exchanges
                                   if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [words])
-            else:
-                self.assertEqual(card.status, 200)
-                self.assertIn(b"The second line reached Review.", card.body)
 
     def page_bug_fixture(self, *, screenshot: bool = False, legacy_owner: bool = False
                          ) -> tuple[Path, review_page.ReviewSnapshotCache, new_item_dialog.NewItemRequest]:
@@ -1611,21 +1614,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
             r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
         self.assertIn("change_read", fields)
         return fields
-
-    def put_legacy_reply_proof_in_note(self, saved: review_submissions.SavedSubmission
-                                      ) -> tuple[reply_tokens.ReplyTokenProof, str, bytes]:
-        proof = review_submissions.current_reply_proof(saved.key)
-        token = saved.reply_token
-        reply_proofs.path_for(saved.details.proof_identity(saved.id)).unlink()
-        clean = saved.path.read_bytes()
-        marker = '"images": []'
-        legacy = ', ' + json.dumps({"reply_token_sha256": proof.sha256, "reply_token_nonce": proof.nonce})[1:-1]
-        if saved.kind in (new_item_dialog.SubmissionKind.INVESTIGATION, new_item_dialog.SubmissionKind.BUG):
-            marker = json.dumps(marker)[1:-1]
-            legacy = json.dumps(legacy)[1:-1]
-        self.assertTrue(marker.encode() in clean)
-        _ = saved.path.write_bytes(clean.replace(marker.encode(), (marker + legacy).encode(), 1))
-        return proof, token, clean
 
     def check_vanished_proof_source(self, source: Path, stage: str) -> None:
         scanned = record_store._review_scan_entries  # pyright: ignore[reportPrivateUsage]
@@ -1796,7 +1784,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         reply_key = new_item_dialog.submission_key(kind, owner.id, sent['id'], request.request_id)
         # Exercise the Review response before a List migration.
         with patch.object(answer_sources, 'file_saved_submission'):
-            self.assertTrue(change_page.answer_item(reply_key, 'Use the wide layout.', origin.reply_token, case.status))
+            self.assertTrue(review_submissions.answer(reply_key, 'Use the wide layout.', owner.id))
         snapshot, _ = cache.publish_record(cache.get(), key)
         return key, owner, snapshot
 
@@ -3694,7 +3682,7 @@ class ReviewPageFixture(unittest.TestCase):
         with legacy_question_store():
             sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
-            self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+            self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.owner))
         receipt = serve.SavedReviewAttempt(
             words_saved=True, hold_id='a'*24,
             response_delivery=serve.ResponseFeedbackDeliveryTarget(sent.key, sent.path, 'Thank you for the answer.'),
@@ -3816,7 +3804,7 @@ class ReviewPageFixture(unittest.TestCase):
             sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         # Exercise the Review response before a List migration.
         with patch.object(answer_sources, 'file_saved_submission'):
-            self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+            self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.owner))
         items = review_items.read(self.root)
         change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
         rows = [*items, *(replace(change, key=f'change-{number}', id=f'C{number}', title=f'Check layout change {number}')
@@ -3831,7 +3819,7 @@ class ReviewPageFixture(unittest.TestCase):
         pending = self.status.slots(delivery.page, delivery.row).question
         assert isinstance(pending, change_page.OpenQuestion)
         with patch.object(answer_sources, 'file_saved_review'):
-            self.assertTrue(change_page.answer_item(key, 'The check passed.', pending.question_id, self.status))
+            self.assertTrue(answer_as_owner(key, 'The check passed.', pending.question_id, self.status))
         return key
 
     def check_not_saved_list(self, steps: str, *, card_key: str = '', listing: bytes | None = None) -> None:
@@ -4667,7 +4655,7 @@ STEPS
                     if kind == review_items.ReviewType.QUESTION and wait == 'question' and action == 'question':
                         assert isinstance(delivery, change_page.MessageDelivery)
                         request = case.status.slots(delivery.page, delivery.row).question
-                        self.assertTrue(change_page.answer_item(key, 'An old answer.', old_id, case.status))
+                        self.assertTrue(answer_as_owner(key, 'An old answer.', old_id, case.status))
                         after = next(item for item in review_items.read(case.root) if item.key == key)
                         assert isinstance(after.source, review_items.QuestionSource)
                         self.assertEqual(after.state, review_items.ReviewState.WAITING)
@@ -4678,7 +4666,7 @@ STEPS
                     elif wait in ('question', 'native'):
                         record_before = updated
                         with self.assertRaises((ValueError, update_registration.RegistrationFailure)):
-                            _ = change_page.answer_item(key, 'An old answer.', old_id, case.status)
+                            _ = answer_as_owner(key, 'An old answer.', old_id, case.status)
                         after = next(item for item in review_items.read(case.root) if item.key == key)
                         self.assertEqual(after, record_before)
                     if action == 'question':
@@ -4688,7 +4676,7 @@ STEPS
                         assert isinstance(request, change_page.OpenQuestion)
                         self.assertNotEqual(request.question_id, old_id)
                         self.assertIn('--question '+request.question_id, delivery.message)
-                        _ = change_page.answer_item(key, 'The new case passes.', request.question_id, case.status)
+                        _ = answer_as_owner(key, 'The new case passes.', request.question_id, case.status)
                         self.assertEqual(next(item.state for item in review_items.read(case.root) if item.key == key),
                                          review_items.ReviewState.OPEN)
                 finally:
@@ -4711,7 +4699,7 @@ STEPS
         with legacy_question_store():
             saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-            self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
+            self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.owner))
         return f'question/{owner}/{saved.path.name}'
 
     def ask_question_from_unit(self, owner: staff.StaffRow, words: str) -> None:

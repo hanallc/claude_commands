@@ -634,7 +634,10 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         file = f"profile-switch-{operation}.txt"
         folder = session_folder.launch_folder(session_folder.member_for(published, staff.local_snapshot()),
                                               published.current_session)
-        output = str(folder / file) if folder is not None else f"{file} in your session folder"
+        output = f"{file} in your session folder"
+        if folder is not None:
+            with suppress(OSError):
+                output = str(session_folder.make_temp_folder(folder) / file)
         history = (f"Run `{read_history}` and save its output to {output}.\n"
                    "Read the file in parts with offset and limit. Read one tool result at a time.\n")
         timers = ("If the source transcript is missing, continue with the saved work.\n"

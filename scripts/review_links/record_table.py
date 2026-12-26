@@ -365,7 +365,7 @@ border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var
 .record-motion-clip{position:relative;overflow:hidden;overflow-anchor:none}
 .list-table .record-motion-clip>table{position:absolute;inset:0 0 auto;width:100%}
 @media(max-width:960px){
-.list-table{border:0;background:none;border-radius:0}.list-table table,.list-table tbody{display:block;width:100%}
+.list-table{border:0;background:none;border-radius:0}.list-table table,.list-table tbody{display:block}
 .list-table colgroup{display:none}.list-table thead{display:flex;margin-bottom:12px}.list-table thead tr{display:flex;flex-wrap:wrap}
 .list-table th{border:0}.list-table th button{border:1px solid var(--line);border-radius:8px;width:auto;padding:8px;margin:0 6px 6px 0}
 .list-table tbody{border:1px solid var(--line);border-radius:12px;background:var(--card);margin-bottom:16px;overflow:hidden}

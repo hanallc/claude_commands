@@ -46,6 +46,7 @@ from scripts.review_links import (answer_sources, change_browser, change_page, n
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, save_fault, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.statusline import rebuild_row
@@ -1563,7 +1564,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                     f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
                     'Which layout should I use?', new_item_dialog.NoEvidence()))
             with patch.object(answer_sources, 'file_saved_submission'):
-                self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+                self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.owner))
             item = self.add("Check the linked Response")
             key = review_items.submission_review_key(sent)
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -1964,7 +1965,7 @@ window.fixtureRefreshList=async()=>{
                              row: str, words: str) -> None:
         request = status.slots(page, row).question
         assert isinstance(request, change_page.OpenQuestion)
-        self.assertTrue(change_page.answer_item('sdlc/' + row, words, request.question_id, status))
+        self.assertTrue(answer_as_owner('sdlc/' + row, words, request.question_id, status))
 
     def save_linked_change_request(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
                                    row: str, outcome: Literal['question', 'validate'], words: str) -> None:
