@@ -1296,7 +1296,9 @@ From the user (via builds), 2026-11-13, shot `/tmp/claude/scratch/user-shot-queu
 
 **Files:** `scripts/build_queue/memory_live.html`, `test_memory_hover.py`, `memory_page_proof.mjs`.
 
-### Phase 66 — Retire /build:queue · status: todo
+### Phase 66 — Retire /build:queue · status: done
+
+As built: `commands/build/queue.md`, `queue_card.py` and `build_queue.py` are gone. The text below is the order.
 
 From builds (not the user), 2026-11-13, moved from queue 44z (user ask C1474): retire `/build:queue`. Remove the skill (`commands/build/queue.md` and its plugin entry), the terminal view code (`queue_card.py` and the terminal-only parts of `queue_view.py` and `build_queue.py`), and their tests. Keep everything the build page and `memory_feed.py` use. Start after the queue 44 re-land is on builds, because 44 changes `queue_card.py`. A deletion landing needs the full tests-only gate.
 
@@ -1690,7 +1692,7 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 | 99 | Sessions card | 1.5 | 96; shows nothing until the session root and hold records exist |
 | **Total** | | **9.5** | |
 
-#### Phase 95 — Measure and data file
+#### Phase 95 — Measure and data file  · status: done
 
 1. `config/disks.conf` keys: `drives.<machine>` (the mount points, natedev `/build` and `/`), `cache_seconds=600`, `slider.default_gib=10`, `slider.min_gib=1`, `measure.keep_bytes` (the smallest folder the data keeps, below the slider minimum), `measure.memory_max=2G`, `measure.timeout_seconds`.
 2. `scripts/disks/measure.py` measures the drives at the same time. Each drive runs `du -x -B1 -t <keep_bytes> -0` under `systemd-run --user --scope -p MemoryMax=<memory_max>` and `nice -n 19`. (sdlc-phases phase 44 used dust; List 914 went back to du, because dust holds every file in memory and the 2G cap killed its walk of `/`.)
@@ -1713,7 +1715,7 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 - Tests: `scripts/disks/test_measure.py` (the tree, Other, the collapse, the root, the line limit, the command, the du and dust comparison, a measure, both drives at once, the timeout, a start failure, a failed walk, the lock).
 - First real measure on natedev: 261 seconds for `/build` and `/`.
 
-#### Phase 96 — Drive cards: slider and walk
+#### Phase 96 — Drive cards: slider and walk  · status: done
 
 1. `disks.html` reads `disks.json` and shows the two drive cards of mockup 2: the used bar with the floor mark, the slider and the folder table.
 2. Each card has its own slider, on a log scale from `slider.min_gib` to the largest top folder. The start value is `slider.default_gib`.
@@ -1733,7 +1735,7 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 - `config/disks.conf`: `name./build=Build drive`, `name./=System drive`. `slider.min_gib` is at least 0.25, the measure's least folder.
 - Tests: `scripts/disks/test_disks_page.py` (publish, the fold, the offsets, the text, the slider). Chrome check: no cut text and no page wider than the window at 1400, 800 and 390 px, light and dark; a click, Enter and the slider work.
 
-#### Phase 97 — Measure on open; console entry
+#### Phase 97 — Measure on open; console entry  · status: done
 
 1. The page asks for a measure when `disks.json` is older than `cache_seconds`. It shows the old data at once and the line "Measuring…".
 2. The request goes to a new POST route in `scripts/review_links/serve.py`. The route starts `measure.py` in the background and returns at once. The page reads `disks.json` again until `measured_at` changes.
@@ -1759,7 +1761,7 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 - `config/disks.conf`: `page.poll_seconds=5`.
 - Tests: `start_measure` (missing, current, running, old), the status line, the serve route, the console page list. Chrome check: one POST on open, "Measuring…", then the new time after the data changes.
 
-#### Phase 98 — Slots card
+#### Phase 98 — Slots card  · status: done
 
 Removed by List 357 (2026-12-07). The text below records what was built.
 
@@ -1786,7 +1788,7 @@ Removed by List 357 (2026-12-07). The text below records what was built.
 - `disks_page.publish` writes the page only when its content changes (admin-console's note on phase 97).
 - Tests: `scripts/disks/test_slots.py` (sizes from the trees, groups, use, the nightly delete, no root), the card HTML, the publish, the serve answer. Chrome check with fixture slots: no cut text and no page wider than the window at 1400, 800, 390 and 360 px, light and dark.
 
-#### Phase 99 — Sessions card
+#### Phase 99 — Sessions card  · status: done
 
 1. The card reads the session root from config when verify adds it. With no such key, the card does not show.
 2. Each session row shows its size, the held folders from verify's hold records, and its state.
@@ -1808,12 +1810,12 @@ Builds asked for verify's folder layout phase 4 (10c25b033) in this branch befor
 - `scripts/disks/disks.html`: the Sessions card follows mockup 2: Session, Size, a bar on the largest session's scale, Held folders and State. `page.sessions_shown` in `disks.conf` (10) names the largest sessions; one row adds up the rest. On a phone the bar does not show.
 - Tests: `test_sessions` (sizes through the mount, held folders, states, no root), `test_measure` (the mount table and `drive_path`), `test_disks_page` (the card HTML), `test_serve` (the answer). Chrome check with fixture sessions: no cut text and no page wider than the window at 1400, 800, 390 and 360 px, light and dark.
 
-### Phases 100–101 — Build history names the cost and its action · status: in progress
+### Phases 100–101 — Build history names the cost and its action · status: done
 
 Builds' order (11-15): above the plots, show the top three costs as sentences with the number, the cause and the action that cuts it.
 Name each action only from the data the page has. Drop the h/day sum plots, or move them under Details. Fix the Hana phase p90 where the phase record stays open.
 
-#### Phase 100 — Top costs as sentences, sum plots under Details
+#### Phase 100 — Top costs as sentences, sum plots under Details  · status: done
 
 The Builds page no longer shows the Build history plots, details and moments (buildsteady, C1780); Top 3 costs remains. Top 3 costs, Swap and memory pressure, and Leftover processes now open from icon buttons in the page heading, each in a dialog (item 222). The as-built notes below describe the code from before those changes.
 
@@ -1830,7 +1832,7 @@ The Builds page no longer shows the Build history plots, details and moments (bu
 - `scripts/build_queue/memory_live.html`: the Build history card starts with "Top 3 costs" for the last `TOP_COST_RECENT_DAYS` days. Then the Hana phase time plot. The cause and machine plots are under "Details: costs by cause and by machine".
 - Tests: `test_charts` (memory holder, failed test, failed step, no action), `test_memory_feed` (the sent text), `memory_page_proof.mjs` (the sentences and the Details state).
 
-#### Phase 101 — Hana phase time counts only active time
+#### Phase 101 — Hana phase time counts only active time  · status: done
 
 As built:
 
@@ -2060,7 +2062,7 @@ As built:
 - Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory/running-tip.json` for the proof.
 - This phase moves the two List 599 commits (44afcc70ee, 355087649f) off the joint tip, without the Build limits table (List 603).
 
-### L913 — A row with no memory sample shows its Stage word · status: in progress
+### L913 — A row with no memory sample shows its Stage word · status: done
 
 From bob (11-30, List 913): a Mac, guest or AWS row with no memory sample showed `Used unavailable`.
 
@@ -2072,7 +2074,7 @@ As built:
 - The Mac reading row with no reading yet keeps its tooltip status `Mac reading is old · age unavailable`. bob, 11-30 19:37 EST: nate approved images without a new text, so the old text stays.
 - Tests: `memory_page_proof.mjs` checks the local row with no Stage (empty), the Mac `testing` and `building` rows, the guest `testing` row, the AWS `testing` row, an AWS row with no progress (empty), and no `unavailable` text in the Running table. `test_memory_hover.py` checks the tooltip titles and the Mac reading row.
 
-### L919 — The Moved column is removed · status: in progress
+### L919 — The Moved column is removed · status: done
 
 From nate (11-30, I239): "you can remove the moved column - i don't find it useful or necessary at this point".
 
@@ -2107,7 +2109,7 @@ As built:
 - The tooltip key is `taken`; its rows are the same as before.
 - Tests: `test_memory_hover` (the taken bar elements are present and the old head texts are absent; the bar numbers and the over-cap class match the tooltip in the seeded readings), `memory_page_proof.mjs` (the over-cap part starts at the cap line and is in the cap color, the bar passes the cap line only when over the cap, no cap brace or cap line without a cap).
 
-### L898 — A run that only tests shows no Changes line · status: in progress
+### L898 — A run that only tests shows no Changes line · status: done
 
 From nate (List 898, producer bob), via builds 12-01 09:40 EST: "what i want is for this to not include the changes no branch if there are no changes and it is just testing / if a run - such as a merge - does change a branch then you can include this row".
 
@@ -2126,7 +2128,7 @@ As built:
 - The Kill action side needs no change: `kill_action.live_gate_targets()` already resolves each natedev test run.
 - Tests: `test_memory_feed.test_a_natedev_test_run_row_gets_kill_through_its_copies_run` (natedev with a stop route gets the copies.py run reference; no stop route and the Mac give no Kill).
 
-### L1038 — The mac-linux icon is a big Apple with a small Linux badge · status: in progress
+### L1038 — The mac-linux icon is a big Apple with a small Linux badge · status: done
 
 From nate (List 1038, I259), via builds 12-01 09:59 EST: "for mac linux maek the mac icon big and the linux icon be the attachment - basically the oppolsite of what it is right now". He approved mockup 442629504510 at 10:06 EST.
 

@@ -33,6 +33,14 @@ Use the `agents` program.
   An account of the old program cancels a change that did not start to stop the worker.
 - Use `agents stop-move GROUP` to stop a running move of `units`, `showrunners`, or `producers`.
 - Use `agents retire NAME` to remove the staff record and tab. For an active unit, the command also starts checkout cleanup. It keeps conversation files.
+  Before it transfers duties, the command checks the active checkout, its processes, and the registered mirrors.
+  For a local checkout on natedev, the command checks the Mac only if a registered mirror of the unit uses the Mac.
+  Update `copies.py` on the named host if the mirror check reports a usage error.
+  If a remote retirement reply is missing, run the command again with the same staff ID.
+  The command uses the staff receipt to find the worktree host and its cleanup journal.
+  If the retirement commands use incompatible versions, update the command on the named machine before retrying.
+  Retirement keeps the forwarding journal when it cannot confirm the result of remote changes.
+  After staff removal, retirement exits with status 0 and keeps the cleanup journal if a live process or mirror blocks cleanup.
   For a showrunner, retire or transfer its units first. Detach or retire its child showrunners first.
   Use a staff ID when a unit and a showrunner have the same name.
   The command checks and removes old retired unit records before it retires the showrunner.

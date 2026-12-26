@@ -108,7 +108,7 @@ The worker rechecks Spot price and quota before launch.
 
 | Files | Behavior and fake proof |
 | --- | --- |
-| `config/cloud_gate.conf` | `hana_gpu_instance_types` sets the candidate list. `hana_gpu_spot_max_usd_per_hour` caps each type. `hana_gpu_lifetime_minutes` sets the guest lifetime to 90 minutes. |
+| `config/cloud_gate.conf` | `test_machines` sets the candidate list. `hana_gpu_spot_max_usd_per_hour` caps each type. `hana_gpu_lifetime_minutes` sets the guest lifetime to 90 minutes. |
 | `scripts/aws_target/deploy.py` | Gate setup grants the types from both GPU trial lists. It saves the deployed list in `gate-deployment.json`. |
 | `scripts/aws_target/aws_target.py`, `spot_table.py`, `test_aws_target.py` | The hourly read requests both types. The AWS page shows their prices and quota fit. The snapshot test covers a type shared with the comparison list. |
 | `scripts/aws_target/gpu_size_trial.py`, `docs/plans/builds-aws/gpu-trial.nix` | Preparation exports the selected commit and fetches its locked dependencies. The toolchain includes the official nextest 0.9.143 release with a fixed SHA-256. The host and guest verify the nextest version against the Hana CI pin. The guest checks hardware Vulkan and runs nextest once. Cargo uses a fresh target directory, offline mode, eight jobs, and a 28 GiB service memory limit. |
