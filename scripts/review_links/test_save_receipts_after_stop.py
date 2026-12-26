@@ -333,7 +333,7 @@ class NativeStopTests(unittest.TestCase):
             with self.subTest(step=index):
                 request = test_review_submissions.request(review_submissions.SubmissionKind.QUESTION, str(index))
                 saved = review_submissions.submit(request)
-                _ = review_submissions.answer(saved.key, "Use the desktop layout.", saved.reply_token)
+                _ = review_submissions.answer(saved.key, "Use the desktop layout.", saved.owner)
                 item = review_items.submission_item(review_submissions.submit(request), case.members)
                 status = change_page.DeliveryStatus(root)
                 attempt = f"{index:032x}"

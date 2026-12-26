@@ -415,7 +415,7 @@ def ask_change(plan: family_move.Plan, stopped: str, *, closed: bool) -> AskedCh
         assignment = change_page.list_routing({path: snapshot}).owner_and_production(path, cells)
         unit = members.by_id(staff.StaffId(cells.get("Producer", "")))
         if (isinstance(assignment.owner, change_routing.UnroutedChange) or not isinstance(assignment.production, Path)
-                or unit is None or unit not in staff.active(members, unit.kind)):
+                or unit is None or unit.id == item.producer or unit not in staff.active(members, unit.kind)):
             continue
         page = change_page.AssignedReviewPage(path, assignment.production, (number,), secrets.token_urlsafe(), assignment.owner)
         slots = status.slots(page, number)
@@ -427,7 +427,7 @@ def ask_change(plan: family_move.Plan, stopped: str, *, closed: bool) -> AskedCh
             status.write_slots(page, number, replace(slots, question=question), new_handoff=True)
         orders = question_orders(plan.keeper, the_list.now(), 1, 2)
         found = tuple(order for order in orders if identity in order[1])
-        assert [target for target, _ in found] == [unit.id, item.producer], orders
+        assert [target for target, _ in found] == [item.producer, unit.id], orders
         print(f"The question on {key} ({item.id}, {item.state}) sent its two orders before the move.", flush=True)
         return AskedChange(key, page, identity, found)
     raise RuntimeError(f"The plan has no open change for a new question on {'a Closed' if closed else 'an open'} item.")
@@ -465,7 +465,7 @@ def check_question_orders(keeper: staff.StaffId, asked: AskedChange, proof: Proo
     second = ask("Which shape does this change use?")
     proof.check(f"a new question on the moved {asked.key} waits for its orders", second in waiting(), 0)
     orders = [order for order in question_orders(keeper, the_list.now(), 1, 2, 3) if second in order[1]]
-    proof.check(f"the new question on {asked.key} sends one order to the unit and one to the producer",
+    proof.check(f"the new question on {asked.key} sends one order to the producer and one to the unit",
                 [target for target, _ in orders] == targets, 0)
     answer(second)
     third = ask("Which size does this change use?")
@@ -719,7 +719,7 @@ type DueOrders = list[tuple[str, str, str]]
 
 def due_orders(keeper: staff.StaffId, moment: datetime) -> DueOrders:
     """Name each question on an open change that has a due order, and who gets it."""
-    return sorted((order.question.question_id, order.owner or "", order.producer) for order in
+    return sorted((order.question.question_id, order.first, order.second) for order in
                   the_list.due_change_question_orders(list_records.item_store(keeper), staff.snapshot(), moment))
 
 
