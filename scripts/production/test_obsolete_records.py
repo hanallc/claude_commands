@@ -616,6 +616,7 @@ class ImportPageTests(ListPageFixture):
         self.assertNotIn(b"Other import", linked)
         detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, items[0]),
                                               status=change_page.DeliveryStatus(root), review_records={})
+        # The review is on the item itself, so its number is no link.
         self.assertIn(b"Linked reviews: List 2", detail)
         self.assertNotIn(b"linus/C1", detail.split(b"data-list-review-keys=", 1)[0])
         for text in (b"<h3>List 2</h3>", b"Earlier change", b"Try the switch", b"Works well", b"2026-01-03"):

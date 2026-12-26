@@ -599,11 +599,11 @@ def _read_saved_costs(instant: int, *, use_kept_days: bool) -> AwsCosts:
         state = ledger.LedgerEvidence()
     # Retain only the fields that the runs and read error use.
     try:
-        launches = book.report_launch_rows(state.charge_refresh_at)
+        launches, journal = book.report_launch_rows(state.charge_refresh_at, with_history=True)
     except SPEND_READ_ERRORS as error:
         if inputs is not None:
             raise ledger.LedgerUnavailable(f'Builds launch evidence is unavailable: {error}') from error
-        launches = ()
+        launches, journal = (), ledger.ReportDaysNeedFullRead()
     result["read_at"] = state.charge_refresh_at or None
     if state.charge_refresh_at and settings is not None:
         result["next_read_at"] = state.charge_refresh_at + settings.cost_explorer_interval_seconds
@@ -632,7 +632,8 @@ def _read_saved_costs(instant: int, *, use_kept_days: bool) -> AwsCosts:
         priced = False
         if settings is not None and state.inventories:
             try:
-                state = book.priced_snapshot(instant)
+                state = book.read_snapshot()
+                book.price_build_report(state, readings, instant, journal)
                 priced = True
                 days = ledger.gate_spend_days(state, settings, readings, instant, estimate_days=estimate_days)
             except SPEND_READ_ERRORS:
@@ -645,10 +646,12 @@ def _read_saved_costs(instant: int, *, use_kept_days: bool) -> AwsCosts:
         result["days"] = day_rows(state, days, readings, launches, settings, names, home, instant,
                                   estimate_days=estimate_days)
     elif state.inventories:
-        kept = book.kept_build_report(inputs, extra=(names, home), launches=launches, decode=_decode_kept_day,
-                                      day_of=lambda day: day['day'], render=render)
+        kept = book.kept_build_report(inputs, extra=(names, home), launches=launches, journal=journal,
+                                      decode=_decode_kept_day, day_of=lambda day: day['day'], render=render)
         if isinstance(kept, ledger.ReportDaysNeedFullRead):
-            result["days"] = render(book.priced_snapshot(instant), {}, frozenset())
+            state = book.read_snapshot()
+            book.price_build_report(state, readings, instant, journal)
+            result["days"] = render(state, {}, frozenset())
             book.require_current_report_inputs(inputs)
         else:
             result["days"] = [kept[day] for day in sorted(kept, reverse=True)]
