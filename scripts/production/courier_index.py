@@ -172,9 +172,10 @@ def _mailboxes_folder() -> Path:
 
 
 def pending_folder(mailbox: str) -> Path:
-    """The folder with one complete file for each message that waits. cargo-courier writes its temporary files in another folder.
+    """The folder with one complete file for each message without a confirmed delivery.
 
-    It removes the file after the receipt of the delivery. The file of a damaged message can stay.
+    A message that failed or has an uncertain delivery also stays there. The file of a damaged message can stay.
+    cargo-courier removes the file after the receipt of the delivery. It writes its temporary files in another folder.
     """
     return _mailboxes_folder() / mailbox / PENDING_FOLDER
 

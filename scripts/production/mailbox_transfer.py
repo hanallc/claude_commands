@@ -544,8 +544,9 @@ def _mail_that_stays(member: staff.StaffRow) -> str:
     folders = " and ".join(str(courier_index.pending_folder(name)) for name in mailboxes)
     wakes = "; ".join(shlex.join(["cargo-courier", "wake", "--mailbox", name]) for name in mailboxes)
     return ("Mail that is already in cargo-courier stays there. cargo-courier delivers it when the member is active and the route is "
-            + f"on. Each file in {folders} is one message that waits. This command starts only the work that is due: {wakes}. If "
-            + f"cargo-courier does not work, `mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
+            + f"on. Each file in {folders} is one message without a confirmed delivery. It can also be a failed message. "
+            + f"This command starts only the work that is due: {wakes}. "
+            + f"If cargo-courier does not work, `mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
 
 
 def _member(name: str) -> staff.StaffRow:
