@@ -469,6 +469,11 @@ class RemoteCommandRefused(OSError):
     """The host ran the command and supplied its refusal for the caller to report."""
 
 
+def _record_role_map_timeout(arguments: tuple[str, ...], machine: str, timeout: float) -> None:
+    limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), timeout,
+                       f"accounts {arguments[0] if arguments else 'command'} on {machine}")
+
+
 def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
                  record_timeout: bool = True) -> str:
     """Run an Accounts command on the other machine."""
@@ -483,8 +488,7 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
         returncode, output, errors = peer_reach.run(machine, [command], call)
     except subprocess.TimeoutExpired:
         if record_timeout:
-            limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), timeout,
-                               f"accounts {arguments[0] if arguments else 'command'} on {machine}")
+            _record_role_map_timeout(arguments, machine, timeout)
         raise
     if returncode:
         lines = [line.strip() for line in errors.splitlines() if line.strip()]
@@ -510,6 +514,7 @@ def hold_role_map_command(arguments: tuple[str, ...]) -> Generator[str]:
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
     ) as child:
         assert child.stdin is not None and child.stdout is not None
+        recorded = False
         try:
             deadline = time.monotonic() + timeout
             output = child.stdout.fileno()
@@ -529,6 +534,11 @@ def hold_role_map_command(arguments: tuple[str, ...]) -> Generator[str]:
                         raise RemoteCommandRefused(message)
                     raise OSError(message)
                 response += part
+        except subprocess.TimeoutExpired:
+            _record_role_map_timeout(arguments, ROLE_MAP_HOST, timeout)
+            recorded = True
+            raise
+        else:
             yield response.decode().strip()
         finally:
             child.stdin.close()
@@ -536,6 +546,8 @@ def hold_role_map_command(arguments: tuple[str, ...]) -> Generator[str]:
                 _ = child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 child.kill()
+                if not recorded:
+                    _record_role_map_timeout(arguments, ROLE_MAP_HOST, timeout)
 
 
 def _object(path: Path) -> dict[str, object]:

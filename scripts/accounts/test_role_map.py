@@ -5,6 +5,7 @@ import io
 import fcntl
 import json
 import os
+import select
 import shlex
 import socket
 import subprocess
@@ -12,7 +13,7 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -280,6 +281,35 @@ class RoleMapTests(unittest.TestCase):
                 _ = send_role_map_command(("next", "remove", "units", "3"))
         stop.assert_called_once_with(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), 19.0,
                                      "accounts next on natedev")
+
+    def test_a_hold_command_writes_one_stop_line_only_for_the_role_map_limit(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
+        for case in ("poll", "exit", "cleanup", "exit and cleanup", "caller"):
+            timeout = subprocess.TimeoutExpired("fixture ssh", 19)
+            waits = [timeout] if "exit" in case else []
+            kill = Mock()
+            child = Mock(wait=Mock(side_effect=[*waits, timeout if "cleanup" in case else 0]), kill=kill)
+            poll = Mock(poll=Mock(return_value=case != "poll"))
+            with (self.subTest(case=case), patch.object(subprocess, "Popen", return_value=nullcontext(child)),
+                  patch.object(select, "poll", return_value=poll),
+                  patch.object(os, "read", return_value=b"" if "exit" in case else b"held\n"),
+                  patch.object(limit_stops, "record") as stop):
+                hold = role_map.hold_role_map_command(("role-swap-hold", "fixture"))
+                if case == "caller":
+                    with self.assertRaises(subprocess.TimeoutExpired) as caught, hold:
+                        raise timeout
+                    self.assertIs(caught.exception, timeout)
+                    stop.assert_not_called()
+                    continue
+                if case == "cleanup":
+                    with hold as answer:
+                        self.assertEqual(answer, "held")
+                else:
+                    with self.assertRaises(subprocess.TimeoutExpired), hold:
+                        self.fail("The command gave no answer.")
+                self.assertEqual(kill.call_count, int("cleanup" in case))
+                stop.assert_called_once_with(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), 19.0,
+                                             "accounts role-swap-hold on natedev")
 
     def test_role_history_append_is_one_whole_line_write(self) -> None:
         self.seed(self.home, groups={"units": "claude1"})
