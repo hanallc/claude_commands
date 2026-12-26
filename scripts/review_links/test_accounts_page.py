@@ -7705,8 +7705,8 @@ window.fetch=async(path,options)=>{
   previewFields={actual_account:'codex1'};
   releaseMoveData();await flush();
   frameElement.style.width='1440px';
-  for(const height of [1000,800]){
-   frameElement.style.height=height+'px';await flush();
+  for(const [font,height] of [['',1000],['',800],['"DejaVu Sans", sans-serif',1000],['"DejaVu Sans", sans-serif',800]]){
+   dialog.style.fontFamily=font;frameElement.style.height=height+'px';await flush();
    document.querySelector('[data-pilot-role=impl] [data-move-profile-entry=role]').click();await flush();
    let sessionsTop;
    const measure=count=>{

@@ -4995,7 +4995,7 @@ function fixMoveHeight(){
  moveChoices.append(...extra);
  const noteHidden=note.hidden;
  note.hidden=true;
- if(!accountField.hidden) accountField.style.minHeight=accountField.getBoundingClientRect().height+'px';
+ if(!accountField.hidden) accountField.style.minHeight=Math.ceil(accountField.getBoundingClientRect().height)+'px';
  note.hidden=noteHidden;
  const added=[note,...(liveRole ? [] : [movePreview]),
   ...(member?.live || scope.profile_key || entry==='remove' ? [] :
