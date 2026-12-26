@@ -1754,6 +1754,109 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(the_list.main(["answer", identity, "--keeper", MORTY.id,
                                             "--question", question, "--text", "The old answer."]), 0)
 
+    def test_staff_answer_keeps_the_native_history(self) -> None:
+        start = NOW - timedelta(hours=5)
+        prompt = list_exchange.FiledExchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/filters.md",
+            "initial", list_exchange.Direction.QUESTION_TO_NATE, "Which filter?", start, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN, binding=list_exchange.ExchangeBinding(
+                list_exchange.QuestionRecord("initial"), list_exchange.ReplyWithoutEvent.NO_ANSWER))
+        answered = replace(prompt, answer=list_exchange.ExchangeAnswer(
+            "Blue.", start + timedelta(minutes=5), list_exchange.AnswerRead.NOT_TRACKED),
+            binding=list_exchange.ExchangeBinding(
+                list_exchange.QuestionRecord("initial"), list_exchange.ReplyWithoutEvent.NATIVE_RECORD))
+        closed = replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
+        followup = replace(closed, exchange_id="followup:1", direction=list_exchange.Direction.ANSWER_TO_NATE,
+            question="Which size?", asked_at=start + timedelta(minutes=10), asker=list_exchange.Nate.USER, answerer=OWNER.id,
+            binding=list_exchange.ExchangeBinding(
+                list_exchange.QuestionRecord("followup:1"), list_exchange.ReplyWithoutEvent.NO_ANSWER))
+        item, page, _ = self.linked_change_records(self.file_filter_prompt(prompt))
+        self.move_linked_changes(item, page)
+        original = list_records.load(MORTY.id, item.id)
+        old = question_record.Question("Q1", (NOW - timedelta(hours=3)).isoformat(), "Old question?",
+            answer=question_record.Answer("Yes.", (NOW - timedelta(hours=2)).isoformat()))
+        asked = NOW - timedelta(hours=1)
+        cases = (((answered,), asked), ((closed,), asked), ((closed, followup), asked), ((prompt,), asked.replace(tzinfo=None)))
+        for history, stamp in cases:
+            for ask_first in (False, True):
+                with self.subTest(prompt=history[0].answer, count=len(history), ask_first=ask_first):
+                    pending = question_record.Question("Q2", stamp.isoformat(), "Still open?", recipient=OWNER.id)
+                    item_changes.edit_change(page.review_list, "C1", lambda _item, _key: replace(
+                        original, state=list_records.ItemState.WORKING, questions=(old, pending), conversation=None,
+                        filed_exchanges=history))
+                    if ask_first:
+                        saved = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                            action=list_exchange.ConversationAction.ASK, words="Which option?", request="new", recipient=OWNER.id)
+                        assert saved is not None
+                        self.save_owner_answer(item.id, saved.message.id)
+                    self.save_owner_answer(item.id, "Q2")
+                    current = list_records.load(MORTY.id, item.id)
+                    self.assertIn(old, current.questions)
+                    self.assertFalse(the_list.has_open_question(current))
+                    self.assertEqual(the_list.has_open_question_to_nate(current), history == (prompt,))
+                    for key in current.reviews:
+                        self.assertFalse(item_changes.cells(current, key).get("Verdict"))
+                    if history != (prompt,):
+                        self.assertIs(current.state, list_records.ItemState.ANSWERED)
+
+    def test_change_keeps_the_previous_owner_as_the_reply_sender(self) -> None:
+        submission = new_item_dialog.ReviewSubmission("request-1234567890", "1" * 64, new_item_dialog.NoEvidence(), ())
+        prompt = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/" + submission.request_id,
+            "followup:1", list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW - timedelta(hours=4),
+            list_exchange.Nate.USER, OTHER.id, list_exchange.ExchangeAnswer(
+                "800 pixels.", NOW - timedelta(hours=3), list_exchange.AnswerRead.READ),
+            binding=list_exchange.ExchangeBinding(list_exchange.QuestionRecord("followup:1"),
+                                                  list_exchange.ReplyWithoutEvent.NATIVE_RECORD))
+        item, page, status = self.linked_change_records(self.file_filter_prompt(prompt))
+        self.move_linked_changes(item, page)
+        old = question_record.Question("Q1", (NOW - timedelta(hours=2)).isoformat(), "Old question?",
+            answer=question_record.Answer("Yes.", (NOW - timedelta(hours=1)).isoformat()))
+        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(
+            current, questions=(old,), conversation=None, state=list_records.ItemState.WORKING,
+            closed=list_records.NoTimestamp.UNSET, closing_words="", closed_by=""))
+        record = update_registration.QuestionRecord(self.root / "width.md", OWNER.id, OTHER.id,
+            {"since": (NOW - timedelta(hours=4)).isoformat(), "text": prompt.question, "question": prompt.question,
+             "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(submission),
+             "followups": [{"followup": prompt.question, "reply": "800 pixels."}]}, "open")
+        destination = list_destination.ListDestination(MORTY.id, item.number)
+        with self.subTest(step="import"):
+            self.assertIsNone(answer_sources.conversation_source(record, staff.snapshot(), destination=destination))
+        _ = self.ask_about_backfill(item, status)
+        self.reply_to_work_question(item, "C1", "Use blue.")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(the_list.question_item_exchanges(saved)[0].answerer, OTHER.id)
+        assert saved.conversation is not None
+        self.assertEqual(saved.conversation.replies()[list_exchange.exchange_message_id(prompt)].sender, OTHER.id)
+
+    def test_works_keeps_a_pending_question_beside_an_old_answer(self) -> None:
+        report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.ENHANCEMENT)
+        item, page, status = self.linked_change_records(report)
+        self.move_linked_changes(item, page)
+        old = question_record.Question("Q1", (NOW - timedelta(hours=3)).isoformat(), "Old question?",
+            answer=question_record.Answer("Yes.", (NOW - timedelta(hours=2)).isoformat()))
+        pending = question_record.Question("Q2", (NOW - timedelta(hours=1)).isoformat(), "Still open?", recipient=OWNER.id)
+        last = replace(pending, question_id="Q3", words="Which option?")
+        item_changes.edit_change(page.review_list, "C1", lambda current, _: replace(
+            current, questions=(old, pending, last), conversation=None))
+        store = list_records.item_store(MORTY.id)
+        fields, body = store.read(item.id)
+        for ask_first in (False, True):
+            with self.subTest(ask_first=ask_first):
+                if ask_first:
+                    store.write(item.id, fields, body)
+                    _ = self.ask_about_backfill(item, status)
+                    self.reply_to_work_question(item, "C1", "Blue.")
+                self.save_owner_answer(item.id, "Q3")
+                delivered = list_records.load(MORTY.id, item.id)
+                with patch.object(change_review, "end_row_scratch", return_value=[]):
+                    _ = the_list.check_report(MORTY.id, item.id, list_records.ReportVerdict.WORKS, "",
+                                              request="works", revision=delivered.repair_revision)
+                _ = the_list.reopen(MORTY.id, item.id, source="nate")
+                self.save_owner_answer(item.id, "Q2")
+                current = list_records.load(MORTY.id, item.id)
+                self.assertIn("Q2", list_records.unread_answer_ids(current))
+                self.assertIn(old, current.questions)
+                self.assertFalse(the_list.open_question_ids(current))
+
     def test_works_keeps_a_late_answer_on_a_delivered_enhancement(self) -> None:
         report = self.file_repaired_report("Keep the filter", kind=list_records.ReportKind.ENHANCEMENT)
         item, page, status = self.linked_change_records(report)
@@ -2171,20 +2274,41 @@ class ListPageTests(ListPageFixture):
         item, page, status = self.linked_change_records()
         self.backfill_change(page, "C2")
         self.move_linked_changes(item, page)
+        for number, state in enumerate((list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED), 1):
+            with self.subTest(state=state):
+                row = f"C{number}"
+                if state is list_records.ItemState.CLOSED:
+                    item_changes.edit_change(page.review_list, row, lambda current, _: replace(
+                        current, state=state, closed=NOW - timedelta(minutes=1), closing_words="Finished.", closed_by="nate"))
+                before = list_records.load(MORTY.id, item.id)
+                delivery = self.press_change(before, status, number, "question", "Which filter?").delivery
+                assert isinstance(delivery, change_page.MessageDelivery)
+                with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+                    change_page.deliver(delivery, status)
+                send.assert_called_once()
+                question = self.open_work_question(before, row)
+                answer = f"Use filter {number}."
+                self.reply_to_work_question(before, row, answer)
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIs(saved.state, state)
+                self.assertEqual((saved.closed, saved.closing_words, saved.closed_by),
+                                 (before.closed, before.closing_words, before.closed_by))
+                self.assertIn(question.question_id, list_records.unread_answer_ids(saved))
+                shown = list_page.action_state(MORTY.id, saved, status=status, include_detail=True, read_closed_detail=True)
+                self.assertEqual(shown["reply_chip"], "answered")
+                self.assertIn(answer, shown.get("detail_html", ""))
+
+    def test_change_question_keeps_earlier_answers(self) -> None:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
         original = list_records.load(MORTY.id, item.id)
         old = question_record.Question("Q2", (NOW - timedelta(hours=3)).isoformat(), "Old question?",
             answer=question_record.Answer("The old answer.", (NOW - timedelta(hours=2)).isoformat()))
         waiting = question_record.Question("Q3", (NOW - timedelta(hours=1)).isoformat(), "Still open?", recipient=OWNER.id)
-        delivered = list_records.ItemState.DELIVERED
-        cases = ((delivered, ()), (list_records.ItemState.CLOSED, ()), (delivered, (old,)), (delivered, (old, waiting)))
-        for number, (state, earlier) in enumerate(cases, 1):
-            with self.subTest(state=state, earlier=earlier):
+        for number, earlier in enumerate(((old,), (old, waiting)), 1):
+            with self.subTest(earlier=earlier):
                 row = f"C{number}"
-                if earlier:
-                    item_changes.edit_change(page.review_list, row, lambda _item, _key: replace(original, questions=earlier))
-                if state is list_records.ItemState.CLOSED:
-                    item_changes.edit_change(page.review_list, row, lambda current, _: replace(
-                        current, state=state, closed=NOW - timedelta(minutes=1), closing_words="Finished.", closed_by="nate"))
+                item_changes.edit_change(page.review_list, row, lambda _item, _key: replace(original, questions=earlier))
                 before = list_records.load(MORTY.id, item.id)
                 token = change_page.studio_request.set(send_hold.new_hold_id())
                 try:
@@ -2194,19 +2318,18 @@ class ListPageTests(ListPageFixture):
                         change_page.deliver(delivery, status)
                     send.assert_called_once()
                     question = self.open_work_question(before, row)
-                    if earlier:
-                        asked = list_records.load(MORTY.id, item.id)
-                        self.assertEqual(asked.questions, (*earlier, question))
-                        self.assertEqual(the_list.open_question_ids(asked),
-                                         {"Q3", "Q4"} if waiting in earlier else {"Q3"})
-                        _ = self.press_change(asked, status, number, "question", "Which filter?")
-                        self.assertEqual(list_records.load(MORTY.id, item.id).questions, asked.questions)
+                    asked = list_records.load(MORTY.id, item.id)
+                    self.assertEqual(asked.questions, (*earlier, question))
+                    self.assertEqual(the_list.open_question_ids(asked),
+                                     {"Q3", "Q4"} if waiting in earlier else {"Q3"})
+                    _ = self.press_change(asked, status, number, "question", "Which filter?")
+                    self.assertEqual(list_records.load(MORTY.id, item.id).questions, asked.questions)
                 finally:
                     change_page.studio_request.reset(token)
                 answer = f"Use filter {number}."
                 self.reply_to_work_question(before, row, answer)
                 saved = list_records.load(MORTY.id, item.id)
-                self.assertIs(saved.state, state)
+                self.assertIs(saved.state, before.state)
                 self.assertEqual((saved.closed, saved.closing_words, saved.closed_by),
                                  (before.closed, before.closing_words, before.closed_by))
                 self.assertIn(question.question_id, list_records.unread_answer_ids(saved))
@@ -2216,21 +2339,21 @@ class ListPageTests(ListPageFixture):
                 else:
                     self.assertEqual(shown["reply_chip"], "answered")
                 self.assertIn(answer, shown.get("detail_html", ""))
-                if earlier:
-                    self.assertEqual(saved.questions[:-1], earlier)
-                    self.assertIn(old.words, shown.get("detail_html", ""))
-                    self.assertIn("The old answer.", shown.get("detail_html", ""))
-                    read = the_list.mark_read(MORTY.id, item.id, source="nate")
-                    self.assertIn(old, read.questions)
-                    assert saved.conversation is not None
-                    self.assertNotIn(old.question_id, [message.local_question for message in saved.conversation.messages])
-                    self.assertEqual(the_list.open_question_ids(saved), {"Q3"} if waiting in earlier else set())
-                    with patch.object(change_review, "end_row_scratch", return_value=[]):
-                        closed = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
-                    self.assertIn(old, closed.questions)
-                    reopened = the_list.reopen(MORTY.id, item.id, source="nate")
-                    self.assertIn(old, reopened.questions)
-                    self.assertFalse(the_list.open_question_ids(reopened))
+                self.assertEqual(saved.questions[:-1], earlier)
+                self.assertIn(old.words, shown.get("detail_html", ""))
+                self.assertIn("The old answer.", shown.get("detail_html", ""))
+                read = the_list.mark_read(MORTY.id, item.id, source="nate")
+                self.assertIn(old, read.questions)
+                self.assertNotIn(question.question_id, list_records.unread_answer_ids(read))
+                assert saved.conversation is not None
+                self.assertNotIn(old.question_id, [message.local_question for message in saved.conversation.messages])
+                self.assertEqual(the_list.open_question_ids(read), {"Q3"} if waiting in earlier else set())
+                with patch.object(change_review, "end_row_scratch", return_value=[]):
+                    closed = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
+                self.assertIn(old, closed.questions)
+                reopened = the_list.reopen(MORTY.id, item.id, source="nate")
+                self.assertIn(old, reopened.questions)
+                self.assertFalse(the_list.open_question_ids(reopened))
 
     def file_filter_prompt(self, *prompts: list_exchange.Exchange) -> list_records.ListItem:
         with the_list.lock_exchange_source(prompts[0].source_key) as source:

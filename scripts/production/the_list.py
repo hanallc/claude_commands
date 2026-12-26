@@ -436,15 +436,18 @@ def message_conversation(
     if history is None:
         return None
     messages = list(history)
+    ended = {entry.what.question.question_id for entry in item.log if isinstance(entry.what, QuestionClosed)}
     for question in item.questions:
         if question.answer is not None:
             # Keep the answer in the List record. It has no sender for a message.
-            continue
+            if item.state is ItemState.CLOSED or question.question_id in ended:
+                continue
+            return None
         identity = question.question_id
         messages.append(list_exchange.Message(identity, list_exchange.Nate.USER, question.words,
                         datetime.fromisoformat(question.asked_at), local_question=identity,
                         recipient=question.recipient_id(keeper)))
-    if native and len(messages) > len(history):
+    if native and item.questions:
         if any(isinstance(message.time, list_exchange.TimeNotRecorded) for message in messages):
             return None
         messages.sort(key=lambda message: cast(datetime, message.time))
@@ -664,7 +667,23 @@ def save_message(
           (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked):
         store = locked.records()
         item = list_records.load_from_store(store, identity, list_records.kept_zone())
+        opened = action is list_exchange.ConversationAction.ASK
         conversation = message_conversation(item, keeper, source=source)
+        if (conversation is None and opened and sender is list_exchange.Nate.USER
+                and any(question.answer is not None for question in item.questions)):
+            native = question_item_exchanges(item) if source is None else source
+            # Native history has its own order. Works must leave older report questions available for late answers.
+            pending = (() if native or isinstance(list_records.ask_report(item), ListReport) else
+                       tuple(question for question in item.questions if question.answer is None))
+            conversation = message_conversation(replace(item, questions=pending), keeper, source=native)
+            if conversation is not None and native:
+                conversation = conversation.cancel_closed(native)
+                # A reply to the new question must not close or reopen an earlier prompt to nate.
+                if (conversation.origin is list_exchange.ConversationOrigin.TO_NATE
+                        and _native_prompt(native).answer is not list_exchange.QuestionWithoutAnswer.OPEN
+                        and not conversation.waiting()):
+                    conversation = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, "",
+                                                              list_exchange.ConversationTurn.NATE, ())
         if conversation is None:
             print(f"List conversation {keeper}/{identity}: no verified legacy message binding.", file=sys.stderr)
             return None
@@ -678,7 +697,6 @@ def save_message(
             _ = check(item)
         if not request or not words.strip():
             raise ListError("Enter words and a request ID.")
-        opened = action is list_exchange.ConversationAction.ASK
         keep_closed = False
         moment = now()
         replies = conversation.replies()
