@@ -10,7 +10,7 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, NotRequired, TypedDict, cast
 
@@ -159,4 +159,4 @@ def _read_line(line: _WaitingLine | _OpenLine) -> CourierMessage:
         identity, sender, text = line["id"], line["from"] or _read_sender_key(line["sender_key"]), ""
     return CourierMessage(MessageState(line["kind"]), uuid.UUID(identity).hex, sender["name"],
                           sender["identity"].get("staff_id", ""), sender["identity"].get("native_id", ""),
-                          datetime.fromisoformat(fields["sent_at"]).astimezone(), fields["priority"] == "urgent", text)
+                          datetime.fromisoformat(fields["sent_at"]).astimezone(UTC), fields["priority"] == "urgent", text)
