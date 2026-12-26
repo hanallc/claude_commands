@@ -137,15 +137,17 @@ PLIST
         return 0
     fi
 
+    # Two sessions can start at the same time, so each run has its own new file.
+    local new="$dst.$$"
     # The new job file takes its place only after the old job is unloaded.
     # A failure or a stop before that keeps the difference that makes the next run try again.
-    printf '%s\n' "$desired" > "$dst.new" || return 0
+    printf '%s\n' "$desired" > "$new" || return 0
     if ! launchctl bootout "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1 &&
         launchctl print "gui/$(id -u)/$GIT_FILTERS_LABEL" >/dev/null 2>&1; then
-        rm -f "$dst.new"
+        rm -f "$new"
         return 0
     fi
-    mv -f "$dst.new" "$dst" || return 0
+    mv -f "$new" "$dst" || return 0
     launchctl bootstrap "gui/$(id -u)" "$dst" >/dev/null 2>&1 || true
     echo "ensure_git_filters: (re)loaded the $GIT_FILTERS_LABEL watcher"
 }

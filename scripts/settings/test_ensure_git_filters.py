@@ -96,11 +96,13 @@ settings_local_keys_notices() { :; }
             job = agents / "fixture.watcher.plist"
             _ = job.write_text("old job")
             loaded, unloaded, stuck = home / "loaded", home / "unloaded", home / "stuck"
+            second = home / "second"
             _ = loaded.write_text("")
             # The old job is loaded. launchctl saves the job file that it sees at the unload.
             launchctl = f'''case "$1 $2" in
 "print "*/fixture.watcher) test -e "{loaded}";;
-bootout*) test -e "{loaded}" && test ! -e "{stuck}" && cp "{job}" "{unloaded}" && rm "{loaded}";;
+bootout*) if test -e "{second}"; then rm "{second}"; bash "{script}"; fi
+test -e "{loaded}" && test ! -e "{stuck}" && cp "{job}" "{unloaded}" && rm "{loaded}";;
 bootstrap*) touch "{loaded}";;
 *) exit 1;;
 esac'''
@@ -135,6 +137,12 @@ esac'''
                 run_script()
                 self.assertTrue(log.parent.is_dir())
                 self.assertFalse(unloaded.exists())
+            with self.subTest("a second start during the unload leaves a loaded job"):
+                _ = job.write_text("old job")
+                _ = second.write_text("")
+                run_script()
+                self.assertFalse(second.exists())
+                self.assertEqual([path.name for path in agents.iterdir()], [job.name])
             with self.subTest("a first installation"):
                 job.unlink()
                 loaded.unlink()
