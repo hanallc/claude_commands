@@ -948,6 +948,20 @@ class ImagesTests(ImagesFixture):
   await until(() => status.textContent.startsWith('The image send failed.'), 'The card did not show the failure.');
   check(card.getClientRects().length && group() && form.elements.feedback.value === 'Too dark.',
         'A failed send restores the card, its group and its words.');
+  // The browser stores no copy of the last save.
+  const store = Storage.prototype.setItem;
+  Storage.prototype.setItem = function(key, value) {
+   if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+   store.call(this, key, value);
+  };
+  const last = form.querySelector('[value="question"]'), wait = form.querySelector('[data-save-wait]');
+  await until(() => !last.disabled && !host.querySelector('[data-send-undo] button'), 'The failed send did not end.');
+  form.requestSubmit(last);
+  await until(() => host.querySelector('[data-send-undo] button'), 'The last Undo toast did not show.');
+  check(!wait.hidden && wait.textContent === 'Sending your words. Keep this page open.', 'The wait has the save line.');
+  host.querySelector('[data-send-undo] button').click();
+  check(card.getClientRects().length && wait.hidden && !wait.textContent, 'The save line goes away at the press on Undo.');
+  await until(() => status.textContent === 'Undone. Edit and send again.', 'The card did not say Undone after the wait.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -1282,6 +1296,7 @@ class ImagesTests(ImagesFixture):
             + f'<input type="hidden" name="feedback_round" value="{images.feedback_round(set())}">'
             + f'<label for="feedback-{record['id']}">Feedback</label>'
             + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off" data-paste-image="feedback-{record['id']}"></textarea>'
+            + '<p class="answer-help" role="status" data-save-wait hidden></p>'
             + '<div class="review-actions"><div class="review-action-group"><span>Closes the item</span><div>'
             + '<button data-send-receiver="shot-owner" aria-label="Approved, shot-owner"'
             + ' type="submit" name="action" value="approved">Approved</button>'
@@ -2293,6 +2308,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    const button = form(id).querySelector('button[value=' + action + ']');
    button.form.dispatchEvent(new SubmitEvent('submit', {bubbles:true, cancelable:true, submitter:button}));
    check(!shown(id), 'The ' + action + ' card leaves at the press.');
+   check(form(id).querySelector('[data-image-status]').hidden && form(id).querySelector('[data-save-wait]').hidden, 'The stored ' + action + ' save shows no status.');
  }
  check(posts.length === 3, 'Each press sends its answer.');
  for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
@@ -2305,10 +2321,97 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    check(form(id).querySelector('[data-image-status]').textContent.startsWith('Fixture failure'),
          'The ' + action + ' card shows the failure.');
  }
+ // The browser stores no copy of the next save.
+ const store = Storage.prototype.setItem;
+ Storage.prototype.setItem = function(key, value) {
+   if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+   store.call(this, key, value);
+ };
+ const id = IDS.feedback, status = () => form(id).querySelector('[data-image-status]');
+ const wait = () => form(id).querySelector('[data-save-wait]');
+ const send = () => form(id).querySelector('button[value=feedback]');
+ for (let step = 0; step < 80 && send().disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ send().click();
+ check(posts.length === 4, 'The next press sends its answer.');
+ check(shown(id) && form(id).elements.feedback.readOnly, 'The card stays closed in view.');
+ check([...form(id).querySelectorAll('button')].every(button => Number(getComputedStyle(button).opacity) < 1), 'The buttons look off.');
+ check(status().hidden && !wait().hidden && wait().textContent === 'Sending your words. Keep this page open.',
+       'The closed box says why.');
+ check(form(id).elements.feedback.compareDocumentPosition(wait()) & Node.DOCUMENT_POSITION_FOLLOWING &&
+       wait().nextElementSibling.matches('.review-actions'), 'The line stands between the box and the buttons.');
+ posts[3](new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
+ for (let step = 0; step < 80 && send().disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!form(id).elements.feedback.readOnly && status().textContent.startsWith('Fixture failure') &&
+       wait().hidden && !wait().textContent, 'The refusal opens the box and replaces the reason.');
+ send().click();
+ const line = wait();
+ check(posts.length === 5 && status().hidden && !line.hidden && line.textContent === 'Sending your words. Keep this page open.', 'The next wait shows the line.');
+ posts[4](new Response(JSON.stringify({state:'done'})));
+ for (let step = 0; step < 80 && line.isConnected; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!line.isConnected && line.hidden && !line.textContent, 'The line goes away after the accepted save.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("IDS", json.dumps(dict(zip(("approved", "feedback", "question"), identities)))).replace(
             "FRESH", json.dumps(page).replace("<", r"\u003c"))
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_an_answer_that_another_page_confirmed_leaves_as_after_a_save(self) -> None:
+        identity = self.register()["id"]
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window);
+ const field = () => document.getElementById('feedback-IDENTITY');
+ let posts = 0;
+ window.fetch = async (url, options) => {
+   if (String(url).endsWith('/confirm')) return Response.json({});
+   if (url !== location.pathname) return realFetch(url, options);
+   // The saved page of this test still has the card, so no refresh must end.
+   if (options?.method !== 'POST') return new Promise(() => {});
+   posts++;
+   return Response.json({hold_state:'confirmed', reply:{answer:'', delivery_pending:false, detail_unavailable:true, state:'done'}},
+                        {headers:{'X-Send-Hold-Outcome':'confirmed'}});
+ };
+ field().value = 'Keep the title.';
+ field().dispatchEvent(new Event('input', {bubbles: true}));
+ field().form.querySelector('button[value=feedback]').click();
+ for (let step = 0; step < 80 && field(); step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!field(), 'The answered card leaves with its words.');
+ check(!document.getElementById('image-action-failure').textContent, 'The page shows no failure.');
+ check(posts === 1, 'The page sends the answer once.');
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>""".replace("IDENTITY", identity)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_an_unproved_answer_returns_with_its_words(self) -> None:
+        identity = self.register()["id"]
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window);
+ const field = document.getElementById('feedback-IDENTITY');
+ const status = field.form.querySelector('[data-image-status]');
+ window.fetch = async (url, options) => {
+   if (String(url).endsWith('/confirm')) return Response.json({});
+   if (url !== location.pathname) return realFetch(url, options);
+   if (options?.method !== 'POST') return new Promise(() => {});
+   return Response.json({hold_state:'confirmed'}, {headers:{'X-Send-Hold-Outcome':'confirmed'}});
+ };
+ field.value = 'Keep the title.';
+ field.dispatchEvent(new Event('input', {bubbles: true}));
+ field.form.querySelector('button[value=feedback]').click();
+ for (let step = 0; step < 80 && !status.textContent; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(status.textContent === REASON, 'The card shows the reason. ' + status.textContent);
+ check(Boolean(field.closest('article')?.getClientRects().length), 'The card returns.');
+ check(field.value === 'Keep the title.', 'The card keeps its words.');
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>""".replace("IDENTITY", identity).replace("REASON", json.dumps(page_frame.UNCONFIRMED_SAVE))
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
@@ -4218,7 +4321,7 @@ class ImagesServerTests(ImagesServerFixture):
     def check_saved_hold(self, path: str) -> None:
         """Accept the saved result, or its confirmation. The page can confirm the result before this read."""
         status, _, reply = self.http("GET", path)
-        self.assertTrue(status == 200 or (status == 404 and json.loads(reply) == {"hold_state": "confirmed"}), (status, reply))
+        self.assertTrue(status == 200 or (status == 404 and json.loads(reply)["hold_state"] == "confirmed"), (status, reply))
 
     def legacy_answer_post(self, body: str) -> tuple[int, str, bytes]:
         """Create a delivery state from before the server stored the request and replied after the save."""

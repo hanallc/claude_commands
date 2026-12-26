@@ -422,6 +422,10 @@ class ListPageFirefoxTests(ListPageFixture):
         self.check_stale_clear_form("lost-twice")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_does_not_retry_an_unproved_clear(self) -> None:
+        self.check_stale_clear_form("unproved")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_applies_the_latest_of_two_snapshot_replies(self) -> None:
         self.check_studio_snapshot_order()
         with (self.subTest(response="delta"), tempfile.TemporaryDirectory(dir=self.root) as folder,

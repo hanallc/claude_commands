@@ -1563,6 +1563,18 @@ class MovedSaveTests(ReviewLinksServerFixture):
             later = save_receipts.decide(self.server.root, for_you_page.CLEAR_PATH, {"card": card},
                                          key, request, "", float("inf"))
             self.assertIsInstance(later.receipt, save_receipts.NotDone)
+            # A POST over a damaged file has a later time. The first store in the save log keeps the receipt.
+            file = self.server.root / send_hold.HOLD_FOLDER / f"{request}.json"
+            stored = cast(send_hold.PendingFile, json.loads(file.read_text()))
+            first = stored.get("received", stored["due"])
+            stored["received"] = stored["due"] = float("inf")
+            _ = file.write_text(json.dumps(stored))
+            self.assertIsInstance(save_receipts.check(for_you_page.CLEAR_PATH, headers, form.encode(), request),
+                                  save_receipts.NotDone)
+            stored["first_stored"] = first
+            _ = file.write_text(json.dumps(stored))
+            self.assertIsInstance(save_receipts.check(for_you_page.CLEAR_PATH, headers, form.encode(), request),
+                                  save_receipts.Done)
             pending.result = send_hold.HeldResponse(200, "application/json", b"{}")
 
     def test_question_alias_uses_the_planned_item(self) -> None:

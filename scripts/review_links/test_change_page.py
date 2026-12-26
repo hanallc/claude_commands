@@ -6439,6 +6439,7 @@ class ChangePageTests(unittest.TestCase):
    const saving=save(row,form,action);
    if(current===row || waiting().includes(row)) failures.push(action+' did not advance at once.');
    await motion.settled();
+   if(!row.querySelector('[data-save-state]').hidden || !row.querySelector('[data-save-wait]').hidden) failures.push(action+' shows a status for a stored save.');
    reply(Response.json({reason:'Try again.'},{status:400}));
    await saving;
    if(current!==row) saveNotice.querySelector('button').click();
@@ -6459,36 +6460,85 @@ class ChangePageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_an_answer_stays_in_view_until_the_reply_when_the_browser_cannot_store_it(self) -> None:
+        _ = self.file_user_question("Pick a size")
         probe = r"""<script>
 (async()=>{
  const failures=[],realFetch=window.fetch.bind(window);
  Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
  try{
-  const row=current,form=row.querySelector('form'),field=form.elements.feedback;
+  const row=current,form=row.querySelector('form'),field=form.elements.feedback,action=kind==='questions' ? 'answer' : 'feedback';
   field.value='Keep my words.';
   let reply;
   window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
    new Promise(resolve=>{reply=resolve;});
-  const saving=save(row,form,'feedback');
+  const saving=save(row,form,action);
   await motion.settled();
   const open=()=>!field.readOnly && [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled);
   if(current!==row || form.hidden || field.value!=='Keep my words.') failures.push('The words left before the reply.');
   if(!field.readOnly || open() || [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled))
    failures.push('The answer can change before the reply.');
+  const state=row.querySelector('[data-save-state]');
+  const wait=row.querySelector('[data-save-wait]');
+  const closed=()=>state.hidden && !wait.hidden && wait.textContent==='Sending your words. Keep this page open.';
+  if(!closed()) failures.push('The closed box gives no reason.');
+  if(!(field.compareDocumentPosition(wait)&Node.DOCUMENT_POSITION_FOLLOWING) || wait.nextElementSibling!==form.querySelector('.answer-actions,.question-actions'))
+   failures.push('The save state is not between the box and its buttons.');
+  const opacity=button=>Number(getComputedStyle(button).opacity);
+  if([...form.querySelectorAll('button[name=outcome]')].some(button=>opacity(button)>=1)) failures.push('A button that is off looks active.');
+  if(next.disabled || opacity(next)!==1) failures.push('Skip for now looks off.');
   reply(Response.json({reason:'The server refused it.'},{status:409}));
   await saving;
+  if(!wait.hidden || state.hidden || state.textContent!=='The server refused it.') failures.push('The refusal did not replace the reason.');
   if(current!==row || form.hidden || field.value!=='Keep my words.' || !open()) failures.push('The refusal did not open the box again.');
-  const again=save(row,form,'feedback');
+  const again=save(row,form,action);
   await motion.settled();
+  if(!closed()) failures.push('The second wait gives no reason.');
   reply(Response.json({answer:''}));
   await again;
+  if(!wait.hidden || wait.textContent || !state.hidden) failures.push('The reason stays after the reply.');
   if(current===row || waiting().includes(row)) failures.push('The answer did not advance after the reply.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        markup = self.browser("changes")[2].replace('</body>', probe+'</body>')
-        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_undo_of_an_unstored_save_shows_only_the_undone_line(self) -> None:
+        _ = self.file_user_question("Pick a size")
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),respond=window.fetch,failures=[];
+ Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ let release;
+ window.fetch=(url,options)=>String(url).endsWith('/undo') ?
+  new Promise(resolve=>{release=()=>resolve(respond(url,options));}) : respond(url,options);
+ try{
+  const row=current,form=row.querySelector('form');
+  const state=row.querySelector('[data-save-state]'),wait=row.querySelector('[data-save-wait]');
+  form.elements.feedback.value='Keep my words.';
+  const saving=save(row,form,kind==='questions' ? 'answer' : 'feedback');
+  const button=()=>top.document.querySelector('[data-send-undo] button');
+  await until(button,'Undo did not appear.');
+  if(wait.hidden || wait.textContent!=='Sending your words. Keep this page open.') failures.push('The wait shows no save line.');
+  button().click();
+  const undone=()=>wait.hidden && !wait.textContent && !state.hidden && state.textContent==='Undone. Edit and send again.';
+  if(!release || !undone()) failures.push('Only the Undone line must show before the Undo reply.');
+  release();await saving;
+  if(!undone() || current!==row || form.elements.feedback.value!=='Keep my words.')
+   failures.push('Only the Undone line must show after the Undo reply.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_an_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
