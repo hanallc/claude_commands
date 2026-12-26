@@ -43,6 +43,9 @@ class KnownHolders:
     """The name of each reservation that holds the same paths."""
 
     names: tuple[str, ...]
+    ids: tuple[str, ...] = ()
+    # False means the board did not confirm these holders for the paths.
+    confirmed: bool = True
 
     def text(self) -> str:
         return "held by " + " and ".join(self.names)
@@ -127,7 +130,8 @@ def held_paths(paths: Iterable[str],
     held = {entry.reservation_id: entry for blocking in groups for entry in blocking}
     # A name reads the staff record, so each reservation gets its name one time.
     names = {reservation: holder_name(entry) for reservation, entry in held.items()}
-    return [(tuple(found), KnownHolders(tuple(names[entry.reservation_id] for entry in blocking)))
+    return [(tuple(found), KnownHolders(tuple(names[entry.reservation_id] for entry in blocking),
+                                       tuple(entry.reservation_id for entry in blocking)))
             for blocking, found in groups.items()]
 
 
@@ -140,7 +144,7 @@ def held_files(held: Iterable[tuple[Sequence[str], KnownHolders | UncountedHolde
     names: dict[str, set[str]] = {}
     for paths, holders in held:
         for path in paths:
-            names.setdefault(path, set()).update(holders.names if isinstance(holders, KnownHolders) else ())
+            names.setdefault(path, set()).update(holders.names if isinstance(holders, KnownHolders) and holders.confirmed else ())
     return tuple(_held_file(path, len(found)) if found else path for path, found in names.items())
 
 
@@ -192,9 +196,9 @@ def default_orders(root: Path, scopes: list[str], *, answered: tuple[str, ...], 
                     if holder in entries and any(map(entries[holder].blocks_foreign, scopes))]
         orders += [DefaultOrder(root, paths, names, recorded) for paths, names in held_paths(scopes, blocking)]
         found = {entry.reservation_id for entry in blocking}
-        if others := tuple(holder_name(entries[holder]) if holder in entries else f"reservation {holder}"
-                           for holder in holders if holder not in found):
-            orders.append(DefaultOrder(root, tuple(scopes), UncountedHolders(KnownHolders(others).text()), recorded))
+        if missing := tuple(holder for holder in holders if holder not in found):
+            others = tuple(holder_name(entries[holder]) if holder in entries else f"reservation {holder}" for holder in missing)
+            orders.append(DefaultOrder(root, tuple(scopes), KnownHolders(others, missing, confirmed=False), recorded))
     return orders
 
 
