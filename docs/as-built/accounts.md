@@ -1029,6 +1029,7 @@ A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
 A page save or a hand move of one idle worker saves the account without a claim, even without a pane.
+If the idle worker already runs on that account, the move saves it for the next task and keeps the pane open.
 A group move leaves the account selection unchanged unless the worker has a pause or exit.
 A role restart with an operation ID takes a claim before it closes an idle pane.
 Without a pane, the role restart saves no account for an idle worker that can run.

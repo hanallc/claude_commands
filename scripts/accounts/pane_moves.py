@@ -438,6 +438,7 @@ class WorkerMoveNeedsPin:
     """Save the account outside the worker lock, then check the worker again."""
 
     move: WorkerMove
+    preview: accounts.IdleWorkerPaneClose | stop_results.ClaudeUp
 
 
 def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse =
@@ -467,7 +468,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
                 return _nothing_to_move(move.row)
         if move.idle_pin is IdlePin.LEAVE:
             return _nothing_to_move(move.row)
-        return WorkerMoveNeedsPin(move)
+        return WorkerMoveNeedsPin(move, accounts.IdleWorkerPaneClose())
     if isinstance(state, worker_panes.OpenWorker):
         running = stop_resume.running_on_account(str(move.row.current_session), state.pane, kind=move.family)
         if not isinstance(running, stop_results.ClaudeUp):
@@ -475,7 +476,10 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
             return accounts.SessionMoveRefused(move.row.id, f"anomaly: {reason}")
         source = running.account
         if source == move.target and (not move.restart or _restarted(move)):
-            return replace(running, session_id=move.row.id)
+            current = replace(running, session_id=move.row.id)
+            if without_work and move.idle_pin in (IdlePin.HAND, IdlePin.SAVE):
+                return WorkerMoveNeedsPin(move, current)
+            return current
     else:
         try:
             source = _source_account(move.row)
@@ -523,7 +527,7 @@ def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_rene
         return accounts.SessionIdlePaneClosed(move.row.id) if move.operation else _nothing_to_move(move.row)
     if isinstance(decision, accounts.IdleWorkerPaneClose):
         if move.idle_pin in (IdlePin.HAND, IdlePin.SAVE):
-            return WorkerMoveNeedsPin(move)
+            return WorkerMoveNeedsPin(move, decision)
         if move.operation and move.idle_pin is IdlePin.LEAVE and isinstance(prepared, moves.NoAdmittedMemberMove):
             return WorkerMoveNeedsAdmission(move, decision.source)
         if isinstance(prepared, moves.MemberMoveClaim) and moves.read_member_move_claims(move.row.id).admitted != prepared:
@@ -754,7 +758,7 @@ def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str
         move = replace(move, idle_pin=IdlePin.SAVE)
     decision = _move_decision(move)
     if isinstance(decision, WorkerMoveNeedsPin):
-        return accounts.IdleWorkerPaneClose()
+        return decision.preview
     return decision
 
 
