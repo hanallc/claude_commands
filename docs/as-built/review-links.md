@@ -2648,6 +2648,9 @@ A real request failure uses the usual error status.
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once. A changed Review copy does not make it wait.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
+  The browser removes the mark when it applies the reply, or when the server confirms the page with `304`.
+  A refresh that an open item holds keeps the mark until a later refresh.
+  After a save, the Review copies are not available until Review checks the save. A load in this time marks a current page as old, and the refresh can confirm it.
 - After a save, an answer or an Undo from a browser, a load waits until a kept page includes it.
   It takes the first page whose render started after the save, even if a file changed during that render.
   An item that the user answered does not come back in an old page.
