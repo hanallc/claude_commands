@@ -511,7 +511,7 @@ def _retained_native_owner(client: NativePaneServer, pane: Mapping[str, object],
                for current in (record.by_member_reference(identity),))
 
 
-def current_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> CurrentLaunch:
+def current_launch(entry: PaneLaunch, record: staff.StaffSnapshot, *, proved_kind: staff.NativeFamily | None = None) -> CurrentLaunch:
     """Combine retained launch options with the current staff facts."""
     reference = launch_reference(entry, record)
     if isinstance(reference, NativeLaunchReference):
@@ -533,7 +533,7 @@ def current_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> CurrentLau
         raise ValueError(str(error)) from error
     current = cast(CurrentLaunch, entry.copy())
     current.update(staff_id=owner.id, session_id=owner.current_session, name=owner.name,
-                   cwd=str(folder), kind=agent_kind(entry, record=record))
+                   cwd=str(folder), kind=proved_kind or agent_kind(entry, record=record))
     if isinstance(owner.home, staff.SessionHome):
         current["config_dir"] = str(owner.home.path)
     else:
@@ -1040,6 +1040,7 @@ class VerifiedResume:
     expected: NativePaneLaunch
     references: frozenset[str]
     record: staff.StaffSnapshot | StaffSnapshotRead = StaffSnapshotRead.CURRENT
+    proved_kind: staff.NativeFamily | None = None
 
 
 @dataclass(frozen=True)
@@ -1085,7 +1086,12 @@ def _usable_replacement(path: Path, attempt: ResumeAttempt, entry: PaneLaunch,
     expected = proof.expected
     if "session_id" not in entry:
         record = staff.initial_snapshot() if isinstance(proof.record, StaffSnapshotRead) else proof.record
-        entry = current_launch(entry, record)
+        proved_kind = None
+        if proof.proved_kind is not None and entry["staff_id"] == expected.get("staff_id"):
+            owner = record.by_id(staff.StaffId(entry["staff_id"]))
+            if owner is not None and owner.current_session == expected["session_id"]:
+                proved_kind = proof.proved_kind
+        entry = current_launch(entry, record, proved_kind=proved_kind)
     else:
         entry = cast(CurrentLaunch, entry)
     home, expected_home = config_home(entry), config_home(expected)

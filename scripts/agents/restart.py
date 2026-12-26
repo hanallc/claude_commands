@@ -1681,10 +1681,11 @@ def _claude_launch_environment(account: accounts.NamedAccount | staff.SessionHom
 
 def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
                   record: staff.StaffSnapshot | pane_launch.StaffSnapshotRead = pane_launch.StaffSnapshotRead.CURRENT,
+                  proved_kind: staff.NativeFamily | None = None,
                   configuration: models_registry.LaunchModelConfiguration | None = None
                   ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     record = staff.initial_snapshot() if isinstance(record, pane_launch.StaffSnapshotRead) else record
-    projected = pane_launch.current_launch(entry, record)
+    projected = pane_launch.current_launch(entry, record, proved_kind=proved_kind)
     if "staff_id" not in projected:
         projected["session_id"] = identity
         projected["name"] = name
@@ -2015,6 +2016,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
               success_report: RestartSuccessReport = RestartSuccessReport.START_ROW,
               configuration: models_registry.LaunchModelConfiguration | None = None,
               source_switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT,
+              proved_kind: staff.NativeFamily | None = None,
               takeover_mode: PendingTakeoverMode = PendingTakeoverMode.STANDARD,
               idle_restart: IdleAgentRestart | RegularRestart = RegularRestart.CURRENT) -> str:
     paused_restart = isinstance(opening, PausedRestartNotice)
@@ -2056,6 +2058,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
 
     with operation_deadline.within(deadline):
         live = (idle_restart if isinstance(idle_restart, IdleAgentRestart) else
+                herdr.read_conversation(str(row.current_session), proved_kind) if proved_kind is not None else
                 herdr.read_conversation(str(row.current_session)) if observed is None else
                 herdr.read_conversation(str(row.current_session), codex=observed.codex))
         if (bulk := _BULK_REPORT.get()) is not None and bulk.named_restart and isinstance(live, herdr.StoppedConversation):
@@ -2111,7 +2114,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             foreground = idle_restart.foreground
             original = pane_record.launch(idle_restart.source.pane, row.current_session, foreground.cwd,
                 foreground.process.environment, foreground.arguments, kind=idle_restart.source.kind)
-        projected = names.resume(original) if original is not None else None
+        projected = names.resume(original, proved_kind=proved_kind) if original is not None else None
         test_role = is_test_kind(row.kind)
         if base_kind(row.kind) == "producer":
             if test_role and configuration is None:
@@ -2126,7 +2129,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             arguments = code_mode.launch_form(staff.CodeMode(), row.name, remote_control=True)
         else:
             kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record,
-                                                            configuration=configuration)
+                                                         configuration=configuration, proved_kind=proved_kind)
                 if original is not None else session_launch(str(row.current_session), row.name))
             if original is None and kind == "claude":
                 configuration = models_registry.optional_launch_snapshot()
@@ -2170,7 +2173,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             if test_role:
                 environment.update(configuration_environment)
         if projected is not None:
-            environment = {**names.environment(projected), **environment}
+            environment = {**names.environment(projected, proved_kind=proved_kind), **environment}
         launch_name = row.name
         if isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
             from scripts.herdr import worker_panes
@@ -2498,7 +2501,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                     completed = expectation.expected_launch(projected) if expectation is not None else projected
                     cleanup = ReplacedRestartPane(exiting_source, client, path,
                                                   pane_launch.resume_attempt(path, result.pane),
-                                                  names.resume_proof(original, completed))
+                                                  names.resume_proof(original, completed, proved_kind=proved_kind))
                     if not cleanup.finish():
                         if isinstance(resume_checks, DirectorResumeChecks):
                             resume_checks.replaced_panes.append(cleanup)
@@ -2509,7 +2512,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                     completed = expectation.expected_launch(projected) if expectation is not None else projected
                     pane_launch.finish_restore(publication.path, original,
                                                pane_launch.resume_attempt(path, result.pane),
-                                               names.resume_proof(original, completed), close=client.close_tab_confirmed,
+                                               names.resume_proof(original, completed, proved_kind=proved_kind), close=client.close_tab_confirmed,
                                                destination=path, close_source=source_client.close_tab_confirmed,
                                                source_pane=source_pane)
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:

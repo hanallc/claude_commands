@@ -491,6 +491,9 @@ While the move runs, `moves.keep_member_move_claim_fresh` updates the file time 
 The claim is fresh until its file time plus that lease. A move that ends without a release leaves a claim that expires.
 Recovery waits for a fresh claim and can continue after the claim expires.
 A member that has received SIGTERM resumes on the admitted destination.
+When the unit pane matches the saved launch and conversation, the move keeps the Claude or Codex type.
+The stop and restart use that type only for the same unit and conversation.
+The stop still checks the process identity and generation. The restart still checks the destination pane.
 For an active Claude unit, the thread proves the destination process and account, then releases the row before it sends the resume message.
 Claude moves with a resume message allow up to 90 seconds for submission.
 After submission, the thread allows up to 90 seconds for the first answer or the start of compaction.

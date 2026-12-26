@@ -1155,6 +1155,7 @@ class LockedMoveRow:
 class PreparedMovePane:
     tab: herdr.TabSession
     publication: pane_launch.LaunchPublication
+    kind: staff.NativeFamily
 
 
 @dataclass(frozen=True)
@@ -1165,6 +1166,10 @@ class LiveMoveSource:
     pid: int
     started: str
     pane: PreparedMovePane | None = field(default=None, kw_only=True)
+
+    @property
+    def claude_pane(self) -> PreparedMovePane | None:
+        return self.pane if self.pane is not None and self.pane.kind == "claude" else None
 
 
 @dataclass(frozen=True)
@@ -2930,6 +2935,8 @@ def _stop(session: str, kind: str = "", *,
                      and (row is None or row.id != pinned.member.owner.id or row.current_session != target))
                     or (isinstance(pinned.member.owner, pane_launch.NativeLaunchReference) and row is not None)):
                 return StopFailed(target, "the move owner changed before the stop")
+            if isinstance(pinned.source, LiveMoveSource) and pinned.source.pane is not None:
+                kind = kind or pinned.source.pane.kind
         identity = target
         director_batch = review_hold.BatchRecipientKey.director(identity)
         try:
@@ -3127,7 +3134,10 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
     if isinstance(names, LaunchNamesNotRead):
         names = LaunchNames.read()
     row = names.tab_record.by_member_reference(pane_launch.reference_id(entry))
-    current = names.resume(entry)
+    pane = _prepared_unit_pane(_move_resume.get(), row)
+    proved_kind = (pane.kind if pane is not None and pane.tab.session_id == entry["session_id"]
+                   and pane.kind == pane_launch.saved_kind(entry) else None)
+    current = names.resume(entry, proved_kind=proved_kind)
     if row is not None and base_kind(row.kind) == "producer":
         restart = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
         return restart.producer_resume(row, current, configuration=configuration, mode=mode)[2]
@@ -4474,7 +4484,7 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
                             client: herdr.Herdr, kind: Literal["claude", "codex"], *,
                             to: str, why: str, configuration: models_registry.LaunchModelConfiguration | None,
                             keep_workers: bool, paused_director: bool, pending: bool, same_pane_continuation: bool,
-                            began: float) -> ResumeResult | ResumeInPane:
+                            began: float, proved_kind: staff.NativeFamily | None) -> ResumeResult | ResumeInPane:
     with moves.time_step(moves.MoveStep.RESUME_SETUP):
         identity = row.current_session
         switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
@@ -4496,6 +4506,8 @@ def _resume_through_restart(row: StaffRow, record: StaffSnapshot, entry: pane_la
     if isinstance(switch, code_mode.CodeModeSwitch):
         start_row = partial(start_row, source_switch=switch)
     if replacing and isinstance(move, MoveResume):
+        if proved_kind == "claude":
+            start_row = partial(start_row, proved_kind=proved_kind)
         takeover_mode = (restart.PendingTakeoverMode.LIVE_REPLACEMENT_ONLY if same_pane_continuation
                          else restart.PendingTakeoverMode.ACCOUNT_MOVE)
         start_row = partial(start_row, success_report=restart.RestartSuccessReport.CALLER, takeover_mode=takeover_mode)
@@ -4565,12 +4577,13 @@ def _start_codex_resume(client: herdr.Herdr, tab: herdr.TabSession, entry: pane_
 
 def _finish_saved_resume(original: pane_launch.LaunchPublication, completed: pane_launch.NativePaneLaunch,
                          source_pane: pane_launch.ResumeSourcePane | pane_launch.ResumeSourceAbsent,
-                         client: herdr.Herdr, tab: herdr.TabSession, names: LaunchNames) -> None:
+                         client: herdr.Herdr, tab: herdr.TabSession, names: LaunchNames, *,
+                         proved_kind: staff.NativeFamily | None = None) -> None:
     identity = completed["session_id"]
     try:
         destination = pane_record.record_path(client.session)
         attempt = pane_launch.resume_attempt(destination, tab.pane_id)
-        proof = names.resume_proof(original.entry, completed)
+        proof = names.resume_proof(original.entry, completed, proved_kind=proved_kind)
         source = client if original.path == destination else herdr.Herdr(original.path.stem)
         if isinstance(source_pane, pane_launch.ResumeSourcePane) and (
                 original.path != destination or source_pane.pane != tab.pane_id):
@@ -4646,17 +4659,14 @@ def _resume_opening_message(identity: str, row: StaffRow | None, record: StaffSn
     return message
 
 
-def _prepared_resume_pane(move: MoveResume | ResumeOutsideMove, client: herdr.Herdr,
-                          identity: str) -> PreparedMovePane | None:
-    if not isinstance(move, MoveResume) or move.attempt is None:
+def _prepared_unit_pane(move: MoveResume | ResumeOutsideMove, row: StaffRow | None) -> PreparedMovePane | None:
+    if not isinstance(move, MoveResume) or move.attempt is None or row is None:
         return None
-    source = move.attempt.target.source
-    if not isinstance(source, LiveMoveSource) or source.pane is None:
+    target = move.attempt.target
+    if (target.member.owner != pane_launch.StaffLaunchReference(row.id) or target.identity != row.current_session
+            or base_kind(row.kind) != "unit" or not isinstance(target.source, LiveMoveSource)):
         return None
-    saved = source.pane
-    if saved.tab.session_id == identity and saved.publication.path == pane_record.record_path(client.session):
-        return saved
-    return None
+    return target.source.pane
 
 
 def _resume_once(session: str, *, why: str, to: str | None = None, requester: str = "",
@@ -4677,7 +4687,11 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             row = names.tab_record.by_current_session(identity)
             pause = row.paused if row is not None else staff.Active()
             move = _move_resume.get()
-            prepared = _prepared_resume_pane(move, client, identity)
+            unit_pane = _prepared_unit_pane(move, row)
+            # Codex still checks the current tab and its owner.
+            prepared = (unit_pane if unit_pane is not None and unit_pane.kind == "claude"
+                        and unit_pane.tab.session_id == identity
+                        and unit_pane.publication.path == pane_record.record_path(client.session) else None)
             tab = prepared.tab if prepared is not None else _tab_of(session, names=names)
         with moves.time_step(moves.MoveStep.RESUME_SETUP):
             paused_director = row is not None and base_kind(row.kind) in ("unit", "showrunner") and isinstance(pause, staff.Paused)
@@ -4734,6 +4748,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             if isinstance(open_move, OpenProfileMove):
                 return _resume_profile_switch(row, names.tab_record, open_move, to=to or "", began=began)
         configuration = None
+        proved_kind = None
         if row is not None and base_kind(row.kind) == "producer":
             with moves.time_step(moves.MoveStep.LAUNCH_SELECTION):
                 configuration = models_registry.launch_snapshot()
@@ -4753,7 +4768,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 entry["kind"] = kind
         elif entry is not None:
             with moves.time_step(moves.MoveStep.LAUNCH_SELECTION):
-                entry = names.resume(entry)
+                if (unit_pane is not None and row is not None and identity == row.current_session
+                        and pane_launch.launch_reference(entry, names.tab_record) == pane_launch.StaffLaunchReference(row.id)):
+                    proved_kind = unit_pane.kind
+                entry = names.resume(entry, proved_kind=proved_kind)
                 kind = pane_launch.saved_kind(entry)
         else:
             with moves.time_step(moves.MoveStep.LAUNCH_SELECTION):
@@ -4809,7 +4827,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 _ = moves.pin_member(row.id, moves.member_group(row), to, test_member=is_test_kind(row.kind))
             result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
                 why=why, configuration=configuration, keep_workers=keep_workers, paused_director=paused_director,
-                pending=pending, same_pane_continuation=same_pane_continuation, began=began)
+                pending=pending, same_pane_continuation=same_pane_continuation, began=began, proved_kind=proved_kind)
             if not isinstance(result, ResumeInPane):
                 return result
         assert entry is not None
@@ -4819,7 +4837,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             entry = entry.copy()
             entry["session_id"] = identity
             entry["cwd"] = str(worktrees.moved_launch_folder(Path(entry["cwd"])))
-            entry["environment"] = names.environment(entry)
+            entry["environment"] = names.environment(entry, proved_kind=proved_kind)
         if kind == "claude":
             from scripts.worktree import worktree_links
 
@@ -4963,7 +4981,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         _publish_resume_home(row, target_dir)
         if original is not None:
             with moves.time_step(moves.MoveStep.PANE_RESTORE):
-                _finish_saved_resume(original, completed, source_pane, client, tab, names)
+                _finish_saved_resume(original, completed, source_pane, client, tab, names, proved_kind=proved_kind)
         attempt_pane = ""
         if codex_notice:
             running = ClaudeUp(identity, tab.pane_id, label, monotonic() - began)
@@ -6897,10 +6915,10 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
         if isinstance(running, LiveMoveSource):
             if running.session.account == "unknown account":
                 return StopFailed(identity, "live process account is unreadable")
-            if (owner is not None and base_kind(owner.kind) == "unit" and kind == "claude"
+            if (owner is not None and base_kind(owner.kind) == "unit"
                     and isinstance(tab, herdr.TabSession) and publication is not None
                     and tab.pane_id == publication.entry["pane_id"] and tab.session_id == identity):
-                return replace(running, pane=PreparedMovePane(tab, publication))
+                return replace(running, pane=PreparedMovePane(tab, publication, kind))
             return running
         if check_presence and owner is None:
             target = stop_target(identity, strict=True)
@@ -8021,7 +8039,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
         names_started = time.monotonic()
         try:
             names = LaunchNames.read()
-            if any(isinstance(plan.source, LiveMoveSource) and plan.source.pane is not None for plan in group.values()):
+            if any(isinstance(plan.source, LiveMoveSource) and plan.source.claude_pane is not None for plan in group.values()):
                 _ = names.history, names.labels
         except Exception as error:
             failures.update((session, StopFailed(plan.identity, f"could not record the move request: {error}"))
@@ -8048,7 +8066,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                                       if prepare is not None and batch.preparation is not None else None,
                                       scheduled=ScheduledStop(settings, Event()) if settings is not None
                                       else UnscheduledStop.NONE)
-            if isinstance(plan.source, LiveMoveSource) and plan.source.pane is not None:
+            if isinstance(plan.source, LiveMoveSource) and plan.source.claude_pane is not None:
                 attempt.names = names
             attempts[session] = attempt
             _ = renewals.callback(attempt.claim_renewals.close)

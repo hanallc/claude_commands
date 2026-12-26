@@ -1442,12 +1442,12 @@ class LaunchMembership:
         record = staff.snapshot()
         return cls(record, member_sources())
 
-    def environment(self, launch: PaneLaunch) -> dict[str, str]:
+    def environment(self, launch: PaneLaunch, *, proved_kind: staff.NativeFamily | None = None) -> dict[str, str]:
         from scripts.herdr.pane_launch import agent_kind
         from scripts.lib import legacy_identity
         from scripts.production.session_labels import StaffLabels
 
-        if agent_kind(launch, record=self.record) == "codex":
+        if (proved_kind or agent_kind(launch, record=self.record)) == "codex":
             return legacy_identity.without_legacy_identity(launch["environment"])
         labels = StaffLabels(self.record)
         owner = self.record.by_member_reference(pane_launch.reference_id(launch))

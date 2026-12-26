@@ -59,7 +59,7 @@ class LaunchNames:
             print(f"launch names: session labels are unavailable: {error}; saved labels retained", file=sys.stderr)
             return StaffNamesUnavailable(str(error))
 
-    def environment(self, entry: PaneLaunch) -> dict[str, str]:
+    def environment(self, entry: PaneLaunch, *, proved_kind: staff.NativeFamily | None = None) -> dict[str, str]:
         """Resolve session labels without another staff or source read."""
         from scripts.production import session_staff
 
@@ -67,7 +67,7 @@ class LaunchNames:
         restored["environment"] = pane_record.retained_environment(entry, self.history)
         membership = self.membership
         if isinstance(membership, session_staff.LaunchMembership):
-            return membership.environment(restored)
+            return membership.environment(restored, proved_kind=proved_kind)
         return restored["environment"]
 
     @cached_property
@@ -106,7 +106,7 @@ class LaunchNames:
             return saved
         return owner.name
 
-    def resume(self, entry: PaneLaunch) -> pane_launch.CurrentLaunch:
+    def resume(self, entry: PaneLaunch, *, proved_kind: staff.NativeFamily | None = None) -> pane_launch.CurrentLaunch:
         """Project a saved member reference to its current conversation and name."""
         current = pane_record.without_legacy_identity(entry)
         record = self.tab_record
@@ -114,14 +114,15 @@ class LaunchNames:
             return pane_launch.current_launch(current, record)
         if isinstance(pane_launch.launch_reference(current, record), pane_launch.NativeLaunchReference):
             print(f"launch names: {entry.get('session_id', '')} ({entry.get('name', '')}): no staff row; saved name retained", file=sys.stderr)
-        return pane_launch.current_launch(current, record)
+        return pane_launch.current_launch(current, record, proved_kind=proved_kind)
 
-    def resume_proof(self, original: PaneLaunch, current: pane_launch.NativePaneLaunch) -> pane_launch.VerifiedResume:
+    def resume_proof(self, original: PaneLaunch, current: pane_launch.NativePaneLaunch, *,
+                     proved_kind: staff.NativeFamily | None = None) -> pane_launch.VerifiedResume:
         """Accept the fixed member reference and the observed native resume identity."""
         references = {pane_launch.reference_id(original), current["session_id"]}
         if not isinstance(self.record, StaffNamesUnavailable):
             owner = self.record.by_current_session(current["session_id"])
             if owner is not None:
                 references.add(owner.id)
-        return pane_launch.VerifiedResume(current, frozenset(references), self.tab_record)
+        return pane_launch.VerifiedResume(current, frozenset(references), self.tab_record, proved_kind)
 
