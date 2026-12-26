@@ -616,7 +616,7 @@ def save_message(
     if locked_store is not None and source_path == locked_store.guarded_source:
         targets -= locked_store.guarded_questions
     with (_question_locks(source_path, targets, wait=locked_store is None),
-          _item_question_lock(source_store, identity),
+          _item_question_lock(source_store, identity, finish_answers=locked_store is None),
           (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked):
         store = locked.records()
         item = list_records.load_from_store(store, identity, list_records.kept_zone())
@@ -1548,6 +1548,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
 def save_item(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     """Save the item while the caller holds the store lock."""
     if item.agent_questions and item.log:
+        if item.state is ItemState.CLOSED:
+            _check_found_claims(store.owner, item)
         item = list_questions.settle(item, item.log[-1].time, item.log[-1].source)
     if isinstance(store, list_records.UnallocatedQuestions):
         text = _item_record(item)
@@ -5282,6 +5284,8 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
             record.check_owner(item.owner)
         if record.guard_action is not None and (reason := _staff_question_followup_refusal(item, keeper, record)):
             raise update_registration.RegistrationFailure(record.guard_action, reason)
+        if record.status == "closed":
+            _check_found_claims(keeper, item)
         pending = record.item.get("followup")
         if record.answer_words:
             saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
@@ -12854,6 +12858,11 @@ def _check_found_claims(keeper: staff.StaffId, item: ListItem) -> None:
     for q in list_questions.open_questions(item):
         if isinstance(q.subject, list_records.FoundWork) and _found_claim(keeper, item.id, q.question_id).exists():
             raise ListError(f"Retry the change after the saved answer for {item.id}.")
+
+
+def recover_item_answers(row: ScannedListRow) -> None:
+    """Finish saved answers on one item before the question save takes its locks."""
+    _finish_item_answers(row.keeper, row.item)
 
 
 def recover_found_answers() -> None:
