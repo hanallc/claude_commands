@@ -322,6 +322,7 @@ def start_process(arguments: list[str]) -> str:
             and not any(type(finder).__name__ == DataclassCodeFinder.__name__ for finder in sys.meta_path)):
         sys.meta_path.insert(0, DataclassCodeFinder())
     if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        _name_live_folders()
         _message_guard().install()
     _install_unittest_boundary()
     return selected
@@ -682,7 +683,7 @@ def _name_live_folders() -> None:
     """Give the write guard the configured session root and account notes, before a test selects private folders."""
     wanted = [(name, file, key) for name, file, key in (
         (_LIVE_SESSIONS_ENV, "build_folders.conf", "roots.session"),
-        (_LIVE_NOTES_ENV, "accounts.conf", "notes_directory")) if name not in os.environ]
+        (_LIVE_NOTES_ENV, "accounts.conf", "notes_directory")) if not os.environ.get(name)]
     if not wanted:
         return
     try:

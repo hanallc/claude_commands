@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pwd
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +87,11 @@ Example("test_write").test_write()
             _ = os.environ.pop("AGENT_NOTES_DIR", None)
             configured = note_file.notes_dir().resolve()
         self.assertEqual(os.environ["DEVTOOLS_TEST_LIVE_NOTES"], str(configured))
+        # A marked program can start without the name of the folder.
+        with patch.dict(os.environ, {"DEVTOOLS_TEST_LIVE_NOTES": ""}):
+            child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['DEVTOOLS_TEST_LIVE_NOTES'])"],
+                                   capture_output=True, text=True, check=True)
+        self.assertEqual(child.stdout.strip(), str(configured))
 
 
 @final
