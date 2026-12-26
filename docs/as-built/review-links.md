@@ -2218,6 +2218,7 @@ The account block of the **Move** window has the height of the longest account l
 The worker window reserves space for the taller of the **When** field and the next task note.
 The window and its buttons stay in place when a choice or the preview changes.
 In the role and session forms, the note and any error stay visible directly above **Cancel** and **Save** as the list scrolls.
+The block is as wide as a selected row, so no part of a row shows beside it.
 The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
 It shows **Pending:** and the reason while a session of the role did not confirm its restart.
 On the pilot registry, a role move changes only test members.

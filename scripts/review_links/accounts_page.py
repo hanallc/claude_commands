@@ -3060,7 +3060,8 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
 .move-footer{display:contents}
-.move-dialog[data-profile-mode] .move-footer{display:block;position:sticky;bottom:-14px;margin-top:auto;background:var(--card)}
+.move-dialog[data-profile-mode] .move-footer{display:block;position:sticky;bottom:-14px;margin-top:auto;background:var(--card);box-shadow:0 0 0 2px var(--card)}
+.move-dialog[data-profile-mode] .move-footer{margin-inline:-8px;padding-inline:8px}
 .move-dialog[data-profile-mode] .move-actions{padding-block:6px}
 @media(max-height:840px){
  .move-dialog[data-profile-mode] .move-choice{padding-block:3px}

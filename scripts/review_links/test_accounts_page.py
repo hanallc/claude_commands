@@ -8048,6 +8048,10 @@ window.fetch=async(path,options)=>{
        failures.push(step+' hides an action');
      }
      if(name==='Next') return;
+     const footer=rect(dialog.querySelector('.move-footer'));
+     const rows=[...dialog.querySelectorAll('.move-choice')].map(rect);
+     if(rows.some(row=>row.width && row.height && (footer.left>row.left || footer.right<row.right)))
+      failures.push(step+' block is narrower than a row');
      let edge=Math.min(save.top,cancel.top);
      for(const [selector,part] of [['[data-move-error]','error'],['[data-move-hint]','Save note']]){
       const node=find(selector),text=rect(node);
