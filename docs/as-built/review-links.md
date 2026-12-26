@@ -3268,7 +3268,13 @@ Automatic refreshes keep the Plan open in the current filter until nate closes i
 The Plan row version includes the file stamps of the document and the latest press, and the revision and Parked state of each item that the panel lists.
 The server reads the press on each detail load, including a reload after a restart.
 
-The Items table follows Description. When the press completes, the Result column names the button and the local completion time with its zone.
+The Items table follows Description. It lists the members of the Plan.
+If the latest press is complete, the table also includes its items.
+The server reads the Plan document once for each detail view.
+The table and the active approval buttons use the same revision.
+The table shows these items in Plan document order. Items that the document omits follow in number order.
+If the document is absent or the page cannot read it as UTF-8, the table shows all items in number order.
+When the press completes, the Result column names the button and the local completion time with its zone.
 Each item shows its saved result, including its queue rank and unfinished predecessors at completion when applicable.
 If the queue rank is unknown, the page shows the configured word for the present state of the item.
 An item that cannot start shows the reason. An item that already has the requested state shows **No change**.
@@ -3563,6 +3569,7 @@ The row, the top-priority band, and the Org chart show `No ETA yet` for Working 
 A Paused item shows a dash in each of these places.
 
 [List pages](the-list.md#list-pages) describes the **Sequence** of the open item: its layout, stack, cards and + buttons.
+In the new model, the Plan card uses the same calculated state as the row for its badge, color and completed step.
 In every state, a Blocked or Paused mark hides the state pill on a Sequence card (List 2341).
 The card keeps its marks, wait line, and check line.
 The state pill returns when both marks are absent.
@@ -3596,6 +3603,7 @@ A change saves through `start-delay`.
 
 The Links section shows other blockers and URLs.
 A full snapshot replaces the whole Sequence when its links, any card or the closed count of the Plan change.
+A change in the calculated state of a Plan changes the Sequence version even when only a member outside the Sequence changes.
 An open Sequence refreshes when one of its check lines becomes overdue.
 A Closed item can open outside the results with its Sequence and read-only detail.
 The snapshot keeps the Closed row summary of a linked item.
@@ -4716,6 +4724,7 @@ If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 To clear item L1 from Bash, use `the_list.py top-priority --id L1 --clear --user-words "<nate's words>"`.
 The Bash command saves nate's words in the item log.
+In the new model, `the_list.py top-priority` shows the same calculated Plan state as the row.
 The Studio form signs the producer and the priority revision it displays.
 The List writer checks the signed producer while the item is locked.
 The staff writer checks the item number and revision under its record lock.

@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import account_colors
 from scripts.message import review_hold, send as message_send
 from scripts.production.readiness import Ready, item_names
-from scripts.production import followers, investigation, issues, list_destination
+from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, owner_work, unrouted_alert, workflow
 from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
@@ -2956,14 +2956,15 @@ _link_lock = threading.Lock()
 class ListLinks:
     """The links and new-item sources of one folder, and a reader for its items."""
 
+    keeper: staff.StaffId
     sequence: the_list.SequenceLinkIndex
     read: Callable[[int], list_records.ListItem | list_records.ListSummary | None]
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
-    done_plans: Callable[[], frozenset[int]] = frozenset
+    plan_done: Callable[[list_records.ListItem | list_records.ListSummary], bool] = lambda plan: False
     closed_imports: Collection[int] = ()
-    plan_counts: Mapping[int, str] = field(default_factory=dict[int, str])
+    plans: plan_state.PlanIndex = field(default_factory=plan_state.PlanIndex)
     _sequences: dict[tuple[list_settings.Model, int | tuple[the_list.SequenceLink, ...]], SequenceGroup] = field(
         default_factory=dict, init=False)
 
@@ -2982,7 +2983,7 @@ class ListLinks:
 
     def plan_count(self, item: list_records.ListItem | list_records.ListSummary) -> str:
         """Give the closed count of the Plan that has this item."""
-        return self.plan_counts.get(item.part_of, "") if isinstance(item.part_of, int) else ""
+        return self.plans.closed_counts.get(item.part_of, "") if isinstance(item.part_of, int) else ""
 
     def sequence_version(self, item: list_records.ListItem | list_records.ListSummary, today: datetime, *,
                          model: list_settings.Model) -> str:
@@ -3001,6 +3002,11 @@ class ListLinks:
         steps = index.steps(item.number)
         items = {number: found for step in steps for number in step
                  if (found := item if number == item.number else self.read(number)) is not None}
+        if model is list_settings.Model.NEW:
+            for number, found in items.items():
+                if list_records.item_type(found) is list_records.ItemType.PLAN:
+                    summary = found if isinstance(found, list_records.ListSummary) else the_list.list_summary(self.keeper, found)
+                    items[number] = replace(summary, state=self.plans.state(found, self.read))
         checks = {number: check_row_html(found, today, parked=the_list.parking_active(found.parked_until, today))
                   for number, found in items.items() if state_pill_hidden(found)}
         holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until) for unlink in held)
@@ -3017,25 +3023,31 @@ class ListLinks:
     def of_records(entries: Iterable[ListRecord],
                    held_unlinks: Mapping[Path, tuple[HeldSequenceUnlink, ...]] | None = None) -> dict[Path, ListLinks]:
         """Index the shown rows by folder; a full page has every row in memory."""
+        keepers: dict[Path, staff.StaffId] = {}
         folders: dict[Path, dict[int, list_records.ListItem]] = {}
         sources: dict[Path, dict[int, the_list.NewItemSource]] = {}
         for entry in sorted(entries, key=lambda entry: entry.item.number, reverse=True):
             folder = list_records.list_folder_identity(entry.keeper)
+            keepers[folder] = entry.keeper
             folders.setdefault(folder, {})[entry.item.number] = entry.item
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
-        return {folder: ListLinks(the_list.SequenceLinkIndex(
-                    link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
-                    frozenset(tag.text for item in items.values() for tag in item.tags), cache(partial(followers.done_plans, items)),
-                    plan_counts=plan_state.closed_counts(items.values()))
-                for folder, items in folders.items()}
+        links: dict[Path, ListLinks] = {}
+        for folder, items in folders.items():
+            sequence = the_list.SequenceLinkIndex(
+                link for item in items.values() for link in the_list.SequenceLink.of(item))
+            index = the_list.ListProjectionLinks(items, sequence, sources[folder],
+                frozenset(tag.text for item in items.values() for tag in item.tags), plan_state.PlanIndex(items.values()))
+            held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
+            links[folder] = ListLinks.projected(keepers[folder], index, held)
+        return links
 
     @staticmethod
-    def projected(index: the_list.ListProjectionLinks, held_unlinks: tuple[HeldSequenceUnlink, ...],
+    def projected(keeper: staff.StaffId, index: the_list.ListProjectionLinks,
+                  held_unlinks: tuple[HeldSequenceUnlink, ...],
                   closed_imports: Collection[int] = ()) -> ListLinks:
         # Only the new model counts the Plans.
-        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags,
-                         lambda: index.done_plans, closed_imports, index.plan_counts)
+        return ListLinks(keeper, index.sequence, index.references.get, index.sources, held_unlinks, index.tags,
+                         lambda plan: plan.number in index.done_plans, closed_imports, index.plans)
 
     @staticmethod
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
@@ -3050,10 +3062,19 @@ class ListLinks:
             if version is not None:
                 with _link_lock:
                     _published_links[folder] = version, index
-        return ListLinks.projected(index, held_unlinks)
 
+        @cache
+        def read(number: int) -> list_records.ListItem | list_records.ListSummary | None:
+            return index.references.get(number)
 
-NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
+        def plan_done(plan: list_records.ListItem | list_records.ListSummary) -> bool:
+            return index.plans.state(plan, read) in (list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED)
+
+        return ListLinks(keeper, index.sequence, read, index.sources, held_unlinks, index.tags, plan_done, plans=index.plans)
+
+    @staticmethod
+    def empty(keeper: staff.StaffId) -> ListLinks:
+        return ListLinks(keeper, the_list.SequenceLinkIndex(()), lambda _: None, {})
 
 
 def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks,
@@ -3069,7 +3090,7 @@ def waiting_befores(item: list_records.ListItem | list_records.ListSummary, link
         if before is None:
             return False
         if model is list_settings.Model.NEW and list_records.item_type(before) is list_records.ItemType.PLAN:
-            return number in links.done_plans()
+            return links.plan_done(before)
         return the_list.before_done(before)
 
     return tuple(number for number in the_list.after_numbers(item) if not done(number))
@@ -4267,7 +4288,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                 return local.strftime("%H:%M %Z")
             return short_list_time(local, today.tzinfo)
 
-        approval_buttons = plan_panel.buttons(entry.keeper, item, definition, plan.press)
+        approval_buttons = plan_panel.buttons(entry.keeper, item, definition, plan)
         approval_status = plan_panel.running(plan.press, definition)
         panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition),
                                definition, result_time)
@@ -8032,7 +8053,7 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         if folder in versions:
             published[folder] = versions[folder], index
         held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
-        links[folder] = ListLinks.projected(index, held, closed_imports.get(folder, ()))
+        links[folder] = ListLinks.projected(grouped[0].summary.keeper, index, held, closed_imports.get(folder, ()))
     with _link_lock:
         _published_links.clear()
         _published_links.update(published)
@@ -8252,7 +8273,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility, source_stamps=source_stamps,
                         replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked), queued=queued.get(entry.key, owner_work.NoWork.NOT_IN_WORK),
-                        links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
+                        links=folder_links.get(folder_identity(entry.keeper)) or ListLinks.empty(entry.keeper),
                         step=steps[entry.key] if work else list_records.NoStep.ABSENT,
                         plan=plans.get(entry.key, plan_panel.NoPanel.ABSENT),
                         document_version=plan_panel.document_version(
@@ -8282,7 +8303,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             row_owners.add(entry.item.owner)
             rows.append(linked_closed_row(entry, index, model=model, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
-                                   links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
+                                   links=folder_links.get(folder_identity(entry.keeper)) or ListLinks.empty(entry.keeper),
                                    facts=facts[entry.key], definition=definition))
     owner_labels = json.dumps(sorted(owner_name(members, owner) for owner in row_owners))
     closed_rows = closed_filter_rows(closed, owner_display, members, request_text)
@@ -8377,7 +8398,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers, definition=definition,
-                           links=lambda keeper: folder_links.get(folder_identity(keeper), NO_LINKS)) + read_status
+                           links=lambda keeper: folder_links.get(folder_identity(keeper)) or ListLinks.empty(keeper)) + read_status
                + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
                + '<button type="button" data-retry-linked-read>Retry</button></p>'
                + '<template data-top-item-band>' + TOP_ITEM_BAND_TEMPLATE + '</template>'

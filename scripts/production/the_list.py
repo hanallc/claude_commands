@@ -9205,7 +9205,7 @@ class ListProjectionLinks:
     sequence: SequenceLinkIndex
     sources: Mapping[int, NewItemSource]
     tags: frozenset[str]
-    plan_counts: Mapping[int, str]
+    plans: plan_state.PlanIndex
 
     @cached_property
     def done_plans(self) -> frozenset[int]:
@@ -9216,7 +9216,7 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
     sequence, sources = _folder_sequence_links(rows)
     return ListProjectionLinks({row.number: row.summary for row in rows}, sequence, sources,
                                frozenset(tag for row in rows for tag in row.tags),
-                               plan_state.closed_counts(row.summary for row in rows))
+                               plan_state.PlanIndex(row.summary for row in rows))
 
 
 class _FolderReferences(Mapping[int, ListItem | ListSummary]):
@@ -9279,7 +9279,7 @@ def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks,
     rows = tuple(sorted(_folder_rows(keeper), key=lambda row: f"{row.number}."))
     sequence, sources = _folder_sequence_links(rows)
     links = ListProjectionLinks(_FolderReferences(keeper, (row.number for row in rows)), sequence, sources,
-                                frozenset(tag for row in rows for tag in row.tags), plan_state.closed_counts(rows))
+                                frozenset(tag for row in rows for tag in row.tags), plan_state.PlanIndex(rows))
     return links, version if rows and version == list_link_version(folder) else None
 
 
@@ -14988,10 +14988,10 @@ def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Pat
     return int(failed)
 
 
-def _cli_item_eta(item: ListItem) -> str:
+def _cli_item_eta(item: ListItem, state: ItemState) -> str:
     if ItemMark.PAUSED in item.marks:
         return "—"
-    return eta_text(working_eta(item.eta) if item.state is ItemState.WORKING else item.eta)
+    return eta_text(working_eta(item.eta) if state is ItemState.WORKING else item.eta)
 
 
 def table(keeper: staff.StaffId, *, include_closed: bool = False, include_parked: bool = False) -> str:
@@ -15034,7 +15034,7 @@ def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, inc
         producer = record.by_id(item.producer)
         cells = (str(item.number), owner.name if owner is not None else item.owner,
                  producer.name if producer is not None else item.producer, item.title, state,
-                 item.next_step, _cli_item_eta(item), "●" if isinstance(item.unread_since, datetime) else "—")
+                 item.next_step, _cli_item_eta(item, item.state), "●" if isinstance(item.unread_since, datetime) else "—")
         if show_latest_status:
             status = item.latest_status
             status_time = item.latest_status_time
@@ -16046,10 +16046,17 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         console_text.clear_refusal(key)
 
 
-def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
+def _top_priority_state(keeper: staff.StaffId, item: ListItem) -> ItemState:
+    if item_type(item) is ItemType.PLAN and _new_model(keeper):
+        links, _ = folder_projection_links(keeper)
+        return links.plans.state(item, links.references.get)
+    return item.state
+
+
+def _print_top_priority(item: ListItem, state: ItemState, record: staff.StaffSnapshot) -> None:
     owner = record.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
     status = " ".join(item.latest_status.splitlines()) or "—"
-    print(f"{item.id} {item.title}", f"State: {item.state.value}", f"ETA: {_cli_item_eta(item)}",
+    print(f"{item.id} {item.title}", f"State: {state.value}", f"ETA: {_cli_item_eta(item, state)}",
           f"Owner: {owner.name if owner is not None else item.owner}", f"Latest status: {status}", sep="\n")
 
 
@@ -16057,9 +16064,9 @@ class _NoReadableTopPriorityItem(Enum):
     ABSENT = "no readable row for the saved top priority number"
 
 
-def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem | _NoReadableTopPriorityItem:
+def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ScannedListRow | _NoReadableTopPriorityItem:
     """Find the producer's row or return the first row with the saved number."""
-    first: ListItem | _NoReadableTopPriorityItem = _NoReadableTopPriorityItem.ABSENT
+    first: ScannedListRow | _NoReadableTopPriorityItem = _NoReadableTopPriorityItem.ABSENT
     try:
         owners = sorted(record_store.state_root().iterdir())
     except OSError:
@@ -16079,9 +16086,9 @@ def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem
         except (OSError, ValueError, RecursionError):
             continue
         if item.producer == producer:
-            return item
+            return ScannedListRow(keeper, item)
         if isinstance(first, _NoReadableTopPriorityItem):
-            first = item
+            first = ScannedListRow(keeper, item)
     return first
 
 
@@ -16090,19 +16097,21 @@ def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot
         print(f"{caller.name} has no top priority item.")
         return
     identity = f"L{priority.number}"
-    item = _find_saved_top_priority(identity, caller.id)
-    if isinstance(item, _NoReadableTopPriorityItem):
+    row = _find_saved_top_priority(identity, caller.id)
+    if isinstance(row, _NoReadableTopPriorityItem):
         print(f"Cannot load {caller.name}'s top priority item {identity}.")
         return
+    item = row.item
     if item.producer != caller.id:
         producer = record.by_id(item.producer)
         name = producer.name if producer is not None else item.producer
         print(f"{caller.name}'s top priority item {identity} now belongs to {name}.")
         return
-    if item.state is ItemState.CLOSED:
+    state = _top_priority_state(row.keeper, item)
+    if state is ItemState.CLOSED:
         print(f"{caller.name}'s top priority item {identity} is Closed.")
         return
-    _print_top_priority(item, record)
+    _print_top_priority(item, state, record)
 
 
 def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str, *,
@@ -16490,7 +16499,8 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                                             assigned_to=assigned_to, origin=PageNoticeOrigin.CLI)
                 if not saved.notice.can_deliver():
                     raise ListError(f"{identity}: the top priority change did not save")
-                _print_top_priority(list_records.load(keeper, identity), record)
+                item = list_records.load(keeper, identity)
+                _print_top_priority(item, _top_priority_state(keeper, item), record)
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only the List producer can run {name}")
