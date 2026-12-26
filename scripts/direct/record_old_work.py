@@ -180,7 +180,7 @@ def main_arrivals(repository: Path) -> dict[str, float]:
 @cache
 def _all_arrivals() -> Mapping[str, float]:
     arrivals: dict[str, float] = {}
-    for word in worktree_records.repository_words("build_targets"):
+    for word in worktree_records.built_repository_words():
         try:
             arrivals |= main_arrivals(worktree_records.main_checkout_for_word(word))
         except (OSError, ValueError, subprocess.CalledProcessError) as error:

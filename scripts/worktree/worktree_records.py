@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 from scripts.lib import build_folders, conf, git_files
 from scripts.lib.atomic_file import write_text_atomic
@@ -405,11 +405,14 @@ def main_checkout_path(repo: str) -> Path:
     return Path.home() / (".claude" if repo == settings.get(alias_key) else f"rust/{repo}")
 
 
-def repository_words(source: Literal["build_targets", "build_folders"]) -> tuple[str, ...]:
-    """Return the build targets in order or the distinct words from main checkout keys."""
-    if source == "build_targets":
-        names = conf.read_or_repository("build_targets").text("repositories").split()
-        return tuple("claude" if name == "claude_commands" else name for name in names)
+def built_repository_words() -> tuple[str, ...]:
+    """Return the repository words in build target order."""
+    names = conf.read_or_repository("build_targets").text("repositories").split()
+    return tuple("claude" if name == "claude_commands" else name for name in names)
+
+
+def main_checkout_words() -> tuple[str, ...]:
+    """Return the distinct repository words from main checkout keys in sorted order."""
     words = {key.removeprefix(_MAIN_CHECKOUT_PREFIX).split(".", 1)[0]
              for key in conf.read_or_repository("build_folders").keys() if key.startswith(_MAIN_CHECKOUT_PREFIX)}
     return tuple(sorted(words))
@@ -422,7 +425,7 @@ def configured_main_checkouts() -> tuple[Path, ...]:
     A checkout that is absent, or whose origin names another repo word, is left out.
     """
     checkouts: list[Path] = []
-    for word in repository_words("build_folders"):
+    for word in main_checkout_words():
         try:
             checkouts.append(main_checkout_for_word(word))
         except (ValueError, Refused):

@@ -2810,7 +2810,7 @@ class UnclaimedChangeImages:
 def _unmerged_images() -> Iterable[str]:
     from scripts.worktree import worktree_records
 
-    words = (*worktree_records.repository_words("build_targets"), *worktree_records.repository_words("build_folders"))
+    words = (*worktree_records.built_repository_words(), *worktree_records.main_checkout_words())
     seen: set[Path] = set()
     for word in dict.fromkeys(words):
         try:
@@ -2881,17 +2881,17 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
              if path.match(change_review.PREFIX + "*.md")}
     if not lists:
         raise ValueError(f"{reviews} has no review lists.")
-    # named_review_lists() gives no list when the staff record is missing. This read gives the error.
+    for path in map(change_review.review_list_source, change_review.named_review_lists()):
+        # A document can name a list that has no row yet. Its folder must be there.
+        if path.exists() or not path.parent.is_dir():
+            lists.add(path)
+    # Check after the read because named_review_lists() skips missing documents.
     here = local_machine()
     for member in staff.snapshot().find(kind="showrunner"):
         doc = member.doc
         if isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) and staff.same_worktree_host(doc.machine, here):
             if not doc.path.is_file():
                 raise ValueError(f"{doc.path} is not a production document file.")
-    for path in map(change_review.review_list_source, change_review.named_review_lists()):
-        # A document can name a list that has no row yet. Its folder must be there.
-        if path.exists() or not path.parent.is_dir():
-            lists.add(path)
     for path in sorted(lists):
         snapshot = change_review.source_snapshot(path)
         # A missing source gives an empty template to callers that create review lists.
