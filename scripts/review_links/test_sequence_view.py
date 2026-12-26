@@ -202,6 +202,22 @@ class SequenceViewTests(ListPageFixture):
         for path in ("page", "detail"):
             self.assertNotEqual(versions[path, state.QUEUED], versions[path, state.WORKING])
 
+        plan = the_list.update(MORTY.id, plan.id, {
+            "marks": frozenset({list_records.ItemMark.PAUSED}), "next_check": NOW - timedelta(hours=2)}, source="morty")
+        records = [list_page.ListRecord(MORTY.id, item) for item in (plan, member, later)]
+        page = list_page.ListLinks.of_records(records)[folder].group(plan, NOW, model=model.NEW)
+        _ = self.cold_projection_reader()
+        detail = list_page.ListLinks.loaded(MORTY.id).group(plan, NOW, model=model.NEW)
+        linked = list_page.ListLinks.loaded(MORTY.id).group(later, NOW, model=model.NEW)
+        self.assertEqual((page.version, detail.version), (linked.version, linked.version))
+        for path, group in (("page", page), ("detail", detail)):
+            with self.subTest(path=path, mark="Paused"):
+                section = sequence_section(list_page.sequence_html(
+                    records[0], group, staff.snapshot(), "secret", model=model.NEW, definition=workflow.FIXED))
+                card = section.findall(".//ol[@class='sequence-line']/li/ol/li")[0]
+                self.assertEqual(card.findtext("div/span[@class='sequence-state']/span"), "Paused")
+                self.assertIn("Check overdue", card.findtext("small[@data-list-check]/span", ""))
+
     def test_sequence_heading_counts_all_items_of_the_plan(self) -> None:
         plan = self.add("Plan the checks", number=1, item_type=list_records.ItemType.PLAN)
         first = self.add("Check the first item", number=2)

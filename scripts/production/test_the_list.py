@@ -5322,7 +5322,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
             plan = self.add("Prepare the release", changes={"producer": OTHER.id, "item_type": ItemType.PLAN,
                 "state": ItemState.QUEUED, "eta": date(2026, 11, 20)})
-            _ = self.add("Check the release", changes={"producer": OTHER.id, "part_of": plan.number,
+            member = self.add("Check the release", changes={"producer": OTHER.id, "part_of": plan.number,
                 "state": ItemState.WORKING})
             for model, arguments, state in (
                 (list_settings.Model.NEW, ("--id", plan.id, *words), "Working"),
@@ -5334,6 +5334,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     summary = (f"{plan.id} Prepare the release\nState: {state}\nETA: 2026-11-20\n"
                                "Owner: show\nLatest status: —\n")
                     self.assertEqual(self.command("top-priority", *arguments), (0, summary, ""))
+
+            list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+            _ = the_list.update(MORTY.id, plan.id, {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="morty")
+            facts = the_list.DeliveryFacts("Read the release notes", "The release page", "I opened the release notes")
+            _ = the_list.deliver(MORTY.id, member.id, facts, source="morty")
+            summary = f"{plan.id} Prepare the release\nState: Delivered\nETA: —\nOwner: show\nLatest status: —\n"
+            self.assertEqual(self.command("top-priority"), (0, summary, ""))
 
     def test_top_priority_command_clears_only_the_named_top_item(self) -> None:
         first = self.add(changes={"producer": OTHER.id})
