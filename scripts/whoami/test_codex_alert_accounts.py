@@ -371,7 +371,7 @@ showrunner.fixture=claude:opus:high, codex:gpt-6-sol:high
         _ = write_registry(conf.path("models"), {"roles": {"worker": "claude:opus:high, codex:gpt-6-sol:high"}}, base_text=REGISTRY)
         before = registry_view()
         role_map.write_role_map(role_map.WorkersClaudeRouteChange(
-            role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END), "fixture",
+            role_map.NamedWorkersClaudeAccount("claude4", role_map.OPERATOR_CLAUDE_ROUTE_END), "fixture",
             self.now.isoformat()))
 
         quota_alert.move_workers_now("codex2", "nate")

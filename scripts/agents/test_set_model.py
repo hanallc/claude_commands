@@ -39,7 +39,7 @@ from scripts.production import session_staff, staff, unit_lookup
 from scripts.production.staff_test_support import LIVE_DIRECTOR_KINDS, fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.statusline import codex_footer
-from scripts.whoami import note_file, quota_alert
+from scripts.whoami import note_file
 
 REGISTRY = """[roles]
 producer=claude:fable:high
@@ -1759,7 +1759,7 @@ unit.director=flex
         self.assertEqual(result.exit_code, 0, result)
         # The workers do not follow a later move of the showrunners.
         [change] = [cast(role_map.WorkersClaudeRouteChange, call.args[0]) for call in written.call_args_list]
-        self.assertEqual(change.account, quota_alert.claude_workers_route("claude1"))
+        self.assertEqual(change.account, role_map.claude_workers_route("claude1"))
 
     def test_live_account_preview_requires_the_running_family_and_model_capacity(self) -> None:
         row = self.member("desk", "showrunner")
