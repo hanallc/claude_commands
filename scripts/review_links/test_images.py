@@ -1208,6 +1208,28 @@ class ImagesTests(ImagesFixture):
         self.assertIn(f"design-ready --id {item.id} --run first --keeper {keeper}", errors.getvalue())
         self.assertEqual(list_records.load(keeper, item.id).design, active.design)
 
+    def test_register_keeps_the_picture_when_design_cannot_start(self) -> None:
+        keeper = self.configure_list().id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        item = the_list.add(keeper, "Review the picture", owner=keeper, source="nate",
+                            changes={"state": list_records.ItemState.WORKING, "item_type": list_records.ItemType.BUG})
+        command = ["register", "--image", str(self.shot), "--owner", self.owner_id(),
+                   "--phase", "console-images", "--list-item", item.id, "--title"]
+        output = StringIO()
+        with (redirect_stdout(output), redirect_stderr(output),
+              patch.object(record_store.NumberedRecords, "write", side_effect=OSError("Disk full"))):
+            self.assertEqual(images.main([*command, "Show the first view"]), 0)
+        picture, = images.records(self.root)
+        self.assertEqual((self.root / image_store.IMAGES_FOLDER / picture["id"] / "image.png").read_bytes(), PNG)
+        self.assertIn(f"registered {picture['id']}", output.getvalue())
+        self.assertEqual(output.getvalue().splitlines()[-1], f"images: {item.id}: Disk full")
+        with redirect_stdout(StringIO()):
+            self.assertEqual(images.main([*command, "Show the second view"]), 0)
+        saved = list_records.load(keeper, item.id)
+        self.assertIs(list_records.shown_step(saved), list_records.WorkStep.DESIGN)
+        self.assertEqual([row.what.worker for row in saved.log if isinstance(row.what, list_records.StepStarted)
+                          and row.what.step is list_records.WorkStep.DESIGN], [self.owner_id()])
+
     def test_register_command_saves_and_shows_the_brief_above_the_picture(self) -> None:
         _, _, item = self.list_item()
         title = "Group the pictures so the latest review is easier to find"

@@ -63,9 +63,22 @@ window.fetch=(path,options={})=>{
  if(sessionStorage.getItem(reloadKey)){
   failures=JSON.parse(sessionStorage.getItem(reloadKey));
   sessionStorage.removeItem(reloadKey);
-  check(shown(),'reload clears each failure');
+  if(action==='remove'){
+   const number=sessionStorage.getItem('refused-item');
+   sessionStorage.removeItem('refused-item');
+   reasons.set(number,'Item '+number+': Fixture failure before reload');
+   check(shown(),'Only the last refusal must show once. Got '+status.textContent);
+  }else check(shown(),'reload clears each failure');
  }else try{
-  if(action==='remove') document.getElementById('filter-show-working').click();
+  const expirations=[];
+  if(action==='remove'){
+   const later=window.setTimeout;
+   window.setTimeout=(run,ms,...args)=>{
+    if(ms===5000){expirations.push(run);return;}
+    return later(run,ms,...args);
+   };
+   document.getElementById('filter-show-working').click();
+  }
   const [first,second,third,older,newer,next,reload,anchor]=document.querySelectorAll('[data-list-item]');
   const liveRow=row=>document.querySelector('[data-list-item][data-key="'+CSS.escape(row.dataset.key)+'"]');
   const open=row=>{
@@ -137,6 +150,10 @@ window.fetch=(path,options={})=>{
    }
    check(olderSave.form.querySelector('[data-send-status]').textContent.includes('Fixture older overlapping failure'),
     'the older failure stays on its row');
+  }
+  if(action==='remove'){
+   for(const expire of expirations) expire();
+   sessionStorage.setItem('refused-item',reload.dataset.number);
   }
   await save(reload,'Fixture failure before reload');
   failure(reload,'Fixture failure before reload');

@@ -13,6 +13,9 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from io import StringIO
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from html.parser import HTMLParser
@@ -24,6 +27,7 @@ from unittest.mock import patch
 from scripts.lib import conf
 from scripts.lib.in_process_test_support import call_main
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.production import list_records, list_settings, test_the_list, the_list
 from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 from scripts.review_links import review_link, serve
 from scripts.review_links.server_test_support import started_review_server
@@ -165,6 +169,70 @@ class ReviewLinkTests(unittest.TestCase):
                 text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
             )
         return call_main(lambda: review_link.main(list(arguments)), [SCRIPT, *arguments], env=self.env)
+
+    def test_report_link_selects_the_callers_working_study(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_the_list.MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        os.environ["REVIEW_LINKS_HOST"] = "natedev"
+        draft = str(self.source("report.md", "The page works."))
+
+        def publish(*options: str) -> tuple[str, str]:
+            with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+                self.assertEqual(review_link.main([draft, *options]), 0, errors.getvalue())
+            return output.getvalue(), errors.getvalue()
+
+        working = list_records.ItemState.WORKING
+        code = the_list.add(keeper, "Fix the page", owner=keeper, source="nate",
+                            changes={"item_type": list_records.ItemType.BUG, "state": working})
+        other = fixture.add(changes={"item_type": list_records.ItemType.PROPOSAL, "state": working})
+        link, errors = publish()
+        self.assertEqual(errors, "")
+        question = the_list.add(keeper, "Which page?", owner=keeper, source="nate",
+                                changes={"item_type": list_records.ItemType.QUESTION, "state": working})
+        store = list_records.item_store(keeper)
+        with store.locked():
+            the_list.save_item(store, replace(question, item_type=list_records.NoItemType.ABSENT,
+                               keyless_question_kind=list_records.QuestionItemKind.TO_NATE,
+                               report=list_records.ListReport(list_records.ReportKind.INVESTIGATION, "page", "Study")))
+        question = list_records.load(keeper, question.id)
+        with self.subTest(case="keyless Question"):
+            self.assertEqual(publish(), (link, ""))
+            self.assertEqual(list_records.load(keeper, question.id), question)
+        first = the_list.add(keeper, "Study the page", owner=keeper, source="nate",
+                             changes={"item_type": list_records.ItemType.INVESTIGATION, "state": working})
+        entry, = store.folder().parent.glob(f".*-projection/{other.id}.json.z")
+        entry.unlink()
+        with self.subTest(case="missing summary"):
+            self.assertEqual(publish(), (link, ""))
+        saved = list_records.load(keeper, first.id)
+        self.assertIs(list_records.shown_step(saved), list_records.WorkStep.REPORTING)
+        self.assertEqual(publish(), (link, ""))
+        self.assertEqual(list_records.load(keeper, first.id), saved)
+        proposal = the_list.update(keeper, first.id, {"item_type": list_records.ItemType.PROPOSAL}, source="nate")
+        self.assertIn(first.id, publish("--list-item", code.id)[1])
+        self.assertEqual(list_records.load(keeper, first.id), proposal)
+        self.assertEqual(publish("--list-item", first.id), (link, ""))
+        self.assertIs(list_records.shown_step(list_records.load(keeper, first.id)), list_records.WorkStep.REPORTING)
+        restarted = the_list.update(keeper, first.id, {"item_type": list_records.ItemType.INVESTIGATION}, source="nate")
+        self.assertIs(list_records.shown_step(restarted), list_records.WorkStep.INVESTIGATING)
+        second = the_list.add(keeper, "Study the menu", owner=keeper, source="nate",
+                              changes={"item_type": list_records.ItemType.PROPOSAL, "state": working})
+        refreshed, hint = publish()
+        self.assertEqual(refreshed, link)
+        self.assertEqual(len(hint.splitlines()), 1)
+        for word in (first.id, second.id, "--list-item"):
+            self.assertIn(word, hint)
+        self.assertEqual(list_records.load(keeper, first.id), restarted)
+        self.assertEqual(publish("--list-item", first.id), (link, ""))
+        saved = list_records.load(keeper, first.id)
+        self.assertIs(list_records.shown_step(saved), list_records.WorkStep.REPORTING)
+        self.assertEqual([row.what.worker for row in saved.log if isinstance(row.what, list_records.StepStarted)
+                          and row.what.step is list_records.WorkStep.REPORTING], [keeper] * 3)
+        for item in (code, other, second):
+            self.assertEqual(list_records.load(keeper, item.id), item)
 
     @process_boundary
     def test_standalone_help_runs_without_pythonpath_from_another_directory(self) -> None:

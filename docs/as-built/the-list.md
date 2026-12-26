@@ -97,22 +97,17 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-The reader skips the record for a version 16 entry with the current record stamp.
-For versions 6 through 15 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
-The first scan reads each older record once.
-Version 16 names the tags in each text of the card. The reader reuses an older entry only if the record has no `#word` and names no investigation.
-Version 15 names the items in each text of the card. An entry of version 14 or older also requires a record that names no other item.
-Version 14 names the published changes. An entry of version 13 or older also requires a record without `record_details`.
-An entry of version 12 or older also requires a row without replies and an open item without feedback.
-An entry of version 11 or older also requires a record without `question_registration`.
-For version 10 or older, the reader rebuilds rows with asks, feedback or possible escaped fields.
-It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
-Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
-Version 6 also requires a header without `later_reports`.
+The reader skips the record for a version 18 entry with the current record stamp.
+For a version 18 entry with a different stamp, the reader compares the record's SHA-256 with the saved revision.
+If they match, it reuses the entry with the new stamp.
+Each new version makes the background worker build every older entry again from its record.
+Until then, a page shows an entry of version 14 or later if its stamp or its saved revision matches the record.
+The saved unread mark must also agree with the Studio unread time. The open card draws its detail again after the repair.
+For an entry before version 14, the reader builds the row from the record.
 The row stores delivery IDs for answers. Studio checks the Go ledger for their current status when it displays an open item.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
-The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
+The worker updates each entry under a separate lock. It reuses the data of a version 18 entry with a matching revision.
 
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
@@ -344,6 +339,8 @@ An unchecked or failed change keeps the item open when nate finishes another rep
 The item keeps questions and replies in filed exchanges and the conversation.
 The producer of the item is the recipient of a waiting change question. The conversation turn follows the usual List rule.
 Each validation keeps its own attempt ID and result. A repeat of a validation gives that saved result.
+**Ask showrunner to check** goes to an open item that holds the change or an earlier check request for it.
+If no such item is open, the request files a new item for the showrunner. The Closed item keeps the change.
 A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
