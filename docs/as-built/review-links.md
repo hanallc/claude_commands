@@ -4327,7 +4327,8 @@ Words that the action does not send also keep the row. A row that stays keeps it
   Active feedback shows “The team answers your feedback.” until the save or Undo.
   After both actions save, the last reply sets the next step until Studio reads the item again.
   If delivery fails after a save, the item stays Working and the feedback line stays visible.
-  The page shows the failure and **Retry**. The box keeps the words.
+  Each copy of the change keeps the failure notice and **Retry** when another change saves or fails.
+  **Retry**, a new action on that change or a later save confirmation clears the notice. The box keeps the words.
   A failed save shows the reason.
 - An answer, a question or Later hides the Studio question. In the item window, this also changes the row in the List.
   After a saved Later in the item window, the row stays away until the refresh after the window closes.

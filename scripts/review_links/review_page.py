@@ -4921,27 +4921,31 @@ function reviewActionData(form,outcome,until,button){
 function reviewActionLabel(button){
  return (button.querySelector('span') ?? button).textContent.trim();
 }
+function feedbackRetryButton(data,send){
+ const button=document.createElement('button');
+ button.type='button';
+ button.dataset.reviewFeedbackRetry='';
+ button.textContent='Retry';
+ button.onclick=()=>{
+  const retry=new URLSearchParams(data);
+  retry.set('feedback_retry','1');
+  void send(retry);
+ };
+ return button;
+}
 function bindReviewForm(form,{zone,settings,send}){
  const remember=event=>rememberReviewDraft(form,event?.detail?.edited!==false);
  const words=form.elements.feedback,later=form.elements.later,assignee=form.elements.assignee;
  const row=recordFromDetail(form);
  reviewFormKeys.set(form,reviewFormKey(form));
  const stored=reviewDrafts.get(reviewFormKey(form));
- const showFeedbackRetry=data=>{
-  let button=form.querySelector('[data-review-feedback-retry]');
-  if(!button){
-   button=document.createElement('button');
-   button.type='button';
-   button.dataset.reviewFeedbackRetry='';
-   button.textContent='Retry';
-   form.append(button);
-  }
-  const retry=new URLSearchParams(data);
-  retry.set('feedback_retry','1');
-  button.onclick=()=>void send(retry.get('outcome'),retry,'Retry');
- };
- form.showFeedbackRetry=showFeedbackRetry;
- if(stored?.feedbackRetry) showFeedbackRetry(stored.feedbackRetry);
+ if(!form.closest('[data-studio-change]')){
+  form.showFeedbackRetry=data=>{
+   form.querySelector('[data-review-feedback-retry]')?.remove();
+   form.append(feedbackRetryButton(data,retry=>send(retry.get('outcome'),retry,'Retry')));
+  };
+  if(stored?.feedbackRetry) form.showFeedbackRetry(stored.feedbackRetry);
+ }
  if(stored) restoreReviewDraft(form,stored.edit.draft);
  reviewFormEdits.set(form,stored?.edit);
  const choices=reviewFormScope(form).querySelectorAll('input[name=choice]');
@@ -5197,7 +5201,7 @@ async function reviewFetch(url,options){
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,filedReceipt,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
- unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,postFinished,finished
+ unconfirmed=failed,deliveryFailed=failed,keepFeedbackRetry,refused,undone=failed,displayFailed,recover,foundSaved,postFinished,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
  const retrying=data.has('feedback_retry'),action=data.get('outcome');
@@ -5206,6 +5210,7 @@ async function saveReviewAction(data,{
   (action==='read' && form.dataset.reviewType!=='response')) && routes[action+'-with-words']?.length &&
   !blankReviewWords.test(data.get('feedback') ?? '');
  const offerFeedbackRetry=()=>{
+  if(keepFeedbackRetry){keepFeedbackRetry(new URLSearchParams(data));return;}
   if(draft && reviewDrafts.get(key)===draft) draft.feedbackRetry=new URLSearchParams(data);
   form.showFeedbackRetry(data);
  };
@@ -5289,9 +5294,11 @@ async function saveReviewAction(data,{
   confirmedSave?.(result);
   showMovedItem(result);
    if(retrying){
-    if(draft) delete draft.feedbackRetry;
-    form.querySelector('[data-review-feedback-retry]')?.remove();
-    if(reviewDraftWords(key) && reviewDraftWords(key)!==data.get('feedback')){
+    if(!keepFeedbackRetry){
+     if(draft) delete draft.feedbackRetry;
+     form.querySelector('[data-review-feedback-retry]')?.remove();
+    }
+    if(!confirmItemWords && reviewDraftWords(key) && reviewDraftWords(key)!==data.get('feedback')){
      form.dataset.reviewSavedDraft='';
      hold.restore();
      deliveryFailed('Sent the original words. Your new words are in the box.');

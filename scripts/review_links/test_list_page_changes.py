@@ -4247,6 +4247,158 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(check.recipients, (OWNER.id,))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_change_notice_after_save_proof_and_undo(self) -> None:
+        script = self.script_with_open_copy().replace(
+            "const savedStudioTop=", "window.listRefresh=()=>pageRefresh;const savedStudioTop=", 1)
+        with patch.object(list_page, "SCRIPT", script), self.studio_linked_changes_fixture():
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+            self.check_studio_linked_changes(r"""
+ await window.openCopy(row(1).dataset.key);
+ const copy=await readyLinkedItem();
+ const card=copy.querySelector('[data-studio-change="sdlc/C5"]');
+ card.querySelector('summary').click();
+ const send=()=>card.querySelector('button[value="feedback"]');
+ await ready(send,'the feedback form');
+ const box=send().form.elements.feedback;
+ box.value='Keep the width.';
+ box.dispatchEvent(new Event('input',{bubbles:true}));
+ send().click();
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ await ready(undo,'Undo for C5');
+ undo().click();
+ await ready(()=>card.querySelector('[data-change-notice]').textContent==='Undone. Edit and send again.' &&
+             !card.dataset.changeSaving,'the Undo notice');
+ close();
+ await openRow(row(1));
+ await openChange(4);
+ const notice=n=>change(n).querySelector('[data-change-notice]');
+ const post=window.fetch,proof=Promise.withResolvers(),page=window.listRefresh(),refresh=page.refresh;
+ let refreshed;
+ window.fetch=async(url,options)=>{
+  if(url===reviewSaveFailurePath) return proof.promise;
+  if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
+  const headers=new Headers(options.headers);
+  headers.delete('X-Undo-Hold');
+  headers.delete('X-Undo-Request');
+  const response=await post(url,{...options,headers});
+  check(response.ok && (await response.json()).answer,'The server saved the verdict.');
+  return Response.json(null);
+ };
+ try{
+  thumb(4,'works').click();
+  await ready(()=>notice(4).textContent==='The server did not confirm the save.','the unconfirmed verdict');
+  page.refresh=force=>refreshed=refresh(force);
+  proof.resolve(Response.json({outcome:'saved',words_saved:true}));
+  await ready(()=>notice(4).hidden,'the cleared notice',null);
+  check(refreshed,'The proof starts a List refresh.');
+  await refreshed;
+  if(refreshed) await ready(()=>change(4)?.querySelector('.studio-change-card'),'the refreshed change',null);
+  check(thumb(4,'works').getAttribute('aria-pressed')==='true','The item shows the saved verdict.');
+  check(notice(5).hidden,'The refreshed item has no Undo notice.');
+ }finally{window.fetch=post;page.refresh=refresh;}
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_change_refresh_error_ends_at_the_next_refresh(self) -> None:
+        with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
+              self.studio_linked_changes_fixture()):
+            self.check_studio_linked_changes(r"""
+ await window.openCopy(row(1).dataset.key);
+ const copy=await readyLinkedItem();
+ const card=n=>copy.querySelector('[data-studio-change="sdlc/C'+n+'"]');
+ const notice=n=>card(n).querySelector('[data-change-notice]');
+ const pressWorks=n=>card(n).querySelector('[data-change-verdict="works"]').click();
+ const post=window.fetch,original=card(3),reason='The verdict changed.';
+ let failRefresh=true;
+ window.fetch=(url,options)=>{
+  if(failRefresh && String(url).includes('?item-state=')) return Promise.resolve(new Response(null,{status:503}));
+  if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
+  const refused=new URLSearchParams(options.body).get('row')==='sdlc/C4';
+  return Promise.resolve(refused ? Response.json({reason},{status:400}) :
+   Response.json({answer:'works',words_saved:true}));
+ };
+ try{
+  pressWorks(3);
+  await ready(()=>notice(3).textContent==='Saved; the change could not refresh.','the refresh error after a save');
+  pressWorks(4);
+  await ready(()=>notice(4).textContent===reason+' The item could not refresh.','the refresh error after a refusal');
+  failRefresh=false;
+  pressWorks(5);
+  await ready(()=>card(3) && card(3)!==original,'the refreshed item');
+  check(notice(3).hidden && !notice(3).textContent,'The refresh clears the error after a save.');
+  check(!notice(4).hidden && notice(4).textContent===reason,'The refresh keeps only the refusal.');
+ }finally{window.fetch=post;close();}
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_change_failure_survives_another_verdict(self) -> None:
+        with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
+              self.studio_linked_changes_fixture()):
+            for action, first, refused, retry in (
+                ("not works", "A", False, True),
+                ("not works", "B", False, True),
+                ("feedback", "A", False, True),
+                ("feedback", "B", False, True),
+                ("feedback", "A", True, True),
+                ("not works", "A", False, False),
+            ):
+                with self.subTest(action=action, first=first, refused=refused, retry=retry):
+                    self.reload_studio()
+                    self.check_studio_linked_changes(r"""
+ const [action,first,refused,retry]=__CASE__;
+ await window.openCopy(row(1).dataset.key);
+ const copy=await readyLinkedItem();
+ const card=n=>copy.querySelector('[data-studio-change="sdlc/C'+n+'"]');
+ const original=card(4),words='Keep the width.',reason='Delivery failed.';
+ const quick=()=>card(4).querySelector('[data-change-verdict="not works"]');
+ const feedback=()=>card(4).querySelector('button[value="feedback"]');
+ if(action==='feedback'){
+  original.querySelector('summary').click();
+  await ready(feedback,'the feedback form');
+ }else check(!original.querySelector('[data-review-form]'),'C4 starts closed without a form.');
+ const field=action==='feedback' ? feedback().form.elements.feedback :
+  recordDetails(copy).querySelector('[data-feedback-form]').elements.words;
+ field.value=words;
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const post=window.fetch,A=Promise.withResolvers(),B=Promise.withResolvers(),again=Promise.withResolvers();
+ const requests=[];
+ window.fetch=(url,options)=>{
+  if(url!=='/console/studio/card' || options?.method!=='POST') return post(url,options);
+  const body=new URLSearchParams(options.body);
+  if(body.get('row')==='sdlc/C5') return B.promise;
+  requests.push(body);
+  return requests.length===1 ? A.promise : again.promise;
+ };
+ try{
+  (action==='feedback' ? feedback() : quick()).click();
+  card(5).querySelector('[data-change-verdict="works"]').click();
+  const fail=async()=>{
+   A.resolve(Response.json({action_feedback:true,words_saved:true,send_failure:reason}));
+   await ready(()=>!card(4).dataset.changeSaving,'the failure of C4',null);
+  };
+  const refresh=async()=>{
+   B.resolve(refused ? Response.json({reason:'The verdict changed.'},{status:400}) :
+    Response.json({answer:'works',words_saved:true}));
+   await ready(()=>card(4) && card(4)!==original,'the new C4 card');
+  };
+  if(first==='A'){await fail();await refresh();}
+  else{await refresh();await fail();}
+  const notice=()=>card(4).querySelector('[data-change-notice]');
+  const buttons=()=>card(4).querySelectorAll('[data-review-feedback-retry]');
+  check(notice().textContent===reason && notice().getClientRects().length,'C4 shows the delivery failure.');
+  check(buttons().length===1 && buttons()[0].getClientRects().length,'C4 shows one Retry button.');
+  (retry ? buttons()[0] : quick()).click();
+  check(notice().hidden && !buttons().length,'The next press clears the failure and Retry.');
+  again.resolve(Response.json({answer:action,words_saved:true}));
+  await ready(()=>!card(4).dataset.changeSaving,'the next save of C4');
+  check(requests.length===2 && requests[1].has('feedback_retry')===retry,'C4 sends one more request.');
+  if(retry) check(requests[1].get('feedback')===words && requests[1].get('outcome')===action,
+                 'Retry sends the original words and action.');
+  check(notice().hidden && !buttons().length,'The failure stays clear after the save.');
+ }finally{window.fetch=post;close();}
+""".replace("__CASE__", json.dumps([action, first, refused, retry])))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_feedback_undo_keeps_the_repair_and_delivery_failure(self) -> None:
         with (patch.object(list_page, "SCRIPT", self.script_with_open_copy()),
               self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries)):

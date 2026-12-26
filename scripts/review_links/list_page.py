@@ -10762,12 +10762,6 @@ function refreshAfterListSave(needed){
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
-// A check found the save. End only a reason that the page had no proof of it.
-function endUnconfirmedSave(notices){
- for(const notice of document.querySelectorAll(notices))
-  if(reviewUnprovedReason(notice.textContent)) showActionFailure(notice);
- refreshAfterListSave(true);
-}
 let parkExpiryTimer,parkExpiryOwed=false;
 const parkExpiryObserver=new MutationObserver(refreshAfterParkExpiry);
 function parkPickerBlocksRefresh(){
@@ -11511,6 +11505,12 @@ const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
 // A verdict shows at the press. A card that loads during the save shows the same verdict.
 const pendingChangeVerdicts=new Map();
+const changeFailures=new Map();
+function setChangeFailure(key,failure){
+ if(failure) changeFailures.set(key,failure);
+ else changeFailures.delete(key);
+ for(const card of changeCards(key)) linkedChangeLoads.get(card)?.showFailure(failure);
+}
 const feedbackRows=new Map();
 const changeFeedbackLine=''' + json.dumps(CHANGE_FEEDBACK_LINE) + r''';
 const changeFeedbackStep=''' + json.dumps(the_list.CHANGE_FEEDBACK_STEP) + r''';
@@ -11640,7 +11640,7 @@ function readLinkedChange(item,card){
 }
 function bindLinkedChange(card,view){
  const bound=linkedChangeLoads.get(card);
- if(bound){void bound();return;}
+ if(bound){void bound.load();return;}
  const quickForm=card.querySelector('[data-change-quick]');
  const item=recordFromDetail(card),details=card.querySelector('details'),slot=card.querySelector('[data-change-card]');
  const active=()=>view.openItem===item && card.isConnected;
@@ -11681,20 +11681,33 @@ function bindLinkedChange(card,view){
    if(slot.dataset.session===String(session)) delete slot.dataset.session;
   }
  };
- linkedChangeLoads.set(card,load);
  details.addEventListener('toggle',()=>void load());
  const notice=card.querySelector('[data-change-notice]');
- const showNotice=text=>showActionFailure(notice,text);
+ const showFailure=failure=>{
+  showActionFailure(notice,failure?.reason);
+  card.querySelector('[data-review-feedback-retry]')?.remove();
+  if(failure?.retry) notice.after(feedbackRetryButton(failure.retry,data=>
+   send(slot.querySelector('[data-review-form]') ?? quickForm,data)));
+ };
+ linkedChangeLoads.set(card,{load,showFailure});
  const quick=card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])');
  showPending();
  const send=async(form,data,button,control=button)=>{
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
+  const failure={};
+  const reportFailure=reason=>{
+   failure.reason=reason;
+   setChangeFailure(key,failure);
+  };
+  // Only an unconfirmed save or Undo uses this callback. Undo belongs to the original card.
+  const showNotice=reason=>reviewUnprovedReason(reason) ? reportFailure(reason) : showActionFailure(notice,reason);
   const thumbDown=control?.dataset.changeVerdict==='not works';
+  const usesItemWords=thumbDown || (data.has('feedback_retry') && data.get('outcome')==='not works');
   const feedback=thumbDown && recordDetails(item).querySelector('[data-feedback-form]');
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
-  const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
+  const draft=usesItemWords ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const itemKey=item.dataset.key;
   const action={itemKey,outcome:data.get('outcome'),before:changeVerdictBeforePress(card),stored:false};
   const shownReplies=answerRequest(itemKey,item);
@@ -11730,18 +11743,19 @@ function bindLinkedChange(card,view){
   const focus=control===document.activeElement ? control : null;
   startListSave();
   const answer=startAnswerRead(data,itemKey,shownReplies);
-  showNotice('');
+  setChangeFailure(key);
   const refused=async reason=>{
    refresh=true;
    endPending();
-   showNotice(reason);
+   reportFailure(reason);
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
    filedReceipt:result=>result.sent_to && 'Sent to '+result.sent_to+'.'+
     (action.outcome==='feedback' ? ' The change comes back to you with their answer.' : ''),
-   confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
+   confirmItemWords:usesItemWords ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
+   keepFeedbackRetry:data=>{failure.retry=data;},
    sending:showAll,
    confirmedSave:result=>{
     refresh=true;
@@ -11759,10 +11773,13 @@ function bindLinkedChange(card,view){
    deliveryFailed:reason=>{
     refresh=true;
     action.repairSaved=action.outcome==='not works' && !data.has('feedback_retry');
-    showNotice(reason);
+    reportFailure(reason);
    },
-   displayFailed:()=>showNotice('Saved; the change could not refresh.'),
-   foundSaved:()=>endUnconfirmedSave('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]'),
+   displayFailed:()=>showActionFailure(notice,'Saved; the change could not refresh.'),
+   foundSaved:()=>{
+    if(changeFailures.get(key)===failure && reviewUnprovedReason(failure.reason)) setChangeFailure(key);
+    refreshAfterListSave(true);
+   },
    finished:(_conflict,result)=>{
     answer.finish(result,saved || result?.words_saved===true);
     saving--;
@@ -11793,6 +11810,7 @@ function bindLinkedChange(card,view){
   form.querySelector('button[name="outcome"][value="validate"]')?.scrollIntoView({block:'nearest'});
   form.querySelector('textarea')?.focus({preventScroll:true});
  });
+ showFailure(changeFailures.get(card.dataset.studioChange));
  void load();
 }
 
@@ -11834,7 +11852,7 @@ function copyRowFields(from,to,names){
  }
  showListState(to,from.dataset.state,from.dataset.marks,from.querySelector('[data-list-state-time]')?.innerHTML);
 }
-async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){
+async function refreshListOverlay(item,view,{focusButton,changeKey,snapshot,current}={}){
  if(view.openItem!==item) return;
  const request=view.startItemRequest(item.dataset.key);
  if(snapshot){
@@ -11964,22 +11982,16 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  const control=focusID ? document.getElementById(focusID) :
   restoreButton && !changeKey ? detail.querySelector('button[name="action"][value="'+CSS.escape(focusButton.value)+'"]') : null;
  control?.focus({preventScroll:true});
- if(changeKey){
-  const card=detail.querySelector('[data-studio-change="'+CSS.escape(changeKey)+'"]');
-  const notice=card?.querySelector('[data-change-notice]');
-  if(notice) showActionFailure(notice,reason);
- }
 }
 
 async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason,focus}={}){
- try{await refreshListOverlay(item,view,{focusButton:focus,changeKey,reason});}
+ try{await refreshListOverlay(item,view,{focusButton:focus,changeKey});}
  catch(_){
   if(view.openItem!==item) return;
   const resultView=questionKey===undefined ? view : tableView;
   const message=(reason ?? resultView.actionNotice(item,questionKey))+' The item could not refresh.';
   if(changeKey){
-   const card=recordDetails(item).querySelector('[data-studio-change="'+CSS.escape(changeKey)+'"]');
-   const notice=card?.querySelector('[data-change-notice]');
+   const notice=recordDetails(item).querySelector('[data-studio-change="'+CSS.escape(changeKey)+'"] [data-change-notice]');
    if(notice) showActionFailure(notice,message);
   }else resultView.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
  }
@@ -12310,7 +12322,10 @@ function bindStudioQuestion(item,card,form,view){
     if(asks && !result.words_saved) return;
     tableView.clearActionNotice(resultItem,questionKey,reviewUnprovedReason);
     if(asks){stops.ask(key);void stops.askEnded(key,true);}
-    endUnconfirmedSave('[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]');
+    const notices='[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+    for(const notice of document.querySelectorAll(notices))
+     if(reviewUnprovedReason(notice.textContent)) showActionFailure(notice);
+    refreshAfterListSave(true);
    },
    recover:async reason=>{
     if(view===tableView && !asks) await loadStudioQuestion(item,card,view);
