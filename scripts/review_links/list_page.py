@@ -3377,6 +3377,9 @@ def change_verdict_cell(state: review_items.ReviewState,
     for action, label, icon in (('works', 'Works', 'thumbs-up'), ('not works', 'Does not work', 'thumbs-down'),
                                 ('validate', 'Showrunner checks', 'clapperboard')):
         command = ('data-change-open="validate"' if action == 'validate' else f'data-change-verdict="{action}"')
+        if action != 'validate':
+            badge = review_items.ReviewState.DONE if action == 'works' else review_items.ReviewState.OPEN
+            command += f' data-change-badge="{badge}"'
         pending = ' class="change-check-pending"' if action == selected == 'validate' else ''
         route = fault_route if action == 'not works' else ''
         disabled = ' aria-disabled="true"' if action not in actions else ''
@@ -8582,10 +8585,12 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
 .list-changes .change-closed{color:var(--ink-3)}
 :is(.list-changes,.list-investigations) summary::-webkit-details-marker{display:none}
 :is(.list-changes,.list-investigations) details[open]>summary .list-chevron{transform:rotate(90deg)}
+.list-changes summary{flex-wrap:wrap}
+.list-changes summary .list-chevron+span{flex:1 1 min(10em,80%)}
 .list-changes summary [data-new-answer]{white-space:nowrap;font-weight:400;margin-inline-start:auto}
 .list-changes summary [data-new-answer]::before{content:'';display:inline-block;width:8px;height:8px;
  border-radius:50%;background:currentColor;margin-inline-end:5px}
-.list-changes .link-table>li>:is([data-change-card],.change-notice,.change-result){grid-column:1/-1;justify-self:stretch}
+.list-changes .link-table>li>:is([data-change-card],.change-notice,section){grid-column:1/-1;justify-self:stretch}
 .list-changes .link-table>li:has(>details:not([open]))>[data-change-card]{display:none}
 .list-changes .link-head>:last-child{justify-self:start}
 .change-verdicts{display:flex;flex-wrap:wrap;align-items:center;justify-self:start;gap:5px}
@@ -11032,11 +11037,12 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
 // A verdict shows at the press. A card that loads during the save shows the same verdict.
-const pendingChangeVerdicts=new Map(),changeVerdictUndo=new WeakMap();
+const pendingChangeVerdicts=new Map(),changeVerdictView=new WeakMap();
 const changeVerdictAction=button=>button.dataset.changeVerdict ?? button.dataset.changeOpen;
 function showChangeVerdict(card,action){
  const buttons=[...card.querySelectorAll('.change-verdicts button')];
- if(!buttons.some(button=>changeVerdictAction(button)===action)) return;
+ const selected=buttons.find(button=>changeVerdictAction(button)===action);
+ if(!selected) return;
  const title=card.querySelector('summary .list-chevron+span'),section=card.closest('.list-changes');
  const before=buttons.find(button=>button.getAttribute('aria-pressed')==='true'),wasClosed=title.classList.contains('change-closed');
  const check=card.querySelector('.change-check-pending');
@@ -11048,8 +11054,25 @@ function showChangeVerdict(card,action){
   const total=section.querySelectorAll('[data-studio-change]').length;
   section.querySelector(':scope>h3').textContent='Changes · '+section.querySelectorAll('.change-closed').length+' of '+total+' closed';
  };
- show(buttons.find(button=>changeVerdictAction(button)===action),action==='works');
- changeVerdictUndo.set(card,()=>{show(before,wasClosed);changeVerdictUndo.delete(card);});
+ let restoreBadge;
+ const showBadge=()=>{
+  const badge=card.querySelector('.studio-change-card .review-box-meta .list-state');
+  if(!badge || !selected.dataset.changeBadge) return;
+  const words=badge.textContent,open=badge.classList.contains('change-open');
+  restoreBadge=()=>{
+   badge.textContent=words;
+   badge.classList.toggle('change-open',open);
+  };
+  badge.textContent=selected.dataset.changeBadge;
+  badge.classList.toggle('change-open',action==='not works');
+ };
+ show(selected,action==='works');
+ showBadge();
+ changeVerdictView.set(card,{showBadge,undo(){
+  show(before,wasClosed);
+  restoreBadge?.();
+  changeVerdictView.delete(card);
+ }});
 }
 function setChangeSaving(card,saving){
  if(saving) card.dataset.changeSaving='true';else delete card.dataset.changeSaving;
@@ -11121,6 +11144,7 @@ function bindLinkedChange(card,view){
    const body=await readUntilLoaded(()=>readLinkedChange(item,card),wanted);
    if(body===null || !wanted()) return;
    view.preserveRecordRowTop(()=>{slot.innerHTML=body;});
+   changeVerdictView.get(card)?.showBadge();
    if(view!==tableView) nameOverlayFields(item);
    bindForm();
   }catch(error){
@@ -11149,8 +11173,14 @@ function bindLinkedChange(card,view){
   const action=data.get('outcome');
   const itemKey=item.dataset.key;
   const shownReplies=answerRequest(itemKey,item);
-  const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
-  const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
+  const showAll=()=>{
+   pendingChangeVerdicts.set(key,action);
+   for(const shown of changeCards(key)) showChangeVerdict(shown,action);
+  };
+  const undoAll=()=>{
+   pendingChangeVerdicts.delete(key);
+   for(const shown of changeCards(key)) changeVerdictView.get(shown)?.undo();
+  };
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
    answer.undo();undoAll();
    return ()=>{answer.repeat();showAll();};
@@ -11165,7 +11195,7 @@ function bindLinkedChange(card,view){
   const refused=async reason=>{
    refresh=true;
    // A card that loads after the refusal shows the saved verdict and accepts a new one.
-   pendingChangeVerdicts.delete(key);undoAll();
+   undoAll();
    showNotice(reason);
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
@@ -11173,7 +11203,7 @@ function bindLinkedChange(card,view){
    url:studioCardPath,form,hold,button,saveOnly:!button,
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
    sending:stored=>{
-    if(stored){pendingChangeVerdicts.set(key,action);showAll();}
+    if(stored) showAll();
     setChangeSaving(card,true);
     setCardSubmitting(form,true);
    },
@@ -11185,7 +11215,7 @@ function bindLinkedChange(card,view){
    kept:()=>{
     refresh=true;
     // A fresh card shows the saved verdict and accepts a new one.
-    pendingChangeVerdicts.delete(key);undoAll();
+    undoAll();
     return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
@@ -11196,8 +11226,7 @@ function bindLinkedChange(card,view){
    finished:(_conflict,result)=>{
     answer.finish(result,saved || result?.words_saved===true);
     saving--;
-    pendingChangeVerdicts.delete(key);
-    if(!saved) undoAll();
+    if(saved) pendingChangeVerdicts.delete(key);else undoAll();
     for(const shown of changeCards(key)) if(shown!==card) setChangeSaving(shown,false);
     // After a new verdict, only a fresh card can submit. The same verdict again gives no fresh card.
     if(!saved || unchanged){

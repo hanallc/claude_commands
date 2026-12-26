@@ -55,27 +55,52 @@ class ListPageTests(ListPageFixture):
             change_review.record_review_log(page.review_list, "C1", f"closed: {earlier}",
                                             page.production, who=change_review.BACKFILL_CLOSER)
         browser = self.chrome()
-        with self.studio_review_server() as origin:
+        result_html = review_page.section("Validation result", "The filters reset.")
+        marker = list_page.new_answer_html(workflow.FIXED)
+        with (patch.object(list_page, 'linked_validation_result', return_value=result_html),
+              self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
-            for width in (1440, 390):
+            for width in (1440, 641, 390):
                 with self.subTest(width=width):
                     _ = browser.command("Emulation.setDeviceMetricsOverride",
                         {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
                     self.check_studio_linked_changes(r"""
  await openRow(row(1));
  await ready(()=>change(1)?.getClientRects().length,'the change row');
+ const summary=change(1).querySelector('summary');
+ if(!summary.querySelector('[data-new-answer]')) summary.insertAdjacentHTML('beforeend',MARKER);
+ const arrow=summary.firstElementChild,title=arrow.nextElementSibling;
+ const marker=summary.querySelector('[data-new-answer]').getBoundingClientRect();
+ const result=change(1).querySelector(':scope>section').getBoundingClientRect();
+ check(result.width===change(1).getBoundingClientRect().width,'The check result uses the full row.');
  const verdict=change(1).querySelector('.change-verdicts');
  const text=verdict.querySelector('.change-verdict-text');
  check(text.innerText==='before Dec 16, no check','The verdict has all the words.');
  check(text.clientWidth>0 && text.scrollWidth<=text.clientWidth,'The verdict fits its cell.');
- if(innerWidth===390){
-  const title=change(1).querySelector('summary').getBoundingClientRect();
+ if(innerWidth===1440){
+  const head=change(1).parentElement.querySelector('.link-head>:last-child').getBoundingClientRect();
+  check(change(1).getBoundingClientRect().right-head.left===160,'The Verdict column is 160 px wide.');
+  const icons=change(2).querySelector('.change-verdicts');
+  check(icons.getBoundingClientRect().left===head.left,'The verdict starts below its heading.');
+  check(marker.top<title.getBoundingClientRect().bottom && marker.right===summary.getBoundingClientRect().right,
+        'New answer stays at the end of the title line.');
+ }else if(innerWidth===641){
+  const range=document.createRange();
+  for(const word of title.textContent.matchAll(/\S+/g)){
+   range.setStart(title.firstChild,word.index);
+   range.setEnd(title.firstChild,word.index+word[0].length);
+   check(range.getClientRects().length===1,'The title keeps '+word[0]+' on one line.');
+  }
+  check(marker.top>=title.getBoundingClientRect().bottom,'New answer follows the title.');
+  check(arrow.getBoundingClientRect().bottom>title.getBoundingClientRect().top,'The arrow stays beside the title.');
+ }else{
+  const title=summary.getBoundingClientRect();
   check(title.width===change(1).getBoundingClientRect().width,'The title uses the full row width.');
   check(verdict.getBoundingClientRect().top>=title.bottom,'The verdict starts below the title.');
   const page=document.documentElement;
   check(page.scrollWidth<=page.clientWidth,'The page fits the screen.');
  }
-""")
+""".replace("MARKER", json.dumps(marker)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_phone_list_border_fits_with_the_card_open_and_closed(self) -> None:
@@ -2696,6 +2721,9 @@ class ListPageTests(ListPageFixture):
  const shown=(number,action)=>Boolean(change(number)?.getClientRects().length) &&
   thumb(number,action).getAttribute('aria-pressed')==='true';
  const fetchPage=window.fetch.bind(window);
+ const badge=number=>change(number).querySelector('.review-box-meta .list-state');
+ const isOpen=badge=>badge?.textContent==='Open' && badge.classList.contains('change-open');
+ const isDone=number=>badge(number)?.textContent==='Done' && !badge(number).classList.contains('change-open');
  const delayed=async(number,action,reply,duringSave)=>{
   const release=Promise.withResolvers();
   window.fetch=async(url,options)=>{
@@ -2720,18 +2748,38 @@ class ListPageTests(ListPageFixture):
   const toggle=()=>row(1).querySelector('.list-toggle').click();
   toggle();await paint();toggle();
   await ready(()=>change(1)?.getClientRects().length,'the item after a close and an open',null);
+  await openChange(1);
+  check(isDone(1),'A card that opens during the save shows Done.');
   check(shown(1,'works') && heading()==='Changes · 1 of 5 closed','The opened item keeps the verdict of the active save.');
  });
  await readyAll({'the pressed mark':()=>shown(1,'works'),'the count':()=>heading()==='Changes · 1 of 5 closed',
                  'the enabled button':()=>!thumb(1,'works').disabled},'the saved Works verdict',null);
  for(const [number,action] of [[2,'works'],[4,'not works']]){
-  await delayed(number,action,()=>Response.json({reason:'The verdict could not save.'},{status:400}));
+  await openChange(number);
+  const originalBadge=badge(number);
+  await delayed(number,action,()=>Response.json({reason:'The verdict could not save.'},{status:400}),()=>{
+   check(action==='works' ? isDone(number) : isOpen(originalBadge),'The badge changes at the press.');
+  });
+  check(isOpen(originalBadge),'A failed save restores Open.');
   await ready(()=>!shown(number,action) && !thumb(number,action).disabled,'the change before the refused verdict',null);
   check(change(number).getClientRects().length && heading()==='Changes · 1 of 5 closed',
         'The refused verdict restores C'+number+' and the count.');
   const notice=change(number).querySelector('[data-change-notice]');
   check(!notice.hidden && notice.textContent==='The verdict could not save.','C'+number+' shows its failed save.');
  }
+""")
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+            self.check_studio_linked_changes(r"""
+ await openChange(1);
+ const badge=()=>change(1).querySelector('.review-box-meta .list-state');
+ thumb(1,'not works').click();
+ const pending=window.fixturePendingChange;
+ const undo=()=>document.querySelector('[data-send-undo] button');
+ await ready(undo,'the Undo button',null);
+ check(badge().textContent==='Open' && badge().classList.contains('change-open'),'Does not work shows Open.');
+ undo().click();
+ check(badge().textContent==='Done' && !badge().classList.contains('change-open'),'Undo restores Done.');
+ await ready(()=>!thumb(1,'not works').disabled,'the cancelled verdict',pending);
 """)
             self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
                               for row in ('C1', 'C2', 'C4')], ['works', '', ''])
