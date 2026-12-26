@@ -1713,7 +1713,14 @@ Promotion prints one `on main <hash>` line for each saved row that origin main c
 If origin main already contains the merge at completion, the command prints the on-main line alone.
 These rules apply to groups and single checkpoints.
 A change review scan failure leaves completed checkpoints done and lets the next group claim proceed.
-The next scan for that branch adds the remaining review rows from merged history.
+The next scan adds the remaining review rows for the production.
+A root production scans `origin/main` when its first-parent chain contains the tip of `origin/<merge branch>`.
+Otherwise the scan reads `origin/<merge branch>`. A child production always scans its own branch.
+The scan keeps its record under the merge branch name.
+`promote-main` releases the main push lock before it scans for review rows.
+The scan reads the new first-parent merges of the push first.
+If the scan fails, the command reports the failure and exits with a nonzero status.
+Repeat the same command to scan again when main already has the tip.
 A search limit resumes from the saved position when main and the base are the same.
 The group files its remaining intermittent and unexplained failures before it archives the completed record.
 The gate logs stay with the group evidence.

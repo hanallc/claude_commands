@@ -512,12 +512,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(fixture.root)})))
         _ = self.enterContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
         set_fixture_test_route(fixture.root, claude="claude2")
+        home = fixture.root / ".claude1"
         row = replace(fixture.member(name), id=staff.native_id(fixture_runtime_id(name + "-staff")),
+                      home=staff.SessionHome(home),
                       current_session=staff.native_id(fixture_runtime_id(name + "-source")),
                       ownership=staff.RecordedOwnership(1, "claude", remote.local_machine()))
         _ = fixture.row(name, FakePane("claude", "Fixture history", status="Opus 5.5 high",
                                        conversation=row.current_session), member=row)
-        home = fixture.root / ".claude1"
         destination = accounts.NamedAccount("claude2", fixture.root / ".claude2")
         operations: list[str] = []
         prove = False
@@ -527,9 +528,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             return "claude", {"CLAUDE_CONFIG_DIR": str(home)}, ["--model", "claude-opus-5-5", "--effort", "high"]
 
         def move_native(_ids: list[str], target: str, *, operation: str, **_options: object) -> list[stop_resume.ClaudeUp]:
-            nonlocal home
+            nonlocal home, row
             operations.append(operation)
             home = destination.dir
+            row = replace(row, home=staff.SessionHome(home))
             return [stop_resume.ClaudeUp(row.current_session, name, target)]
 
         def native_process(_pane: str, _family: str, _timeout: float, *,
@@ -555,6 +557,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             for changed, source in ((row, fixture.root / ".claude3"),
                                     (replace(row, ownership=staff.RecordedOwnership(2, "claude", remote.local_machine())), home)):
                 home = source
+                changed = replace(changed, home=staff.SessionHome(home))
                 code, _, errors = fixture.invoke(*submit, absent=(changed,))
                 self.assertEqual(code, 2, errors)
                 self.assertIn("preview is stale", errors)

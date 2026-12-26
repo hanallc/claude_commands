@@ -204,7 +204,8 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
     if isinstance(answer, client.LeftQueue):
         raise FirstStepRefused('the caller left before first-step admission', 75)
     if isinstance(answer, wire.DispatchStatus):
-        raise FirstStepRefused(answer.reason or 'the first placement ended before admission')
+        reason = placement.placement_end_text(answer.reason, request.identity.gate_targets)
+        raise FirstStepRefused(reason or 'the first placement ended before admission')
     return answer
 
 
