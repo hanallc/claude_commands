@@ -5717,6 +5717,8 @@ def _filing_destination(rows: tuple[ScannedListRow, ...], report: ListReport, *,
     key = report.evidence_key
     if not _changes_moved():
         return _report_destination(rows, key, report.submission_scope, requires_closed_link=requires_closed_link)
+    if report.kind is ReportKind.VALIDATION:
+        rows = tuple(row for row in rows if row.item.state is not ItemState.CLOSED)
     if report.kind in (ReportKind.CHANGE, ReportKind.VALIDATION):
         linked = [row for row in rows if key in row.item.reviews and (
             row.item.state is not ItemState.CLOSED or key in row.item.record_details)]
