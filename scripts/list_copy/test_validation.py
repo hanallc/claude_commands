@@ -15,6 +15,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, PropertyMock, patch
@@ -37,7 +38,9 @@ from scripts.list_copy.validation_result import (
     write_report,
 )
 from scripts.list_copy.wait import Failed, wait_for
-from scripts.production import list_records, list_settings, plan_press, queue_order, record_store, staff, test_the_list, the_list
+from scripts.production import (
+    list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list, the_list,
+)
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import image_store, item_links, list_page, review_link, staff_names
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
@@ -920,6 +923,48 @@ class RunTests(unittest.TestCase):
                         title = page.script("return document.title;")
                     self.assertEqual(title, pressed)
                     self.assertRegex(problem, failure or "^$")
+
+    def test_an_approval_ends_after_its_message_to_the_producer(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_the_list.MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        item = Item(keeper, fixture.add("Plan", changes={"item_type": list_records.ItemType.PLAN}).id)
+        run = validation.Validation({RUNNER.name: ScriptedRole(RUNNER)}, Mock(spec=validation.Pages))
+        run.items["plan"] = item
+        revision = "f" * 64
+        correction = plan_press.ProducerLine("Study", "The study is part of a different Plan.")
+        plan_press.path(keeper, item.identity).parent.mkdir(parents=True, exist_ok=True)
+
+        def approval() -> dict[str, object]:
+            validation.await_approval(item, revision)
+            return {}
+
+        def sent(_item: list_records.ListItem, notice: list_records.PageFeedback) -> list_records.PageFeedback:
+            return replace(notice, state="sent")
+
+        for name, request, lines in (("message", "a" * 32, (correction,)), ("no message", "b" * 32, ())):
+            # The page ends the press first. It then saves the message, and sends it after that.
+            plan_press.write(keeper, item.identity, plan_press.CompletePress(
+                request, "Add to queue", revision, (), (), lines, {}, validation.START))
+            steps: list[Callable[[], object]] = [
+                partial(plan_approval.save_producer_notice, keeper, item.identity, lines, request),
+                partial(the_list.deliver_feedback, keeper, item.identity, request + "-words", sent),
+            ] if lines else []
+
+            def page_step(_seconds: float, steps: list[Callable[[], object]] = steps) -> None:
+                """Do the next step of the page when the driver waits. Without a step, the driver must not wait."""
+                _ = steps.pop(0)()
+
+            with self.subTest(name=name):
+                if lines:
+                    with (patch.object(manifest, "wait_seconds", return_value=0),
+                          self.assertRaisesRegex(Failed, "did not save its message to the producer")):
+                        _ = approval()
+                with patch.object(time, "sleep", page_step):
+                    self.assertEqual(run.sent_after(Press("button"), 0, approval), {})
+                self.assertEqual(steps, [])
 
     def test_a_late_step_names_an_old_working_count(self) -> None:
         fixture = test_the_list.TheListTests()
