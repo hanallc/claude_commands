@@ -184,9 +184,9 @@ It refuses other paths without a record.
 | 0 | The command finished the worktree or removed only the requested output. | None. |
 | 1 | The command stopped for the printed reason. | Fix the cause, then run finish again. |
 | 3 | A pushed branch is not on main. | The line names the holder of the `kept-branches` staff duty. Send the line to that holder through the showrunner. With no holder, the line says so and gives the `agents duty move` command. |
-| 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
+| 4 | The checkout has uncommitted work or ignored files that only it holds. Exit 4 also covers `assume-unchanged`, `skip-worktree` and saved work that a stopped merge or rebase can hold. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
 
-`worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
+`worktrees.py finish --discard <path>` drops the work. It skips the checks for uncommitted work, hidden work and branch changes outside main.
 Before it removes anything, it saves the local tip and the origin tip as [Saved commits](#saved-commits) describes. If a tip is not saved, the command stops and removes nothing.
 Before it deletes a branch, it writes one line to `discarded.log` in the worktrees state folder: the time, the branch, the local commit and the origin commit.
 It prints the hidden ref and the restore command of each saved tip.
@@ -284,7 +284,7 @@ The row's verdict or withdraw calls `remove_named(<team>, "try-C<n>")`.
 An empty Producer cell names the list's showrunner. Only a filled cell reads staff, through `change_routing.producer_row`.
 It finds the try folder through the worktree records on the local machine and sends it to the same review helper.
 A try folder on another machine stays, and its team removes it there.
-It keeps a checkout with uncommitted changes or with commits that are on no remote.
+It keeps a checkout with uncommitted changes, work that Git status can hide or commits that are on no remote.
 For a kept checkout it returns one line with the path, the reason and the `worktrees.py remove` command.
 For an error it returns `<path> not removed: <first line of the error>`.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.

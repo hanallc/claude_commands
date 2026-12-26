@@ -1866,16 +1866,11 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 17
+_LIST_PROJECTION_VERSION = 19
 # Later versions add only targets that refresh a card and marks of a waiting question.
 # So a page can show each row from this version on.
 # The first page after a new version then does not wait for the new index.
 _SHOWN_PROJECTION_VERSION = 14
-# These words can name an item in a saved record. A rendered log row also names each dependency and each found item.
-# A closed card shows the words of a linked investigation, which are not in the record.
-_ITEM_WORDS = re.compile(rb'(?i)items\b|"blocked_by"|investigation/|agent_questions: "\[\{|(?:#|l|item(?:\s|\\t)+|list(?:\s|\\t)+)0*([1-9][0-9]*)')
-# These words can name a tag in a saved record. JSON can write a letter as an escape.
-_TAG_WORDS = re.compile(rb'(?i)investigation/|#(?:[a-z\x80-\xff]|\\u)')
 _TEAM_TURN = "nate_waits_for_team"
 _ASKED_AGENT = "asked_agent"
 _CHANGE_QUESTIONS = "waiting_change_question_ids"
@@ -1933,7 +1928,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1944,37 +1939,24 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             unread = data["fields"]["unread_since"]
             unread_agrees = not unread or unread == data["studio_facts"]["unread_at"]
             unchanged = allowed and turn_known and tuple(data["stamp"]) == stamp
-            if unchanged and unread_agrees and older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION:
-                publication = ProjectionPublication.OLDER
-                data["studio_facts"]["waits_for_repair"] = True
-            elif older or not unchanged:
+            can_show_older = older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION
+            if not unchanged or older and not (unread_agrees and can_show_older):
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
-                # Version 13 reads an answer by its time and names a Tell that waits for the producer.
-                reply_can_change = data["version"] < 13 and (
-                    bool(data["studio_facts"]["replies"])
-                    or data["fields"]["state"] != ItemState.CLOSED.value and b'"feedback"' in content)
-                if (allowed and turn_known and not reply_can_change
-                        and revision == data["studio_facts"]["revision"]
-                        and unread_agrees
-                        and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], path.stem, content))):
-                    if data["version"] < 8:
-                        data["work"] = plan_state.SavedWorkFacts(
-                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
-                            not_before="", is_question=False)
-                    elif data["version"] == 8:
-                        data["work"].update(not_before="", is_question=False)
-                    if data["version"] < 11:
-                        data["studio_facts"]["answer_deliveries"] = ()
-                    data["version"] = _LIST_PROJECTION_VERSION
+                # A copy can have a new stamp and the same contents.
+                same = allowed and turn_known and unread_agrees and revision == data["studio_facts"]["revision"]
+                if same and not older:
                     data["stamp"] = stamp
-                else:
+                    publication = data
+                elif not (same and can_show_older):
                     data = _build_list_projection(store, path, stamp, allowance_stamp, zone, content, revision)
                     pending = not isinstance(record_store.list_view().backup, Path)
-                publication = data
+                    publication = data
+            if can_show_older and publication is ProjectionPublication.CURRENT:
+                publication = ProjectionPublication.OLDER
+                data["studio_facts"]["waits_for_repair"] = True
             required = (record_store.MISSING_STAMP if tuple(data["allowance_stamp"]) == record_store.MISSING_STAMP
                         else allowance_stamp)
             saved = ValidatedListProjection(_load_list_projection(store, data), stamp, required, zone, publication, pending)
@@ -1988,58 +1970,6 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         saved = replace(saved, publication=ProjectionPublication.CURRENT, pending=False)
         _cache_projection(path, written, saved, limit)
     return saved.row, saved.pending
-
-
-def _compatible_older_row(version: int, kind: str, identity: str, content: bytes) -> bool:
-    """Reuse a row only when the record rules out each field missing from that version."""
-    # Version 17 names the New items of nate that wait for a first answer. An older row can lack them.
-    if new_item_dialog.KEY_PREFIX.encode() in content:
-        return False
-    # Version 17 also names the open questions on changes. Such an item has record details and a conversation.
-    if b"\nrecord_details:" in content and b"source_slot" in content:
-        return False
-    if version >= 16:
-        return True
-    # Version 16 names the tags in each text of the card.
-    if _TAG_WORDS.search(content):
-        return False
-    if version >= 15:
-        return True
-    # Version 15 names the items in each text of the card. A record that names only its own item has none.
-    own = identity.removeprefix("L").encode()
-    if any(found[1] != own for found in _ITEM_WORDS.finditer(content)):
-        return False
-    if version >= 14:
-        return True
-    # Version 14 names the published changes. Only an item with record details has them.
-    if version < 14 and b"\nrecord_details:" in content:
-        return False
-    # Version 12 names the waiting questions of nate. Only a question item has them.
-    if version < 12 and b"\nquestion_registration:" in content:
-        return False
-    return version >= 11 or (_no_work_facts(version, kind, content) and _compatible_delivery_fields(content))
-
-
-def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
-    """Reuse a row only when the record rules out each fact missing from that version."""
-    if version >= 9:  # Version 9 and later have each work fact.
-        return True
-    if kind == ItemType.QUESTION.value or any(key in content for key in (b"question_kind:", b"design:", b"not_before:")):
-        return False
-    # Version 8 already has the Plan and step facts. A saved state can prove Plan approval.
-    return version == 8 or (kind != ItemType.PLAN.value and b"part_of:" not in content
-                            and b"Step started" not in content and b"Plan approved" not in content)
-
-
-def _compatible_version_six(content: bytes) -> bool:
-    """Version 6 omits the design and later reports from the display fields."""
-    header = content.partition(b"\n---")[0]
-    return b"\ndesign: " not in header and b"\nlater_reports: " not in header
-
-
-def _compatible_delivery_fields(content: bytes) -> bool:
-    """Only asks and feedback can change the mark, failure lines or recovery."""
-    return not any(marker in content for marker in (b"\nasks:", b'"ask"', b'"feedback"', b"Feedback to ", b"\\u"))
 
 
 class ProjectionPublication(Enum):
@@ -9600,6 +9530,7 @@ class _FolderRow:
     tags: tuple[str, ...]
     dependencies: tuple[int, ...]
     changes: tuple[str, ...]
+    reviews: tuple[str, ...]
     part_of: int | list_records.NoPlan
     state: ItemState
 
@@ -9612,10 +9543,9 @@ class _FolderIndex:
     rows: Mapping[Path, _FolderRow]
 
 
-# Increase the first number when the fields of a saved row or their meaning change.
-# The second number stays 14, so a new server can use the file of the server before this change.
+# Increase the first number when the fields of a saved row or their meaning change. The second number stays 14.
 # A new index version keeps these rows, so the first item after a restart does not wait for the new index.
-_LINK_ROWS_VERSION = 3, 14
+_LINK_ROWS_VERSION = 4, 14
 # These settings match no others, so such an index is not saved.
 _MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
@@ -9633,7 +9563,7 @@ def _link_rows_file() -> Path:
 
 def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
     return stamped_rows.StampedRow(row.stamp, [row.number, row.befores, row.related, _stored_sources(row.sources),
-                                               row.tags, row.dependencies, row.changes,
+                                               row.tags, row.dependencies, row.changes, row.reviews,
                                                row.part_of if isinstance(row.part_of, int) else None, row.state.value])
 
 
@@ -9642,14 +9572,15 @@ def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path
     rows: dict[Path, _FolderRow] = {}
     for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
         try:
-            number, befores, related, sources, tags, dependencies, changes, plan, state = cast(
-                tuple[object, object, object, list[_StoredSource], object, object, object, object, object], saved.value)
+            number, befores, related, sources, tags, dependencies, changes, reviews, plan, state = cast(
+                tuple[object, object, object, list[_StoredSource], object, object, object, object, object, object], saved.value)
             if type(number) is not int or not (plan is None or type(plan) is int):
                 raise ListError("invalid item or Plan number")
             rows[folder / name] = _FolderRow(
                 saved.stamp, number, read_related_items(befores), read_related_items(related),
                 _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies),
-                read_review_keys(changes), list_records.NoPlan.ABSENT if plan is None else plan, ItemState(state))
+                read_review_keys(changes), read_review_keys(reviews),
+                list_records.NoPlan.ABSENT if plan is None else plan, ItemState(state))
         except (TypeError, ValueError):
             continue
     return rows
@@ -9692,6 +9623,7 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
                           tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
                           tuple(link.number for link in links),
                           tuple(key for key in record_keys if not key.startswith("investigation/")),
+                          read_review_keys(cast(object, json.loads(fields["reviews"]))),
                           list_records.NoPlan.ABSENT if plan is None else plan,
                           ItemState(fields["state"]))
     except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
@@ -9730,14 +9662,14 @@ def _folder_index(keeper: staff.StaffId) -> _FolderIndex:
                         row = _FolderRow(stamp, projected.number, projected.befores, projected.related,
                                          projected.sources, projected.tags,
                                          tuple(link.number for link in projected.summary.blocked_by),
-                                         list_records.held_change_keys(projected.studio.display),
+                                         list_records.held_change_keys(projected.studio.display), projected.summary.reviews,
                                          projected.summary.part_of, projected.summary.state)
                     else:
                         item = _load(store, path.stem, zone, retain=False)
                         row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
                                          tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags),
                                          tuple(link.number for link in item.blocked_by),
-                                         list_records.held_change_keys(item), item.part_of, item.state)
+                                         list_records.held_change_keys(item), item.reviews, item.part_of, item.state)
                 except (OSError, ListError, UnicodeError):
                     continue
             rows[path] = row
@@ -11020,6 +10952,41 @@ def change_item_records() -> dict[str, ScannedListRow]:
         if identity in result:
             raise ListError(f"{identity}: this List number exists in two List folders.")
         result[identity] = row
+    return result
+
+
+@dataclass(frozen=True)
+class ReviewHolder:
+    number: int
+    title: str
+
+
+def review_holders(keys: frozenset[str], exclude: int) -> dict[str, ReviewHolder]:
+    """Read only the items whose link rows name a requested review."""
+    if not keys:
+        return {}
+    candidates: dict[str, list[ScannedListRow]] = {}
+    try:
+        folders = _change_folder_stamps()
+        if isinstance(folders, _UnprovedHolders):
+            return {}
+        for keeper in folders:
+            for path, row in _folder_index(keeper).rows.items():
+                if row.number == exclude or keys.isdisjoint(row.reviews):
+                    continue
+                try:
+                    item = list_records.load(keeper, path.stem)
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if item.number != exclude:
+                    for key in keys.intersection(item.reviews):
+                        candidates.setdefault(key, []).append(ScannedListRow(keeper, item))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    result: dict[str, ReviewHolder] = {}
+    for key, rows in candidates.items():
+        holder = item_links.select_old_item(frozenset({key}), rows).item
+        result[key] = ReviewHolder(holder.number, holder.title)
     return result
 
 

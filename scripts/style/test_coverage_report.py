@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.lib.git_test_support import copy_fixture_file, make_fixture_repository, pack_fixture_repository
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import json
@@ -97,7 +98,7 @@ class CoverageReportTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = self.root / "sample"
         self.rule_dir = self.root / "nate_style/rust"
-        _ = shutil.copytree(self.repository_seed, self.repo, symlinks=True)
+        _ = shutil.copytree(self.repository_seed, self.repo, symlinks=True, copy_function=copy_fixture_file)
         self.tip = self.repository_tip
         _ = self.git("update-index", "--refresh")
         self.rule_dir.mkdir(parents=True)
@@ -112,18 +113,14 @@ class CoverageReportTests(unittest.TestCase):
         _ = fixture_member("showrunner", name="report")
 
     def build_repository(self) -> None:
-        self.repo.mkdir()
-        _ = self.git("init", "-q", "--initial-branch=main")
-        _ = self.git("config", "user.name", "Coverage report tests")
-        _ = self.git("config", "user.email", "coverage@example.invalid")
-        _ = self.git("config", "commit.gpgsign", "false")
-        _ = self.git("config", "core.fsync", "none")
+        make_fixture_repository(self.repo, "Coverage report tests", "coverage@example.invalid")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')
         for crate in ("alpha", "beta"):
             self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')
         for source in self.sources:
             self.write(source, "pub fn value() -> u32 { 1 }\n")
         self.tip = self.commit("Create report workspace")
+        pack_fixture_repository(self.repo)
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(

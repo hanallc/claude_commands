@@ -690,6 +690,46 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(self.repository_state(), before)
                 self.assertTrue(tree.is_dir())
 
+    def test_finish_keeps_work_hidden_from_git_status(self) -> None:
+        cases = ("--assume-unchanged", "--skip-worktree", "MERGE_AUTOSTASH",
+                 "rebase-merge/autostash", "rebase-apply/autostash")
+        for case in cases:
+            with self.subTest(case=case):
+                if case != cases[0]:
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / "hidden"
+                self.make(tree, "hidden")
+                _ = self.on_main(tree, "hidden")
+                marker = Path(self.git(tree, "rev-parse", "--absolute-git-dir")) / case
+                index_flag = case.startswith("--")
+                if index_flag:
+                    _ = self.git(tree, "update-index", case, "code.txt")
+                    reason = "git status can hide edits of code.txt (assume-unchanged or skip-worktree)"
+                else:
+                    reason = f"a stopped merge or rebase can hold saved edits ({Path(case).parts[0]})"
+                _ = (tree / "code.txt").write_text("unsaved work\n")
+                if not index_flag:
+                    stash = self.git(tree, "stash", "create")
+                    _ = self.git(tree, "restore", "--", "code.txt")
+                    marker.parent.mkdir(exist_ok=True)
+                    _ = marker.write_text(stash + "\n")
+                self.assertEqual(self.git(tree, "status", "--porcelain"), "")
+                before = self.repository_state()
+
+                result = self.finish_worktree(tree)
+
+                expected = (f"{tree} kept: dirty worktree: {reason}. The producer and the showrunner decide; "
+                            "finish --discard drops the work and both branches.\n")
+                self.assertEqual((result.returncode, result.stdout), (4, expected), result.stderr)
+                self.assertEqual(self.repository_state(), before)
+                self.assertTrue(tree.is_dir())
+                self.assertEqual(worktrees.dirty_check(tree), worktrees.Kept(tree, f"dirty worktree: {reason}"))
+                if not index_flag:
+                    _ = self.git(tree, "stash", "apply", marker.read_text().strip())
+                self.assertEqual((tree / "code.txt").read_text(), "unsaved work\n")
+
     def test_finish_keeps_a_worktree_that_is_not_finished(self) -> None:
         for case in ("uncommitted", "pushed", "local", "in-use"):
             with self.subTest(case=case):
