@@ -511,6 +511,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/session_folder.py` | read | local_snapshot, by_current_session, by_id, StaffRow and StaffSnapshot (types), ReportsTo; member_of names the folder of a staff session |
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
+| `scripts/lint/astra_sweep.py` | read | StaffSnapshot, StaffRow; keeps the Astra reviews that a staff row names |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
 | `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree and the session folder of each staff row must stay |
 | `scripts/lint/picture_sweep.py` | read | StaffRefused and StaffNotFound; a failed staff read during the search for picture names keeps the remaining pictures |

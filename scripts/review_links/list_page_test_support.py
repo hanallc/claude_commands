@@ -44,7 +44,7 @@ from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
-from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold, waiting_presses
+from scripts.review_links import review_actions, review_items, review_page, review_submissions, save_fault, send_hold, waiting_presses
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
@@ -808,14 +808,15 @@ class ListPageFixture(unittest.TestCase):
             @override
             def json_response(self, status: int, fields: Mapping[str, object], *,
                               hold: send_hold.HoldHeader | None = None,
-                              hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
+                              hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None,
+                              fault: save_fault.SaveFault | None = None) -> None:
                 if self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and "id" in fields:
                     saved.append((status, fields))
                 if lose_reply and self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and len(lost) < 2:
                     lost.append(status)
                     self.close_connection = True
                     return
-                super().json_response(status, fields, hold=hold, hold_outcome=hold_outcome)
+                super().json_response(status, fields, hold=hold, hold_outcome=hold_outcome, fault=fault)
 
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "key-state"),
                                      "REBUILD_NEEDS_DIR": str(self.root / "rebuild-needs")}),
