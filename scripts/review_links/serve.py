@@ -3822,17 +3822,26 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 from scripts.review_links.answer_sources import filed_question_row
 
                 members = staff.snapshot()
+                record = update_registration.MissingStaffQuestion.ABSENT
                 if key.startswith("question/"):
                     _, owner, filename = key.split("/", 2)
                     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", owner) or filename != Path(filename).name:
                         return
                     record = update_registration.read_filed_staff_question(
                         staff.StaffId(owner), filename, members, use_default_on_folder_error=True)
-                    if not isinstance(record, update_registration.QuestionRecord):
-                        return
-                else:
-                    root = cast(ReviewLinksServer, self.server).review_cache.root
-                    target = review_items.read_reply_target(root, key, members)
+                if isinstance(record, update_registration.MissingStaffQuestion):
+                    cache = cast(ReviewLinksServer, self.server).review_cache
+                    try:
+                        target = review_items.read_reply_target(cache.root, key, members)
+                    except review_items.ReviewRecordMissing:
+                        snapshot = cache.published()
+                        if not isinstance(snapshot, review_page.ReviewSnapshot):
+                            return
+                        retained = snapshot.records.get(key)
+                        if retained is None or not isinstance(retained.source, review_items.QuestionSource):
+                            return
+                        # The save can still read the exact path on the signed card without the question link.
+                        target = review_items.read_current(cache.root, retained, members)
                     if not isinstance(target.source, review_items.QuestionSource):
                         return
                     record = target.source.record
