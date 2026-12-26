@@ -151,7 +151,7 @@ A second move of the same role has its own line.
 A repeat of a pending request keeps the same line.
 Select **Clear** to remove one finished request from the log.
 Select **Clear all** to remove the finished requests that the window shows.
-The Roles table still shows the current status for each row.
+The **Role profiles** table shows the current status for each row.
 The `profile_publication.peer_timeout_seconds` setting limits the time to read a profile publication from the other listener.
 
 The terminal status table lists the numbered Claude and Codex accounts.

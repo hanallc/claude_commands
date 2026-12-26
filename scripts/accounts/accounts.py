@@ -2289,6 +2289,8 @@ def role_accounts(routes: RoleMap) -> dict[str, dict[str, str]]:
 
 
 class ProfileMoveController(Protocol):
+    def recover_idle_worker_saves(self) -> None: ...
+
     def preview_move(self, scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
                      request_id: str, *, pilot: bool = False, scheduled: bool = False) -> moves.ModelPreview: ...
 
@@ -2462,7 +2464,10 @@ def _queued_profile_receipt(entry: next_moves.ProfileNextMove) -> Path:
 
 def _queued_profile_completed(entry: next_moves.ProfileNextMove) -> bool:
     if entry.registry_host == role_map.ROLE_MAP_HOST:
-        receipt = moves.profile_submission_for_request(entry.controller_request)
+        try:
+            receipt = moves.profile_submission_for_request(entry.controller_request)
+        except (OSError, ValueError, RecursionError):
+            return False
         if receipt is not None and receipt.result:
             return True
     return _queued_profile_receipt(entry).is_file()
@@ -2501,6 +2506,9 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False, detached: 
                              account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
                              ) -> list[str]:
     """Check receipts and select due profile entries."""
+    if not dry_run:
+        controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
+        controller.recover_idle_worker_saves()
     entries = next_moves.read_profile_next_moves()
     lines = [] if dry_run else _complete_queued_profiles(entries)
     if lines:
@@ -2509,13 +2517,18 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False, detached: 
         return lines
     account_config = read_account_settings(account_config)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
-    admitted = {entry.controller_request for entry in entries if next_moves.profile_move_admitted(entry)}
-    pending = [entry for entry in entries if entry.controller_request not in admitted]
+    admitted: dict[str, bool] = {}
+    for entry in entries:
+        try:
+            admitted[entry.controller_request] = next_moves.profile_move_admitted(entry)
+        except (OSError, ValueError, RecursionError) as error:
+            print(f"Cannot read {entry.controller_request}: {error}", file=sys.stderr)
+    pending = [entry for entry in entries if admitted.get(entry.controller_request) is False]
     rows: tuple[StatusRow, ...] = ()
     if any(isinstance(entry.trigger, next_moves.ProfilePercent) for entry in pending):
         rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=account_config).rows
     due = tuple(entry.controller_request for entry in entries if entry.controller_request in admitted
-                or queued_profile_due(entry, now, rows, stale_after=stale_after))
+                and (admitted[entry.controller_request] or queued_profile_due(entry, now, rows, stale_after=stale_after)))
     if dry_run:
         return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in entries
                 if entry.controller_request in due]

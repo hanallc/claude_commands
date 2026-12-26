@@ -2010,6 +2010,10 @@ A model of the other program starts the [program change](shutdown-and-restart.md
 A live worker with no open task changes its account or its program at its next assignment.
 Its open pane takes a new model or effort of the same program at once.
 An account change alone is also saved for a worker that has no open pane.
+The next **Save** checks an interrupted request for an idle worker on either machine. Only natedev also checks on a timer.
+If the check cannot read the staff record, the request stays **Pending** until the next check.
+Recovery starts no worker. It shows **Saved** only for a closed pane with the requested settings for the next task.
+An older request or a change that the check cannot confirm shows “Not moved: The save did not finish. Select Move and save again.”
 For a change that waits, the window does not show **When**.
 Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
 When **Save** is unavailable, the Move window shows the short reason above **Save**.
@@ -2050,7 +2054,7 @@ An account move keeps the profile.
 A new Claude account for a worker role changes the route and clears worker pins as a group move does.
 An idle Codex worker that changes to Claude uses the new route at its next task.
 If you save the same account, idle workers keep their saved accounts.
-A repeat of an interrupted Save can replace an individual choice that you made after the interruption.
+If you repeat an interrupted **Save** for all Claude workers, it can replace a later account choice for one worker.
 A model or effort change saves a named profile.
 A role default change leaves that profile in effect.
 **Remove** deletes the named profile and restores the role default.
@@ -2176,10 +2180,11 @@ If one of these actions or **Clear** of a group's next move fails, the 409 reply
 A refusal, such as no capacity or a move in progress, has no `fault` and sends no report.
 The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
 The **Role moves** window uses the same table and Clear action as **Moves**.
-The move data response includes the log and the member receipts for the Roles table.
+The move data response includes the log and the member receipts for the **Role profiles** table.
 Each file in `profile-move-requests` supplies one log row, even when the request covers several members.
 The log shows pending requests first, then finished requests in reverse order of completion.
-A live session stays pending until the observed account, profile and revision match the receipt.
+A live session stays pending until the observed account, profile and revision match the receipt or the controller reports a failure.
+For an interrupted save on an idle worker, recovery records the result time and keeps the original file time for request order.
 `finish_profile_submission` records `ended_ns` with the result.
 For older results, the log reads the file modification time without changing the file.
 

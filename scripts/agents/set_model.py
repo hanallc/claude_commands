@@ -1776,16 +1776,85 @@ def _move_peer_account(row: staff.StaffRow, record: staff.StaffSnapshot, owner: 
     return _prove_profile_pane(current, _observe([current])[current.id], settings)
 
 
+def _idle_worker_settings(row: staff.StaffRow, record: staff.StaffSnapshot, target: ProfileMoveTarget,
+                          member: ProfileMemberResult) -> bool:
+    from scripts.agents import member_launch
+
+    profile_change = bool(target.model) or target.remove_override
+    if not isinstance(row.role, staff.KnownWorkerRole) or (not profile_change and member.get("native_session") != row.current_session):
+        return False
+    configuration = models_registry.current_launch_snapshot()
+    owner = models_registry.resolve_profile_owner("worker", row.id, record)
+    profile = models_registry.resolve_owned_profile(owner, configuration)
+    if profile_change and ((profile.key == owner.key) == target.remove_override
+            or _profile_values(profile.settings) != member["profile"]):
+        return False
+    launch = member_launch.worker_launch(row.role.value, profile.settings.kind, member=row, configuration=configuration)
+    if not profile_change or target.account and target.account != member.get("actual_account"):
+        return launch.account.label == target.account
+    if not _profile_family_changes(member):
+        member["account"] = launch.account.label
+    return launch.account.label == member["account"]
+
+
+def recover_idle_worker_saves(member_id: str = "", failed_request: str = "") -> None:
+    from scripts.accounts import pane_moves
+    from scripts.herdr import worker_panes
+
+    registry = str(models_registry.registry_path().absolute())
+    seen: set[str] = set()
+    for saved in reversed(tuple(moves.profile_submissions())):
+        if saved.registry != registry or (failed_request and saved.request_id != failed_request):
+            continue
+        try:
+            scope, target = saved.request_target()
+            if scope.role != "worker" or not scope.member or (member_id and scope.member != member_id):
+                continue
+            report = cast(ModelPreview, json.loads(saved.preview))
+            match report:
+                case {"members": [{"owner": str(owner)} as member]} if owner == scope.member:
+                    pass
+                case _:
+                    continue
+            older = scope.member in seen
+            seen.add(scope.member)
+            if saved.result or moves.profile_submission_is_running(saved):
+                continue
+            identity = staff.StaffId(scope.member)
+            with worker_panes.worker_id_lock(identity):
+                record = staff.initial_snapshot()
+                row = record.by_id(identity)
+                if (row is None or not moves.is_profile_member(row, "worker") or staff.must_stay_stopped(row)
+                        or not pane_moves.program_changes_at_next_task(row, record)):
+                    continue
+                matches = False
+                parent = record.parent_of(row)
+                if not older and not failed_request and parent and _local_member(row, record):
+                    try:
+                        if isinstance(worker_panes.observe_worker(parent.id, row, record), worker_panes.ClosedWorker):
+                            matches = _idle_worker_settings(row, record, target, member)
+                    except (OSError, ValueError, RuntimeError, staff.StaffRefused, subprocess.SubprocessError) as error:
+                        print(f"Cannot confirm the settings of {row.id}: {error}", file=sys.stderr)
+                status, reason = "scheduled", ""
+                if not matches:
+                    status, reason = "rolled back", "The save did not finish. Select Move and save again."
+                    member["short_reason"] = reason
+                member.update(operation_id=saved.operation_id, status=status, reason=reason)
+                report.update(operation_id=saved.operation_id, status=status, reason=reason,
+                              account=member["account"], exit_code=int(not matches))
+                moves.finish_profile_submission(saved, json.dumps(report, sort_keys=True), interrupted=True)
+        except BlockingIOError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+                staff.StaffRefused, subprocess.SubprocessError) as error:
+            print(f"Cannot end worker move {saved.request_id}: {error}", file=sys.stderr)
+
+
 def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScope,
-                        target: ProfileMoveTarget) -> ProfileMoveResult:
+                        target: ProfileMoveTarget, inputs: str, saved: moves.ProfileSubmission | None) -> ProfileMoveResult:
     from scripts.accounts import pane_moves
     from scripts.agents import stop_results
 
-    inputs = profile_submission_inputs(scope, target)
-    saved = moves.read_profile_submission(request_id, inputs, preview_id)
-    if saved is not None and saved.result:
-        result = cast(ModelPreview, json.loads(saved.result))
-        return ProfileMoveResult(result, result.get("exit_code", 0))
     preview = _preview_account_move(scope, target, request_id) if saved is None else cast(ModelPreview, json.loads(saved.preview))
     if preview["preview_id"] != preview_id:
         raise ValueError("the preview is stale or belongs to a different request")
@@ -2453,17 +2522,49 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     """Apply the bound submission or return its saved terminal result."""
     if not preview_id or not request_id:
         raise ValueError("a preview ID and a request ID are required")
-    if not target.model and target.account and not target.remove_override:
-        return _apply_account_move(preview_id, request_id, scope, target)
-    pilot_role = pilot and not scope.member
-    if pilot_role and _is_live_role(scope):
+    account_only = not target.model and bool(target.account) and not target.remove_override
+    if not account_only and pilot and _is_live_role(scope):
         return _apply_role_move(preview_id, request_id, scope, target, digest=digest, family=family, admission=admission)
     inputs = profile_submission_inputs(scope, target)
-    saved = moves.read_profile_submission(request_id, inputs, preview_id, digest=digest)
-    if saved is not None and saved.result:
-        result = cast(ModelPreview, json.loads(saved.result))
+    saved = moves.read_profile_submission(request_id, inputs, preview_id, digest=digest and not account_only)
+    worker = scope.member if scope.role == "worker" else ""
+    if worker and saved is None:
+        recover_idle_worker_saves(worker)
+    if worker and account_only and saved and saved.progress and not saved.result:
+        progress = cast(dict[str, dict[str, str]], json.loads(saved.progress))
+        if progress.get(worker, {}).get("status") == "scheduled":
+            recover_idle_worker_saves(worker)
+            saved = moves.read_profile_submission(request_id, inputs, preview_id)
+            if not saved or not saved.result:
+                raise ValueError("the profile move request is in progress")
+    if saved is None or not saved.result:
+        try:
+            if account_only:
+                outcome = _apply_account_move(preview_id, request_id, scope, target, inputs, saved)
+            else:
+                outcome = _apply_profile_move(preview_id, request_id, scope, target, inputs, saved, digest, family, pilot, admission)
+            if not worker or saved is None or outcome.report.get("status") != "pending":
+                return outcome
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            if not worker or saved is None:
+                raise
+            outcome = error
+        recover_idle_worker_saves(worker, request_id)
+        saved = moves.profile_submission_for_request(request_id)
+        if not saved or not saved.result:
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+    result = cast(ModelPreview, json.loads(saved.result))
+    if not account_only:
         _finish_group_profile_switch(scope, result, saved)
-        return ProfileMoveResult(result, result.get("exit_code", 0))
+    return ProfileMoveResult(result, result.get("exit_code", 0))
+
+
+def _apply_profile_move(preview_id: str, request_id: str, scope: ProfileMoveScope, target: ProfileMoveTarget,
+                        inputs: str, saved: moves.ProfileSubmission | None, digest: bool, family: str, pilot: bool,
+                        admission: AbstractContextManager[None] | None) -> ProfileMoveResult:
+    pilot_role = pilot and not scope.member
     original = cast(ModelPreview, json.loads(saved.preview)) if saved is not None else None
     if original is not None and not target.effort and not target.remove_override:
         target = replace(target, effort=original["profile"]["effort"])
