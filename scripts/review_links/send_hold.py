@@ -751,10 +751,14 @@ class Holds:
         saved = self._existing(hold_id)
         return not isinstance(saved, NoHold) and saved["state"] != "closing"
 
-    def damaged_hold(self, hold_id: str) -> bool:
-        """Use the damage status from the last hold read."""
+    def reported_damage(self, hold_id: str) -> bool:
+        """Use the last read to skip the receipt check for ordinary presses."""
         with self._damage_lock:
-            return self._file(hold_id) in self._damaged
+            return self._file(hold_id) in self._damaged or self._refusals / f"{hold_id}.json" in self._damaged
+
+    def damaged_hold(self, hold_id: str) -> bool:
+        """Check the current file, including a refusal that takes precedence."""
+        return self._existing(hold_id) is NoHold.DAMAGED
 
     def knows_hold(self, hold_id: str) -> bool:
         """Check if this server has the hold, also while its first write or its join still runs."""

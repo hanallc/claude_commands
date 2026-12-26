@@ -5579,8 +5579,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                  ReviewSaveAttemptState.MISSING) and self.list_mark_read_saved(server, source, words):
                     outcome = SavedReviewAttempt(True)
             elif (outcome is ReviewSaveAttemptState.PENDING
-                  and isinstance(interrupted := server.review_attempts.interrupted(attempt), InterruptedReviewSave)):
-                outcome = self.recover_review(server, key, words, interrupted, attempt)
+                  and isinstance(interrupted := server.review_attempts.interrupted(attempt), InterruptedReviewSave)
+                  and isinstance(saved := self.recover_review(server, key, words, interrupted, attempt), SavedReviewAttempt)):
+                outcome = saved
+                server.review_attempts.finish(attempt, outcome)
         except (OSError, ValueError) as error:
             print(f"review-links Review save outcome: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The save outcome is unavailable."})
@@ -5611,44 +5613,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def recover_review(self, server: ReviewLinksServer, key: str, words: str,
                        interrupted: InterruptedReviewSave, attempt: str
                        ) -> SavedReviewAttempt | Literal[ReviewSaveAttemptState.PENDING]:
-        if review_items.moved_change(key):
-            request = (interrupted.hold_id if isinstance(interrupted.hold_id, str)
-                       else server.review_attempts.original_request(attempt))
-            decide = cast(Callable[[Path, str, dict[str, str], str, str, str, float], moved_saves.Decision],
-                          import_module("scripts.review_links.save_receipts").decide)
-            result = decide(server.review_cache.root, review_page.PAGE_PATH, {"feedback": words}, key, request, attempt, 0)
-            if not isinstance(result.receipt, send_hold.Done):
-                return ReviewSaveAttemptState.PENDING
-            url = str(result.receipt.response.get("studio_url", ""))
-        elif self.review_save_logged(server, key, words, interrupted.since):
-            url = ""
-        else:
+        if not review_items.moved_change(key):
+            if self.review_save_logged(server, key, words, interrupted.since):
+                return SavedReviewAttempt(bool(words.strip()), interrupted.hold_id)
             return ReviewSaveAttemptState.PENDING
-        saved = SavedReviewAttempt(bool(words.strip()), interrupted.hold_id, studio_url=url)
-        server.review_attempts.finish(attempt, saved)
-        return saved
-
-    def recover_damaged_hold(self, server: ReviewLinksServer, path: str, body: bytes, hold: str, attempt: str) -> None:
-        """Check the saved action without adding the press to the queue."""
-        try:
-            interrupted = server.review_attempts.interrupted(attempt)
-            if not isinstance(interrupted, InterruptedReviewSave) or interrupted.hold_id != hold:
-                return
-            form = list_page.split_answer_read(body)[0].decode("utf-8")
-            if path in CARD_SAVE_PATHS:
-                fields = review_page.review_fields(form)
-                if self.signed_review_save(fields):
-                    _ = self.recover_review(server, fields["row"][0], fields["feedback"][0], interrupted, attempt)
-            elif path in LIST_ACTION_PATHS:
-                fields = parse_qs(form, keep_blank_values=True)
-                if fields.get("action") != ["read"]:
-                    return
-                fields.setdefault("request", [send_hold.action_id(hold)])
-                address = list_page.ListActionRequest.read(server.root, fields)
-                if self.list_mark_read_saved(server, address, fields.get("words", [""])[0]):
-                    server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold))
-        except (OSError, ValueError) as error:
-            print(f"review-links damaged hold {hold}: {error}", file=sys.stderr)
+        request = (interrupted.hold_id if isinstance(interrupted.hold_id, str)
+                   else server.review_attempts.original_request(attempt))
+        decide = cast(Callable[[Path, str, dict[str, str], str, str, str, float], moved_saves.Decision],
+                      import_module("scripts.review_links.save_receipts").decide)
+        result = decide(server.review_cache.root, review_page.PAGE_PATH, {"feedback": words}, key, request, attempt, 0)
+        if isinstance(result.receipt, send_hold.Done):
+            return SavedReviewAttempt(bool(words.strip()), interrupted.hold_id,
+                                      studio_url=str(result.receipt.response.get("studio_url", "")))
+        return ReviewSaveAttemptState.PENDING
 
     @staticmethod
     def review_save_logged(server: ReviewLinksServer, key: str, words: str, since: datetime) -> bool:
@@ -8084,7 +8061,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body += b'&failure_attempt=' + review_attempt.encode('ascii')
 
         def submit(hold_id: str) -> send_hold.HeldFields:
-            headers = dict(self.headers.items())
             # Only a matching active removal needs a join. Replay handles invalid words.
             accepted = signature is ListSignature.CHECKED
             if accepted and picture_delete and server.send_holds.picture_deletes():
@@ -8123,8 +8099,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         if request_id and server.send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
                             self.confirmed_reply(key)
                             return
-                        if review_attempt and server.send_holds.damaged_hold(key):
-                            self.recover_damaged_hold(server, route.path, body, key, review_attempt)
+                        headers = dict(self.headers.items())
+                        if review_attempt and server.send_holds.reported_damage(key):
+                            server.send_holds.recover_damaged_hold(route.path, headers, body, key, review_attempt)
                         with server.review_attempts.processing(review_attempt, admitting_hold=True) as admission:
                             if admission is not ReviewSaveAdmission.ACCEPTED:
                                 self.review_attempt_reply(admission, hold_admission=True)
@@ -8346,9 +8323,10 @@ class StudioSendHolds(send_hold.Holds):
         # The receipt reader uses the server's Review attempt types.
         read = cast(send_hold.Check, import_module("scripts.review_links.save_receipts").check)
 
-        def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -> send_hold.Receipt:
+        def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str,
+                  admission_attempt: str = "") -> send_hold.Receipt:
             receipt = read(path, headers, list_page.split_answer_read(body)[0], request_id)
-            if isinstance(receipt, send_hold.Partly) and receipt.missing == "not-applied":
+            if not admission_attempt and isinstance(receipt, send_hold.Partly) and receipt.missing == "not-applied":
                 note = unapplied_saves.find(folder.parent, request_id)
                 if not isinstance(note, unapplied_saves.Note):
                     raise OSError("The stored note is unavailable.")
@@ -8358,7 +8336,7 @@ class StudioSendHolds(send_hold.Holds):
                 except ValueError as error:
                     raise send_hold.MessagePending("The producer message is pending.") from error
                 receipt = send_hold.Done(note.reply(), kept=True)
-            if not isinstance(receipt, send_hold.Done):
+            if not isinstance(receipt, send_hold.Done) or admission_attempt and receipt.status >= 400:
                 return receipt
             route = urlsplit(path).path
             saved_read = route in LIST_ACTION_PATHS and receipt.response.get("state") == "read"
@@ -8368,9 +8346,12 @@ class StudioSendHolds(send_hold.Holds):
                 fields = parse_qs(body.decode("utf-8", errors="replace"))
                 attempt = fields.get("failure_attempt", [attempt])[0]
                 if (re.fullmatch(r"[0-9a-f]{32}", attempt)
+                        and (not admission_attempt or attempt == admission_attempt)
                         and (receipt.kept or saved_read or moved_card(fields.get("row", [""])[0]))):
                     records.recover_kept(attempt, receipt.response.get("words_saved") is True,
                                          str(receipt.response.get("studio_url", "")))
+            if admission_attempt:
+                return receipt
             if route in CARD_SAVE_PATHS or route in LIST_ACTION_PATHS or route in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
                 try:
                     answer_read = list_page.recover_answer_read(folder.parent, route, body, receipt.status, receipt.response)
@@ -8385,6 +8366,18 @@ class StudioSendHolds(send_hold.Holds):
                          other_paths=OUTSIDE_LIST, check=check, picture_receipt=self.picture_batch)
         self._held_unlinks: dict[str, HeldSequenceUnlink] = {}
         self.admission_lock: threading.Lock = threading.Lock()
+        self._attempts: ReviewSaveAttempts = records
+        self._check_receipt: Callable[[str, Mapping[str, str], bytes, str, str], send_hold.Receipt] = check
+
+    def recover_damaged_hold(self, path: str, headers: Mapping[str, str], body: bytes, hold: str, attempt: str) -> None:
+        """Confirm a saved press without sending a message or starting an action."""
+        try:
+            interrupted = self._attempts.interrupted(attempt)
+            if isinstance(interrupted, InterruptedReviewSave) and interrupted.hold_id == hold and self.damaged_hold(hold):
+                _ = self._check_receipt(path, headers, body, hold, attempt)
+        except Exception as error:
+            # A read or form error leaves the started receipt pending.
+            print(f"review-links damaged hold {hold}: {error}", file=sys.stderr)
 
     def picture_batch(self, count: str, saved: send_hold.PendingFile, response: send_hold.HeldResponse) -> send_hold.PictureBatch:
         return picture_saves.batch(self._folder.parent, count, saved, response)

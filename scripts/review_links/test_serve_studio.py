@@ -4447,13 +4447,13 @@ return [new URL(location.href).searchParams.get('page'),
         missing = {path(attempt) for attempt in ended[1:]}
         sweep(stays - {path(active)} | missing)
 
-    def interrupt_review_hold(self, form: str) -> dict[str, str]:
+    def interrupt_review_hold(self, form: str, path: str = review_page.PAGE_PATH) -> dict[str, str]:
         hold, attempt = send_hold.new_hold_id(), uuid4().hex
         headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: attempt,
                    "Content-Type": "application/x-www-form-urlencoded"}
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
         with self.list_stop():
-            status, _, reply = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
+            status, _, reply = self.held_http("POST", path, form.encode(), headers=headers)
             self.assertEqual((status, reply.get("hold")), (202, hold))
             self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         self.assertEqual(self.server.review_attempts.start_save(attempt), hold)
@@ -4470,10 +4470,29 @@ return [new URL(location.href).searchParams.get('page'),
         restarted.recover()
         return restarted
 
+    def test_damaged_hold_recovers_list_mark_read_after_restart(self) -> None:
+        keeper, _, item, _, _ = self.go_fixture()
+        self.answer_list_question(keeper, item.id, "The menu is ready.")
+        signed = list_page.signed_tag_request(self.root, keeper.id, item.id)
+        form = urlencode({"keeper": keeper.id, "id": item.id, "action": "read", "words": "", "until": "", **signed})
+        headers = self.interrupt_review_hold(form, studio_page.PAGE_PATH)
+        hold = headers[send_hold.REQUEST_HEADER]
+        saved = the_list.mark_read(keeper.id, item.id, source=list_records.PAGE_SOURCE,
+                                   page_request=list_records.PageRequest(signed["request"], "read", ""))
+        restarted = self.restart_with_damaged_hold(hold)
+        with patch.object(restarted, "hold", wraps=restarted.hold) as submit:
+            self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, form.encode(), headers=headers),
+                             (200, "", {"outcome": "saved", "words_saved": True, "hold": hold}))
+            submit.assert_not_called()
+        attempt = headers[review_page.SAVE_ATTEMPT_HEADER]
+        self.assertEqual(self.server.review_attempts.outcome(attempt, self.server.delivery_status),
+                         serve.SavedReviewAttempt(True, hold))
+        self.assertEqual(list_records.load(keeper.id, item.id), saved)
+
     def test_damaged_mark_read_keeps_draft_words_and_allows_the_next_press(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         key = case.change_with_unread_answer()
-        words = "Keep these unsent words."
+        words = "read"
         snapshot, _ = cache.publish_record(cache.get(), key)
         form = case.card_body(snapshot, key, "read", words)
         headers = self.interrupt_review_hold(form)
@@ -4513,7 +4532,7 @@ return [new URL(location.href).searchParams.get('page'),
         restarted = self.restart_with_damaged_hold(hold)
         receipt = self.server.review_attempts.folder / hold[:2] / f"{hold}.json"
         before = receipt.read_bytes()
-        with (patch.object(review_items, "records_by_key", side_effect=OSError("Cannot read the log.")) as read,
+        with (patch.object(unapplied_saves, "find", side_effect=OSError("Cannot read the receipt.")) as read,
               patch.object(restarted, "hold", wraps=restarted.hold) as submit):
             self.assertEqual(self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers),
                              (202, "held", {"hold": hold, "seconds": 0}))
