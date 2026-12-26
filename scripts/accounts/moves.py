@@ -4131,10 +4131,10 @@ def queue_hand_move(identity: str, request_id: str, owner: ClaimOwner, *,
         return retry
 
 
-def move_holds_session(identity: str) -> bool:
+def move_holds_session(identity: str, *, except_request: str | None = None) -> bool:
     """Read live claims and hand moves without changing the queue."""
     claim = read_latest_request(identity)
-    return ((isinstance(claim, LatestMoveRequest) and claim_is_live(claim))
+    return ((isinstance(claim, LatestMoveRequest) and claim.request_id != except_request and claim_is_live(claim))
             or hand_move_ahead(identity, "") is not None)
 
 

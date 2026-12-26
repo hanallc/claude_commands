@@ -20,7 +20,7 @@ from datetime import datetime
 
 from scripts.accounts import accounts, move_faults, moves, refusal_watch
 from scripts.accounts.move_test_support import MoveWorld
-from scripts.agents import shutdown_record, stop_resume
+from scripts.agents import inventory, pane_record, shutdown_record, stop_resume
 from scripts.message import sessions
 from scripts.lib import unit_runs
 from scripts.lib.fork_test_support import ForkChildren
@@ -188,6 +188,75 @@ print("released", flush=True)
             held = next(row for row in progress.members if row.member.reference == first.session_id)
             self.assertEqual(held.waited_for, "the check of the session tabs")
             self.assertEqual((first.account, second.account), ("claude1", "claude1"))
+
+    def assert_repeated_fault(self, world: MoveWorld, sender: Mock, names: tuple[str, ...], cause: str) -> None:
+        sender.assert_called_once()
+        fault, key = cast(tuple[move_faults.MoveFault, str], sender.call_args.args)
+        self.assertEqual((fault.group, fault.sessions, fault.cause), ("units", names, cause))
+        self.assertEqual(fault.action, "")
+        world.advance(120)
+        lines = world.watch()
+        self.assertGreater(sender.call_count, 1, lines)
+        self.assertEqual({call.args[1] for call in sender.call_args_list}, {key})
+
+    def test_several_live_processes_send_one_move_fault(self) -> None:
+        with MoveWorld() as world, patch.object(move_faults, "send", return_value=True) as sender:
+            dec16_world(world, 2)
+            first, second = world.sessions.values()
+            live = [inventory.ListedSession(first.session_id, pid, "fixture", first.name, "unit",
+                                            Path.home() / ".claude5", "", "", "") for pid in (first.pid, 998072)]
+            with patch.object(inventory, "listing", return_value=live):
+                self.scheduled_move(world)
+                _ = self.assert_ended(world, 1, 2)
+                self.assertEqual(second.account, "claude1")
+                self.assert_repeated_fault(world, sender, (first.name,), "session has several live processes")
+
+    def test_unreadable_move_records_send_one_move_fault_for_all_members(self) -> None:
+        with MoveWorld() as world, patch.object(move_faults, "send", return_value=True) as sender:
+            dec16_world(world, 2)
+            with patch.object(pane_record, "read_strict", side_effect=ValueError("record unreadable")):
+                self.scheduled_move(world)
+                _ = self.assert_ended(world, 0, 2)
+                sender.assert_called_once()
+                scheduled = sender.call_args
+                rows = tuple(replace(row, id=staff.StaffId(str(uuid4()))) for row in staff.snapshot().rows)
+                sender.reset_mock()
+                with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
+                      patch.object(accounts, "check_group_admission", side_effect=TimeoutError("check failed")),
+                      redirect_stderr(io.StringIO()) as errors):
+                    _ = accounts.move_sessions(tuple(row.id for row in rows), "claude1", why="weekly limit",
+                                               staff_members=rows, intent=moves.SelectedGroupMove("units", uuid4().hex))
+                self.assertIn("shutdown: could not report pending moves: check failed", errors.getvalue())
+                self.assertEqual(sender.call_args, scheduled)
+                self.assert_repeated_fault(world, sender, ("unit0", "unit1"), "record unreadable")
+
+    def test_an_unreadable_pane_record_omits_a_member_another_move_owns(self) -> None:
+        with MoveWorld() as world, patch.object(move_faults, "send", return_value=True) as sender:
+            dec16_world(world, 2)
+            first, second = world.sessions.values()
+            claim = moves.LatestMoveRequest(uuid4().hex, "claude2", owner=moves.own_claim_owner())
+            moves.write_latest_request(first.session_id, claim, name=first.name)
+            moves.write_latest_request(second.session_id, replace(claim, request_id=uuid4().hex, owner=None), name=second.name)
+            self.assertTrue(moves.move_holds_session(first.session_id))
+            self.assertFalse(moves.move_holds_session(second.session_id))
+            with patch.object(pane_record, "read_strict", side_effect=ValueError("record unreadable")):
+                self.scheduled_move(world)
+                sender.assert_called_once()
+                self.assertEqual(cast(move_faults.MoveFault, sender.call_args.args[0]).sessions, (second.name,))
+                sender.reset_mock()
+                request = stop_resume.DetachedHandMoveRequest(claim.request_id, frozenset(), deadline=60)
+                results = stop_resume.move_sessions([first.session_id], "claude2", why="move", request=request, user_command=True)
+                self.assertEqual(results, [stop_resume.StopFailed(first.session_id, "record unreadable")])
+            sender.assert_called_once()
+            self.assertEqual(cast(move_faults.MoveFault, sender.call_args.args[0]).sessions, (first.name,))
+
+    def test_a_replaced_selection_sends_no_move_fault_for_an_unreadable_record(self) -> None:
+        with MoveWorld() as world, patch.object(move_faults, "send", return_value=True) as sender:
+            dec16_world(world, 2)
+            with patch.object(pane_record, "read_strict", side_effect=ValueError("record unreadable")):
+                _ = accounts.move_sessions(tuple(world.sessions), "claude1", why="weekly limit", cause="auto",
+                                           intent=moves.SelectedGroupMove("units", uuid4().hex, uuid4().hex))
+            sender.assert_not_called()
 
     def test_scheduled_failures_before_and_after_a_wait_each_reach_the_move_faults_duty_once(self) -> None:
         with MoveWorld() as world, ExitStack() as holder:

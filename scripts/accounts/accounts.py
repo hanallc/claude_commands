@@ -2979,20 +2979,20 @@ def check_remote_group_admission(intent: moves.SelectedGroupMove, batch_id: str)
         raise moves.GroupAdmissionClosed(response)
 
 
+def check_group_admission(intent: moves.SelectedGroupMove, batch_id: str) -> None:
+    if role_map.is_role_map_host():
+        _check_group_admission(intent.group, batch_id, intent.selection_id)
+    else:
+        check_remote_group_admission(intent, batch_id)
+
+
 @contextmanager
 def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str, *,
                            on_lock: Callable[[], None] = lambda: None) -> Generator[None]:
     """Check admission with the member's row locked."""
-    selection = intent.selection_id
-    if role_map.is_role_map_host():
-        with moves.group_signal_fence(intent.group):
-            on_lock()
-            _check_group_admission(intent.group, batch_id, selection)
-            yield
-        return
     with moves.group_signal_fence(intent.group):
         on_lock()
-        check_remote_group_admission(intent, batch_id)
+        check_group_admission(intent, batch_id)
         yield
 
 
@@ -5005,6 +5005,9 @@ def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, targe
     return SessionMoveRefused(row.id, result.reason)
 
 
+SEVERAL_LIVE_PROCESSES = "session has several live processes"
+
+
 def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.MoveCause = "by hand", live: Sequence[ListedSession] | None = None, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
                   intent: moves.FollowGroupAccount | moves.ExplicitMoveTarget =
                   moves.ExplicitMoveTarget.REQUESTED_ACCOUNT,
@@ -5056,7 +5059,7 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
         conversation = conversations.get(identity, identity)
         matches = [item for item in live if item.session_id == conversation]
         if len(matches) > 1:
-            refused[identity] = SessionMoveRefused(identity, "session has several live processes")
+            refused[identity] = SessionMoveRefused(identity, SEVERAL_LIVE_PROCESSES)
         else:
             eligible.append(identity)
             if matches:

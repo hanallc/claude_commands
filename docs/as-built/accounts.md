@@ -697,7 +697,10 @@ It checks again with the current time before it writes the new selection and rem
 If no destination is ready, the watcher keeps the entry queued and sends alert 82 when the reason changes. A newer reading time or quota reset time of a destination is the same reason.
 Alert 82 is one urgent message to the holder of the `move-faults` duty. With no holder, the console owner gets it.
 It names the group, the account to leave, the next account, the sessions on the account and the cause.
-It names the sessions only if the pass has read them.
+If several live processes use one session, alert 82 names that session.
+If the mover cannot read the pane or staff record, the alert lists each affected member by name or ID.
+If the sender cannot find a recipient after a staff read fails, it logs the error without sending a phone message.
+A user stop or a newer move cancels the alert. The mover omits members that another live move owns.
 A refused group with no destination sends the same alert.
 The account to leave, the group selection and the refused windows identify that fault. A changed use number does not send it again.
 With a test role set, only test staff can get alert 82.

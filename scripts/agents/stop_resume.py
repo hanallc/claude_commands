@@ -1506,6 +1506,7 @@ class MoveBatch:
     initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
     recovering: set[str] = field(default_factory=set)
     alerted: set[str] = field(default_factory=set)
+    failed_before_claim: dict[str, str] = field(default_factory=dict)
     trust_failures: dict[Path, dict[str, str]] = field(default_factory=dict)
     launch_entries: Mapping[str, pane_record.PaneLaunch] = field(default_factory=dict[str, pane_record.PaneLaunch])
     source_accounts: dict[str, str] = field(default_factory=dict)
@@ -6619,6 +6620,13 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
     from scripts.accounts import move_faults
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
+    if batch.failed_before_claim and isinstance(batch.intent, moves.SelectedGroupMove):
+        try:
+            accounts.check_group_admission(batch.intent, batch.request_id)
+        except moves.GroupAdmissionClosed:
+            return
+        except Exception as error:
+            print(f"shutdown: could not report pending moves: {error}", file=sys.stderr)
     pending: dict[str, str] = {}
     tests: dict[str, str] = {}
     for session, result in batch.results.copy().items():
@@ -6629,22 +6637,31 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
         if session in batch.recovering:
             continue
         member = batch.members[session]
-        identity = batch.native_sessions.get(session)
+        identity = batch.native_sessions.get(session, batch.failed_before_claim.get(session))
         if identity is None or member.reference in probes or identity in probes or session in probes:
             continue
         try:
-            current = moves.read_latest_request(identity)
-        except (OSError, ValueError):
-            continue
-        if isinstance(current, moves.LatestMoveRequest) and current.request_id == batch.request_id:
-            test = member.test_member or is_test_role(member.name.rsplit("/", 1)[-1])
-            (tests if test else pending)[session] = member.name or "unnamed session"
-    machine = remote.local_machine()
+            if session in batch.failed_before_claim:
+                if moves.move_holds_session(identity, except_request=batch.request_id):
+                    continue
+            else:
+                current = moves.read_latest_request(identity)
+                if not isinstance(current, moves.LatestMoveRequest) or current.request_id != batch.request_id:
+                    continue
+        except (OSError, ValueError) as error:
+            if session not in batch.failed_before_claim:
+                continue
+            print(f"shutdown: could not report pending moves: {error}", file=sys.stderr)
+        test = member.test_member or is_test_role(member.name.rsplit("/", 1)[-1])
+        fallback = session if session in batch.failed_before_claim else "unnamed session"
+        (tests if test else pending)[session] = member.name or fallback
+    retry = f"Retry pending moves on {remote.local_machine()} with `{moves.RETRY_COMMAND}`."
     group = batch.intent.group if isinstance(batch.intent, moves.FollowGroupAccount) else ""
     destination = f"for {group}" if group else f"to {batch.target}"
     if tests:
-        text = (f"These test sessions did not finish their move {destination}: {', '.join(tests.values())}. "
-                + f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.")
+        text = f"These test sessions did not finish their move {destination}: {', '.join(tests.values())}."
+        if tests.keys() - batch.failed_before_claim.keys():
+            text += f" {retry}"
         members = sha256("\0".join(sorted(tests)).encode()).hexdigest()
         if _send_test_notice(text, f"account-move:{batch.request_id}:{members}"):
             batch.alerted.update(tests)
@@ -6659,12 +6676,13 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
              "; ".join(f"{', '.join(names)}: {reason}" for reason, names in known.items()))
     fault = move_faults.MoveFault(
         "these sessions did not finish their move.", cause,
-        f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.", group=group,
+        retry if pending.keys() - batch.failed_before_claim.keys() else "", group=group,
         accounts_to_leave=tuple(sorted({label for session in pending if (label := batch.source_accounts.get(session))})),
         next_account=batch.target, sessions=tuple(name for _session, name in ordered))
     # A later failure in the same move needs its own repeat window. The batch ID stays out of the key:
     # each automatic retry in refusal_watch._complete_groups makes a new batch.
-    members = sha256("\0".join((*sorted(pending), *sorted(causes))).encode()).hexdigest()
+    identities = sorted(batch.native_sessions.get(session, batch.failed_before_claim.get(session, session)) for session in pending)
+    members = sha256("\0".join((*identities, *sorted(causes))).encode()).hexdigest()
     if move_faults.send(fault, f"account-move:{group}:{batch.target}:{members}"):
         batch.alerted.update(pending)
 
@@ -6713,6 +6731,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         batch.request_id = request.request_id
     elif isinstance(intent, moves.SelectedGroupMove) and intent.initial_batch:
         batch.request_id = intent.initial_batch
+    record = staff.StaffSnapshot(())
     try:
         record = staff.initial_snapshot()
         fixed_members: Collection[staff.StaffId | str] = staff_members
@@ -6746,6 +6765,9 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             _ = members.setdefault(primary, member)
             if session in refused_members:
                 batch.results[primary] = StopFailed(session, refused_members[session])
+                if refused_members[session] == accounts.SEVERAL_LIVE_PROCESSES:
+                    row = member.staff_row(record)
+                    batch.failed_before_claim[primary] = str(row.current_session) if row else member.reference
             if label := source_accounts.get(session):
                 _ = sources.setdefault(primary, label)
         selected = list(members)
@@ -6765,11 +6787,15 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
                     continue
             results.append(StopFailed(session, str(error)))
         for session in selected:
-            _ = members.setdefault(session, ResolvedMoveMember(pane_launch.NativeLaunchReference(session), ""))
-        _begin_move_progress(batch, staff.StaffSnapshot(()), {}, cause, why)
+            member = members[session] = _batch_member(session, record, {})
+            row = member.staff_row(record)
+            batch.failed_before_claim[session] = str(row.current_session) if row else member.reference
+        _begin_move_progress(batch, record, {}, cause, why)
         for session, result in zip(selected, results):
+            batch.results[session] = result
             _write_move_progress(batch, session, result)
         _publish_batch_progress(batch, ended=True)
+        _try_pending_alert(batch, batch.launch_entries)
         return results
     if batch.preparation is not None and len(batch.results) < len(selected):
         batch.preparation = batch.preparation.admitted()
@@ -6823,7 +6849,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             batch.worker_reads.finished = True
             batch.worker_reads = None
         _move_batch.reset(token)
-        if entries or batch.native_sessions:
+        if entries or batch.native_sessions or batch.failed_before_claim:
             _try_pending_alert(batch, entries)
 
 
