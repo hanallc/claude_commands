@@ -853,11 +853,11 @@ class Holds:
                     continue
                 if request not in save_log.sends(self._folder.parent, named):
                     continue
-                # The hold file can show a refusal before the log records it.
+                # The hold file can show an undo or a refusal before the log records it.
                 saved = self._existing(request)
                 if isinstance(saved, NoHold):
                     return request
-                if saved.get("digest") == digest:
+                if saved["state"] == "undone" or saved.get("digest") == digest:
                     continue
                 if saved["state"] == "released" and saved["status"] >= 400 and not saved.get("kept"):
                     # Only the log identifies words that rule 3 kept in older files.

@@ -1346,13 +1346,15 @@ holds.result("f"*24, wait=10)
     def test_the_last_send_uses_the_release_before_the_log_records_it(self) -> None:
         body = b"image=abc123def456&action="
         record = save_log.record
-        for direct in (False, True):
+        for mode in ("timer", "direct", "undo"):
             cases = [(200, False), (409, False), (409, True)]
-            if direct:
+            if mode == "direct":
                 cases.append((503, False))
+            elif mode == "undo":
+                cases = [(200, False)]
             for status, kept in cases:
-                with self.subTest(direct=direct, status=status, kept=kept):
-                    folder = self.folder / f"{direct}-{status}-{kept}" / send_hold.HOLD_FOLDER
+                with self.subTest(mode=mode, status=status, kept=kept):
+                    folder = self.folder / f"{mode}-{status}-{kept}" / send_hold.HOLD_FOLDER
                     outcome = HeldResponse(status, "text/plain", b"", kept=kept)
                     holds = Holds(folder, lambda path, headers, data: outcome)
                     self.addCleanup(holds.stop_if_idle)
@@ -1366,7 +1368,7 @@ holds.result("f"*24, wait=10)
                         record(parent, key, target, state, due, reply=reply)
 
                     with patch.object(save_log, "record", before_record):
-                        if direct:
+                        if mode == "direct":
                             with holds.direct("/images", {}, body + b"delete", request) as action:
                                 assert isinstance(action, send_hold.DirectSave)
                                 if status == 503:
@@ -1374,7 +1376,12 @@ holds.result("f"*24, wait=10)
                                 action.result = outcome
                         else:
                             with patch.object(threading.Timer, "start"):
-                                _ = holds.hold("/images", {}, body + b"delete", 0, request_id=request)
+                                seconds = 60 if mode == "undo" else 0
+                                _ = holds.hold("/images", {}, body + b"delete", seconds, request_id=request)
+                            if mode == "undo":
+                                self.assertIs(holds.undo(request), UndoResult.UNDONE)
+                                self.assertEqual(observed, [""])
+                                continue
                             holds._release_admitted(request)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(observed, [request if status == 200 or kept else ""])
                     if kept:
