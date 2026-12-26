@@ -892,7 +892,15 @@ def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
     """Keep a checkout with uncommitted changes and list them on one line."""
     options = ("--untracked-files=all",) if all_untracked else ()
     dirty = git(path, "status", "--porcelain", *options).stdout
-    return Kept(path, "dirty worktree: " + " ".join(dirty.splitlines())) if dirty else Clean()
+    if dirty:
+        return Kept(path, "dirty worktree: " + " ".join(dirty.splitlines()))
+    files = git(path, "ls-files", "-v", "-z").stdout
+    registration = os.open(git_files.at(path).git_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        reason = checkout_safety.hidden_work_reason(os.fsencode(files), registration)
+    finally:
+        os.close(registration)
+    return Kept(path, "dirty worktree: " + reason) if reason else Clean()
 
 
 def origin_cleanup_tip(repo: Path, branch: str | land_main.RemoteDefaultBranch) -> land_main.AdvertisedBranchTip:
