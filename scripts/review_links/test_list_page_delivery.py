@@ -4592,10 +4592,17 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_keeps_an_edit_on_either_side_of_a_refusal(self) -> None:
-        for pending in (False, True):
-            with self.subTest(pending=pending), self.studio_review_server() as origin:
+        original = "The last choice is still missing."
+        newer = "The footer is missing."
+        for pending, edit, expected in ((False, newer, newer), (True, newer, newer + "\n\n" + original), (True, original, original)):
+            with self.subTest(pending=pending, edit=edit), self.studio_review_server() as origin:
                 item = self.file_repaired_report("Fix the menu")
                 self.open_not_fixed_probe(origin, item)
+                if edit == original:
+                    self.studio_review_check(r"""
+ repairForm().elements.words.value+='\n';
+ repairForm().elements.words.dispatchEvent(new Event('input'));
+""")
                 browser = self.chrome()
                 added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
 const readRepair=window.fetch;
@@ -4612,13 +4619,12 @@ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='
                     self.studio_wait("saveOutbox.lastPress()" if pending else "document.body.innerText.includes('The repair changed.')")
                     self.studio_review_check("""
  const field=(await openRow(row(NUMBER))).querySelector('[data-feedback-form]').elements.words;
- field.value='The footer is missing.';
+ field.value=EDIT;
  field.dispatchEvent(new Event('input',{bubbles:true}));
-""".replace("NUMBER", str(item.number)))
+""".replace("NUMBER", str(item.number)).replace("EDIT", json.dumps(edit)))
                     self.reload_item(item.number)
                     if pending:
                         self.studio_wait("document.body.innerText.includes('The repair changed.')")
-                    expected = "The footer is missing." + ("\n\nThe last choice is still missing." if pending else "")
                     self.assertEqual(self.studio_evaluate(f"""recordDetails(document.querySelector('[data-number="{item.number}"]'))
  .querySelector('[data-feedback-form]').elements.words.value"""), expected)
                 finally:

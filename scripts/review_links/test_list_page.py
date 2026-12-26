@@ -7064,8 +7064,24 @@ function refreshAfterNewItem""", 1)
  check(document.querySelectorAll('iframe[data-studio-card-host]').length===1,'A second open keeps one frame.');
  studioCard.release();
  check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
+ const words='Check the dates.';
+ sessionStorage.setItem('studio-words:'+__PATH__,JSON.stringify({words:[[__KEY__,{words,requestId:'tell'}]]}));
+ localStorage.setItem('console-refused:tell',JSON.stringify({path:__PATH__,body:String(new URLSearchParams({keeper,id,action:'tell',words})),
+  reply:{status:400,body:JSON.stringify({reason:'The message changed.'})}}));
+ studioCard.open(__KEY__,opener);
+ const feedback=()=>document.querySelector('iframe[data-studio-card-host]')?.contentDocument
+  ?.querySelector('[data-list-linked-overlay] [data-feedback-form]')?.elements.words.value;
+ await wait(()=>feedback()===words,'The item did not show the refused feedback.');
+ studioCard.release();
+ const saved=JSON.parse(sessionStorage.getItem('studio-words:'+__PATH__));
+ check(!saved.sent.length,'Studio must not follow the returned feedback again.');
 """.replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
                 .replace("__PATH__", json.dumps(studio_page.PAGE_PATH)).replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ const form=(await openRow(row(2626))).querySelector('[data-feedback-form]');
+ check(form.elements.words.value==='Check the dates.','Studio must show the feedback once. Got '+form.elements.words.value);
+""")
             # List 2517: in the console, a tag in the item opens the filtered List. The console does not load again.
             self.chrome().navigate(origin + "/console/?page=builds")
             page = "document.querySelector('iframe[data-console-page=\"%s\"]')"

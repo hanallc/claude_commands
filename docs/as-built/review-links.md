@@ -832,11 +832,16 @@ A press that is only in one browser does not show on a different device before t
 If the server refuses the answer, the item goes back to its place with its buttons.
 The browser stores each refusal before it gives the reason to the page.
 One reader in a window claims the requests and replies that share a hold.
-The browser marks pending requests when it clears that refusal. A late reply cannot restore it after a reload.
+The browser marks pending requests when it clears that refusal.
+If two windows send the same press, the second window can lose its reply.
+A late reply can then show the reason once more after a reload.
 A Studio frame that shows only an item reads the refusal when that item opens.
 If a picture row is absent, the List shows the reason for the refused deletion.
 If the sender closes before it gets the reply, the open List reads the refusal.
-When the page returns words to a draft, it removes the refusal. A newer draft keeps both texts if the submitted words are missing.
+When the page returns words to a draft, it removes the refusal.
+A reload within five seconds keeps the words but loses the reason.
+After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
+If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
 A failed Undo of a title shows the reason without creating a draft.
 For other presses without an editor draft, the browser removes the refusal five seconds after the page gets the reply.
 If the page or frame closes sooner, the next List can show the reason again.
@@ -845,6 +850,7 @@ A refused title or description keeps its own draft and reason through each reloa
 The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
 Each change in the editor updates that draft until nate saves again or cancels the edit.
 A closed item shows the reason and the draft on its status line.
+If you open a closed item through Builds, the item can hide the words that the page returned.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
