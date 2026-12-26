@@ -1606,10 +1606,10 @@ try {
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
+    let debuggerError;
     try {
       let targetId;
       let ws;
-      let debuggerError;
       // Set when the proof tab is attached; the stop reads the page state through it.
       let readPageState;
       const pending = new Map();
@@ -8603,7 +8603,7 @@ try {
         console.log(JSON.stringify({pass:true,views:themes.length*widths.length,...(callerFolder ? {output:folder} : {})}));
       }
     } finally {
-      browser?.stdin.end();
+      browser?.stdin.end(debuggerError?.message);
       await browserEnded;
     }
   } finally {

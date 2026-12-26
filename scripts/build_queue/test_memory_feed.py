@@ -274,7 +274,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
     def test_outside_queue_excludes_a_detached_verify_between_steps(self) -> None:
         members, step = self.outside_verify_fixture(detached=True)
-        self.assertFalse(gate.running_has_reservation(step))
+        self.assertFalse(admission_records.running_has_reservation(step))
         inputs = captured_reading(running=(step,)).explanation.decided_from
         with mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)):
             self.assertEqual(memory_feed.outside_queue_processes(inputs, memory_feed.FeedStaff(members), for_table=True), [])
@@ -4772,24 +4772,31 @@ process.stdout.write($("leftover-rows").innerHTML);
         _ = python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "$PYTHON_REPORT"\nexec {sys.executable} "$@"\n')
         python.chmod(0o755)
         chrome = self.root / "chrome"
-        _ = chrome.write_text('#!/bin/sh\ntouch "$CHROME_REPORT"\nexit 1\n')
-        chrome.chmod(0o755)
-        python_report = self.root / "python-started"
-        chrome_report = self.root / "chrome-started"
         caller = self.root / "caller"
         caller.mkdir()
-        environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
-                       "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
-        result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
-                                    str(self.root / "proof"), "--aws-cost-shots", str(source)],
-                                   env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        # The only Python program is the one that holds Chrome.
-        self.assertEqual(python_report.read_text(), textwrap.dedent("""\
-            -c
-            from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
-            """))
-        self.assertTrue(chrome_report.is_file(), result.stderr)
-        self.assertIn("Chrome closed before its debugger started", result.stderr)
+        for stage, output, status, expected in (
+            ("startup", "", 1, ("Chrome closed before its debugger started",)),
+            ("debugger", "DevTools listening on ws://127.0.0.1:1/browser\nfixture crash\n", 17,
+             ("Chrome debugger connection closed", "ended with status 17", "fixture crash")),
+        ):
+            with self.subTest(stage=stage):
+                _ = chrome.write_text(f'#!/bin/sh\ntouch "$CHROME_REPORT"\nprintf "%s" "{output}" >&2\nexit {status}\n')
+                chrome.chmod(0o755)
+                python_report = self.root / f"python-started-{stage}"
+                chrome_report = self.root / f"chrome-started-{stage}"
+                environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
+                               "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
+                result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
+                                            str(self.root / "proof"), "--aws-cost-shots", str(source)],
+                                           env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                # The only Python program is the one that holds Chrome.
+                self.assertEqual(python_report.read_text(), textwrap.dedent("""\
+                    -c
+                    from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
+                    """))
+                self.assertTrue(chrome_report.is_file(), result.stderr)
+                for message in expected:
+                    self.assertIn(message, result.stderr)
 
     def test_an_interrupted_page_publication_preserves_the_previous_page(self) -> None:
         self.output.mkdir()

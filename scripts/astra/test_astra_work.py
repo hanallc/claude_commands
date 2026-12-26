@@ -17,6 +17,7 @@ from threading import Barrier
 from scripts.astra import astra_work  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
+from scripts.production.document_callers import SessionAddress
 
 SCRIPT = Path(__file__).with_name("astra_work.py")
 
@@ -49,6 +50,21 @@ class AstraWorkTests(unittest.TestCase):
             ],
             "phase": {"id": "5", "instance_id": "instance-five", "status": "completed"},
         }), encoding="utf-8")
+
+    def test_brief_saves_a_session_address_and_keeps_the_digest_of_a_staff_caller(self) -> None:
+        brief = astra_work.DocumentBrief("fixture-caller", "review-001", "reviewer", "", "/checkout", "Review.", (), ())
+        self.assertEqual(brief.digest, "bad13f153566dee19d833afaa93309eefd0c0c64ab806fd04c91356a50ed1fcd")
+        profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
+        address = SessionAddress("codex", "01900000-0000-7000-8000-000000000001")
+        for name, saved, field in (("staff", brief, None),
+                                   ("session", replace(brief, caller_address=address), f"codex:{address.native_id}")):
+            with self.subTest(caller=name):
+                folder = self.root / name
+                job = astra_work.reserve_document_job(folder, saved, profile)
+                self.assertEqual(astra_work.read_document_job(folder), job)
+                fields = cast(dict[str, dict[str, object]], json.loads((folder / astra_work.JOB_FILE).read_text()))
+                self.assertEqual(fields["brief"].get("caller_address"), field)
+        self.assertNotEqual(replace(brief, caller_address=address).digest, brief.digest)
 
     def test_concurrent_document_requests_bind_one_brief_and_profile(self) -> None:
         checkout = self.root.resolve()

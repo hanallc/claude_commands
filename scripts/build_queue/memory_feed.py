@@ -4797,7 +4797,7 @@ class OutsideQueueScan:
         self.children: dict[int, list[int]] = {}
         for pid, process in processes.items():
             self.children.setdefault(process.parent, []).append(pid)
-        sources = [source for step in inputs.running if gate.running_has_reservation(step)
+        sources = [source for step in inputs.running if admission_records.running_has_reservation(step)
                                 and isinstance(step.measured, admission_records.MeasuredMemory)
                                 and isinstance(source := step.measured.anonymous_source, admission_records.ScopeSource)]
         self.admitted_scopes = {source.directory for source in sources}
@@ -5437,7 +5437,7 @@ def build_tool_ram(running: Sequence[admission_records.RunningStep], queued_use:
     charged: set[int] = set()
     for step in running:
         memory = step.measured
-        if isinstance(memory, admission_records.MeasuredMemory) and gate.running_has_reservation(step):
+        if isinstance(memory, admission_records.MeasuredMemory) and admission_records.running_has_reservation(step):
             source = memory.anonymous_source
             if isinstance(source, admission_records.ScopeSource):
                 excluded.add(source.directory)
@@ -5505,7 +5505,7 @@ def queue_tool_ram(room: admission_records.MemoryRoom, inputs: admission_records
                    waiters: Sequence[admission_records.RankedWaiter]) -> BuildToolRam:
     """Read build tools with the queued charges from the same pass."""
     running = inputs.running
-    reserved = (step for step in running if gate.running_has_reservation(step))
+    reserved = (step for step in running if admission_records.running_has_reservation(step))
     steps = {gate.reservation_owner(reservation, step): (step, reservation)
              for step, reservation in zip(reserved, inputs.reservations, strict=True)}
     ci = gate.ci_readings(step.measured for step in running)
@@ -5835,7 +5835,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     by_owner: dict[str, tuple[admission_records.RunningStep, admission_records.Reservation]] = {}
     steps_by_owner: dict[str, list[admission_records.RunningStep]] = {}
     trace_reservations: program_memory_feed.ReservationsByOwner = {}
-    reserved_steps = (entry for entry in explanation.running if gate.running_has_reservation(entry.step))
+    reserved_steps = (entry for entry in explanation.running if admission_records.running_has_reservation(entry.step))
     reservations = tuple(zip(explanation.decided_from.reservations, reserved_steps, strict=True))
     for reservation, entry in reservations:
         owner = gate.reservation_owner(reservation, entry.step)

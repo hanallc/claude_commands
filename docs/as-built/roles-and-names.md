@@ -9,7 +9,7 @@ This doc records how the development process names its roles, where each name li
 **Three role meanings.** `scripts/message/roster.py` keeps these apart:
 
 - `Role` is the organizational role, the `RosterEntry.role` value.
-- `WorkerAssignment` holds a `staff.WorkerRole`: `impl`, `test`, `fix`, `review`, `astra-designer`, or `astra-reviewer`.
+- `WorkerAssignment` holds a `staff.WorkerRole`: `impl`, `test`, `fix`, `review`, `astra-designer`, or `astra-reviewer`. A person sees `designer` or `reviewer` for the last two.
 - `Job` is the shown job. A session with no job holds `JobUnassigned`, as `AssignmentUnrecorded` or `AssignmentUnreadable`.
 
 `docs/as-built/session-roster.md` describes the roster.
@@ -25,7 +25,7 @@ An addressed reviewer's lens comes from dispatch evidence.
 **Reviewers.** A code reviewer is an ordinary read-only unit worker. `docs/as-built/long-lived-workers.md` describes them.
 
 **Document jobs.** Each designer or reviewer request starts a fresh job.
-The caller uses the same request ID to recover its result.
+The caller can be a session with no staff row. It uses the same request ID to recover its result.
 `docs/as-built/long-lived-workers.md` describes the job lifecycle.
 
 The retired-name check applies to role terms. `agents retire NAME` removes an individual staff record.

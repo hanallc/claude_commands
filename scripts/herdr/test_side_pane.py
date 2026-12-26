@@ -22,7 +22,6 @@ from scripts.lib import conf, limit_stops
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
-from scripts.direct import assign
 from scripts.agents import pane_record
 
 
@@ -98,7 +97,7 @@ class SidePaneTests(StaffTestCase):
         return code, output.getvalue(), errors.getvalue()
 
     def policy(self) -> worker_panes.LaunchPolicy:
-        settings = assign.pane_policy("astra-reviewer").settings
+        settings = worker_panes.launch_policy("astra-reviewer").settings
         family: Literal["claude", "codex"] = "codex" if os.environ.get("CODEX_THREAD_ID") else "claude"
         settings = settings._replace(kind=family, model="opus" if family == "claude" else settings.model)
         return worker_panes.worker_policy(settings)
@@ -302,7 +301,7 @@ class SidePaneTests(StaffTestCase):
                 self.assertIsInstance(opening, herdr.NoOpeningPrompt)
                 prompts = [command for command in self.world.commands if command[:2] == ("agent", "prompt")]
                 self.assertIn(question.read_text(), prompts[-1][3])
-                self.assertIn("send.py --to " + address, prompts[-1][3])
+                self.assertNotIn("send.py --to ", prompts[-1][3])
                 pane = next(pane for pane, row in self.world.locations.items() if row["label"] == label)
                 if family == "codex":
                     with self.subTest(transition="first prompt proves the thread"):
@@ -356,7 +355,7 @@ class SidePaneTests(StaffTestCase):
         self.assertIsInstance(self.openings[-1], herdr.NoOpeningPrompt)
         self.assertEqual(self.world.locations[result.pane]["terminal_id"], result.terminal)
         self.assertEqual(self.world.commands[-1], ("agent", "prompt", result.pane,
-            f'<system-reminder source="script">\n{question}\nReply with ~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to session:{self.caller_id} --text "<answer>".\n</system-reminder>'))
+            f'<system-reminder source="script">\n{question}\n</system-reminder>'))
 
     def test_failed_open_question_send_retains_the_pane_and_raises_delivery_failure(self) -> None:
         question = self.root / "question.md"

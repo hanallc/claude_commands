@@ -1639,7 +1639,7 @@ class OperatingSystemReader:
 
     def record_trace_reserves(self, explanation: records.QueueExplanation) -> None:
         if isinstance(self.traces, memory_trace.TraceWorker):
-            running = (entry for entry in explanation.running if gate.running_has_reservation(entry.step))
+            running = (entry for entry in explanation.running if records.running_has_reservation(entry.step))
             reserves = {row["reservation_id"]: entry.promise for row, entry in
                         zip(explanation.decided_from.reservations, running, strict=True)
                         if records.is_hana(row["repo"]) and row["step"] == "nextest" and row.get("scoped", False)
@@ -4913,8 +4913,8 @@ class AdmissionServer:
     def _replaced_refusal(self, run: wire.RunIdentity) -> wire.Refused:
         """A withdrawn run names itself as the run that took its place (List 590)."""
         place = self.run_places.get(records.run_owner(run.pid, run.start_time))
-        withdrawn = (place is not None and isinstance(line := place.unit_place, status_wire.UnitPlace)
-                     and line.replaced_by == run)
+        withdrawn = place is not None and (place.withdrawn or (
+            isinstance(line := place.unit_place, status_wire.UnitPlace) and line.replaced_by == run))
         return wire.Refused(status_wire.WITHDRAWN_REASON if withdrawn else status_wire.REPLACED_REASON)
 
     def _withdraw_run(self, request: wire.RunWithdrawRequest) -> list[wire.Reply]:
@@ -4929,11 +4929,13 @@ class AdmissionServer:
                 and (place.number == named if isinstance(named, RunNumber)
                      else place.failed_run == records.run_owner(named.pid, named.start_time))]
         waiting = self._named_runs(named, self._unit_runs(unit))
+        plain, runs = self._plain_steps(named, unit)
+        found = bool(kept or waiting or plain or runs)
         working = wire.Refused(f"run {name} works now or has ended; withdraw takes only a waiting run")
         if (any(run.works_now for run in waiting)
-                or (kept or waiting) and isinstance(named, RunNumber) and self._command_works(named)):
+                or found and isinstance(named, RunNumber) and self._command_works(named, runs)):
             return self._mutation_reply(key, working)
-        if not kept and not waiting:
+        if not found:
             known = any(unit and place.unit == unit and named in (place.run, place.number)
                         for place in self.run_places.values())
             return self._mutation_reply(key, working if known else wire.Refused(
@@ -4945,24 +4947,50 @@ class AdmissionServer:
                 withdrawn.place, unit_place=replace(withdrawn.line, replaced_by=run))
             self._end_replaced_run(run)
             print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
+        for run in runs:
+            owner = records.run_owner(run.pid, run.start_time)
+            self.run_places[owner] = replace(self.run_places[owner], withdrawn=True)
+            self._end_replaced_run(run)
+        if plain or runs:
+            self._refuse_steps(plain, wire.Refused(status_wire.WITHDRAWN_REASON))
+            print(f"memory admission: unit {request.unit} withdrew waiting step of run {name}", file=sys.stderr, flush=True)
         for place in kept:
             self._remove_kept_place(place, unit, f"queue_place.py withdraw {name}")
         self.pass_stale = True
         self._schedule_pass()
         return self._mutation_reply(key, wire.Ok())
 
-    def _command_works(self, number: RunNumber) -> bool:
+    def _plain_steps(self, named: status_wire.NamedRun, unit: str) -> tuple[set[str], set[wire.RunIdentity]]:
+        """Find open steps and live runs outside the unit line, including runs between steps."""
+        if not unit or not isinstance(named, RunNumber):
+            return set(), set()
+        runs = {place.run for place in self.run_places.values()
+                if place.unit == unit and place.number == named and not place.withdrawn
+                and isinstance(place.unit_place, status_wire.OutsideUnitRules) and self._run_alive(place.run)}
+        episodes: set[str] = set()
+        requests = [*self.placement_requests.values(), *(waiting.request for waiting in self.waiters.values())]
+        for request in requests:
+            if request.identity.unit != unit or process_run_number(request.owner.pid, self.proc.path) != named:
+                continue
+            if not isinstance(request, wire.LaunchRequest) and isinstance(run := request.run, wire.RunIdentity):
+                place = self.run_places.get(records.run_owner(run.pid, run.start_time))
+                # A plain run can wait in the scope of another command. Then only this step leaves.
+                if place is not None and (run in runs or place.withdrawn or isinstance(place.unit_place, status_wire.UnitPlace)):
+                    continue
+            episodes.add(request.episode)
+        return episodes, runs
+
+    def _command_works(self, number: RunNumber, runs: set[wire.RunIdentity]) -> bool:
         """A process of the command holds a grant or a machine now. This includes a step that has no place in the line of its unit."""
-        pids = ({record.owner.pid for record in self.reservations.values()}
-                | {request.owner.pid for request in self._placed_requests()})
-        return any(process_run_number(pid, self.proc.path) == number for pid in pids)
+        return any(step.run in runs or process_run_number(step.owner.pid, self.proc.path) == number
+                   for step in (*self.reservations.values(), *self._placed_requests()))
 
     def _replaced(self, run: wire.RunIdentity | wire.NoRun) -> bool:
         if not isinstance(run, wire.RunIdentity):
             return False
         place = self.run_places.get(records.run_owner(run.pid, run.start_time))
-        return (place is not None and isinstance(line := place.unit_place, status_wire.UnitPlace)
-                and isinstance(line.replaced_by, wire.RunIdentity))
+        return place is not None and (place.withdrawn or (
+            isinstance(line := place.unit_place, status_wire.UnitPlace) and isinstance(line.replaced_by, wire.RunIdentity)))
 
     def _end_replaced_run(self, run: wire.RunIdentity) -> None:
         """Answer each open request of a replaced run, take its steps out of the line and free its memory between steps."""
@@ -4972,6 +5000,20 @@ class AdmissionServer:
         for episode, waiting in tuple(self.waiters.items()):
             if isinstance(waiting.request, wire.AdmitRequest) and waiting.request.run == run:
                 episodes.add(episode)
+        self._refuse_steps(episodes, refused)
+        # After a restart a direct waiter can still have a place before it reconnects.
+        for place in self.places.values():
+            if place.run == run and place.move_id:
+                self._clear_wait_rank(place.owner, place.since, place.episode)
+        for key, slot in tuple(self.slots.items()):
+            if gate.between_steps(slot).run == _live_run(run):
+                del self.slots[key]
+        for key, slot in tuple(self.verify_run_slots.items()):
+            if slot.owner == wire.Owner(run.pid, run.start_time) and not self._verify_slot_in_use(slot):
+                del self.verify_run_slots[key]
+
+    def _refuse_steps(self, episodes: set[str], refused: wire.Refused) -> None:
+        """Answer these open requests with the refusal and take them out of the line."""
         for episode in episodes:
             submitted = self.placement_requests.pop(episode, None)
             if submitted is not None:
@@ -4987,20 +5029,10 @@ class AdmissionServer:
                 self._end_move(waiting)
                 self.ledger[episode] = ReplayEntry(refused, self.clock.now())
                 self._remove_waiter(waiting, refused)
-        # After a restart a direct waiter can still have a place before it reconnects.
-        for place in self.places.values():
-            if place.run == run and place.move_id:
-                self._clear_wait_rank(place.owner, place.since, place.episode)
         parked = [item for item in self.parked_placements if item.request.episode in episodes]
         self.parked_placements = [item for item in self.parked_placements if item not in parked]
         for item in parked:
             self._send(item.connection, refused)
-        for key, slot in tuple(self.slots.items()):
-            if gate.between_steps(slot).run == _live_run(run):
-                del self.slots[key]
-        for key, slot in tuple(self.verify_run_slots.items()):
-            if slot.owner == wire.Owner(run.pid, run.start_time) and not self._verify_slot_in_use(slot):
-                del self.verify_run_slots[key]
 
     @staticmethod
     def _placement_replacement_key(episode: str, owner: placement.SubmittingOwner) -> str:
@@ -5540,7 +5572,7 @@ class AdmissionServer:
         running: list[records.RunningStep] = []
         cutoff = inputs.now - step_estimator.HISTORY_DAYS * 86400
         for step in inputs.running:
-            if not gate.running_has_reservation(step):
+            if not records.running_has_reservation(step):
                 if step.step == "between steps" and step.item is None and isinstance(step.run, LiveBuildRun):
                     place = self.run_places.get(records.run_owner(step.run.pid, step.run.start_time))
                     if place is not None and place.item is not None:
@@ -6277,7 +6309,7 @@ class AdmissionServer:
         running: list[records.RunningStep] = []
         explained: list[records.ExplainedRunningStep] = []
         for step, entry in zip(reading.view.running, reading.explanation.running, strict=True):
-            reservation = next(reservations).get("reservation_id", "") if gate.running_has_reservation(step) else ""
+            reservation = next(reservations).get("reservation_id", "") if records.running_has_reservation(step) else ""
             running.append(with_targets(step, reservation))
             explained.append(replace(entry, step=with_targets(entry.step, reservation)))
         return replace(reading, view=replace(reading.view, running=tuple(running)),
@@ -6287,7 +6319,7 @@ class AdmissionServer:
         reading = self._local_placement_reading(reading)
         remote: list[records.RunningStep] = []
         local_indices = (index for index, entry in enumerate(reading.explanation.running)
-                         if gate.running_has_reservation(entry.step))
+                         if records.running_has_reservation(entry.step))
         local_owners = {(row["pid"], row["start_time"]): index for row, index in
                         zip(reading.explanation.decided_from.reservations, local_indices, strict=True)}
         preparations: dict[int, records.RunningStep] = {}
@@ -9403,10 +9435,9 @@ done
     def _placement_reply(self, request: wire.PlacementRequest, local_holder: placement.ResourceHolder,
                          keys: PlacementEvidenceKeys | None = None
                          ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.Refused:
-        if request.episode not in self.placement_requests and request.identity.replaces:
-            replay = self.placement_replacements.get(self._placement_replacement_key(request.episode, request.owner))
-            if replay is not None and isinstance(replay.reply, wire.Refused):
-                return replay.reply
+        # A competing replacement can take the place during this pass.
+        if request.identity.replaces and (refusal := self._placement_refusal(request)) is not None:
+            return refusal
         if (reason := self._reused_guest_timeout(request)) is not None:
             return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                 placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))
@@ -11161,6 +11192,12 @@ done
                     and isinstance(offer.terminal_report, placement.NoTerminalReport)):
                 self._close_placement(offer, placement.MAC_OUTAGE_WAIT, placement.RetryAt(0), persist_change=False)
 
+    def _placement_refusal(self, request: wire.PlacementRequest) -> wire.Refused | None:
+        if request.episode in self.placement_requests:
+            return None
+        replay = self.placement_replacements.get(self._placement_replacement_key(request.episode, request.owner))
+        return replay.reply if replay is not None and isinstance(replay.reply, wire.Refused) else None
+
     def _handle_placement(self, request: wire.PlacementRequest | wire.ConsumePermission | wire.ClaimFailure | wire.ExecutionReport
                           | wire.PrerequisiteReport | wire.CancelPlacement,
                           connection: Connection | NoConnection = NO_CONNECTION) -> list[wire.Reply]:
@@ -11217,6 +11254,8 @@ done
             self.persist()
             return [wire.Ok()]
         if isinstance(request, wire.PlacementRequest):
+            if (refusal := self._placement_refusal(request)) is not None:
+                return [refusal]
             received_at = self.clock.now()
             if request.episode in self.placement_requests:
                 self.placement_heard_at[request.episode] = received_at
