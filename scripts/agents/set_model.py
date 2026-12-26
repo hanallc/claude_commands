@@ -1243,7 +1243,7 @@ def _end_older_role_moves(records: list[moves.ProfileSubmission]) -> None:
                         member.update(status="scheduled", reason="", operation_id=old.operation_id)
                         ended[member["owner"]] = member
                 _ = _role_report(old, preview, ended, progress)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        except (OSError, ValueError) as error:
             print(f"Cannot end role move {saved.request_id}: {error}", file=sys.stderr)
 
 

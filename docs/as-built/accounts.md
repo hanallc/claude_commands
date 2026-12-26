@@ -1994,6 +1994,8 @@ If a change of program fails, the session returns to its old profile and keeps i
 If a session does not confirm its restart, the role row shows **Pending:** with the session and the reason.
 For a parked local worker, **Save** checks the conversation and profile in the saved launch and the account in the staff record.
 A repeat of **Save** or the command continues the latest role move only if it remains open and the target matches. It restarts only the sessions that did not start again.
+A new **Save** on a role ends the older open moves of that role. Their sessions that did not start again use the default at their next start.
+An older move with an open program change stays open.
 Sessions on the Mac and sessions that Accounts cannot read do not restart. They use the default at their next start.
 `agents set-model ROLE MODEL EFFORT --account ACCOUNT` does the same move.
 Without `--account`, the command changes the model in the open sessions and does not restart them.
