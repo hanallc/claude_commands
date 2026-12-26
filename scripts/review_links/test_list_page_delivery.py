@@ -41,7 +41,7 @@ from scripts.production import (
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
 from scripts.review_links import answer_sources, change_browser, change_page, decision_items, question_answers, question_record
-from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold, serve
+from scripts.review_links import review_actions, review_events, review_items, review_page, save_outbox, send_hold, serve
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, DELIVERED_SEEN_FETCH_STUB, without_scripts,
@@ -4764,6 +4764,28 @@ window.fetch=async(url,options)=>{
                     # The one message is the note about the words that were not applied.
                     self.assertEqual(sends, ["tell"] if kept else [])
                 _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_long_refusal_in_a_full_browser_store_gives_the_words_back(self) -> None:
+        item, words = self.answered_item("Check the page layout"), "Make the line shorter."
+        with self.failing_saves() as (origin, errors, _, _):
+            self.open_studio_review_fixture(origin, "#show=answered")
+            self.send_words(item.number, "tell", words)
+            self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
+            # A different console page gets the refusal. That page has only the outbox and does not show the words.
+            self.chrome().navigate(origin + "/console/health")
+            _ = self.studio_evaluate(save_outbox.SCRIPT + """
+let filler='';
+for(let size=2**23;size>=1;size/=2)
+ try{localStorage.setItem('filler',filler+'x'.repeat(size));filler+='x'.repeat(size);}catch{}
+""")
+            errors.append(list_records.ListError("The test refuses these words. " * 200))
+            self.studio_wait("Object.keys(localStorage).some(key=>key.startsWith('console-refused:'))")
+            _ = self.studio_evaluate("localStorage.removeItem('filler')")
+            self.open_studio_review_fixture(origin, "#show=answered")
+            self.studio_review_check(f"await openRow(row({item.number}));")
+            self.wait_for_words(item.number, count=1, line="", words=words, locked=False)
+            self.studio_wait(f"document.body.textContent.includes({json.dumps(save_outbox.LONG_REFUSAL)})")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_newer_words_stay_in_the_box_while_the_save_fails(self) -> None:

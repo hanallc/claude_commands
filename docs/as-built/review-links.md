@@ -6489,6 +6489,7 @@ These can be saves of another tab, saves of the page before a reload, or failed 
 Before the newer save leaves, the outbox sends each older save that has no hold.
 For an older save that has a hold, the outbox posts only `/send-hold/<id>/send`.
 This post ends the Undo time of the older save. A later press on that Undo shows `Too late to undo.` and the save text.
+If the server answers this post with 409, it cannot read the hold file of the older save. The outbox then sends the complete older save, which replaces the file and runs before the newer save.
 A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
@@ -6558,7 +6559,7 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
-With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. The Accounts page, Tell and Ask use it.
+With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. If the reason of the refusal is too long for that space, the record has the words and a short fixed reason, `LONG_REFUSAL`. The Accounts page, Tell and Ask use it.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.

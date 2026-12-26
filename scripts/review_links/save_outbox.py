@@ -3,6 +3,8 @@
 from scripts.review_links import save_fault, send_hold
 
 UNCONFIRMED_SAVE = "The server did not confirm the save."
+# A full browser store has space for the words of a refused save, but not for a long reason.
+LONG_REFUSAL = "The server refused the save. The browser had no space for the reason."
 
 SCRIPT = r'''window.saveOutbox || (() => {
  const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER,olderHeader=OLDER_HEADER,faultHeader=FAULT_HEADER;
@@ -422,15 +424,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function storeRefusal(entry,reply){
   const stored=read(entry.key);
   if(!entry.keepRefusal || !entry.stored || !stored || stored===unavailable || stored.final) return;
-  const save=reply=>localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply}));
-  try{save(reply);}
-  catch{
-   // The browser store is full. The refusal takes the space of its press, which is larger.
-   try{
-    localStorage.removeItem(entry.key);
-    save({...reply,headers:reply.headers.filter(([name])=>name.toLowerCase()==='content-type')});
-   }catch{write(entry);}
-  }
+  const headers=reply.headers.filter(([name])=>name.toLowerCase()==='content-type');
+  // In a full browser store, the refusal takes the space of its press. The words with the short reason are smaller than the press.
+  for(const kept of [reply,{...reply,headers},{status:reply.status,headers,body:JSON.stringify({reason:LONG_REFUSAL})}])
+   try{localStorage.setItem(refusedPrefix+entry.id,JSON.stringify({path:entry.path,body:entry.body,reply:kept}));return;}
+   catch{localStorage.removeItem(entry.key);}
  }
  async function replyFields(response){
   return {status:response.status,headers:[...response.headers],
@@ -576,15 +574,17 @@ SCRIPT = r'''window.saveOutbox || (() => {
   for(const older of saves){
    const {id,path,headers,body,timeout}=older;
    let {hold}=older;
-   const signal=AbortSignal.timeout(timeout);
+   const signal=AbortSignal.timeout(timeout),post=()=>window.fetch(path,{method:'POST',headers,body,signal});
    if(!hold){
-    const response=await window.fetch(path,{method:'POST',headers,body,signal});
+    const response=await post();
     if(response.status>=500) return {accepted:false,fault:faultOf(response)};
     if(response.headers.get('X-Send-Hold')==='held') ({hold}=await response.json());
    }
    // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
    if(hold && !hasUndoHere(older)){
-    const release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
+    let release=await window.fetch(base+hold+'/send',{method:'POST',headers:{[requestHeader]:id},signal});
+    // The server cannot read its file of this save. The complete save replaces the file and runs before the newer save.
+    if(release.status===409) release=await post();
     if(release.status>=500) return {accepted:false,fault:faultOf(release)};
    }
   }
@@ -649,4 +649,4 @@ SCRIPT = r'''window.saveOutbox || (() => {
 })();
 '''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER)).replace(
     "OLDER_HEADER", repr(send_hold.OLDER_HEADER)).replace("FAULT_HEADER", repr(save_fault.HEADER)).replace(
-    "UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE))
+    "UNCONFIRMED_SAVE", repr(UNCONFIRMED_SAVE)).replace("LONG_REFUSAL", repr(LONG_REFUSAL))
