@@ -11960,6 +11960,12 @@ function requestListDetail(key,version,{copy=false}={}){
  return result;
 }
 async function readListDetail(key,version){return (await requestListDetail(key,version)).html;}
+const savedRefreshMessage='Saved; the item could not refresh.';
+async function readSavedField(key,request,selector){
+ const detail=document.createElement('template');
+ detail.innerHTML=await readListDetail(key,'action:'+request).catch(()=>'');
+ return detail.content.querySelector(selector);
+}
 function showLoadedDetail(item,view,detail,version){
  view.retainLoadedDetail?.(version,detail.html);
  view.presentItemRevision(item,version,renderListDetail(version,detail.html,{view}),{initial:true});
@@ -16453,6 +16459,10 @@ async function saveListTitle(key,signed,before,title,{undo=false}={}){
    if(item?.dataset.key===key && view!==tableView) await refreshRefusedListOverlay(item,view);
    return null;
   }
+  if(result.detail_unavailable){
+   result.title=title;
+   result.title_sort=normalizeWords(title);
+  }
   if(typeof result.title!=='string' || typeof result.title_sort!=='string')
    throw new Error('The saved title could not be read.');
   saved=true;
@@ -16711,6 +16721,17 @@ async function submitDescriptionEditor(form){
    text.replaceChildren(...previous);
    const card=activeListCard();
    if(card?.item===item && card.view!==tableView) await refreshRefusedListOverlay(item,card.view);
+   return;
+  }
+  if(result.detail_unavailable){
+   saved=true;
+   section.dataset.description=words;
+   // An open overlay can hold the page refresh.
+   if(listOverlayBlocksRefresh()){
+    const field=await readSavedField(key,body.get('request'),'[data-description-text]');
+    if(field) text.replaceChildren(...field.childNodes);
+    else{error.textContent=savedRefreshMessage;error.hidden=false;}
+   }
    return;
   }
   if(typeof result.description!=='string' || typeof result.description_html!=='string')
