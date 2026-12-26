@@ -891,7 +891,7 @@ def ignored_files_check(path: Path, *, generated: tuple[str, ...] = ()) -> Kept 
 def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
     """Keep a checkout with uncommitted changes and list them on one line."""
     options = ("--untracked-files=all",) if all_untracked else ()
-    dirty = git(path, "status", "--porcelain", *options).stdout
+    dirty = git(path, "--no-optional-locks", "status", "--porcelain", *options).stdout
     if dirty:
         return Kept(path, "dirty worktree: " + " ".join(dirty.splitlines()))
     files = git(path, "ls-files", "-v", "-z").stdout
