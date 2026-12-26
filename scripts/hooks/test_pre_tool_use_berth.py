@@ -25,7 +25,7 @@ from scripts.berth import work_name
 from scripts.direct import phase_reservation
 from scripts.direct.test_phase_reservation import isolate_fixture_git
 from scripts.hooks import berth_edit_check
-from scripts.lib import berth_bound, hook_limit, unit_runs
+from scripts.lib import berth_board, berth_bound, hook_limit, unit_runs
 from scripts.lib.git_test_support import commit_repository
 from scripts.production import staff
 
@@ -107,6 +107,10 @@ class ClaudeBerthTests(unittest.TestCase):
             elif command[1] == "board":
                 if self.board_status == "unavailable":
                     return subprocess.CompletedProcess(command, 1, "", "cannot confirm on board")
+                if command[2:] == ["--json"]:
+                    return subprocess.CompletedProcess(command, 0, json.dumps({
+                        "output_contract_version": 6, "verb": "board", "status": "unconfigured",
+                        "payload": {"kind": "no_facts"}}), "")
                 if self.board_status == phase_reservation.LEDGER_UNREADABLE:
                     return subprocess.CompletedProcess(command, 4, json.dumps(
                         {"status": self.board_status, "message": "no ledger", "payload": {"kind": "no_facts"}}), "")
@@ -564,6 +568,52 @@ class ClaudeBerthTests(unittest.TestCase):
             return phase_reservation.main(["release-adhoc-edit", "--session-dir", str(self.session_dir),
                                            "--repo", str(self.repo), "--commit", self.head])
 
+    def test_the_checkpoint_lists_active_reservations_of_this_session_in_this_checkout(self) -> None:
+        ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        claims = [("r2", "fixture-session"), ("r3", "other-session")]
+        _ = (ledger / phase_reservation.JOURNAL_FILE).write_text("".join(
+            json.dumps({"op": "claim", "reservation_id": key, "resolved_session": {"session_id": session}}) + "\n"
+            for key, session in claims))
+        held = berth_board.Reservation("r2", "main", self.repo, "topic", ("file:a.txt", "tree:src"), "active", "blocking")
+        board = berth_board.Board((held, replace(held, reservation_id="r3"),
+                                   replace(held, reservation_id="r4", holder_worktree_root=self.folder / "other"),
+                                   replace(held, reservation_id="r5", lifecycle="outstanding")))
+        line = ("reservation r2 stays active: a.txt, src/. If its work is complete, run "
+                f"`cd {shlex.quote(str(self.repo))} && cargo-berth release r2`.")
+        with mock.patch.object(berth_board, "read_board", return_value=board), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.release_adhoc(), 0)
+        self.assertEqual(output.getvalue().splitlines(), [line])
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+        _ = self.start_adhoc_edit()
+        missing = replace(held, reservation_id="r6")
+        with (mock.patch.object(berth_board, "read_board", return_value=berth_board.Board((held, missing))),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(self.release_adhoc(), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "ended the record of ad hoc reservation r1", line,
+            "reservation r6 stays active: a.txt, src/ (its session is not known). If its work is complete, run "
+            + f"`cd {shlex.quote(str(self.repo))} && cargo-berth release r6`."])
+        self.assertEqual([argv[1] for argv, _, _ in self.calls if argv[0] == "release"], ["r1"])
+
+    def test_the_checkpoint_reports_an_unreadable_board_without_a_record(self) -> None:
+        self.board_status = "unavailable"
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(self.release_adhoc(), 0)
+        text = f"Cannot read which reservations stay active in {self.repo}: "
+        self.assertEqual(errors.getvalue(), text + "cannot confirm on board\n")
+
+        ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.JOURNAL_FILE).write_text("[" * 200_000)
+        held = berth_board.Reservation("r2", "main", self.repo, "topic", ("file:a.txt",), "active", "blocking")
+        for damage, entry in (("folder", replace(held, holder_worktree_root=Path("/wrong\0folder"))), ("journal", held)):
+            with (self.subTest(damage=damage), redirect_stderr(io.StringIO()) as errors,
+                  mock.patch.object(berth_board, "read_board", return_value=berth_board.Board((entry,)))):
+                self.assertEqual(self.release_adhoc(), 0)
+                self.assertTrue(errors.getvalue().startswith(text), errors.getvalue())
+
     def start_adhoc_edit(self) -> phase_reservation.OpenPhase:
         self.assertEqual(self.decide(self.payload(), claude=True), 0)
         phase, = phase_reservation.open_phases(self.session_dir)
@@ -858,7 +908,8 @@ class ClaudeBerthTests(unittest.TestCase):
         with chdir(self.repo):
             self.assertEqual(phase_reservation.main(args), 0)
         self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.ACTIVE)
-        self.assertEqual([argv[0] for argv, _, _ in self.calls], ["claim", "check"])
+        self.assertEqual([argv[0] for argv, _, _ in self.calls], ["claim", "check", "board"])
+        self.assertEqual(self.calls[-1][0], ["board", "--json"])
 
     def test_uncommitted_adhoc_files_keep_the_reservation(self) -> None:
         self.assertEqual(self.decide(self.payload(), claude=True), 0)
