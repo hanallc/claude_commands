@@ -915,7 +915,7 @@ Other browsers then show the item with its buttons. The browser that holds the p
 The producer gets one alert for the damaged file. See “Receipts for held saves”.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
-The browser stores each refusal before it gives the reason to the page.
+The browser keeps a refusal only if it can write the refusal to its store.
 One reader in a window claims the requests and replies that share a hold.
 The browser marks pending requests when it clears that refusal.
 If two windows send the same press, the second window can lose its reply.
@@ -925,7 +925,7 @@ If a picture row is absent, the List shows the reason for the refused deletion.
 If the sender closes before it gets the reply, the open List reads the refusal.
 When the page returns words to a draft, it removes the refusal.
 If the page is open when the refusal arrives, a reload keeps the words but loses the reason.
-Words that came back after a reload keep their reason through each later reload. An edit or a new press ends it.
+Words that return to the item message box after a reload keep their reason through each later reload. An edit or a new press ends it.
 A refused tag stays in its field only until the next reload.
 After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
 If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
@@ -6606,8 +6606,11 @@ A **Top** press while the form sends another save is not in the group. Tags, lin
 A newer save looks for older saves of its group that have no final reply.
 These can be saves of another tab, saves of the page before a reload, or failed saves of the same window.
 Before the newer save leaves, the outbox sends each older save that has no hold.
-For an older save that has a hold, the outbox posts only `/send-hold/<id>/send`.
+For an older save that has a hold, the outbox first posts `/send-hold/<id>/send`.
 This post ends the Undo time of the older save. A later press on that Undo shows `Too late to undo.` and the save text.
+A 409 answer means that the server did not end the Undo time. The older save already runs or ended, or its hold file is damaged. After a failed read of the hold file, the older save can also wait without a timer. The outbox then sends the complete older save.
+The server repeats no save that it knows. In place of a damaged file, it writes the complete save and applies it before the newer save.
+This repair does not reach a damaged file on the Mac after a restart of the Mac server. natedev then answers the post, and the newer save can apply first.
 A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
@@ -6677,20 +6680,35 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
 A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
-With `keepRefusal`, the outbox stores a refusal, or a reply that does not prove the save, under `console-refused:<id>` until a page takes it. In a full browser store, this record replaces the record of the press. The Accounts page, Tell and Ask use it.
+The Accounts page and each List item press use `keepRefusal`.
+After a successful write, the outbox keeps the refusal or unconfirmed reply under `console-refused:<id>` until a page takes it.
+In a full browser store, the outbox removes the press before it tries again.
+If the reason is too long, the outbox tries to store the words and the short reason `LONG_REFUSAL`.
+For a Tell or an Ask with typed words, `KEPT_WORDS` adds that the words are still in the box.
+The picture marker `Image:` and picture paths do not count as words. Ordinary text such as “Image: use the wide layout.” counts as words.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
-The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Mockups answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
-All the fields of the New item dialog are also off during that wait.
-Each of these boxes, but not the wanted vCPU amounts, shows "Sending your words. Keep this page open."
-The final reply or an Undo removes this text, and the reason of a refusal shows at the usual error place of the box. A save that the browser stored does not show it.
+The agent question box on the List, the Review and Mockups answer boxes and the Kill dialog disable their buttons and make the words read-only.
+The AWS page does the same for the wanted vCPU amounts.
+The New item dialog disables all fields.
+These boxes, except the vCPU fields, show "Sending your words. Keep this page open."
+The List item composer shows this line only for a Tell or an Ask with typed words.
+An Ask closes the item at the press. If you open it again before the reply, the composer shows the line.
+A question card in a List item shows the line only for a typed answer that differs from the selected choice.
+A picture alone shows no line. A separate Studio question page shows no line.
+Go, Approve, choices in `[data-go-form]` and the rows at the top of Needs me leave at the press without a line.
+When the page reports a failure, the reason replaces the line. The first lost connection gives no report.
+The final reply or Undo removes the line from each copy. A refusal restores the words and buttons and shows its reason.
+A save that the browser stores shows no line.
 In Review and Mockups, the text goes away when you press Undo, before the reply.
 A Mockups card leaves when the server accepts the send, so it shows the text only until then.
-`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
+`heldFetch` shows and removes the text in the element that the box names as `closedStatus`.
+Review and Mockups use `[data-save-wait]`. The Kill dialog uses `#kill-closed`. The New item dialog uses its saved line.
+The List tracks each unstored request and updates `[data-save-wait]` in each copy, including copies that open during the wait.
 The text stands between the box and its buttons. It is small and grey, but in the New item dialog it has the style of the saved line. `page_frame.SAVE_WAIT` and `page_frame.ANSWER_HELP_STYLE` give the line and its style to the Review, Mockups and List pages. Mockups and the agent question box show an error after the buttons, not in this line.
 `[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
 Cancel, Escape and "Close without saving" do nothing during the wait.
