@@ -629,6 +629,7 @@ class StallWatchTests(StallWatchFixture):
         names = ["unit-one", *(f"unit-{number}" for number in range(2, 14))]
         for name in names[1:]:
             _ = self.unit(name)
+        _ = self.watch_settings(**{"idle.bumps_per_pass": str(len(names))})
         self.configure({"showrunner": names})
         self.assertEqual(self.tick(START).returncode, 0)
         clock = [0.0]
