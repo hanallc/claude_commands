@@ -1078,6 +1078,8 @@ The proof puts each candidate's new name at those offsets.
 
 All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses when the synced tip moved since the read (`...; rerun`), and reads `approved` again under the lock. Output lines: `follow`, `built`, `withdraw`, `left`, `kept`, `close`, `totals: follow <n>, built <n>, withdraw <n>, left <n>, kept <n>, close <n>`. Refill prints `waiting <decision>: <reason>` for left findings and makes no ticket for them.
 
+**Known limit on the Mac.** The follow step asks natedev for the decisions of its findings and of all built renames and type changes. If natedev cannot read one of these decisions, the command stops before it writes, also when the decision has no relation to the findings.
+
 ### Held-verdict refusal
 
 `record --verdict held` needs a live (`unfiled` or `filed`) finding at the cell (the Rust operation `finding-live` finds it; a manifest rule maps to its crate). For a cell whose only findings are waived, record `waived`. Structure tickets list waived findings under `Waived by the user: do not hold these again. Record waived for a cell whose only findings are these.` A `waived` verdict expires with its inputs. `unwaive_held` and `replace_held` turn a newest `waived` verdict back into `held` without going through `record`.
