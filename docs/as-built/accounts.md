@@ -1969,6 +1969,8 @@ A document job keeps its saved profile and has no member row.
 The designer and reviewer rows have no button.
 The window has the model, the effort, the accounts of the selected program and the three times: **Now**, a reset or a percent.
 It names each live session that restarts. A session with its own profile is not named and does not change.
+The window keeps its initial height. For a role with live sessions, it shows **0 sessions restart** until you make a change.
+It keeps space for up to two names so the hint and **Save** stay in place. Scroll to see more names.
 **Save** does these steps:
 
 1. It saves the role default one time.
@@ -2023,6 +2025,8 @@ If Accounts cannot read the pilot data, **Next** opens the account form and show
 
 For test members, **Move to** lists the Claude and Codex destinations together.
 Search **Model** across both families and select an effort.
+The Effort list goes from least to most: low, medium, high, xhigh, max, ultra, persistent. An effort that `MODEL_EFFORTS` does not name goes to the end.
+If a new model does not have the selected effort, the window selects **high**, or the first effort if the model has no **high**.
 The model determines the family. The dialog has no **Family** field.
 With the current profile selected, choosing an account in the other family selects a profile for that family.
 For a profile change set to **Now**, the dialog disables accounts that cannot run the selected model.
