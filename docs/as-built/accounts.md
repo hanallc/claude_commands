@@ -647,7 +647,8 @@ A worker that already runs on the target is in the record as already on the targ
 A worker with nothing to move is not in the record. A move with nothing to move leaves no record.
 A Codex session of the group keeps the record of its own session move.
 A refusal carries its `MoveFailureKind`. The kinds `program change open` and `no usage` occur only for workers. Only old records have the kind `worker paused`. `accounts_page.move_failure_text` gives the words of each kind.
-A worker whose new session did not start shows the account that it still runs on.
+The page checks where the worker still runs, even if the move did not save the account.
+For an unsaved account, the page counts the live session as running and shows `Not moved. Runs on <account>.`
 It shows **Did not start** only with proof that no session runs. Without that proof it shows **Not moved**.
 A Codex worker that did not move shows as moved later only with two facts: its staff row names the target, and its newest pane record is a Codex process that started after the refusal (`moves._codex_starts`).
 The move record keeps this result, because the pane record goes away when the pane closes.
@@ -1158,7 +1159,10 @@ The move prints `<staff ID>: not started: ` and the `agents resume` command, and
 A session move, also a detached one, stops nothing for such a worker. It releases the row, and then runs the worker move (`accounts.move_held_worker`). The result of the worker move is its result.
 The worker move then writes no progress record. The row of the worker in the record of the session move shows its progress and its failure.
 If the worker resumed before the worker move and has no work, the move starts nothing and exits 0. The line then gives only the reason, for example `not started: nothing to move`.
-After a move that started nothing, the progress record does not show the worker. A record without members is removed.
+A move that starts nothing normally omits the worker. The writer removes an empty record.
+If an open switch already runs on the target, the move counts the worker as running.
+The move keeps a new row when no older failed row records this result.
+The move also keeps a row for a live session if the account save failed.
 A retry with its own record keeps the row.
 The retry sets `MemberAlreadyOnTarget.kept_stopped` only when it confirms that the session stopped in one of these cases.
 
@@ -1169,8 +1173,9 @@ The retry sets `MemberAlreadyOnTarget.kept_stopped` only when it confirms that t
 
 If the move saved the target, a retry counts a session on that target as running.
 This also applies when a paused or exited worker has an open switch.
-If the session still runs on the source account, the Moves window shows **Not moved** and names that account.
-A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
+If the session runs on any other account, the Moves window shows **Not moved** and names that account.
+The local page checks the session again at each refresh. It removes `Runs on <account>` when the session stops.
+A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry in the first record follows the same rules as a first move.
 If the pane state or the live account is unknown, the retry keeps the failure.
 After a move without a retry, `moves.settle_worker_move` checks that the move saved the target.
 If the move did not save the target, the older failure stays.
@@ -1183,10 +1188,11 @@ If the move saved the target, the session state determines the result.
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
 A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
-If another task held the row of a paused or exited worker, or the move ended before it reached that row, the worker can already have the target account. The page then shows the worker as moved and kept stopped (`moves._settle_held_rows`). A Codex worker also needs a start after the refusal.
+If another task held the row of a paused or exited worker, or the move ended before it reached that row, the worker can already have the target account. The page then shows the worker as moved (`moves._settle_held_rows`). It counts the worker as running if its session still runs. Otherwise, it shows the worker as kept stopped. A Codex worker also needs a start after the refusal.
 For a Claude worker, each read of the page checks the pause and the exit again, until the page finds its session on the target. For a Codex worker, the record keeps the first result after its later start.
 If the move did not save its target (`stop_results.NoAccountSaved`), the retry keeps the failure even when the session runs on the target.
-The page shows **Not moved**. A live session alone cannot confirm that the move saved the account.
+The page keeps **Not moved** until a later move succeeds.
+It counts a live session as running and names its account, even on another account.
 These conditions can prevent the save.
 
 - An open switch that does not use the target.
@@ -1961,13 +1967,15 @@ They count each running session once, whether the receipt arrives on time or lat
 The running count and the bar exclude workers that the move kept stopped on the target account.
 The card and the dialog use the saved `stopped_state` and the target account of the row.
 
-- `<worker> has no task now. Its next task starts on <account>.`
-- `<worker> is paused. Its next start uses <account>.`
-- `<worker> is exited. Its next start uses <account>.`
+- `<worker> had no task at the move to <account>.`
+- `<worker> was paused at the move to <account>.`
+- `<worker> had exited at the move to <account>.`
 
-For an older result with `kept_stopped` and no state, both views show `<worker> moved.`
-The heading includes all members, even workers that stayed stopped.
-A successful move on the target counts as running only when the row lacks `kept_stopped`.
+If the hold is unknown, both views show `<worker> stayed stopped at the move to <account>.`
+For an unnumbered target, the line ends at `at the move.`
+These lines describe the move until its record leaves the history. A later resume does not change the saved result.
+The number of members in the heading includes this worker.
+A successful move on the target counts as running when the row lacks `kept_stopped`.
 Only an unknown delivery result adds a message to the attention table.
 
 **Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.

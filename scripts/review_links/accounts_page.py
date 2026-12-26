@@ -2021,7 +2021,8 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
             remote.setdefault(route.alias, []).append(move)
     live = reading.live_claude_accounts.union((observed["session"], account.label)
         for account in reading.rows for observed in account.sessions if observed["state"] in ("busy", "idle"))
-    checks = moves.local_move_retry_observations(local, live, {move.batch_id for move in local})
+    local_batches = {move.batch_id for move in local}
+    checks = moves.local_move_retry_observations(local, live, local_batches)
     for records in remote.values():
         checks.update(moves.recorded_move_retry_observations(records))
     retryable = {key for key, observation in checks.items() if isinstance(observation.check, moves.MoveRetryAllowed)}
@@ -2034,15 +2035,23 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
         # A session read can precede the successful retry in the same refresh.
         confirmed = max(state.ended, observation.succeeded_at or state.ended)
         running = observation.running_account if reading.checked_at >= confirmed else None
-        if running is not None and running != state.target:
+        later = observation.check is moves.MoveRetryRefusal.LATER_SUCCESS
+        unsaved = state.account_unsaved and not later
+        if running is not None and (unsaved or running != state.target):
             return replace(row, state=moves.MemberRetainedOnAccount(
-                state.ended, state.elapsed, state.reason, state.target, failure_kind=state.failure_kind, account=running))
-        if running is not None or observation.check is moves.MoveRetryRefusal.LATER_SUCCESS:
+                state.ended, state.elapsed, state.reason, state.target, failure_kind=state.failure_kind, account=running,
+                account_unsaved=unsaved))
+        if running is not None or later:
             return replace(row, state=moves.MemberMoved(
                 confirmed, state.elapsed, target=state.target,
-                later=observation.check is moves.MoveRetryRefusal.LATER_SUCCESS,
+                later=later,
                 kept_stopped=observation.kept_stopped and running is None,
                 stopped_state=observation.stopped_state if running is None else ""))
+        if (isinstance(state, moves.MemberRetainedOnAccount) and reading.checked_at >= confirmed
+                and observation.check is not moves.MoveRetryRefusal.STATE_UNAVAILABLE and batch in local_batches):
+            return replace(row, state=moves.MemberMoveFailed(
+                state.ended, state.elapsed, state.reason, state.target, failure_kind=state.failure_kind,
+                account_unsaved=state.account_unsaved))
         return row
 
     return tuple(replace(move, members=tuple(checked_member(move.batch_id, row) for row in move.members))
@@ -2130,6 +2139,8 @@ def _member_stage(state: moves.MoveMemberState, destination: moves.MoveDestinati
             if isinstance(target, str) and isinstance(destination, str) and target != destination:
                 return "elsewhere"
             return "kept stopped" if state.kept_stopped else "running"
+        case moves.MemberRetainedOnAccount(account_unsaved=True):
+            return "running"
         case moves.MemberRetainedOnAccount():
             return "elsewhere"
         case moves.MemberMoving(stopped=True):
@@ -2335,13 +2346,13 @@ def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
 
 
 def _moved_text(state: moves.MoveMemberState) -> str:
-    if isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) and state.kept_stopped and isinstance(state.target, str):
-        account = html.escape(state.target)
-        if state.stopped_state == "no task":
-            return f"has no task now. Its next task starts on {account}."
-        if state.stopped_state in ("paused", "exited"):
-            return f"is {state.stopped_state}. Its next start uses {account}."
-    return "moved."
+    if not isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) or not state.kept_stopped:
+        return "moved."
+    text = {"no task": "had no task", "paused": "was paused", "exited": "had exited"}.get(
+        state.stopped_state, "stayed stopped")
+    if isinstance(state.target, str) and isinstance(parse_account_label(state.target), NumberedAccountLabel):
+        return f"{text} at the move to {html.escape(state.target)}."
+    return f"{text} at the move."
 
 
 def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | None) -> str:

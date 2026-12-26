@@ -14,6 +14,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import cache
 from hashlib import sha256
 from importlib import import_module
 from datetime import datetime, timedelta, timezone
@@ -25,7 +26,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypeGuard, Typ
 
 from scripts.production.development_roles import base_kind
 from scripts.accounts import role_map, worker_names
-from scripts.agents.stop_results import MoveHandedOff, StopFailed, WorkerKeptStopped, WorkerSession
+from scripts.agents.stop_results import MoveHandedOff, StopFailed, WorkerKeptStopped, WorkerSessionState
 from scripts.lib import conf, file_lock, machines, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_records
@@ -2896,7 +2897,9 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     elif state == "failed" and isinstance(reason := fields.get("reason"), str):
         failure = move_failure_reason(reason)
         if isinstance(account := fields.get("retained_account"), str) and account:
-            result = MemberRetainedOnAccount(ended, duration, failure, destination, account=account)
+            result = MemberRetainedOnAccount(ended, duration, failure, destination, account=account,
+                                             failure_kind=_read_failure_kind(fields, reason),
+                                             account_unsaved=fields.get("account_unsaved") is True)
         else:
             result = MemberMoveFailed(ended, duration, failure, destination, stopped=fields.get("stopped") is True,
                                       failure_kind=_read_failure_kind(fields, reason), turn_pending=fields.get("turn_pending") is True,
@@ -3460,18 +3463,17 @@ def _codex_starts(members: Collection[str]) -> dict[str, datetime]:
     return starts
 
 
-def _move_staff() -> dict[str, staff.StaffRow]:
+def _move_staff() -> staff.StaffSnapshot:
     """Read the current session and last account of each staff member."""
     try:
-        rows = staff.initial_snapshot().rows
+        return staff.initial_snapshot()
     except (OSError, ValueError, staff.StaffRefused):
-        return {}
-    return {str(row.id): row for row in rows}
+        return staff.StaffSnapshot(())
 
 
 def worker_hold_state(reference: str) -> str:
-    """An unconfirmed move records only that the worker stayed stopped."""
-    row = _move_staff().get(reference)
+    """Read the hold when the move reports that the worker stayed stopped."""
+    row = _move_staff().by_id(staff.StaffId(reference))
     if row is None or not staff.is_paused_or_exited(row):
         return ""
     return "paused" if isinstance(row.paused, staff.Paused) else "exited"
@@ -3483,12 +3485,21 @@ def _names_target(row: MoveMemberProgress, accounts: Mapping[str, str]) -> bool:
             and accounts.get(row.member.reference) == row.state.target)
 
 
+class PaneMoves(Protocol):
+    def running_worker_account(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> str | None: ...
+    def worker_is_running(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> bool: ...
+
+
+def _pane_moves() -> PaneMoves:
+    return cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
+
+
 def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex_starts: Mapping[str, datetime],
-                      stopped: Mapping[str, str]) -> MoveProgress:
+                      stopped: Callable[[str], str]) -> MoveProgress:
     """A member that the move did not finish shows as moved when its staff row names the target.
 
     A Codex worker can have the target account before the refusal, so it needs a start after the refusal.
-    A paused or exited worker, given in `stopped`, shows as kept stopped.
+    A paused or exited worker counts as running while its session runs.
     """
     if progress.stopped is not None or progress.stop_requested:
         return progress
@@ -3498,9 +3509,9 @@ def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex
         if (_names_target(row, accounts) and isinstance(state, MemberMoveFailed)
                 and (not isinstance(state.target, str) or not state.target.startswith("codex")
                      or (started := codex_starts.get(row.member.reference)) is not None and started > state.ended)):
+            hold = stopped(row.member.reference)
             row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True,
-                                                 kept_stopped=row.member.reference in stopped,
-                                                 stopped_state=stopped.get(row.member.reference, "")))
+                                                 kept_stopped=bool(hold), stopped_state=hold))
         members.append(row)
     return replace(progress, members=tuple(members))
 
@@ -3617,14 +3628,19 @@ def _save_recovered_members(original: TrackedMove, recovered: MoveProgress) -> N
         print(f"moves: {path.stem}: could not save live move results ({type(error).__name__})", file=sys.stderr)
 
 
-def settle_worker_move(reference: str, target: str, result: WorkerKeptStopped) -> None:
-    """Settle older failures after a successful move that keeps no row of its own."""
+def settle_worker_move(reference: str, target: str, result: WorkerKeptStopped) -> bool:
+    """Return true if an older row records this successful move."""
+    class WorkerState(Protocol):
+        def worker_stopped_state(self, result: WorkerKeptStopped) -> str: ...
+
     if result.saved_account != target:
-        return
-    kept_stopped = result.running_account is WorkerSession.STOPPED
+        return False
+    kept_stopped = result.running_account is WorkerSessionState.STOPPED
     if not kept_stopped and result.running_account != target:
-        return
-    stopped_state = result.stopped_state if kept_stopped else ""
+        return False
+    accounts = cast(WorkerState, cast(object, import_module("scripts.accounts.accounts")))
+    stopped_state = accounts.worker_stopped_state(result) if kept_stopped else ""
+    changed = False
     moved_at = datetime.now(timezone.utc)
     directory = _progress_folder()
     try:
@@ -3641,15 +3657,17 @@ def settle_worker_move(reference: str, target: str, result: WorkerKeptStopped) -
                 progress = record.progress
                 newest[progress.retry_of if progress.retry_of in records else progress.batch_id] = record
             for record in newest.values():
-                _settle_failed_row(record, reference, target, moved_at, kept_stopped, stopped_state)
+                if _settle_failed_row(record, reference, target, moved_at, kept_stopped, stopped_state):
+                    changed = True
     except FileNotFoundError:
         pass  # No move has a record.
     except (OSError, ValueError, RecursionError) as error:
         print(f"moves: {reference}: could not settle a failed move ({type(error).__name__})", file=sys.stderr)
+    return changed
 
 
 def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_at: datetime, kept_stopped: bool,
-                       stopped_state: str) -> None:
+                       stopped_state: str) -> bool:
     """Change one saved row. The caller holds the progress lock."""
     members = list(record.progress.members)
     for index, row in enumerate(visible_move_progress(record).members):
@@ -3662,6 +3680,8 @@ def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_a
     if tuple(members) != record.progress.members:
         _write_move_progress(replace(record, progress=replace(record.progress, members=tuple(members))),
                              _progress_path(record.progress.batch_id))
+        return True
+    return False
 
 
 class LocalMoveRoute:
@@ -3759,9 +3779,11 @@ def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> t
     candidates = [index for index, progress in enumerate(records) if _can_recover(progress)]
     routes = recorded_move_routes({records[index].machine for index in candidates})
     local_indexes = [index for index in candidates if isinstance(routes.get(records[index].machine), LocalMoveRoute)]
-    owners = (_move_staff() if any(row.kind is MoveMemberKind.STAFF
-                                  and (isinstance(row.state, MemberMoveFailed) or row.late_resume is not None)
-                                  for index in local_indexes for row in records[index].members) else {})
+    needs_staff = any(row.kind is MoveMemberKind.STAFF
+                      and (isinstance(row.state, MemberMoveFailed) or row.late_resume is not None)
+                      for index in local_indexes for row in records[index].members)
+    snapshot = _move_staff() if needs_staff else staff.StaffSnapshot(())
+    owners = {str(row.id): row for row in snapshot.rows}
     targets: list[dict[str, ClaudeMoveTarget]] = []
     for index in local_indexes:
         original, progress = tracked[index], records[index]
@@ -3802,15 +3824,23 @@ def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> t
         starts = _codex_starts({row.member.reference for index in local_indexes for row in records[index].members
                                 if _names_target(row, homes) and homes[row.member.reference].startswith("codex")})
         proved = {member: homes[member] for member in starts}
-        stopped = {identity: "paused" if isinstance(row.paused, staff.Paused) else "exited"
-                   for identity, row in owners.items() if staff.must_stay_stopped(row)}
+
+        @cache
+        def stopped_state(reference: str) -> str:
+            worker = owners[reference]
+            if not staff.must_stay_stopped(worker):
+                return ""
+            if _pane_moves().worker_is_running(worker, snapshot):
+                return ""
+            return "paused" if isinstance(worker.paused, staff.Paused) else "exited"
+
         for index in local_indexes:
             original, progress = tracked[index], records[index]
-            records[index] = _settle_held_rows(progress, homes, starts, stopped)
+            records[index] = _settle_held_rows(progress, homes, starts, stopped_state)
             if progress.active or isinstance(original.ended, MoveNotEnded) and _claim_owner_is_live(original.owner):
                 continue
             # The pane record holds the proof of a Codex start only until the pane closes.
-            recovered = _settle_held_rows(progress, proved, starts, stopped)
+            recovered = _settle_held_rows(progress, proved, starts, stopped_state)
             if recovered.members != progress.members:
                 _save_recovered_members(original, recovered)
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
@@ -4267,9 +4297,12 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
             identity = str(owner.current_session if owner is not None else staff.native_id(reference))
             owner = owner or record.by_current_session(identity)
             key = (owner.id if owner is not None else reference, target)
-            running = live_by_identity.get(identity) if _recoverable_failure(row.state) else None
+            running = live_by_identity.get(identity)
+            if (running is None and owner is not None and isinstance(row.state, MemberMoveFailed)
+                    and (row.state.account_unsaved or isinstance(row.state, MemberRetainedOnAccount))):
+                running = _pane_moves().running_worker_account(owner, record)
             success = successes.get(key)
-            if running is not None and (identity, target) in live:
+            if _recoverable_failure(row.state) and (running == target or (identity, target) in live):
                 check = MoveRetryRefusal.ALREADY_ON_TARGET
                 running = target
             elif success is not None and success.ended > ended:

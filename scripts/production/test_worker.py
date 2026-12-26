@@ -720,6 +720,17 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(reap.call_args_list,
                                  [call(str(self.run_dir), opened.row.name)] if selected == frozenset({opened.row.id}) else [])
 
+    def test_named_resume_reports_reaped_runs_and_anomalies(self) -> None:
+        opened = self.opened()
+        with (patch.object(unit_runs, "held", return_value=[str(self.run_dir)]),
+              patch.object(detached_runs, "reap_orphans", side_effect=[["orphan"], OSError("cannot reap")]),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            for _ in range(2):
+                _ = worker.restore(self.fixture.parent.id, only=frozenset({opened.row.id}),
+                                   worker_hold=worker.WorkerHold.END, report=worker.RestoreReport())
+        self.assertIn("unit: reaped detached run orphan", output.getvalue())
+        self.assertIn(f"anomaly: {self.run_dir}: cannot reap", errors.getvalue())
+
     def test_restore_lists_finished_results_newest_first(self) -> None:
         _ = write_config_fixture(self.fixture.root / "conf/production.conf", "worker.history_bytes=256\n")
         for launcher in ("explicit", "assign"):
@@ -761,16 +772,20 @@ class WorkerCommandTests(unittest.TestCase):
                     state["phase"] = {**phase, "status": "completed"} if placement in ("closed", "reopened") else {}
                     atomic_file.write_text_atomic(state_path, json.dumps(state))
                     before = state_path.read_bytes(), len(self.fixture.world.launches)
+                    replies = expected if placement in ("current", "parallel") else []
                     for attempt in range(2):
                         with self.subTest(placement=placement, attempt=attempt):
                             code, output, errors = self.command("restore")
                             self.assertEqual((code, errors), (0, ""))
-                            replies = expected if placement in ("current", "parallel") else []
                             self.assertEqual(output.splitlines(), ["unit: workers unchanged", *replies])
                     parent = opened.row.parent
                     assert isinstance(parent, staff.ReportsTo)
                     with redirect_stdout(io.StringIO()) as selected, redirect_stderr(io.StringIO()):
                         _ = worker.restore(parent.id, only=frozenset({staff.StaffId("another-worker")}))
+                    with redirect_stdout(io.StringIO()) as named, redirect_stderr(io.StringIO()):
+                        _ = worker.restore(parent.id, only=frozenset({opened.row.id}),
+                                           worker_hold=worker.WorkerHold.END, report=worker.RestoreReport())
+                    self.assertEqual(named.getvalue().splitlines(), replies)
                     # A restore of one worker lists no pass of another worker.
                     self.assertNotIn("; dispatch ", selected.getvalue())
                     self.assertEqual((state_path.read_bytes(), len(self.fixture.world.launches)), before)
@@ -2351,6 +2366,66 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual((self.fixture.staff_state(), len(self.fixture.world.launches)), before)
                 self.assertEqual(self.agent.submitted, [])
 
+    def test_named_restore_keeps_the_start_after_a_record_error(self) -> None:
+        from scripts.agents import shutdown_record
+
+        opened = self.opened()
+        row = opened.row
+        _ = progress_history.begin_dispatch(self.run_dir, slot="impl", phase="8", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh", "--to", "impl"],
+            prompt=self.prompt, kind="impl", lens="")
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        shutdown_record.save([str(row.id)])
+        report = worker.RestoreReport()
+        with (patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK) as resume,
+              patch.object(shutdown_record, "remove_started", side_effect=OSError("record unavailable")),
+              redirect_stderr(io.StringIO()) as errors):
+            code = worker.restore(self.fixture.parent.id, only=frozenset({row.id}),
+                                  worker_hold=worker.WorkerHold.END, report=report)
+        resume.assert_called_once()
+        self.assertEqual(code, worker.ExitCode.OK)
+        self.assertEqual(errors.getvalue(), "anomaly: impl: record unavailable\n")
+        self.assertIn(row.id, report.running)
+        self.assertFalse(report.failures)
+
+    def test_named_restore_reports_a_parked_pane_fault_once(self) -> None:
+        opened = self.opened()
+        row = opened.row
+        reason = "unknown process"
+
+        def obscure(*_args: object, **_kwargs: object) -> worker.CompletionRecovery:
+            self.fixture.world.unknown[opened.pane] = reason
+            return worker.CompletionRecovery.NO_PENDING_NOTICE
+
+        report = worker.RestoreReport()
+        with (patch.object(progress_history, "parked_worker_pass", return_value=True),
+              patch.object(turn_end, "recover_completion", side_effect=obscure),
+              redirect_stderr(io.StringIO()) as errors):
+            code = worker.restore(self.fixture.parent.id, only=frozenset({row.id}),
+                                  worker_hold=worker.WorkerHold.END, report=report)
+        self.assertEqual(code, worker.ExitCode.UNCERTAIN)
+        self.assertEqual(errors.getvalue().count(reason), 1, errors.getvalue())
+        self.assertIn(row.id, report.already_reported)
+
+    def test_restore_preserves_missing_parent_and_startup_diagnostics(self) -> None:
+        with self.assertRaises(StopIteration):
+            _ = worker.restore(self.fixture.parent.id, record=staff.StaffSnapshot(()))
+        opened = self.opened()
+        _ = progress_history.begin_dispatch(self.run_dir, slot="impl", phase="8", role="impl",
+            worker_name="impl", worker_id=opened.row.id, launcher_command=["assign.sh"], prompt=self.prompt, kind="impl", lens="")
+        _ = self.fixture.world.stop(opened.row, self.fixture.world)
+
+        def unknown(*_args: object, **_kwargs: object) -> worker_panes.ProcessUnknownWorker:
+            evidence = pane_reader.current_pane_evidence.get()
+            assert isinstance(evidence, herdr.RestorePaneEvidenceRun)
+            evidence.reported.add((herdr.shared_session(), opened.pane, "unknown process"))
+            return worker_panes.ProcessUnknownWorker(opened.row, opened.pane, "terminal", "unknown process")
+
+        with (patch.object(worker_panes, "start_or_resume", side_effect=unknown),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(worker.restore(self.fixture.parent.id), worker.ExitCode.UNCERTAIN)
+        self.assertIn("impl: unknown process", errors.getvalue())
+
     def test_restore_continues_after_one_worker_layout_failure(self) -> None:
         for name in ("impl", "impl2"):
             opened = self.opened(name)
@@ -2400,6 +2475,12 @@ class WorkerCommandTests(unittest.TestCase):
         send_resume.assert_not_called()
         self.assertEqual(code, worker.ExitCode.UNCERTAIN)
         self.assertEqual(errors.splitlines(), ["anomaly: impl: worker transcript has incomplete records"])
+        report = worker.RestoreReport()
+        with redirect_stderr(io.StringIO()) as named:
+            _ = worker.restore(self.fixture.parent.id, only=frozenset({impl.row.id}),
+                               worker_hold=worker.WorkerHold.END, report=report)
+        self.assertEqual(named.getvalue(), errors)
+        self.assertIn(impl.row.id, report.already_reported)
         self.assertIn(impl.pane, self.fixture.world.locations)
 
     def test_herdr_dispatch_records_the_worker_staff_id(self) -> None:

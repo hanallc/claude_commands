@@ -111,7 +111,7 @@ class NoWorkToStart:
     """The worker resumed before the move and has no work. It is not paused or exited."""
 
 
-class WorkerSession(Enum):
+class WorkerSessionState(Enum):
     STOPPED = "stopped"
     UNKNOWN = "unknown"
 
@@ -122,17 +122,7 @@ class WorkerKeptStopped:
     session_id: str
     reason: str
     saved_account: str | NoAccountSaved | NoWorkToStart
-    running_account: str | WorkerSession = WorkerSession.STOPPED
-
-    @property
-    def stopped_state(self) -> str:
-        if isinstance(self.saved_account, NoWorkToStart):
-            return "no task"
-        if self.reason.startswith("The worker is paused"):
-            return "paused"
-        if self.reason.startswith("The worker exited"):
-            return "exited"
-        return ""
+    running_account: str | WorkerSessionState = WorkerSessionState.STOPPED
 
 
 @dataclass(frozen=True)

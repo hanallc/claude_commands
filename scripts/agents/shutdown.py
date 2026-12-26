@@ -715,6 +715,8 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
         text = moves.move_failure_reason(next(iter(report.run_failures.values())))
     elif row.id in report.skipped:
         text = moves.move_failure_reason(report.skipped[row.id])
+    elif row.id in report.switched:
+        text = f"restored under {parent.name}, {stop_resume.claude_up_line(report.switched[row.id])}"
     elif row.id in report.running:
         opened = report.running[row.id]
         home = opened.row.home

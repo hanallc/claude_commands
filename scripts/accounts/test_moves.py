@@ -1085,7 +1085,7 @@ class MoveRegistryTests(unittest.TestCase):
     identity: str = fixture_runtime_id("registry move")
 
     stopped_worker: stop_results.WorkerKeptStopped = stop_results.WorkerKeptStopped(
-        "worker", "Paused.", "claude2", stop_results.WorkerSession.STOPPED)
+        "worker", "Paused.", "claude2", stop_results.WorkerSessionState.STOPPED)
 
     @override
     def setUp(self) -> None:
@@ -1152,7 +1152,7 @@ class MoveRegistryTests(unittest.TestCase):
                     late_resume=moves.LateResume("session", "move", "Continue.")), other))))
         folder = moves.store_file().parent / "move-progress"
         _ = (folder / f"{'e' * 32}.json").write_text("{")
-        moves.settle_worker_move("worker", "claude2", self.stopped_worker)
+        _ = moves.settle_worker_move("worker", "claude2", self.stopped_worker)
         for record, (_, state) in zip(records, cases, strict=True):
             row, other = record.progress.members
             self.assertEqual(moves.read_tracked_move(record.progress.batch_id),
@@ -1164,10 +1164,10 @@ class MoveRegistryTests(unittest.TestCase):
         ended, = self.failed_moves(at, moves.MemberMoving(at, "claude3"))
         opened = replace(ended, updated=at + timedelta(seconds=3), ended=moves.MoveNotEnded())
         moves.write_move_progress(opened)
-        moves.settle_worker_move("worker", "claude2", self.stopped_worker)
+        _ = moves.settle_worker_move("worker", "claude2", self.stopped_worker)
         self.assertEqual(moves.read_tracked_move(opened.progress.batch_id), opened)
         with patch.object(moves, "group_batch_live", return_value=False):
-            moves.settle_worker_move("worker", "claude2", self.stopped_worker)
+            _ = moves.settle_worker_move("worker", "claude2", self.stopped_worker)
         row, other = opened.progress.members
         moved = moves.MemberMoved(opened.updated, timedelta(seconds=3), target="claude2", later=True,
                                   kept_stopped=True)
@@ -1177,7 +1177,7 @@ class MoveRegistryTests(unittest.TestCase):
     def test_a_writer_keeps_the_settled_row_but_not_the_row_that_it_moves_again(self) -> None:
         at = datetime(2026, 12, 25, tzinfo=timezone.utc)
         record, = self.failed_moves(at, moves.MemberMoveFailed(at, timedelta(), "busy", "claude3"))
-        moves.settle_worker_move("worker", "claude2", self.stopped_worker)
+        _ = moves.settle_worker_move("worker", "claude2", self.stopped_worker)
         saved = moves.read_tracked_move(record.progress.batch_id)
         self.assertIsInstance(saved.progress.members[0].state, moves.MemberMoved)
         moves.write_move_progress(record)
@@ -1191,18 +1191,18 @@ class MoveRegistryTests(unittest.TestCase):
 
     def test_a_good_move_keeps_a_cleared_record_absent_and_ignores_a_failed_write(self) -> None:
         with redirect_stderr(io.StringIO()) as errors:
-            moves.settle_worker_move("worker", "claude2", self.stopped_worker)
+            _ = moves.settle_worker_move("worker", "claude2", self.stopped_worker)
         self.assertEqual(errors.getvalue(), "")
         at = datetime.now(timezone.utc)
         record, = self.failed_moves(at, moves.MemberMoveFailed(at, timedelta(), "busy", "claude3"))
         for error in (OSError, RecursionError):
             with (self.subTest(error=error), patch.object(moves, "_write_move_progress", side_effect=error),
                   redirect_stderr(io.StringIO()) as errors):
-                moves.settle_worker_move("worker", "claude2", self.stopped_worker)
+                _ = moves.settle_worker_move("worker", "claude2", self.stopped_worker)
             self.assertEqual(errors.getvalue(), f"moves: worker: could not settle a failed move ({error.__name__})\n")
         self.assertEqual(moves.read_tracked_move(record.progress.batch_id), record)
         self.assertEqual(moves.clear_moves(None), 1)
-        moves.settle_worker_move("worker", "claude2", self.stopped_worker)
+        _ = moves.settle_worker_move("worker", "claude2", self.stopped_worker)
         self.assertEqual(moves.read_move_progress(), ())
 
     def test_a_damaged_record_stops_only_a_write_that_needs_its_message(self) -> None:

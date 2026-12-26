@@ -819,20 +819,45 @@ def _kept_with_open_switch(move: WorkerMove, row: staff.StaffRow, detail: str = 
     return _kept_after_switch(move, row, saved, detail)
 
 
+def worker_is_running(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    """Check the worker pane even when the session account is unknown."""
+    if not isinstance(row.parent, staff.ReportsTo):
+        return False
+    try:
+        return isinstance(worker_panes.observe_worker(row.parent.id, row, record), worker_panes.OpenWorker)
+    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
+        return False
+
+
+def running_worker_account(row: staff.StaffRow, record: staff.StaffSnapshot) -> str | None:
+    """Check the pane when the session list has no account for this worker."""
+    parent = record.parent_of(row)
+    if parent is not None:
+        for state in worker_panes.observe(parent.id, record):
+            if state.row.id == row.id and isinstance(state, worker_panes.OpenWorker):
+                return _open_account(state)
+    return None
+
+
+def _open_account(state: worker_panes.OpenWorker) -> str | None:
+    family = models_registry.conversation_family(state.row)
+    running = stop_resume.running_on_account(str(state.row.current_session), state.pane, kind=family)
+    if isinstance(running, stop_results.ClaudeUp) and running.account not in ("", "unknown account"):
+        return running.account
+    return None
+
+
 def _kept_after_switch(move: WorkerMove, row: staff.StaffRow, saved: str | stop_results.NoAccountSaved,
                        detail: str = "") -> stop_results.WorkerKeptStopped:
     state = _observe(move)
-    account: str | stop_results.WorkerSession = stop_results.WorkerSession.UNKNOWN
+    account: str | stop_results.WorkerSessionState = stop_results.WorkerSessionState.UNKNOWN
     live: bool | None = None
     if isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
         live = False
-        account = stop_results.WorkerSession.STOPPED
+        account = stop_results.WorkerSessionState.STOPPED
     elif isinstance(state, worker_panes.OpenWorker):
         live = True
-        family = models_registry.conversation_family(state.row)
-        running = stop_resume.running_on_account(str(state.row.current_session), state.pane, kind=family)
-        if isinstance(running, stop_results.ClaudeUp) and running.account not in ("", "unknown account"):
-            account = running.account
+        account = _open_account(state) or account
     reason = staff.stay_stopped_reason(row, live=live)
     if detail:
         reason = f"{reason}. {detail}"

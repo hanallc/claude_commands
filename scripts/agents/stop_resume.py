@@ -6497,13 +6497,12 @@ def _update_move_progress(batch: MoveBatch, session: str,
     # A retry with its own record keeps its row, because the result replaces the failed row of the first record.
     # A retry in the first record has no other failed row.
     failed_row_elsewhere = batch.is_retry_command and (bool(progress.retry_of) or not batch.preserves_saved_request())
-    if isinstance(result, WorkerKeptStopped) and not failed_row_elsewhere:
-        # The move started nothing, so it has no result to show for this worker.
+    target = batch.destinations.get(session, batch.target)
+    if (isinstance(result, WorkerKeptStopped) and not failed_row_elsewhere
+            and not accounts.worker_needs_move_row(row.member.reference, target, result)):
         members = tuple(item for item in progress.members if item is not row)
         writer.record = replace(writer.record, progress=replace(progress, members=members), updated=datetime.now(timezone.utc))
         _publish_batch_progress(batch)
-        target = batch.destinations.get(session, batch.target)
-        moves.settle_worker_move(row.member.reference, target, result)
         return
     if isinstance(row.state, moves.MemberWaiting) and isinstance(result, moves.MemberWaiting):
         if row.state.holder == result.holder and row.state.target == result.target:
@@ -6528,7 +6527,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
             else:
                 state = moves.MemberMoved(ended, elapsed, holder, moves.move_destination(result.account))
         elif isinstance(result, WorkerKeptStopped):
-            state = accounts.retry_without_start_state(result, batch.destinations.get(session, batch.target), began)
+            state = accounts.retry_without_start_state(result, target, began)
         elif isinstance(result, accounts.SessionMoveRefused):
             state = accounts.refused_move_state(result, batch.destinations.get(session, batch.target), began)
         elif isinstance(result, MoveTargetNotReached):
