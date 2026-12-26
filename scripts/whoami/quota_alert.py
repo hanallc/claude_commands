@@ -93,8 +93,7 @@ READ_CURRENT_CODEX_READINGS = ReadCurrentCodexReadings()
 UNKNOWN_REFUSAL_WINDOW = refusals.UnknownWindow()
 QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
-# The role map requires an end time. Use its last representable instant for an operator route.
-OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
+OPERATOR_CLAUDE_ROUTE_END = role_map.OPERATOR_CLAUDE_ROUTE_END
 
 
 def quota_test_role() -> str:
@@ -1665,10 +1664,7 @@ def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept
     return None
 
 
-def claude_workers_route(label: str) -> role_map.WorkersClaudeAccount:
-    if label == "claude":
-        return role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-    return role_map.NamedWorkersClaudeAccount(label, OPERATOR_CLAUDE_ROUTE_END)
+claude_workers_route = role_map.claude_workers_route
 
 
 def _prepare_claude_workers_move(pending: PendingClaudeWorkersMove) -> WorkerFamilyKept | None:

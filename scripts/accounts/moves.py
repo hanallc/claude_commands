@@ -125,6 +125,41 @@ def test_pin_members() -> frozenset[staff.StaffId]:
                      _member_pins(path, _member_pin_document(path), role_map.TEST_MEMBER_PINS))
 
 
+def clear_claude_worker_pins() -> None:
+    """Let workers on both machines use the Claude route at their next launch."""
+    if not role_map.is_role_map_host():
+        _ = role_map.ssh_role_map(("member-pin-write", "test-role", "clear-claude-workers"))
+        return
+    with _member_selection_lock() as path:
+        document = _member_pin_document(path)
+        pins = _member_pins(path, document, role_map.LIVE_MEMBER_PINS)
+        if not pins:
+            return
+        staged = _member_pins(path, document, _PAUSED_PROFILE_PINS)
+        legacy = _member_pins(path, document, role_map.TEST_MEMBER_PINS)
+        changed = False
+        for row in staff.authority_snapshot().rows:
+            if row.kind != "worker" or row.is_document_worker or row.id in staged:
+                continue
+            families = role_map.member_family_pins(pins.get(row.id))
+            if "claude" not in families:
+                continue
+            del families["claude"]
+            codex = families.get("codex")
+            if isinstance(codex, dict):
+                pins[row.id] = {**cast(dict[str, object], codex), "families": families}
+            else:
+                # A missing live entry would let an old Codex profile select the account again.
+                old = role_map.member_family_pins(legacy.get(row.id)).get("codex")
+                if isinstance(old, dict) and cast(dict[str, object], old).get("profile") is True:
+                    pins[row.id] = {"families": {}}
+                else:
+                    del pins[row.id]
+            changed = True
+        if changed:
+            write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
+
+
 def remove_retired_test_pins(members: Collection[staff.StaffId], *,
                              live_members: Collection[staff.StaffId] = ()) -> None:
     """Remove the pins of absent test members and selected absent live members."""

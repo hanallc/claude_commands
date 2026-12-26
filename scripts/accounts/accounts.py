@@ -5146,6 +5146,25 @@ class FixedClaudeWorkersTarget:
     label: str
 
 
+def select_claude_workers_account(account: str, why: str, *, clear_pins: bool) -> None:
+    """Serialize a role Save with command moves. The page restarts workers after this lock closes."""
+    with _worker_moves_run():
+        _write_claude_workers_account(account, why, clear_pins=clear_pins)
+
+
+def _write_claude_workers_account(account: str, why: str, *, clear_pins: bool) -> None:
+    """The caller holds the run lock. Save the route before clearing any pins."""
+    role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+        role_map.claude_workers_route(account), why, datetime.now(timezone.utc).isoformat()))
+    if clear_pins:
+        try:
+            moves.clear_claude_worker_pins()
+        except role_map.RemoteCommandRefused as error:
+            if not moves.development_pin_command_unsupported(error):
+                raise
+            print("The role map host has an older version. Workers with their own saved account keep it.", file=sys.stderr)
+
+
 def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                  follow_role: bool = False, cause: moves.MoveCause = "by hand", user_command: bool = False,
                  account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
@@ -5246,7 +5265,8 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
         else:
             nothing += 1
     if nothing:
-        lines.append(f"{nothing} workers: nothing to move")
+        next_task = f" now; their next task starts on {target}" if family == "claude" else ""
+        lines.append(f"{nothing} workers: nothing to move{next_task}")
     return GroupMoveDryRun(identities, tuple(lines))
 
 
@@ -5555,7 +5575,9 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
     attempted: dict[staff.StaffId, str] = {}
     family = "codex" if isinstance(destination, FollowWorkersRole) else "claude"
     with _worker_moves_run(), ExitStack() as record_end:
-        if isinstance(destination, FollowWorkersRole):
+        if isinstance(destination, FixedClaudeWorkersTarget):
+            _write_claude_workers_account(destination.label, why, clear_pins=True)
+        else:
             with _workers_move_lock("schedule"):
                 if isinstance(_read_pending_worker_moves(), NoPendingWorkerMoves):
                     _queue_worker_moves(_resolve_worker_move_target(destination))
@@ -12298,6 +12320,8 @@ def _member_pin_command(arguments: list[str]) -> int:
     if not role_map.is_role_map_host():
         raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
     match arguments:
+        case ["member-pin-write", "test-role", "clear-claude-workers"]:
+            moves.clear_claude_worker_pins()
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group, *mode] if mode in ([], ["test-role"]):
             row = moves.move_member(identity) if mode else None
             if mode and row is None:

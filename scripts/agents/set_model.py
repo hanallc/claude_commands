@@ -1310,7 +1310,8 @@ def _select_account_of_role(prepared: PreparedRoleMove) -> None:
     if prepared.role.kind == "worker":
         # Claude workers can use the account of the showrunners now. Save gives them their own account.
         if family == "claude" or account != prepared.current_account:
-            _select_workers_account(family, account, why)
+            # A retry can see the new route before the authority clears the pins.
+            _select_workers_account(family, account, why, changed=account != prepared.preview.get("actual_account"))
     elif family == "claude" and account != prepared.preview.get("actual_account"):
         _select_role_account(prepared, account, why)
 
@@ -1395,14 +1396,11 @@ def _switch_role_worker(switch: Callable[[staff.StaffRow], ProfileMemberResult],
         return _profile_switch_outcome(result, stop_resume.ProfileSwitchPending(str(error)))
 
 
-def _select_workers_account(family: staff.NativeFamily, account: str, why: str) -> None:
-    from scripts.whoami import quota_alert
-
+def _select_workers_account(family: staff.NativeFamily, account: str, why: str, *, changed: bool) -> None:
     if family == "codex":
         _ = accounts.swap("workers", account, why=why, user_command=True, worker_moves="none")
-        return
-    role_map.write_role_map(role_map.WorkersClaudeRouteChange(
-        quota_alert.claude_workers_route(account), why, datetime.now(timezone.utc).isoformat()))
+    else:
+        accounts.select_claude_workers_account(account, why, clear_pins=changed)
 
 
 def _select_role_account(prepared: PreparedRoleMove, account: str, why: str) -> None:
