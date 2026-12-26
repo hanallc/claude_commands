@@ -16,6 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import os
+import pty
+import termios
 import select
 import signal
 import subprocess
@@ -5665,9 +5667,25 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
 
+    def test_shell_terminal_width_reads_the_pane_device(self) -> None:
+        master, slave = pty.openpty()
+        try:
+            termios.tcsetwinsize(slave, (52, 143))
+            with patch.object(pane_reader, "shell_terminal", return_value=Path(os.ttyname(slave))):
+                self.assertEqual(herdr.Herdr("fixture").shell_terminal_width("w1:p1"), 143)
+        finally:
+            os.close(slave)
+            os.close(master)
+
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
+        mark = " " * 96 + "%" + " " * 80
         for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
                              ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("wrapped", "natedev worktree% echo " + "x" * 190 + "%"),
+                             ("mark and draft", mark + "natedev worktree% echo 50%"),
+                             ("short mark", mark[:-1] + "natedev worktree%"),
+                             ("text before mark", "x" + mark[1:] + "natedev worktree%"),
+                             ("unknown width", mark + "natedev worktree%"),
                              ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
                              ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
@@ -5682,6 +5700,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 terminal = "old" if case == "replacement" else "term-one"
                 errors = io.StringIO()
                 with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "shell_terminal_width", return_value=0 if case == "unknown width" else 177),
                       patch.object(client, "read", return_value=screen) as read,
                       patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
                     if case == "unreadable":
@@ -5696,7 +5715,9 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_empty_prompt_closes_an_idle_shell(self) -> None:
-        for prompt in ("%", "natedev .claude%", "mac .claude%"):
+        mark = " " * 96 + "%" + " " * 80
+        for prompt in ("%", "natedev .claude%", "mac .claude%",
+                       mark + "natedev i1716-cx-producer%", mark + "natedev worktree%"):
             with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
                 listing = self.listing()
                 def close(*arguments: str) -> str:
@@ -5705,9 +5726,12 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                     return ""
 
                 with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "shell_terminal_width", return_value=177) as width,
                       patch.object(client, "read", return_value=prompt),
                       patch.object(client, "run", side_effect=close)):
                     self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
+                if not prompt.startswith(mark):
+                    width.assert_not_called()
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_close_refuses_proved_foreground_work_and_keeps_the_launch(self) -> None:

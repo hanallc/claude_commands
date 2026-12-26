@@ -2902,6 +2902,21 @@ class Herdr(pane_reader.HerdrReader):
         """Close only the selected shell for outside callers."""
         _ = self.close_pane(pane, target="")
 
+    def shell_terminal_width(self, pane: str) -> int:
+        """Return zero if the shell terminal has no known width."""
+        try:
+            deadline = time.monotonic() + operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS)
+            device = pane_reader.shell_terminal(self, pane, deadline)
+            if device is None:
+                return 0
+            fd = os.open(device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                return os.get_terminal_size(fd).columns
+            finally:
+                os.close(fd)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            return 0
+
     def check_empty_shell_pane(self, row: pane_reader.PaneIdentity, info: dict[str, object], *, terminal: str) -> None:
         """Require the same terminal, an idle shell and an empty prompt."""
         pane = row["pane_id"]
@@ -2927,8 +2942,16 @@ class Herdr(pane_reader.HerdrReader):
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             raise HerdrFailure(f"cannot read the screen: {error}") from error
         prompt = screen.rstrip().split("\n")[-1]
-        if not re.fullmatch(r"[^>%$#❯]*(?<!\s)[%$#❯]", prompt):
-            raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
+        empty_prompt = r"[^>%$#❯]*(?<!\s)[%$#❯]"
+        if re.fullmatch(empty_prompt, prompt):
+            return
+        # zsh pads its partial-line mark to the terminal width.
+        # Only a full row of spaces and one mark can precede the joined prompt.
+        width = self.shell_terminal_width(pane)
+        if 0 < width < len(prompt) and re.fullmatch(r" *% *", prompt[:width]):
+            if re.fullmatch(empty_prompt, prompt[width:]):
+                return
+        raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
 
     def require_empty_shell_close(self, pane: str, *, terminal: str) -> None:
         """Raise a failure if the saved terminal stays open."""
