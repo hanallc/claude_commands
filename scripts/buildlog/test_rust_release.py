@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
@@ -12,7 +13,7 @@ import time
 import unittest
 from collections.abc import Callable
 from datetime import datetime
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
 from typing import cast, final, override
 from scripts.message import send_budget, session_send
@@ -20,7 +21,7 @@ from unittest import mock
 
 from scripts.buildlog import rust_release
 from scripts.production import session_staff
-from scripts.lib import build_folders, cargo_output, scratch
+from scripts.lib import build_folders, cargo_output, finished_output, scratch
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint.memory_test_support import write_config_fixture
@@ -437,22 +438,74 @@ class RustReleaseTests(unittest.TestCase):
         self.assertEqual(texts, [("Rust 1.100.0 fails Hana's check: 1 error",
                                   "Action: In the hana session, reply wait (recommended) or upgrade.")])
 
-    def test_mend_outputs_remain_in_marked_caches_after_success_failure_and_timeout(self) -> None:
-        clone = self.scratch / "worktrees/gates/hana/toolchain-trial-gate"
-        for outcome in ("success", "failure", "timeout"):
+    def test_trial_removes_mend_outputs_and_keeps_clippy_cache(self) -> None:
+        clone = self.scratch / "unused-checkout"
+        for outcome, status in (("success", "finished"), ("failure", "finished"),
+                                ("timeout", "failed"), ("killed", "waiting")):
             with self.subTest(outcome=outcome):
                 runner = FakeRunner(clone, fail="cargo-mend" if outcome == "failure" else "",
-                                    timeout="cargo-mend" if outcome == "timeout" else "")
-                _ = rust_release.trial_release("1.100.0", runner, lambda: False)
+                                    timeout="cargo-mend" if outcome == "timeout" else "",
+                                    killed="cargo-mend" if outcome == "killed" else "")
+                trial = rust_release.trial_release("1.100.0", runner, lambda: False)
+                self.assertEqual(trial["status"], status)
+                if trial["status"] != "waiting":
+                    self.assertGreater(trial["mend_target_gib"], 0)
                 mend = runner.calls[-1]
                 root = Path(mend[0][mend[0].index("--root") + 1])
-                self.assertTrue(root.is_relative_to(runner.clone / "target"))
+                self.assertEqual(root, runner.clone / "target/mend-root")
                 self.assertTrue(runner.clone.exists())
                 self.assertEqual(build_folders.build_folder_state(runner.clone), "free")
-                self.assertTrue((runner.cache / "mend-root/bin/cargo-mend").is_file())
-                for cache in (runner.cache, runner.cache / "mend-target"):
-                    self.assertIn(scratch.CARGO_TAG_LINE, (cache / scratch.CACHE_TAG).read_text())
-                    self.assertTrue((cache / scratch.USE_STAMP).is_file())
+                cache = runner.cache
+                self.assertEqual((cache / "output").read_bytes(), b"clippy")
+                self.assertIn(scratch.CARGO_TAG_LINE, (cache / scratch.CACHE_TAG).read_text())
+                self.assertTrue((cache / scratch.USE_STAMP).is_file())
+                names = {"mend-root", "mend-target"}
+                self.assertTrue(names.isdisjoint(entry.name for entry in cache.iterdir()))
+                self.assertTrue(names.isdisjoint(finished_output.unknown_output_names(cache)))
+
+    def test_clippy_failure_removes_old_mend_folders_and_preserves_links(self) -> None:
+        runner = FakeRunner(self.scratch / "unused-checkout", fail="clippy")
+        _ = rust_release.trial_release("1.100.0", runner, lambda: False)
+        target = runner.cache / "mend-target"
+        root = runner.cache / "mend-root"
+        for folder in (target, root):
+            folder.mkdir()
+            _ = (folder / "old").write_text("previous trial")
+        trial = rust_release.trial_release("1.100.0", runner, lambda: False)
+        self.assertEqual(trial["status"], "failed")
+        self.assertTrue({target, root}.isdisjoint(runner.cache.iterdir()))
+
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        _ = (outside / "saved").write_text("keep")
+        root.symlink_to(outside)
+        _ = target.write_text("file")
+        _ = rust_release.trial_release("1.100.0", runner, lambda: False)
+        self.assertEqual(root.readlink(), outside)
+        self.assertEqual((outside / "saved").read_text(), "keep")
+        self.assertEqual(target.read_text(), "file")
+
+    def test_mend_removal_error_keeps_clippy_failure(self) -> None:
+        runner = FakeRunner(self.scratch / "unused-checkout", fail="clippy")
+        _ = rust_release.trial_release("1.100.0", runner, lambda: False)
+        target = runner.cache / "mend-target"
+        target.mkdir()
+        _ = (target / "old").write_text("previous trial")
+        root = runner.cache / "mend-root"
+        root.mkdir()
+        outputs = cargo_output.CargoOutputRoots(runner.clone, runner.cache, runner.cache)
+        target.chmod(0o555)
+        try:
+            with fake_cargo_output_roots(outputs), redirect_stderr(io.StringIO()) as errors:
+                trial = rust_release.trial_release("1.100.0", runner, lambda: False)
+        finally:
+            target.chmod(0o755)
+        assert trial["status"] == "failed"
+        self.assertEqual((trial["step"], trial["reason"]), ("clippy", "error: clippy broke"))
+        self.assertNotIn(root, runner.cache.iterdir())
+        line, = errors.getvalue().splitlines()
+        self.assertIn(str(target), line)
+        self.assertIn("Permission denied", line)
 
     def test_next_trial_resets_sources_and_keeps_its_build_cache(self) -> None:
         fake = FakeRunner(self.scratch / "unused-checkout")

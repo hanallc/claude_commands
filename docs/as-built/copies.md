@@ -54,7 +54,8 @@ A failed rescue retains the source and output.
 Recovery moves a damaged index to `.rescue-index-*` while it rebuilds the index and rescues source edits.
 Recovery restores the damaged index if the rescue fails.
 The maker removes a stale worktree index lock under the copy lock.
-Rust release trials retain Cargo mend output under `target/mend-target`.
+Each Rust release trial removes `target/mend-target` and `target/mend-root` before it releases the copy.
+The copy keeps the Clippy output in `target/`.
 Copy preparation failures report the command details.
 
 Use `worktrees.py make <repo> <unit> <short-name>` for a new editable checkout.

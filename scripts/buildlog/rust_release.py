@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import tomllib
 import urllib.request
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO, Literal, TypedDict, cast
@@ -350,9 +352,6 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
         finally:
             if cwd is not None:
                 target_gib, mend_target_gib = trial_output_gib(cwd)
-                mend_target = cwd / "target/mend-target"
-                if mend_target.is_dir() and not mend_target.is_symlink():
-                    scratch.mark_cargo_cache(mend_target)
         if held():
             raise TrialDeferred("build hold active")
         if trial_step_was_killed(result):
@@ -379,25 +378,39 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
             raise TrialDeferred("build hold active")
         # The raw Cargo commands are OtherCommand and have no first queue step.
         with copies.standing("toolchain-trial", hana.repository, copies.CommittedSource(revision.stdout.strip()), step="toolchain-trial") as checkout:
-            _ = scratch.save_cargo_outputs(checkout)
-            clippy_env = env | {
-                "CARGO_INCREMENTAL": "0", "CARGO_TARGET_DIR": str(checkout / "target"),
-                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3",
-            }
-            clippy = run("clippy", ["nix", "develop", ".#ci", "-c", "cargo", f"+{version}", "clippy",
-                                    "--workspace", "--all-targets", "--all-features", "--message-format=json"],
-                         checkout, clippy_env, 7200)
-            warnings, warning_crates, errors, error_crates = diagnostic_counts(clippy.stdout)
-            if clippy.returncode and errors == 0:
-                return failed(first_error(clippy))
-            mend_env = env | {"RUSTC_BOOTSTRAP": "1", "CARGO_TARGET_DIR": str(checkout / "target/mend-target"),
-                              "CARGO_BUILD_BUILD_DIR": str(checkout / "target/mend-target/intermediates")}
-            mend = run("cargo-mend", ["cargo", f"+{version}", "install", "--path",
-                                      str(Path.home() / "rust/cargo-liner/crates/cargo-mend"),
-                                      "--root", str(checkout / "target" / "mend-root")], checkout, mend_env, 3600)
-            return {"status": "finished", "version": version, "warnings": warnings,
-                    "warning_crates": warning_crates, "errors": errors, "error_crates": error_crates,
-                    "mend_builds": mend.returncode == 0, "target_gib": target_gib, "mend_target_gib": mend_target_gib}
+            try:
+                _ = scratch.save_cargo_outputs(checkout)
+                clippy_env = env | {
+                    "CARGO_INCREMENTAL": "0", "CARGO_TARGET_DIR": str(checkout / "target"),
+                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3",
+                }
+                clippy = run("clippy", ["nix", "develop", ".#ci", "-c", "cargo", f"+{version}", "clippy",
+                                        "--workspace", "--all-targets", "--all-features", "--message-format=json"],
+                             checkout, clippy_env, 7200)
+                warnings, warning_crates, errors, error_crates = diagnostic_counts(clippy.stdout)
+                if clippy.returncode and errors == 0:
+                    return failed(first_error(clippy))
+                mend_env = env | {"RUSTC_BOOTSTRAP": "1", "CARGO_TARGET_DIR": str(checkout / "target/mend-target"),
+                                  "CARGO_BUILD_BUILD_DIR": str(checkout / "target/mend-target/intermediates")}
+                mend = run("cargo-mend", ["cargo", f"+{version}", "install", "--path",
+                                          str(Path.home() / "rust/cargo-liner/crates/cargo-mend"),
+                                          "--root", str(checkout / "target" / "mend-root")], checkout, mend_env, 3600)
+                return {"status": "finished", "version": version, "warnings": warnings,
+                        "warning_crates": warning_crates, "errors": errors, "error_crates": error_crates,
+                        "mend_builds": mend.returncode == 0, "target_gib": target_gib, "mend_target_gib": mend_target_gib}
+            finally:
+                target = checkout / "target"
+                for name in ("mend-target", "mend-root"):
+                    try:
+                        with ExitStack() as stack:
+                            parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                            _ = stack.callback(os.close, parent)
+                            if stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                                shutil.rmtree(name, dir_fd=parent)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        print(f"rust release: cannot remove {target / name}: {error}", file=sys.stderr)
     except TrialDeferred as error:
         return {"status": "waiting", "version": version, "reason": str(error)}
     except (copies.CopyError, OSError, Refusal, subprocess.SubprocessError) as error:
