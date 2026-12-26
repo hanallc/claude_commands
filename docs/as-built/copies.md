@@ -203,42 +203,42 @@ Ordinary removal keeps the copy for any of these reasons.
 - The checkout has a changed tracked file or an untracked file.
 - A tracked file has the `assume-unchanged` or `skip-worktree` flag. Git status can omit edits to that file.
 - The Git directory of the worktree contains `MERGE_AUTOSTASH`, `rebase-merge` or `rebase-apply`. It can hold the only record of saved edits.
-- HEAD is outside `origin/main` and the owner did not name HEAD with `--not-needed`.
+- A commit from HEAD, its reflog or their ancestors fails the check below.
 - Git cannot check ancestry, or HEAD changes during the check.
 - The checkout has an ignored file that no build or tool makes again.
 - The checkout holds a lint copy that must stay.
-- The owner did not name each required commit from the HEAD reflog or the history of HEAD.
 - The HEAD reflog is absent, empty or damaged, or Git cannot read an existing commit.
 - Git cannot report the status, the process scan fails, or a process works in the checkout.
 
 After an interrupted delete, the checkout at its staging path can lack files. The next command checks only the processes and finishes the delete.
 After an OSError, the remover returns the partly deleted checkout to its own path. The full check then finds the deleted files and keeps the copy.
 
-Removal deletes HEAD and its reflog. To discard commits, use `copies.py remove --copy <path> --not-needed <full hash> ...`.
-`--not-needed` requires `--copy` and accepts only full commit hashes.
-The command requires the full hash of HEAD outside `origin/main`, even when a branch holds HEAD.
-When HEAD is on `origin/main`, the command refuses its hash.
+Removal deletes HEAD and its reflog. The sweep and the hand commands check HEAD, each new commit in `logs/HEAD` and all their ancestors.
+The check includes the first entry, checkout entries and entries without a message.
+It skips a reflog commit if the repository no longer contains its object.
 
-Also name each of the following commits that no shared ref reaches, unless Git proves equal changes on `origin/main`.
+A commit permits removal if any of these conditions applies.
 
-- The new commit in each entry of `logs/HEAD`. This includes the first entry, checkout entries and entries without a message.
-  The check skips a commit if the repository no longer contains its object.
-- All ancestors of these commits and of a HEAD outside `origin/main`. The hash of a commit does not discard its ancestors.
+- `origin/main` contains the commit or Git proves equal changes on `origin/main`.
+- A shared ref holds the commit. This includes local branches, origin branches, tags and rescue refs.
+  The check ignores refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
+  It also ignores refs under `refs/mac-linux` because each transfer deletes its refs when it ends.
+- The owner names the commit with `copies.py remove --copy <path> --not-needed <full hash> ...`.
+  The hash of a commit does not discard its ancestors. The sweep supplies no hashes.
 
 The proof covers the commit and all its ancestors outside `origin/main`.
 Git must reproduce each merge without a conflict and with the same tree.
 If the proof fails or exceeds the time limit, the commit still needs a hash.
-Its unshared ancestors then get no proof of their own, so the refusal also lists each ancestor that no other proof covers. After the owner names each such commit, the check tries a proof for its ancestors.
-The command also accepts the hash of an unshared commit with equal changes.
-Equal changes never remove the requirement to name HEAD outside `origin/main`.
+The check lists its unshared ancestors without a separate proof unless another proof covers them.
+When the owner names a commit, the check tries a proof for its ancestors.
 
-The check ignores the refs under `refs/bisect`, `refs/worktree` and `refs/rewritten` because removal deletes them with the copy.
-After the HEAD check passes, the command prints `only in <path>: <hash> <date> <subject>` for each missing commit hash.
-The refusal names the short hashes and the unit that owns the copy.
-If the owner gives an unknown hash, the refusal names only that extra hash.
+`--not-needed` requires `--copy` and accepts only full commit hashes.
+It accepts HEAD outside `origin/main` even if a branch holds HEAD or main has equal changes.
+It also accepts an unshared commit with equal changes.
+It refuses HEAD on `origin/main` and names any unknown hash in the refusal.
+The command prints `only in <path>: <hash> <date> <subject>` for each commit that still keeps the copy.
+The refusal lists the short hashes and the unit that owns the copy unless the owner gives an unknown hash.
 The owner can save these commits on a branch instead. All other checks still apply.
-The disk cleanup supplies no hashes, so it keeps ordinary copies with HEAD outside `origin/main`.
-The sweep and the hand commands use the same reflog check.
 The sweep also checks the reflog before it rescues HEAD for a retired unit.
 Git status and the file list check use `--no-optional-locks` to keep the index unchanged.
 The sweep of finished worktrees reads the HEAD reflog to identify worktrees where work has not started.
