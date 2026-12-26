@@ -10572,10 +10572,14 @@ function* draftKeys({unsentOnly=false}={}){
   for(const [key,{edit}] of map) if(edit?.draft.feedback?.trim() || edit?.draft.later) yield edit.itemKey ?? key;
  }
 }
+function sequenceHasWords(item){
+ return Boolean(recordDetails(item)?.querySelector('[data-link-add]:not([hidden]) [data-link-add-input]')?.value.trim());
+}
 const rowHasWords=row=>Boolean(row && itemHasWords(row.dataset.key));
 function itemHasWords(itemKey,options){
  for(const key of draftKeys(options)) if(key===itemKey) return true;
- return false;
+ const open=tableView.openItem;
+ return open?.dataset.key===itemKey && sequenceHasWords(open);
 }
 function releaseDraftRows(){
  for(const key of retainedRows){
@@ -11802,8 +11806,8 @@ function bindStudioQuestion(item,card,form,view){
   const submittedDraft=rememberReviewDraft(form,true);
   const asks=action==='question',closes=action==='answer' || asks;
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
-  // The item stays for a different open question.
-  const staysInPlace=workQuestionKeepsRow(resultItem) || (asks ? sendKeepsRow(resultItem) : studioQuestionKeepsRow(item,card));
+  const staysInPlace=workQuestionKeepsRow(resultItem) || (asks ? sendKeepsRow(resultItem) :
+   studioQuestionKeepsRow(item,card) || action==='answer' && sequenceHasWords(item));
   const preview=!staysInPlace && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
   const replyPill=resultItem.dataset.replyPill;
   const showPill=pill=>{

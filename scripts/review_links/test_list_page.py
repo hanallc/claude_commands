@@ -56,8 +56,15 @@ from scripts.review_links.list_page_test_support import (
 from scripts.worktree import worktree_records, worktrees
 
 
+TYPE_IN_FIELD = r"""
+ window.type=(field,text)=>{
+  if(document.activeElement!==field()) throw new Error('The field has no cursor.');
+  document.execCommand('insertText',false,text);
+ };
+"""
+
 # The read of the current detail of L1 waits for release(). The page shows the kept copy until then.
-FIELD_IN_USE = r"""
+FIELD_IN_USE = TYPE_IN_FIELD + r"""
  const released=new Promise(resolve=>{window.release=resolve;});
  const read=window.fetch.bind(window),query=url=>new URL(url,location.href).searchParams;
  window.fetch=async(url,options)=>{
@@ -69,10 +76,6 @@ FIELD_IN_USE = r"""
   return recordDetails(open);
  };
  window.old=()=>card().querySelector('[data-old-detail]');
- window.type=(field,text)=>{
-  if(document.activeElement!==field()) throw new Error('The field has no cursor.');
-  document.execCommand('insertText',false,text);
- };
  window.pause=JSON.parse(document.querySelector('[data-page-status]').dataset.statusOptions).typingQuietSeconds*1000+500;
 """
 
@@ -5437,6 +5440,40 @@ addEventListener('load',async()=>{
                                  + " && !card().querySelector('[data-sequence-number=\"2\"]') && used()!==field"
                                  + " && used().value==='#2' && used().checkVisibility()"
                                  + """ && card().querySelector('[data-sequence-add="after"][aria-expanded="true"]')""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_filtered_answer_keeps_sequence_words(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        studio = self.studio_team_question()
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        linked = self.add('Check the linked card')
+        agent = self.add('Check the window')
+        self.add_after(studio, linked.number)
+        self.add_after(agent, linked.number)
+        _ = the_list.ask_question(MORTY.id, agent.id, OWNER, 'Which width?', waits=False, request='width')
+        with self.studio_review_server() as origin:
+            for item, selector, action in ((agent, '[data-agent-reply]', 'answer-question'),
+                                           (studio, '[data-studio-question-card] [data-review-form]', 'answer')):
+                with self.subTest(action=action):
+                    self.chrome().navigate("about:blank")
+                    self.open_studio_review_fixture(origin, "#show=question")
+                    self.studio_review_check(TYPE_IN_FIELD + f"""
+ window.itemRow=()=>row({item.number});
+ window.card=()=>recordDetails(itemRow());
+ window.reply=()=>card()?.querySelector('{selector} textarea');
+ check(!itemRow().hidden,'The filter must show the question.');
+ if(itemRow().hidden) return failures;
+ await openRow(itemRow());
+ await until(reply);
+""" + WORDS_IN_ADD_BOX + f"""
+ reply().focus();type(reply,'The wide one.');
+ reply().form.querySelector('[value="{action}"]').click();
+""")
+                    self.studio_wait("!document.sendActive() && (itemRow().hidden || !reply())")
+                    self.studio_review_check("""
+ check(recordIsOpen(itemRow()) && !itemRow().hidden && used()?.checkVisibility() && used().value==='#2',
+  'The answer must keep the item open and show #2 in the add box.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_saved_add_does_not_return_its_words_to_a_row_that_nate_opened_again(self) -> None:
