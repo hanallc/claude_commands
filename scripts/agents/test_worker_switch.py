@@ -2932,7 +2932,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
 
     def save_idle_account(self, row: staff.StaffRow, account: str) -> None:
         """Save the account through the move itself, also for a paused worker."""
-        moved = pane_moves.move_worker(self.current(row), staff.local_snapshot(), account, "account move by hand", self.fixture.run_dir,
+        worker = self.current(row)
+        record = staff.StaffSnapshot((self.fixture.owner, worker))
+        moved = pane_moves.move_worker(worker, record, account, "account move by hand", self.fixture.run_dir,
                                        operation="a" * 32, idle_account=accounts.IdleWorkerAccount.SAVE)
         self.assertEqual(moved, accounts.SessionIdlePaneClosed(row.id))
 
