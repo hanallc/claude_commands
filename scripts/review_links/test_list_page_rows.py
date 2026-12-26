@@ -1008,6 +1008,27 @@ const savedStudioTop=""", 1)
             self.open_studio_review_fixture(origin, "?show=all")
             self.studio_review_check(REFUSE_REVIEW + r"""
  const opacity=button=>Number(getComputedStyle(button).opacity);
+ let tellColors;
+ function checkContrast(buttons){
+  const root=document.documentElement,theme=root.dataset.theme;
+  try{
+   root.dataset.theme='contrast';
+   if(buttons[0].value==='tell'){
+    const preset=buttons[0].form.querySelector('[data-later-preset]');
+    check(preset.disabled && getComputedStyle(preset).borderTopWidth==='0px','A disabled Park preset must stay borderless.');
+   }
+   for(const button of buttons){
+    for(const animation of button.getAnimations()) if(animation instanceof CSSTransition) animation.finish();
+    const style=getComputedStyle(button);
+    const colors=[style.color,style.backgroundColor,style.borderColor].join('/');
+    if(button.value==='tell') tellColors=colors;
+    check(style.opacity==='1' && colors===tellColors,button.textContent+' must match disabled Tell in High contrast.');
+   }
+  }finally{
+   if(theme===undefined) delete root.dataset.theme;
+   else root.dataset.theme=theme;
+  }
+ }
  async function send(words,buttons,expected){
   words.value='Use the wide layout.';
   words.dispatchEvent(new Event('input',{bubbles:true}));
@@ -1020,6 +1041,7 @@ const savedStudioTop=""", 1)
    const style=getComputedStyle(button);
    check(button.disabled && opacity(button)===grey && style.cursor==='default',button.textContent+' must match disabled Tell.');
   }
+  checkContrast(buttons);
   reply();
   reply=undefined;
   await until(()=>!words.form.dataset.sending);
