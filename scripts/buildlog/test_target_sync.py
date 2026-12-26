@@ -194,7 +194,9 @@ class TargetSyncTests(unittest.TestCase):
         self.assertEqual(self.exchange(), 1)
 
         self.assertEqual(self.peers(), ["fake-mac", "fake-spare"])
-        self.assertEqual([argv[-2] for argv in self.pulls()], [f"fake-spare:{sync.REMOTE_ROOT}"])
+        self.assertEqual([argv[-2] for argv in self.pulls()], [
+            f"fake-mac:{sync.REMOTE_ROOT}", f"fake-spare:{sync.REMOTE_ROOT}",
+        ])
 
     def test_transfers_preserve_host_ownership_and_atomic_replacement(self) -> None:
         self.assertEqual(self.exchange(), 0)

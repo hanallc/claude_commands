@@ -1078,6 +1078,10 @@ Its description holds the original words. Its status names the item and question
 A Bug, Enhancement or Feature starts with design needed. An Investigation or Task has no design field.
 The List saves the answer in `.found-work-L42-W2` with the new number, choice, words and request ID.
 After a stop, the next item change or server start finishes the saved answer with the same number.
+A Sequence change and a message save under the List lock leave that saved answer for the next change or server start.
+If an answer stops during an ordinary save that conflicts with it, the save finishes that answer and occurs one more time.
+`the_list.py owner-move` and a save in an open lock scope do not do this. They give a refusal, and the next try works.
+If the filing of an answered staff question meets this conflict in an open lock scope, it logs the conflict and does not try again.
 The List removes the reservation after it saves the answer on L42.
 
 ### Turn into

@@ -458,10 +458,13 @@ async function sendWithoutAnswer() {
    await openOwner();
    await sendOwner();
    const fallbackSend = ownerPosts.findLast(post => post.request_id);
+   const previewRequest = ownerPosts.findLast(post => post.page_capture);
    const fallback = fallbackSend.evidence;
    check(ownerPosts.slice(beforeFallback).filter(post => post.request_id).length === 1 &&
-         !fallbackSend.capture_key && fallback.kind === 'page-data' &&
-         fallback.rows.some(row=>row.includes('hana nextest')), 'No Firefox sends visible rows.' + ' Requests: ' + requestsSince(beforeFallback));
+         fallbackSend.capture_key === previewRequest.capture_key &&
+         fallbackSend.defer_capture?.document_gzip === previewRequest.page_capture.document_gzip &&
+         fallback.kind === 'page-data' &&
+         fallback.rows.some(row=>row.includes('hana nextest')), 'Send retries the failed preview with the same key, copy and visible rows.' + ' Requests: ' + requestsSince(beforeFallback));
    const running = fallback.sections?.find(section => section.label === 'Running');
    check(running?.columns[0] === 'Step' && running.columns[1] === 'Stage' &&
          running.rows.some(row => row[0] === 'hana nextest' && row[1] === 'testing'),

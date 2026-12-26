@@ -1546,6 +1546,13 @@ The Accounts table shows each next move beside its role.
 Sorting keeps each next move with its role.
 A selected Claude group shows its first target, or `none`, and an arrow button opens its move dialog.
 A reset entry adds a muted `at reset`; the hover text gives the reset time.
+The first profile in `[roles] worker` sets the default program for the `workers` row in Roles.
+A Codex default keeps the Codex selection even when the role map names a Claude account.
+For a Claude default or an unreadable registry, `_read_status` checks the named Claude route.
+It selects that account if it exists and the route has not expired.
+Otherwise, it keeps the Codex selection.
+The page and `accounts status` count running workers on their actual accounts.
+When no worker account has capacity, the Accounts page shows zero worker sessions, but `accounts status` still counts running workers.
 The selected Codex workers row shows its first target or `auto`.
 Its arrow button opens the move dialog.
 While it shows `auto`, each spare Codex line also shows `auto`; together these lines are the codex pair.

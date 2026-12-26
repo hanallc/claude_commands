@@ -4215,6 +4215,18 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         producers = roles_table.split(">producers</span>", 1)[1].split("</tr>", 1)[0]
         self.assertNotIn("data-role-counts", producers)
 
+    def test_workers_row_keeps_a_running_claude_worker_with_codex_selected(self) -> None:
+        rows = (replace(status_row("claude1"), roles=("workers",)),
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",),
+                        role_counts=(accounts.RoleSessionCounts(0, 0, 0, 0),)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=accounts.FirstNextMoveEntries())
+        with patch.object(quota_state, "no_worker_mode", return_value=False):
+            roles = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+        workers, other, _ = roles.split(">workers</span>", 1)[1].split("</tr>", 2)
+        self.assertIn("codex1", workers)
+        self.assertIn("claude1", other)
+        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", other)), ["1", "0", "1", ""])
+
     def test_roles_count_no_workers_when_workers_have_no_capacity(self) -> None:
         rows = (replace(status_row("claude1"), selected_roles=("units",),
                         role_counts=(accounts.RoleSessionCounts(2, 3, 0, 0),)),

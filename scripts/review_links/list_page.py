@@ -3733,7 +3733,7 @@ def investigation_history(entry: ListRecord, key: str, today: datetime, names: s
         sections.append(review_page.answer_section(record.answer))
     if isinstance(record.submission, new_item_dialog.ReviewSubmission):
         sections.append(review_page.submission_assets(
-            key, record.submission, failure=item_details.screenshot_failure(item, key)))
+            key, record.submission, failure=item_details.screenshot_failure(key)))
     if record.state is investigation.InvestigationState.OPEN and (
             reason := shown_reason(record.waiting_why, record.submission, key, reasons)):
         sections.append(review_page.waiting_reason_html(reason))
@@ -4121,13 +4121,39 @@ def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, 
     return ()
 
 
+def question_screenshot(item: list_records.ListItem, submission: new_item_dialog.ReviewSubmission) -> str:
+    """Find the screenshot that a moved Question received as a message."""
+    if review_submissions.PAGE_SCREENSHOT in submission.images:
+        return ""
+    notice = the_list.feedback_requests(item).get("screenshot/" + submission.request_id)
+    if notice and notice.action == "moved-form":
+        name = Path(notice.words.rpartition("\n")[2]).name
+        if review_submissions.PASTED_IMAGE_NAME.fullmatch(name):
+            return f"{pasted_image.PATH}?name={name}"
+    return ""
+
+
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
+    native = item.native_question
+    if (isinstance(native, list_records.NativeQuestionItem) and item.question_kind is list_records.QuestionItemKind.FROM_NATE
+            and item.question_registration):
+        try:
+            registration = update_registration.read_question_metadata(item.id, item.question_registration)
+            if "review_submission" not in registration.fields:
+                return ""
+            submission = new_item_dialog.read_submission(registration.fields["review_submission"])
+        except (ValueError, TypeError, KeyError) as error:
+            print(f"list_page: {item.id}: Question attachments: {error}", file=sys.stderr)
+            return ""
+        key = f"question/{registration.owner}/{item.id}.md"
+        return review_page.submission_assets(key, submission, failure=item_details.screenshot_failure(native.source_key),
+                                             screenshot_url=question_screenshot(item, submission))
     report = list_records.ask_report(item)
     if isinstance(report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
         if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
                                        for key in investigation.moved_keys(item)):
             return ""
-        return review_page.list_report_evidence(report, reviews, item_details.screenshot_failure(item, report.evidence_key))
+        return review_page.list_report_evidence(report, reviews, item_details.screenshot_failure(report.evidence_key))
     return ''
 
 
@@ -7408,7 +7434,7 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
     return entry["sent"].get(recipient) is False or recipient in entry.get("words_unconfirmed", ())
 
 
-def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
+def feedback_waits(feedback: list_records.PageFeedback) -> bool:
     return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
                                        or feedback.state == "alerted" and feedback.retry_after_alert)
 
@@ -7433,7 +7459,7 @@ def clear_closed_alerts(ledger: Path) -> None:
             item, keeper = entry.item, entry.keeper
             source = list_records.folder(keeper) / f"{item.id}.md"
             for note in the_list.feedback_requests(item).values():
-                if not _retry_feedback(note) or the_list.notice_replaced(item, note):
+                if not feedback_waits(note) or the_list.notice_replaced(item, note):
                     continue
                 key = feedback_key(source, item, note)
                 for person in note.remaining_recipients(keeper):
@@ -7522,7 +7548,7 @@ def recover_notices(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
         if stopping():
             return
         try:
-            if not startup and not any(_retry_feedback(note) for note in the_list.feedback_requests(entry.item).values()):
+            if not startup and not any(feedback_waits(note) for note in the_list.feedback_requests(entry.item).values()):
                 continue
             with admit():
                 current = ListRecord(entry.keeper, list_records.load(entry.keeper, entry.item.id))
@@ -7559,7 +7585,7 @@ def _repeat_notices(ledger: Path, entry: ListRecord, status: change_page.Deliver
                 if not isinstance(notice, list_records.PageFeedback):
                     continue
                 feedback = notice
-            if _retry_feedback(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
+            if feedback_waits(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
                 if feedback.action_words_unconfirmed:
                     _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)
                 else:
@@ -7924,7 +7950,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_read_updates": question_read_updates,
         "replies": replies,
         "search_words": search_words_for_item(item),
-        "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
+        "feedback_recovery": any(_feedback_needs_preparation(notice) or feedback_waits(notice)
                                  for notice in notices) or bool(the_list.open_questions_back(item)),
     }
     if item.state is not list_records.ItemState.CLOSED:
@@ -8870,7 +8896,6 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask form:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
 .list-ask button:where(:not([name="answer"])){min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
-.list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}.list-ask [data-save-wait]{width:100%}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
@@ -8920,7 +8945,7 @@ overflow-wrap:anywhere}
  overflow:auto;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);box-shadow:0 6px 20px #0006}
 .work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
 .work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.work-item-menu [role=menuitem]:where(:enabled):is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
 .work-item-menu [data-task-choice][aria-expanded=true]{background:color-mix(in srgb,var(--accent) 16%,transparent)}
@@ -8929,7 +8954,7 @@ overflow-wrap:anywhere}
 [data-task-assignment] .page-state-box{padding:10px;margin:0}
 .work-item-menu :is(#review-new-item,[data-task-assignment]) button[type=submit]{display:block;margin:10px 0 0 auto;padding:7px 14px;border-radius:6px;font-weight:600}
 [data-task-assignment] .route-assignees:has([data-assignee-personnel]:not([hidden])){max-width:calc(100% + 32px)}
-.list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
+.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
 [data-words-retry]{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
 [data-words-retry]>div{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}

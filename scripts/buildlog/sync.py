@@ -42,6 +42,10 @@ from scripts.build_targets.target_config import SshTarget, main_macos_name, read
 from scripts.lib import conf
 
 REMOTE_ROOT = ".local/state/buildlog/"
+EXCLUSIONS = (
+    "--exclude=admission/", "--exclude=pending-steps/", "--exclude=pending-launches/",
+    "--exclude=*.lock", "--exclude=*.tmp", "--exclude=*.sqlite*", "--exclude=*.bak*",
+)
 LOCK_NAME = "sync.lock"
 NO_SENT_FILES: Mapping[str, int] = MappingProxyType({})
 
@@ -371,6 +375,23 @@ def ssh_options(host: str) -> list[str]:
     return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout:g}"]
 
 
+def push_failed(peer: SyncPeer, root: Path, push_folders: tuple[str, ...], grown: list[str],
+                shell: str, rsync_timeout: float) -> bool:
+    if grown and failed(
+        f"push of new rows to {peer.host}",
+        run(["rsync", "-tR", "--append", "--compress", "-e", shell, *(f"{root}/./{name}" for name in grown),
+             f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
+    ):
+        return True
+    already_sent = [f"--exclude=/{name}" for name in grown]
+    sources = [str(root / name) for name in push_folders if (root / name).is_dir()]
+    return bool(sources) and failed(
+        f"push to {peer.host}",
+        run(["rsync", "-rt", "--compress", "-e", shell, *already_sent, *EXCLUSIONS, *sources,
+             f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
+    )
+
+
 def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
               reach_timeout: float, rsync_timeout: float) -> int:
     push_folders = (host, store.CI_DIR) if host == "natedev" else (host,)
@@ -395,35 +416,19 @@ def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
         write_status(peer.host, False, peer.target, sent_files)
         return 1
     shell = shlex.join(["ssh", *options])
-    exclusions = ["--exclude=admission/", "--exclude=pending-steps/", "--exclude=pending-launches/",
-                  "--exclude=*.lock", "--exclude=*.tmp", "--exclude=*.sqlite*", "--exclude=*.bak*"]
     grown = copied_ends.grown_files(root, sent_files, copied_ends.read_reply(reach.stdout))
-    if grown and failed(
-        f"push of new rows to {peer.host}",
-        run(["rsync", "-tR", "--append", "--compress", "-e", shell, *(f"{root}/./{name}" for name in grown),
-             f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
-    ):
-        write_status(peer.host, False, peer.target, sent_files)
-        return 1
-    already_sent = [f"--exclude=/{name}" for name in grown]
-    sources = [str(root / name) for name in push_folders if (root / name).is_dir()]
-    if sources and failed(
-        f"push to {peer.host}",
-        run(["rsync", "-rt", "--compress", "-e", shell, *already_sent, *exclusions, *sources,
-             f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
-    ):
-        write_status(peer.host, False, peer.target, sent_files)
-        return 1
+    push_error = push_failed(peer, root, push_folders, grown, shell, rsync_timeout)
     # Host-owned append files keep their paths across peers. Never replace local files.
     owned_hosts = record.synchronized_hosts() if peer.legacy_override else record.target_hosts(peer.target)
     pull = [
-        "rsync", "-rt", "--compress", "-e", shell, *exclusions,
+        "rsync", "-rt", "--compress", "-e", shell, *EXCLUSIONS,
         *(f"--include=/{name}/***" for name in owned_hosts if name != host),
         "--exclude=*", f"{peer.host}:{REMOTE_ROOT}", f"{root}/",
     ]
-    if failed(f"pull from {peer.host}", run(pull, rsync_timeout)):
-        write_status(peer.host, False, peer.target, sent_files)
+    pull_error = failed(f"pull from {peer.host}", run(pull, rsync_timeout))
+    ok = not (push_error or pull_error)
+    write_status(peer.host, ok, peer.target, month_files if ok else sent_files)
+    if not ok:
         return 1
-    write_status(peer.host, True, peer.target, month_files)
     print(f"buildlog sync: exchanged with {peer.host}")
     return 0

@@ -2196,7 +2196,8 @@ The hourly task exchanges records with every configured SSH peer.
 This exchange contacts only that target and preserves its configured host paths, including `aws-build/`.
 It skips a paused sync and never waits for the sync lock.
 It uses the configured connection, reach, and rsync timeouts.
-A failed exchange prints one line and preserves the step result for the caller.
+If the push fails, the task still tries the pull and records `ok: false`.
+The task prints one line for each failure and preserves the step result for the caller.
 The hourly task can retry the exchange.
 
 The push to a peer sends only the new rows of a month file (`<host>/<YYYY-MM>.jsonl`, `<host>/samples-<YYYY-MM>.jsonl` and the `ci/` month files).
