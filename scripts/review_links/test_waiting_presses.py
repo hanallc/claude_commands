@@ -745,8 +745,15 @@ class SavedAnswerTests(ListPageFixture):
  check(!detail.textContent.includes('Old reason for '+action),'The row keeps the old reason.');
  if(action==='tell'){
   await until(()=>!form.dataset.sending);
+  // The dialog clears its own form. The list refresh replaces the collapsed row and its old form.
+  const previous=row(NUMBER),fetchPage=window.fetch,refresh=Promise.withResolvers();
+  window.fetch=(url,options)=>url===location.pathname && options?.method!=='POST'
+   ? refresh.promise.then(()=>fetchPage(url,options)) : fetchPage(url,options);
   if(dialog.open) close();
   await paint();
+  window.fetch=fetchPage;
+  refresh.resolve();
+  await until(()=>row(NUMBER) && row(NUMBER)!==previous);
   const current=(await openRow(row(NUMBER))).querySelector('[data-feedback-form]');
   check(!current.elements.words.value && !document.body.innerText.includes('Old reason for tell'),'The saved Tell returned.');
  }else await until(()=>document.body.innerText.includes('Disk full for '+action));

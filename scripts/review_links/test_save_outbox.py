@@ -96,6 +96,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.refuse_pictures = False
         self.keep_seconds = send_hold.result_keep_seconds()
         self.refusals = threading.Semaphore(0)
+        self.screen_refusals = threading.Semaphore(0)
         self.page_copies: list[dict[str, object]] = []
         self.copy_sent = threading.Event()
         self.image_reads = 0
@@ -222,6 +223,8 @@ class SaveOutboxTests(unittest.TestCase):
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if case.refuse_pictures and len(case.posts) < 2:
                         self.reply('{"result":"refused"}', (403, 414, 503)[(len(attempts) - 1) % 3])
+                        if name == "screen & view.png":
+                            case.screen_refusals.release()
                         case.refusals.release()
                         return
                     if name == "screen & view.png" and not case.without_storage and not case.refuse_pictures:
@@ -774,11 +777,15 @@ Storage.prototype.setItem=function(key,value){
         self.check_result()
         self.assertIsNone(self.browser.script("return sessionStorage.getItem('marked');", []))
 
+    def wait_for_screen_refusals(self, count: int) -> None:
+        for _ in range(count):
+            self.assertTrue(self.screen_refusals.acquire(timeout=10), self.uploads)
+
     def test_a_refused_picture_stays_while_a_later_save_goes_out(self) -> None:
         self.refuse_pictures = True
         self.open_picture_sender()
         self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
-        self.assertTrue(self.refusals.acquire(timeout=10))
+        self.wait_for_screen_refusals(1)
         _ = self.browser.script("""
 void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'Later words.'}),
  headers:{'X-Action':'answer'},itemName:'L7',buttonName:'Answer'},null);
@@ -799,9 +806,8 @@ window.setTimeout=(callback,ms,...args)=>later(callback,Math.min(ms,20),...args)
 window.failures=0;
 addEventListener('console-save-failed',()=>failures++);
 """)
-        sent = self.uploads.setdefault("screen & view.png", [])
-        while len(sent) < 10:
-            self.assertTrue(self.refusals.acquire(timeout=10), self.uploads)
+        self.wait_for_screen_refusals(10)
+        sent = self.uploads["screen & view.png"]
         kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
         self.until("!document.querySelector('textarea').value && " + kept)
         self.assertEqual(self.browser.script("return failures;", []), 0)
