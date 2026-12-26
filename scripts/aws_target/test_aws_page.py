@@ -235,6 +235,67 @@ class AwsPageHistoryTests(PageCostFixture):
         raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
         return cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
 
+    def test_publish_shows_spend_while_runs_save_costs(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        start = PUBLISH_AT - 3600
+        source = ledger.CostLedger(self.root / 'source')
+        with source.transaction() as state:
+            state.inventories.append(ledger.ResourceInventory(start, (), 'fixture', builder_removed=True))
+            for attempt in ('first', 'second'):
+                state.gate_reservations.append(ledger.GateReservation(
+                    attempt, start, PUBLISH_AT + 600, Decimal(1), Decimal(0), ledger.GateRunning('i-' + attempt),
+                    'c7a.8xlarge', region='us-east-2'))
+            state.gate_reservations.append(ledger.GateReservation(
+                'ended', start, start + 600, Decimal(1), Decimal(0), ledger.GateTerminated(start + 600, 'i-ended'),
+                'c7a.8xlarge', region='us-east-2'))
+
+        def today(directory: Path) -> tuple[str, int]:
+            spend = self.publish_data(directory)['spend']
+            self.assertEqual(spend['unavailable'], '')
+            tile = spend['tiles'][0]
+            readout = tile.get('readout')
+            assert readout is not None
+            return tile['usd'], readout['runs']
+
+        reconcile = ledger.CostLedger.reconcile_gpu_closure_copies
+        for mode in ('kept', 'full'):
+            with self.subTest(mode=mode):
+                directory = self.root / mode
+                source.stage_gate_start(directory, self.settings, PUBLISH_AT)
+                cloud_gate.append_launch(directory, {'attempt': 'ended', 'result': 'launched', 'time': start,
+                    'mode': 'gate', 'instance_type': 'c7a.8xlarge', 'region': 'us-east-2'}, gate_job=StepJob('test-all'))
+                if mode == 'kept':
+                    day = PUBLISH_AT - PUBLISH_AT % 86400 - 2 * 86400
+                    bill = ledger.ChargeRead('2026-01-13', PUBLISH_AT, day, day + 86400,
+                                             Decimal(1), Decimal(0), Decimal(0), ())
+                    ledger_test_support.write_settled_bill(directory, bill, self.settings)
+                before = today(directory)
+                attempts = iter(('first', 'second'))
+
+                def save_costs(book: ledger.CostLedger, evidence: ledger.LedgerEvidence, now: int) -> bool:
+                    # Only the full read already includes the ended booking at this point.
+                    full = any(row.attempt == 'ended' for row in evidence.gate_reservations)
+                    if full == (mode == 'full'):
+                        attempt = next(attempts)
+                        for name, result in (('new-' + attempt, 'launched'), (attempt, 'finished')):
+                            cloud_gate.append_launch(directory, {'attempt': name, 'result': result,
+                                'time': start + 600, 'mode': 'gate', 'instance_type': 'c7a.8xlarge',
+                                'region': 'us-east-2'}, gate_job=StepJob('test-all'))
+                        book.resolve_gate(attempt, ledger.GateTerminated(start + 600, 'i-' + attempt),
+                                          settings_path=self.settings)
+                    return reconcile(book, evidence, now)
+
+                with mock.patch.object(ledger.CostLedger, 'reconcile_gpu_closure_copies', new=save_costs):
+                    self.assertEqual(today(directory), before)
+                amount, runs = today(directory)
+                self.assertNotEqual(amount, before[0])
+                # Two finished runs used 10 minutes each. The open run has 70 minutes at $1 per hour.
+                machine = Decimal(2 * 10 + 70) / 60
+                # Only the kept case carries the fixed charge from the settled bill.
+                fixed = Decimal(1) if mode == 'kept' else Decimal(0)
+                self.assertEqual(amount, f'${machine + fixed:.2f}')
+                self.assertEqual(runs, before[1] + 1)
+
     def test_publish_reads_only_the_history_needed_by_the_page(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-2\n')
         directory = seed_publish_history(self.root, self.settings)

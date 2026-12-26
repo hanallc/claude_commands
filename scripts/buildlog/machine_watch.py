@@ -121,6 +121,14 @@ NO_CHANGE = NoChange()
 
 
 @dataclass(frozen=True)
+class MacReadingLost:
+    """The watch cannot count idle time until it gets a good Mac reading."""
+
+
+MAC_READING_LOST = MacReadingLost()
+
+
+@dataclass(frozen=True)
 class DailyLimitReading:
     """The daily limit and any other outage need separate notices."""
 
@@ -128,7 +136,7 @@ class DailyLimitReading:
     other: Outage | NoOutage
 
 
-Reading = Outage | NoOutage | NoChange | DailyLimitReading
+Reading = Outage | NoOutage | NoChange | MacReadingLost | DailyLimitReading
 
 
 @dataclass(frozen=True)
@@ -497,11 +505,13 @@ def mac_reading(paths: WatchPaths, now: float) -> Reading:
     from scripts.build_queue import mac_install_hold
 
     saved = fresh_alert(paths, now)
-    if isinstance(saved, NoFreshAlert) or saved["state"] == "unreadable":
+    if isinstance(saved, NoFreshAlert):
         return NO_CHANGE
+    if saved["state"] == "unreadable":
+        return MAC_READING_LOST
     if saved["state"] == "unreachable":
         # The Mac reads unreachable only after a failed probe. While no step waits, its clear check ends the push.
-        return Outage(UnreachableMacAlert(saved), saved["since"]) if saved["waiting"] else NO_CHANGE
+        return Outage(UnreachableMacAlert(saved), saved["since"]) if saved["waiting"] else MAC_READING_LOST
     if mac_install_hold.alerted_install_holds_mac(paths.mac.admission):
         return NO_OUTAGE
     if "continuing_outage" in saved:
@@ -785,9 +795,15 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
             "continuing_outage" not in saved and (saved["state"], saved["cause"]) != ("idle", "blocked")):
         path.unlink(missing_ok=True)
         return
+    restart_wait = "continuing_outage" in saved and saved["state"] in ("busy", "unreachable", "unreadable")
     try:
         block = mac_test.read_block(paths.mac.mac_state / "block.json")
     except mac_test.StateReadError:
+        if restart_wait:
+            previous = read_block_notice(path)
+            # Without the block start, the watch cannot tell which block a receiver heard about.
+            if isinstance(previous, NoSavedNotice) or not previous["sent"]:
+                mac_idle.write_record(path, SavedBlockNotice(since=now, sent=[]))
         return
     if isinstance(block, mac_test.NoMacBlock) or nate_ordered(block, machine):
         path.unlink(missing_ok=True)
@@ -795,8 +811,8 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
     previous = read_block_notice(path)
     notice_row: SavedBlockNotice = {"since": max(saved["since"], block.since.timestamp()), "sent": []}
     if "continuing_outage" in saved:
-        if saved["state"] == "busy":
-            # A GitHub job runs. Its time does not count, and this block keeps its sent messages.
+        if restart_wait:
+            # A GitHub job or a lost reading restarts the wait for each remaining receiver.
             notice_row["since"] = now
             if not isinstance(previous, NoSavedNotice) and previous["since"] >= block.since.timestamp():
                 notice_row["sent"] = previous["sent"]
@@ -873,6 +889,10 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         reading = reading.other
     if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
         reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
+    if isinstance(reading, MacReadingLost):
+        if not isinstance(saved, NoSavedNotice) and saved["kind"] is NoticeKind.MESSAGE and not saved["sent"]:
+            path.unlink(missing_ok=True)
+        return
     if isinstance(reading, NoChange):
         return
     if isinstance(reading, NoOutage):

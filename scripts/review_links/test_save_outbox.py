@@ -14,7 +14,7 @@ from typing import cast, final, override
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import latest_save, new_item_dialog, page_frame, save_outbox, send_hold
+from scripts.review_links import latest_save, new_item_dialog, page_frame, save_fault, save_outbox, send_hold
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox, write_workflow_fixture
 
 SEND = r"""
@@ -25,6 +25,11 @@ const save=heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({w
 save.then(async response=>{
  if((await response.json()).saved) field.value='';
 },error=>{if(error instanceof SendUndone) document.title='undone';});
+"""
+
+FAST_REFUSAL = r"""
+const setPageTimer=window.setTimeout;
+window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args);
 """
 
 OUTAGE = r"""
@@ -64,6 +69,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.lock = threading.Lock()
         self.applications: dict[str, list[bytes]] = {}
         self.completed: set[str] = set()
+        self.confirmed_reply = '{"hold_state":"confirmed","reply":{"saved":true}}'
         self.replies: dict[str, bytes] = {}
         self.pending = False
         self.reads = 0
@@ -87,9 +93,11 @@ class SaveOutboxTests(unittest.TestCase):
         self.without_storage = False
         self.pending_reads = 0
         self.failed_reads = 0
+        self.applied_reads = 0
         self.refuse_pictures = False
         self.keep_seconds = send_hold.result_keep_seconds()
         self.refusals = threading.Semaphore(0)
+        self.screen_refusals = threading.Semaphore(0)
         self.page_copies: list[dict[str, object]] = []
         self.copy_sent = threading.Event()
         self.image_reads = 0
@@ -110,8 +118,10 @@ class SaveOutboxTests(unittest.TestCase):
         case = self
 
         class Fixture(BaseHTTPRequestHandler):
-            def reply(self, content: str, status: int = 200, state: str = "", outcome: str = "") -> None:
+            def reply(self, content: str, status: int = 200, state: str = "", outcome: str = "", fault: str = "") -> None:
                 self.send_response(status)
+                if fault:
+                    self.send_header(save_fault.HEADER, fault)
                 self.send_header("Content-Type", "text/html" if content.startswith("<") else "application/json")
                 if outcome:
                     self.send_header("X-Send-Hold-Outcome", outcome)
@@ -129,11 +139,13 @@ class SaveOutboxTests(unittest.TestCase):
                         _ = case.release.wait(30)
                         return
                     if case.reads <= case.failed_reads:
-                        self.reply('{"pending":true,"save_failed":true}', 202, "pending")
+                        self.reply('{"pending":true,"save_failed":true}', 202, "pending", fault="disk_full")
+                    elif case.reads <= case.applied_reads:
+                        self.reply('{"pending":true,"save_applied":true}', 202, "pending")
                     elif case.reads <= case.pending_reads:
                         self.reply('{"pending":true}', 202, "pending")
                     elif request in case.completed:
-                        self.reply("{}", 404, outcome="confirmed")
+                        self.reply(case.confirmed_reply, 404, outcome="confirmed")
                     elif request not in case.replies:
                         self.reply(json.dumps({"keep_seconds": case.keep_seconds}), 404, outcome="missing")
                     elif case.pending and case.reads == 1:
@@ -194,7 +206,7 @@ class SaveOutboxTests(unittest.TestCase):
                     else:
                         case.second.set()
                     if request in case.completed:
-                        self.reply("{}", outcome="confirmed")
+                        self.reply(case.confirmed_reply, outcome="confirmed")
                     elif len(case.posts) <= case.faults:
                         self.reply('{"reason":"Internal error"}', 500)
                     elif case.faults:
@@ -212,6 +224,8 @@ class SaveOutboxTests(unittest.TestCase):
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if case.refuse_pictures and len(case.posts) < 2:
                         self.reply('{"result":"refused"}', (403, 414, 503)[(len(attempts) - 1) % 3])
+                        if name == "screen & view.png":
+                            case.screen_refusals.release()
                         case.refusals.release()
                         return
                     if name == "screen & view.png" and not case.without_storage and not case.refuse_pictures:
@@ -366,6 +380,121 @@ const take=path=>saveOutbox.takeRefusals(path).map(row=>[row.body,row.response.s
 return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStorage.length];
 """, []), [[], [["words=These+words+must+survive.", 400]], [], 0])
 
+    def test_an_open_page_gets_its_refusal_one_time(self) -> None:
+        self.faults = 1
+        self.open_sender(FAST_REFUSAL, send=SEND.replace("itemName:", "keepRefusal:true,itemName:").replace(
+            "if((await response.json()).saved) field.value='';", """
+ const records=Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'));
+ document.body.dataset.stored=JSON.stringify(records.map(key=>JSON.parse(JSON.parse(localStorage[key]).reply.body).reason));
+ const reason=document.createElement('p');
+ reason.textContent=(await response.json()).reason;
+ document.body.append(reason);
+"""))
+        self.assertTrue(self.confirmed.wait(20))
+        self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+        self.until("document.querySelector('p') && !localStorage.length")
+        self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.stored);", []), ["Choose a value."])
+        self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
+                         ["Choose a value."])
+        self.assertEqual(self.browser.script("return [saveOutbox.takeRefusals('/answer?item=7').length,localStorage.length];", []), [0, 0])
+
+    def test_a_resumed_hold_shows_its_refusal_once(self) -> None:
+        self.block_first = True
+        self.faults = 1
+        self.open_sender(send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
+        self.pages["/resume"] = "<body><script>" + FAST_REFUSAL + page_frame.HELD_SEND_SCRIPT + """
+const id=saveOutbox.lastPress().id;
+function show(reason){
+ const line=document.createElement('p');
+ line.textContent=reason;
+ document.body.append(line);
+}
+addEventListener('console-save-changed',()=>{
+ for(const record of saveOutbox.takeRefusals('/answer?item=7')) record.response.json().then(reply=>show(reply.reason));
+});
+heldFetch.resume(id).then(response=>response.json()).then(reply=>show(reply.reason));
+</script>"""
+        self.navigate("/resume")
+        self.assertTrue(self.confirmed.wait(20))
+        self.until("document.querySelector('p') && !localStorage.length")
+        self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
+                         ["Choose a value."])
+
+        # A joined request can leave only its refusal and the ID of the hold on the next page.
+        self.pages["/joined"] = "<body><script>" + FAST_REFUSAL + page_frame.HELD_SEND_SCRIPT + """
+const hold='b'.repeat(24);
+localStorage.setItem('console-refused:'+'a'.repeat(24),JSON.stringify({hold,path:'/answer?item=7',body:'words=Keep',
+ reply:{status:400,body:JSON.stringify({reason:'Choose a value.'})}}));
+function show(reply){
+ const line=document.createElement('p');
+ line.textContent=reply.reason;
+ document.body.append(line);
+}
+heldFetch.resume(hold).then(response=>response.json()).then(show);
+for(const row of saveOutbox.takeRefusals('/answer?item=7')) row.response.json().then(show);
+</script>"""
+        self.navigate("/joined")
+        self.until("document.querySelector('p') && !localStorage.length")
+        self.assertEqual(self.browser.script("return [...document.querySelectorAll('p')].map(line=>line.textContent);", []),
+                         ["Choose a value."])
+
+    def test_joined_hold_refusal_does_not_return_after_reload(self) -> None:
+        page = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+const hold='a'.repeat(24),joined='b'.repeat(24),path='/answer?item=7',body='words=Keep';
+const reason='Choose a value.',headers={'X-Send-Hold-Outcome':'result'};
+const later=window.setTimeout;
+window.setTimeout=(run,ms,...args)=>{
+ if(ms===5000){window.expire=run;return;}
+ return later(run,ms,...args);
+};
+const show=message=>document.body.append(Object.assign(document.createElement('p'),{textContent:message}));
+const read=()=>{for(const row of saveOutbox.takeRefusals(path)) show(row.reason);};
+addEventListener('console-refusal-ready',read);
+const refuse=()=>Response.json({reason},{status:400,headers});
+window.fetch=async url=>String(url).endsWith('/confirm') ? Response.json({}) : refuse();
+if(location.pathname==='/again') read();
+else {
+ const save=id=>{
+  const key='console-save:'+id;
+  localStorage.setItem(key,JSON.stringify({key,id,hold,path,body,keepRefusal:true,stored:true,pressedAt:Date.now(),timeout:30000}));
+ };
+ save(hold);
+ if(location.pathname==='/before'){
+  localStorage.setItem('console-refused:'+joined,JSON.stringify({hold,path,body,reply:{status:400,body:JSON.stringify({reason})}}));
+ }else save(joined);
+ const fetchNow=window.fetch;
+ let first=true;
+ window.fetch=async url=>{
+  if(String(url).endsWith('/confirm')) return fetchNow(url);
+  if(first){first=false;return refuse();}
+  return new Promise(resolve=>{window.finishJoined=()=>resolve(refuse());});
+ };
+ heldFetch.resume(hold).then(response=>response.json()).then(reply=>show(reply.reason));
+ read();
+}
+</script>"""
+        self.pages["/again"] = page
+        for timing in ("before", "during", "after", "reload", "early"):
+            path = "/" + timing
+            self.pages[path] = page
+            with self.subTest(timing=timing), self.browser.page(self.origin + path, 1000, 760):
+                self.until("window.expire && document.querySelector('p') && !localStorage['console-save:'+'a'.repeat(24)]")
+                if timing != "before":
+                    self.until("window.finishJoined")
+                if timing == "during":
+                    _ = self.browser.script("window.finishJoined();", [])
+                    self.until("!localStorage['console-save:'+'b'.repeat(24)]")
+                if timing != "early":
+                    _ = self.browser.script("window.expire();", [])
+                if timing == "after":
+                    _ = self.browser.script("window.finishJoined();", [])
+                    self.until("!localStorage['console-save:'+'b'.repeat(24)]")
+                self.assertEqual(self.browser.script("return document.body.innerText.trim();", []), "Choose a value.")
+                self.navigate("/again")
+                self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                self.assertEqual(self.browser.script("return [document.body.innerText.trim(),localStorage.length];", []),
+                                 ["Choose a value." if timing == "early" else "", 0])
+
     def test_closing_the_frame_retries_the_lost_request(self) -> None:
         self.block_first = True
         for denied in (False, True):
@@ -402,6 +531,21 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         _ = self.browser.script("document.querySelector('iframe').remove();", [])
         self.check_result()
         self.assertEqual((len(self.posts), self.reads), (1, 2))
+
+    def test_closing_the_frame_keeps_the_reason_of_a_failed_save(self) -> None:
+        self.failed_reads = 1000
+        self.open_sender(framed=True, send=SEND.replace("itemName:", "onPending:()=>new Promise(()=>{}),itemName:"))
+        failed = "saveOutbox.unanswered()[0]?.unsavedReason==='save_failed'"
+        self.until(failed)
+        _ = self.browser.script("document.querySelector('iframe').remove();", [])
+        reads, deadline = self.reads, time.monotonic() + 10
+        # The outbox handles one reply before it starts the next read.
+        while self.reads < reads + 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertGreaterEqual(self.reads, reads + 2)
+        self.assertTrue(self.browser.script(f"return {failed};", []))
+        self.failed_reads = 0
+        self.check_result()
 
     def test_two_tabs_send_the_same_request(self) -> None:
         self.block_first = True
@@ -535,11 +679,90 @@ window.fetch=(url,options)=>{
 window.unsaved=[];
 addEventListener('console-save-changed',()=>{
  const entry=localStorage.length ? JSON.parse(localStorage.getItem(localStorage.key(0))) : {};
- if(unsaved.at(-1)!==(entry.unsavedReason ?? '')) unsaved.push(entry.unsavedReason ?? '');
+ const reason=[entry.unsavedReason,entry.fault].filter(Boolean).join(' ');
+ if(unsaved.at(-1)!==reason) unsaved.push(reason);
 });
 """)
         self.check_result()
-        self.assertEqual(self.browser.script("return unsaved;", []), ["", "server_error", "", "save_failed", ""])
+        self.assertEqual(self.browser.script("return unsaved;", []), ["", "server_error other", "", "save_failed disk_full", ""])
+
+    def check_reasons_after_the_save(self, expected: list[str], *, lost: bool) -> None:
+        """Only a delivery waits, and then the connection ends three times. Read each reason that the entry gives."""
+        self.applied_reads = 1
+        self.open_sender("""
+window.unsaved=[];
+addEventListener('console-save-changed',()=>{
+ const entry=localStorage.length ? JSON.parse(localStorage.getItem(localStorage.key(0))) : {};
+ const reason=[entry.unsavedReason,entry.fault].filter(Boolean).join(' ');
+ if(unsaved.at(-1)!==reason) unsaved.push(reason);
+});
+const send=window.fetch.bind(window);
+window.lostRequests=0;
+let reads=0;
+window.fetch=(url,options={})=>{
+ const readsResult=String(url).startsWith('/send-hold/') && options.method!=='POST';
+ if(readsResult) reads++;
+ if(LOST && readsResult && reads===2)
+  return Promise.resolve(Response.json({keep_seconds:3600},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}}));
+ if(reads>1 && lostRequests<3){lostRequests++;return Promise.reject(new TypeError('The server restarts.'));}
+ return send(url,options);
+};
+""".replace("LOST", json.dumps(lost)))
+        self.check_result()
+        self.assertEqual(self.browser.script("return [unsaved,lostRequests];", []), [expected, 3])
+
+    def test_a_restart_while_only_the_delivery_waits_gives_no_reason(self) -> None:
+        self.check_reasons_after_the_save([""], lost=False)
+
+    def test_a_press_that_the_server_lost_gives_its_reason_again(self) -> None:
+        self.check_reasons_after_the_save(["", "no_answer no_answer", ""], lost=True)
+
+    def test_a_full_browser_store_does_not_hide_the_reason(self) -> None:
+        self.failed_reads = 1000
+        self.open_sender("""
+const store=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+ if(value.includes('unsavedReason')) throw new DOMException('Full','QuotaExceededError');
+ return store.call(this,key,value);
+};
+""")
+        self.until("saveOutbox.unanswered()[0]?.unsavedReason==='save_failed'")
+        self.assertFalse(self.browser.script("return Object.values(localStorage).some(value=>value.includes('unsavedReason'));", []))
+        self.failed_reads = 0
+        self.check_result()
+
+    def test_a_device_without_a_network_is_the_reason(self) -> None:
+        self.open_sender("""
+Object.defineProperty(navigator,'onLine',{get:()=>false});
+const send=window.fetch.bind(window);
+let lost=0;
+window.reasons=[];
+window.fetch=(...request)=>++lost<4 ? Promise.reject(new TypeError('No network.')) : send(...request);
+addEventListener('console-save-changed',()=>{const reason=saveOutbox.unanswered()[0]?.fault;if(reason) reasons.push(reason);});
+""")
+        self.check_result()
+        self.assertEqual(self.browser.script("return [...new Set(reasons)];", []), ["no_network"])
+
+    def test_an_older_save_names_the_reason_of_a_newer_save(self) -> None:
+        """An older save without a reply can wait for its time limit, or it can lose its connection. The server runs."""
+        for error, reason in (("new DOMException('Late','TimeoutError')", "server_error older_save"),
+                              ("new TypeError('The connection ended.')", "no_answer no_answer")):
+            with self.subTest(reason=reason):
+                self.pages["/send"] = "<script>" + page_frame.HELD_SEND_SCRIPT + """
+const older={key:'console-save:older',id:'older',path:'/older',headers:[],body:'words=Old',stored:true,timeout:3000,
+ order:0,group:'item',failedAt:1,pressedAt:1};
+localStorage.setItem(older.key,JSON.stringify(older));
+window.fetch=url=>url==='/console/health' ? Promise.resolve(new Response('')) : Promise.reject(OLDER_FAILURE);
+void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'New'}),group:'item',itemName:'L7',buttonName:'Answer',
+ onRequestId:id=>{window.newerId=id;}},null);
+window.newer=()=>saveOutbox.unanswered().find(entry=>entry.id===newerId);
+</script>""".replace("OLDER_FAILURE", error)
+                with self.browser.page(self.origin + "/send", 1000, 760):
+                    try:
+                        self.until("window.newer?.()?.unsavedReason")
+                        self.assertEqual(self.browser.script("return newer().unsavedReason+' '+newer().fault;", []), reason)
+                    finally:
+                        _ = self.browser.script("localStorage.clear();", [])
 
     def test_a_reload_during_a_request_does_not_mark_the_entry(self) -> None:
         self.block_result = True
@@ -555,11 +778,15 @@ Storage.prototype.setItem=function(key,value){
         self.check_result()
         self.assertIsNone(self.browser.script("return sessionStorage.getItem('marked');", []))
 
+    def wait_for_screen_refusals(self, count: int) -> None:
+        for _ in range(count):
+            self.assertTrue(self.screen_refusals.acquire(timeout=10), self.uploads)
+
     def test_a_refused_picture_stays_while_a_later_save_goes_out(self) -> None:
         self.refuse_pictures = True
         self.open_picture_sender()
         self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
-        self.assertTrue(self.refusals.acquire(timeout=10))
+        self.wait_for_screen_refusals(1)
         _ = self.browser.script("""
 void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'Later words.'}),
  headers:{'X-Action':'answer'},itemName:'L7',buttonName:'Answer'},null);
@@ -580,9 +807,8 @@ window.setTimeout=(callback,ms,...args)=>later(callback,Math.min(ms,20),...args)
 window.failures=0;
 addEventListener('console-save-failed',()=>failures++);
 """)
-        sent = self.uploads.setdefault("screen & view.png", [])
-        while len(sent) < 10:
-            self.assertTrue(self.refusals.acquire(timeout=10), self.uploads)
+        self.wait_for_screen_refusals(10)
+        sent = self.uploads["screen & view.png"]
         kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
         self.until("!document.querySelector('textarea').value && " + kept)
         self.assertEqual(self.browser.script("return failures;", []), 0)
@@ -620,6 +846,8 @@ document.documentElement.append(script);
         entry = {"key": "console-save:" + hold, "id": hold, "hold": hold, "path": "/answer?item=7", "body": "words=Keep",
                  "headers": [], "stored": True, "timeout": 3000, "order": 0, "delay": 0, "confirmed": True,
                  "pictures": pictures, **fields}
+        # A field with the value None is absent from the stored press.
+        entry = {name: value for name, value in entry.items() if value is not None}
         self.pages["/seed"] = "<script>" + save_outbox.SCRIPT + """</script><script>
 addEventListener('pageshow',()=>setTimeout(async()=>{
  const entry=ENTRY,file=FILE;
@@ -647,6 +875,22 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
         self.assertEqual([row[0] for row in self.confirmations], [f"/send-hold/{hold}/confirm"])
         self.assertEqual(set(self.uploads["old.png"]), {(hold, "1", b"image", "")})
         self.assertEqual(self.posts, [])
+
+    def test_a_confirmed_press_stops_waiting_before_its_picture_arrives(self) -> None:
+        self.refuse_pictures = True
+        hold = self.seed_entry({"name": "late.png"}, file="image", confirmed=None, delay=None)
+        # Another page confirmed this press. The server gives no facts of its reply.
+        self.completed.add(hold)
+        self.confirmed_reply = '{"hold_state":"confirmed"}'
+        self.pages["/console"] += """<script>
+addEventListener('console-save-changed',()=>{window.waitingPresses=saveOutbox.waiting().filter(entry=>!entry.confirmed).length;});
+</script>"""
+        self.navigate("/console")
+        self.assertTrue(self.refusals.acquire(timeout=10))
+        # A page that reads the presses only at this event must not count the press.
+        self.assertEqual(self.browser.script("return [window.waitingPresses,localStorage.length];", []), [0, 1])
+        self.refuse_pictures = False
+        self.until("!saveOutbox.active.size && !localStorage.length")
 
     def test_a_picture_without_a_file_goes_out_empty_once(self) -> None:
         capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
@@ -814,7 +1058,7 @@ dialog.querySelector('[type=submit]').click();
             self.assertEqual(json.loads(self.posts[0][2])["words"], "Keep the whole question.")
 
     def test_resume_uses_the_press_and_skips_expired_holds(self) -> None:
-        self.pages["/resume"] = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+        self.pages["/resume"] = "<body><script>" + FAST_REFUSAL + page_frame.HELD_SEND_SCRIPT + """
 const original=Date.now()-120000;
 const fields={path:'/answer?item=7',body:'words=Keep',stored:true,timeout:3000};
 async function resume(id,pressedAt){
@@ -826,15 +1070,51 @@ async function resume(id,pressedAt){
 (async()=>{
  const old=await resume('a'.repeat(24),1);
  const recent=await resume('b'.repeat(24),original);
- document.body.dataset.result=JSON.stringify([old.detail_unavailable,recent.saved,original]);
+ document.body.dataset.result=JSON.stringify([old.reason,recent.saved,original]);
 })();
 </script>"""
         with self.browser.page(self.origin + "/resume", 1000, 760):
             self.until("document.body?.dataset.result && !localStorage.length")
             self.assertEqual(self.applications, {"b" * 24: [b"words=Keep"]})
             self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.result);", []),
-                             [True, True, self.confirmations[0][1]])
+                             [save_outbox.UNCONFIRMED_SAVE, True, self.confirmations[0][1]])
             self.assertGreaterEqual(self.confirmations[0][2], 120000)
+
+    def test_a_confirmed_press_is_saved_only_with_the_facts_of_its_reply(self) -> None:
+        page = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+(async()=>{
+ const id='c'.repeat(24),key='console-save:'+id;
+ localStorage.setItem(key,JSON.stringify({key,id,hold:id,path:'/answer?item=7',body:'words=Keep',headers:[],
+  stored:true,timeout:3000,pressedAt:Date.now(),keepRefusal:true}));
+ const response=await heldFetch.resume(id);
+ // The page that waited for the reply shows it. The browser keeps the words until then.
+ const refused=JSON.parse(localStorage.getItem('console-refused:'+id));
+ saveOutbox.refusalShown(id);
+ document.body.dataset.result=JSON.stringify([response.status,await response.json(),
+  refused ? [[refused.body,refused.reply.status]] : []]);
+})();
+</script>"""
+        self.completed.add("c" * 24)
+        # This store has space for one record of the press only.
+        full = """<script>
+const store=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+ if(key.startsWith('console-refused:') && localStorage.length) throw new Error('Full');
+ store.call(this,key,value);
+};
+</script>"""
+        unproved: list[object] = [503, {"reason": save_outbox.UNCONFIRMED_SAVE}, [["words=Keep", 503]]]
+        cases: tuple[tuple[str, str, list[object]], ...] = (
+            ("", self.confirmed_reply, [200, {"saved": True}, []]),
+            ("", '{"hold_state":"confirmed"}', unproved),
+            (full, '{"hold_state":"confirmed"}', unproved))
+        for setup, confirmed, expected in cases:
+            self.confirmed_reply = confirmed
+            self.pages["/resume"] = setup + page
+            with self.subTest(setup=setup, confirmed=confirmed), self.browser.page(self.origin + "/resume", 1000, 760):
+                self.until("document.body?.dataset.result && !localStorage.length")
+                self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.result);", []), expected)
+                self.assertEqual(self.posts, [])
 
     def test_storage_read_error_preserves_the_request(self) -> None:
         self.block_first = True

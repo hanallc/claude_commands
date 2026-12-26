@@ -9,6 +9,7 @@ import os
 import runpy
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,11 +23,11 @@ from unittest import mock
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue
-from scripts.production import record_store, session_staff, staff
+from scripts.production import proposal_issue, record_store, session_staff, staff
 from scripts.style import _rule_request, rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
-from scripts.style.live_proposals import ProposalFiles
+from scripts.style.live_proposals import ProposalFiles, supplied
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
 from scripts.style.style_reader_test_support import fixed_reader
@@ -824,6 +825,61 @@ class InstalledBinaryTests(StylePlanFixture):
             ledger.ticket_drop(ticket)
             self.assertIsInstance(ledger.finding_anchor(finding), style_ledger.FindingAnchor)
             return finding.finding_id
+
+    def test_mac_follow_reads_before_the_selection_write(self) -> None:
+        rule = self.rule("read")
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        for index, claimed in enumerate((True, False)):
+            path = self.sources[index]
+            self.write(path, "pub fn old() {}\n")
+            self.commit_to_every_checkout()
+            issue = self.approved_decision(rule, (), "rename", name=f"rename-{index}")
+            identity = self.tracked_finding(rule, path, "rename", "old", "fresh")
+            with self.ledger() as ledger:
+                ledger.file_held(identity, issue)
+                finding, = ledger.named_held((identity,))
+                anchor = ledger.finding_anchor(finding)
+                assert isinstance(anchor, style_ledger.FindingAnchor)
+            self.write(path, "pub fn fresh() {}\n")
+            self.commit_to_every_checkout()
+            approved = proposal_issue.read_proposal(issue)
+            proposals = {str(issue): supplied(approved)}
+            _ = issue.write_text(without_approval(issue.read_text()))
+            effect: dict[str, object] = {"kind": "follow_declarations", "tip": self.tip, "finding_ids": [identity]}
+            if claimed:
+                old = {"keyword": "fn", "name": "old", "owner": {"kind": "module_item"}}
+                effect["outcomes"] = [{
+                    "finding_id": identity, "anchor": {"status": "anchored", "commit": anchor.commit,
+                                                        "path": anchor.path, "line": anchor.line},
+                    "approvals": [{"path": str(issue), "answer": "approved"}],
+                    "declaration": {"status": "declaration_renamed", "declaration": old,
+                                    "renamed": {**old, "name": "fresh"}, "path": path, "line": 1},
+                }]
+            reply: dict[str, object] = {"status": "no_work", "effects": [effect], "decisions_read": []}
+            with self.ledger() as ledger:
+                refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                              self.plan.read_text(), frozenset(), 1)
+                observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, row.branch)
+
+                def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                    with closing(sqlite3.connect(ledger.database, timeout=0)) as other:
+                        _ = other.execute("BEGIN IMMEDIATE")
+                    key = staff.owner_path(issue)
+                    answer = ({key: supplied(approved)} if arguments[0] == "all" else
+                              {key: approved.fields} if key in arguments else {})
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+                publish = style_plan._publish_rust_reply  # pyright: ignore[reportPrivateUsage]
+                with (mock.patch.object(staff, "is_owner", return_value=False),
+                      mock.patch.object(staff, "owner_read", new=natedev)):
+                    context = style_next_adapter.EffectContext(ledger, row.worktree)
+                    with self.assertRaisesRegex(StaleSelection, "no proposal answer"), ledger.selection_write():
+                        style_next_adapter.apply_effects(context, [effect])
+                    self.assertEqual(publish(refill, reply, observed, proposals), style_plan.WaitingForSync(0))
+                built, = ledger.named_held((identity,))
+                self.assertEqual(built.state, style_ledger.Built(issue))
 
     def test_a_finding_filed_during_selection_gains_approval(self) -> None:
         rule = self.rule("read")

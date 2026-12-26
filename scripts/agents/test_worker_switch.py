@@ -24,7 +24,7 @@ from unittest.mock import Mock, PropertyMock, patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts
-from scripts.agents import detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
+from scripts.agents import detached_results, detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader, pass_notices, turn_end, worker_panes
@@ -2082,8 +2082,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertTrue(progress_history.record_worker_park(run, source.id, instance, instance, launch=launch))
             with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
                 assert isinstance(hold, worker_panes.WorkerLockHold)
-                reason = detached_runs.resume_result_worker(self.current(source), hold, run,
-                                                            detached_runs.ResultSubmissionPass(instance, instance))
+                reason = detached_results.resume_result_worker(self.current(source), hold, run,
+                                                            detached_results.ResultSubmissionPass(instance, instance))
             self.assertEqual(reason, f"the worker has a program change that is not finished. Run `agents resume {source.id}`")
             # The park marker stays, so the next restore still finds the parked pass.
             self.assertTrue(progress_history.parked_worker_pass(self.task(source)))
@@ -2866,13 +2866,15 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             start = self.change_start(row, "unread", moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1"))
         self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
 
-    def test_the_accounts_preview_gives_no_start_for_a_worker_with_nothing_to_move(self) -> None:
+    def test_a_worker_without_a_conversation_takes_the_saved_account_at_its_next_task(self) -> None:
         row = self.worker("claude", open_task=False)
         with (self.connected(row), patch.object(pane_moves, "_source_account",
                                                 side_effect=restart.NoConversationToResume("Fixture transcript."))):
             self.close_pane(row)
             start = self.change_start(row, "no-conversation", moves.ProfileMoveTarget("", "", "claude2"))
-        self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
+            self.assertEqual(start, pane_moves.ChangeStart.NEXT_TASK)
+            self.save_idle_account(row, "claude2")
+            self.assert_account_saved(row, "claude2")
 
     def test_the_accounts_preview_promises_no_next_task_during_an_open_move(self) -> None:
         row = self.worker("claude", open_task=False)

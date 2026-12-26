@@ -54,7 +54,7 @@ from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXT
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_browser, for_you, for_you_page, go_ledger, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_fault, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -399,8 +399,41 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     clear.assert_called_once_with(card)
                     self.assertEqual(json.loads(path.read_bytes())["state"], "released")
 
+    def test_mac_names_a_press_that_natedev_applied_before_its_result(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        held = (202, [("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        for applied, lost in ((False, False), (True, False), (False, True)):
+            with self.subTest(applied=applied, lost=lost):
+                fields = {"pending": True} | ({"save_applied": True} if applied else {})
+                pending = (202, [("X-Send-Hold", "pending")], json.dumps(fields).encode())
+                holds = mac.send_holds
+                # A press waits for an older press on the same card, so each case has its own card.
+                key = holds.hold(for_you_page.CLEAR_PATH, {}, f"card={applied}-{lost}".encode(), 60)["hold"]
+                timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+                kept, starts = threading.Event(), iter((True,))
+
+                def start_once(identity: str, _seconds: float) -> None:
+                    if next(starts, False):
+                        timer(identity, 0)
+                    else:
+                        kept.set()
+
+                # send_now starts the first send. The timer starts one retry with the same result.
+                replies = [held, serve.AnswerLost() if lost else pending] * 2
+                with (patch.object(mac.forward, "send", side_effect=replies),
+                      redirect_stderr(StringIO()) as errors,
+                      patch.object(holds, "_start_timer", side_effect=start_once)):
+                    self.assertTrue(holds.send_now(key))
+                    self.assertTrue(kept.wait(TEST_HANG_GUARD_SECS))
+                self.assertIs(holds.save_applied(key), applied)
+                self.assertIs(holds.fault(key), save_fault.SaveFault.NO_ANSWER if lost else None, errors.getvalue())
+
     def test_mac_stored_press_that_natedev_saved_is_no_refusal(self) -> None:
-        """natedev has the words after a 503 and after a result that another page read. The Mac refuses neither."""
+        """The Mac does not refuse a press after a 503, or after a result that another page read.
+
+        Only the facts of that result prove the save.
+        """
         mac = self.mac_server(self.root.parent / "mac")
         assert mac.forward is not None
         json_type = ("Content-Type", "application/json")
@@ -408,6 +441,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         done = (200, [json_type], b'{"state":"done"}')
         held = (202, [json_type, ("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
         confirmed = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")], b'{"hold_state":"confirmed"}')
+        proved = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")],
+                  b'{"hold_state":"confirmed","reply":{"state":"done"}}')
         holds = mac.send_holds
         folder = mac.root / send_hold.HOLD_FOLDER
         timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
@@ -415,14 +450,16 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         def start_now(identity: str, _seconds: float) -> None:
             timer(identity, 0)
 
-        for name, replies, methods in (("delivery waits", [waits, done], ["POST", "POST"]),
-                                       ("result read", [held, confirmed], ["POST", "GET"])):
+        for name, replies, methods, result in (
+                ("delivery waits", [waits, done], ["POST", "POST"], {"state": "done"}),
+                ("result read", [held, confirmed], ["POST", "GET"], {"hold_state": "confirmed"}),
+                ("proved result read", [held, proved], ["POST", "GET"], {"state": "done"})):
             with self.subTest(name=name):
                 key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
                 with (patch.object(mac.forward, "send", side_effect=replies) as send, redirect_stderr(StringIO()) as errors,
                       patch.object(holds, "_start_timer", side_effect=start_now)):
                     self.assertTrue(holds.send_now(key))
-                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (200, result))
                 self.assertEqual([call.args[0] for call in send.call_args_list], methods)
                 for call in send.call_args_list:
                     if call.args[0] == "POST":
@@ -541,6 +578,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
         self.assertEqual([(kept["state"], kept.get("approval_since"), kept.get("approval_alert"), kept.get("approval_route"))
                           for kept in sent], [("applying", 5.0, "sent", route)] * 2)
+
+    def test_mac_undo_after_natedev_saved_a_press_says_already_sent_when_the_result_write_fails(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        holds = mac.send_holds
+        timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+        write = atomic_file.write_text_atomic
+
+        def start_late(identity: str, _seconds: float) -> None:
+            # The retry must not write the result before the Undo.
+            timer(identity, 60)
+
+        def refuse_result(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if cast(dict[str, object], json.loads(text))["state"] == "released":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            write(path, text, new_file_mode=new_file_mode)
+
+        reply = (200, [("Content-Type", "application/json")], b"{}")
+        with (patch.object(mac.forward, "send", return_value=reply) as send, redirect_stderr(StringIO()),
+              patch.object(holds, "_start_timer", side_effect=start_late),
+              patch.object(send_hold, "write_text_atomic", refuse_result)):
+            unsent = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=unsent", 60)["hold"]
+            self.assertIs(holds.undo(unsent), send_hold.UndoResult.UNDONE)
+            send.assert_not_called()
+            key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+            self.assertTrue(holds.send_now(key))
+            self.assertIsInstance(holds.result(key, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+            self.assertIs(holds.undo(key), send_hold.UndoResult.ALREADY_SENT)
+            send.assert_called_once()
 
     def test_mac_starts_no_index_repair_and_no_answer_recovery(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
@@ -709,8 +775,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual((send.call_count, receive.call_count), (2, 2))
         send.reset_mock()
         connect = Mock(side_effect=ConnectionRefusedError("No connection"))
-        with patch("http.client.HTTPConnection", return_value=Mock(connect=connect, endheaders=send)):
+        with (patch("http.client.HTTPConnection", return_value=Mock(connect=connect, endheaders=send)),
+              patch.object(serve.ReviewLinksHandler, "json_response", autospec=True,
+                           side_effect=serve.ReviewLinksHandler.json_response) as reply):
             status, _, fields = self.held_http("POST", new_item_dialog.NEW_ITEM_PATH, b'{"words":"Keep me"}')
+        # The page names the cause of a failed save from this reply.
+        self.assertEqual(cast(Mapping[str, object], reply.call_args.kwargs).get("fault"), save_fault.SaveFault.NO_ANSWER)
         self.assertEqual((status, fields["error"]), (503, "The Mac cannot connect to natedev. Nothing was sent. "
                                                           + "Your words stay on this page."))
         send.assert_not_called()

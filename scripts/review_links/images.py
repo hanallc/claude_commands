@@ -609,7 +609,7 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
             + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
-            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>'
+            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>' + page_frame.SAVE_WAIT
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
@@ -1815,7 +1815,7 @@ def _deliver_answer(directory: Path, identity: str, key: str, *, draft: _AnswerD
     members = staff.snapshot()
     reasons = [f"{_recipient_name(members, failure.recipient)} did not get the message ({failure.error})."
                for failure in failures if isinstance(failure.recipient, str) and failure.recipient in missing]
-    raise SavedAnswerAwaitingDelivery(" ".join((*reasons, "The server will send the saved feedback again.")))
+    raise SavedAnswerAwaitingDelivery(" ".join((*reasons, "Your answer is saved and waits. You do not need to do anything.")))
 
 
 @dataclass(frozen=True)
@@ -1874,7 +1874,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
 # column keeps its full 680px while the index is 300px or narrower. 1108 = 32 + 300 + 64 + 680 + 32.
 # There a single card keeps 680px, and a pair card takes up to two of them: 1376 = 680 + 16 + 680.
 # A pair stacks, before on top, when its card is narrower than 600px.
-STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + """[hidden]{display:none!important}
+STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + page_frame.ANSWER_HELP_STYLE + """[hidden]{display:none!important}
 [data-images] article{padding:24px 0;border-top:1px solid #8886}[data-images] article:first-child{border-top:0;padding-top:8px}
 [data-images] img{display:block;max-width:100%;height:auto;border:1px solid #8886;border-radius:6px}
 [data-images] article{container-type:inline-size}
@@ -1897,6 +1897,7 @@ border-radius:6px;background:var(--card);font-size:14px;line-height:1.4;overflow
 [data-images] textarea{font:inherit;width:100%;box-sizing:border-box;color:CanvasText;background:Canvas}
 [data-saved-image-answer]+[data-saved-image-answer]{margin-top:12px}
 [data-image-form] .review-actions button{margin:0}
+[data-image-form] button:disabled{opacity:.45;cursor:default}
 .page-question p,.image-answer-words,[data-image-answer-pending],#image-action-failure{white-space:pre-wrap;overflow-wrap:anywhere}
 [data-images] .list-log-toggle{margin-top:4px}
 [data-images] .list-log-fold>.page-question+.page-question{margin-top:36px;padding-top:28px;border-top:1px solid var(--line)}
@@ -2558,12 +2559,12 @@ async function submit(event) {
   }
   showSavedWaits(list);
   saveDrafts();
-  const card = form.closest('article');
+  const card = form.closest('article'), saveWait = form.querySelector('[data-save-wait]');
   const hold = holdCard(card, hidden => {
     const video = card.querySelector('video');
     if (hidden && video) stopVideo(video);
     apply();
-  });
+  }, {undoPressed: () => showActionFailure(saveWait)});
   const submitted = form.closest('[data-image-draft]');
   // A saved answer or a linked picture stays; only the sent draft leaves it.
   const staying = !question && submitted && (card.hasAttribute('data-linked-picture') ||
@@ -2582,7 +2583,7 @@ async function submit(event) {
   let answerId;
   try {
     const response = await hold.post(location.pathname, {
-      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored, closedStatus: saveWait,
       itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
       buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
       onRequestId: id => {
@@ -2597,9 +2598,9 @@ async function submit(event) {
     const saved = !question && (result?.saved === true || response.ok && result?.state === 'pending');
     if (!response.ok && !saved) {
       retryable = response.status >= 500;
-      const reason = result?.reason;
-      checkingSend = response.status === 503 && result?.code !== 'console_down' || response.headers.get('X-Send-Hold-Outcome') === 'missing';
-      throw response.status < 500 ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
+      const reason = result?.reason, unproved = reason === """ + json.dumps(page_frame.UNCONFIRMED_SAVE) + r""";
+      checkingSend = !unproved && (response.status === 503 && result?.code !== 'console_down' || response.headers.get('X-Send-Hold-Outcome') === 'missing');
+      throw response.status < 500 || unproved ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
         : new Error(reason || 'HTTP ' + response.status);
     }
     const completed = question || saved || (response.status === 200 && result?.state === 'done');
@@ -3000,7 +3001,11 @@ def _run_admitted(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
-            print(f"Image link: {picture_links.console_link(origin, record['id'])}")
+            print(f"Image link: {picture_links.console_link(origin, record['id'])}", flush=True)
+            if item_id:
+                from scripts.direct import item_steps
+
+                item_steps.design(item_id, record["id"], record["owner"])
             if design_run is not None and item_id:
                 keeper = linked_image_keeper(record, item_id)
                 try:

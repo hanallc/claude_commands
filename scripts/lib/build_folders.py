@@ -7153,9 +7153,30 @@ def _folder_has_expired(path: Path, directory: int, cutoff: float, form: FolderF
                         and isinstance(_numbered_copy_record(path, form, directory, parent=parent), NumberedCopySource))
             except (OSError, ValueError, RuntimeError):
                 return False
-        return stat.S_ISREG(stamp.st_mode) and stamp.st_mtime <= cutoff
+        if not stat.S_ISREG(stamp.st_mode) or stamp.st_mtime > cutoff:
+            return False
+        return not isinstance(form, BuildCopy) or _copy_target_is_old(folder, cutoff)
     finally:
         os.close(folder)
+
+
+def _copy_target_is_old(folder: int, cutoff: float) -> bool:
+    """Check only target and its direct entries. Keep the copy if a check fails."""
+    try:
+        target = os.open("target", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        if os.fstat(target).st_mtime > cutoff:
+            return False
+        return all(os.stat(name, dir_fd=target, follow_symlinks=False).st_mtime <= cutoff
+                   for name in os.listdir(target))
+    except OSError:
+        return False
+    finally:
+        os.close(target)
 
 
 class FolderPairRelease(Enum):

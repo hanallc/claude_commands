@@ -1358,7 +1358,11 @@ def cache_closure_export(folder: Path, nix_store: str, export_paths: Sequence[st
             cache = lease.enter_context(build_folders.leased_build_folder(trial_target('closure-cache')))
             build_folders.mark_folder_use(cache)
         entry = cache / closure_root_key(export_paths)
-        if not os.path.lexists(entry):
+        present = os.path.lexists(entry)
+        if present and not stat.S_ISDIR(entry.lstat().st_mode):
+            raise ValueError('The closure cache entry must be a folder without symbolic links')
+        # The sweep can stop after it removes the export and before it removes the checksum.
+        if not os.path.lexists(entry / name):
             with TemporaryDirectory(dir=cache, prefix='.partial-') as staging:
                 pending = Path(staging)
                 with (pending / name).open('xb') as output:
@@ -1368,9 +1372,14 @@ def cache_closure_export(folder: Path, nix_store: str, export_paths: Sequence[st
                     os.fsync(output.fileno())
                 checksum = digest(pending / name)
                 write_text_atomic(pending / 'sha256', checksum + '\n', new_file_mode=0o600)
+                if present:
+                    directory = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    _ = lease.callback(os.close, directory)
+                    with suppress(FileNotFoundError):
+                        os.unlink('sha256', dir_fd=directory)
                 _ = pending.rename(entry)
         else:
-            if not stat.S_ISDIR(entry.lstat().st_mode) or not stat.S_ISREG((entry / name).lstat().st_mode):
+            if not stat.S_ISREG((entry / name).lstat().st_mode):
                 raise ValueError('The closure cache entry must contain a regular export without symbolic links')
             with (open_regular_input(entry / 'sha256') as descriptor,
                   os.fdopen(descriptor, 'rb', closefd=False) as saved):

@@ -5,7 +5,10 @@ Claude and Codex allow the edit when this hook does not end before their limit. 
 its steps and its start: 25 seconds for Codex, which ends the hook after 30 seconds, and 90 seconds for Claude, which
 waits 600 seconds. At this limit it refuses the edit and gives the reason, and the agent makes the same edit again.
 
-A fault in the limit itself stops no edit: the check then runs with no limit, as before List 6170.
+If the timer fails, the check runs without a limit.
+
+The edit and shell hooks name each holder once per file in a session. A refusal keeps all recorded orders.
+The hook saves the reservation IDs after it sends the notice.
 
 The hook sets CARGO_BERTH_NO_REMOTE_READ=1 for each cargo-berth command that it starts, so none makes a network read.
 """
@@ -20,7 +23,12 @@ import os
 import subprocess
 import sys
 import time
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from scripts.hooks.berth_checked_record import HolderIds, Pending
 
 
 class Answer(NamedTuple):
@@ -29,6 +37,7 @@ class Answer(NamedTuple):
     code: int = 0
     output: str = ""
     errors: str = ""
+    notices: tuple[tuple[Path, HolderIds], ...] = ()
 
 
 ALLOWED = Answer()
@@ -92,8 +101,15 @@ def _check(raw: str, *, claude: bool) -> Answer:
         return _native_claude_hook(raw)
     if answer.native_claude:
         return _native_claude_hook(raw)
-    return (_refuse(answer.reason) if answer.reason
-            else _allow(default_order_notice(answer.default_orders)))
+    if answer.reason:
+        return _refuse(answer.reason)
+    if not answer.default_orders:
+        return ALLOWED
+    from scripts.hooks.berth_checked_record import new_orders
+
+    pending: Pending = {}
+    notice = default_order_notice(new_orders(fields, answer.default_orders, pending))
+    return _allow(notice)._replace(notices=tuple(pending.items())) if notice else ALLOWED
 
 
 def _with_alerts(answer: Answer) -> Answer:
@@ -149,6 +165,11 @@ def decide(raw: str, *, claude: bool = False, whole_process: bool = False) -> in
     """Print the answer for this edit. With `whole_process`, the time limit also counts the start of the process."""
     answer = _with_alerts(_check_in_time(raw, claude=claude, whole_process=whole_process))
     _ = sys.stdout.write(answer.output)
+    if answer.notices:
+        from scripts.hooks.berth_checked_record import remember
+
+        _ = sys.stdout.flush()
+        remember(dict(answer.notices))
     _ = sys.stderr.write(answer.errors)
     return answer.code
 

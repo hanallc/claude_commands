@@ -1365,16 +1365,18 @@ function showHiddenActionResults(items){
  };
  // The last action can also have a hidden message. Show each reason once.
  const messages=new Set();
+ // The page computes these reasons at each draw, so an item needs no loaded row and no text stays after the save.
+ for(const {key,message} of options.unsavedReasons?.() ?? []) if(hidden(key)) messages.add(message);
  for(const {key,questionKey,hiddenMessage} of actionNotices.values())
   if(hiddenMessage && hidden(key,questionKey)) messages.add(hiddenMessage);
  if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
   messages.add(latestActionFailure.message);
  showActionFailure(status,[...messages].join(' '));
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string, action?:string, onSaved?:()=>void}} result */
+function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey,action,onSaved}){
  const key=item.dataset.key;
- actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage});
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage,action,onSaved});
  if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
  const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
@@ -1592,9 +1594,10 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
- if(!options.mount) showHiddenActionResults(items);
  restoreLog();
  options.applied?.(selection,active,{rows,matches,count,textSelection});
+ // The Needs me cards now know which presses they show.
+ if(!options.mount) showHiddenActionResults(items);
  const reset=options.emptyFilters && noResults ? resetSelection(active.now) : null;
  const canResetToResults=reset!==null && rows.some(item=>matches(item,reset));
  const filteredEmpty=options.emptyFilters && updateEmptyResult(table,{
@@ -1645,14 +1648,16 @@ function writePlace(push=false,top){
  placeHash=location.hash;
  if(parent!==window) parent.postMessage('console-place',location.origin);
 }
-function restorePlace(event){
+function restorePlace(event,{keepOpen=false}={}){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
  if(!options.mount) revealKey='';
+ const [openKey]=keepOpen ? opened : [];
  const top=place();
+ if(openKey) openCard(openKey);
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
- apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace});
+ apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace,dismissMissingItem:keepOpen});
  if(options.keepItemOnMissingLink && !history.state?.recordTable && linkedItem && !itemWithKey(linkedItem))
   history.replaceState(placeState(scrollY),'');
  if(Number.isFinite(top)) scrollTo({top,behavior:'instant'});
@@ -1835,7 +1840,11 @@ function bind(){
   // A click in a field of the row, such as the tag field, edits; it does not toggle the row.
   if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
-  if(expanded) openCard(key);else closeCard(key,{write:false});
+  if(expanded) openCard(key);
+  else{
+   options.userClosed?.(item);
+   closeCard(key,{write:false});
+  }
   apply(true,{animate:true});
  });
 }
@@ -1878,13 +1887,22 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   else showHiddenActionResults();
   return submission;
  },
- showActionResult,
+ showActionResult,showHiddenActionResults,
+ clearSavedPressNotice(key,action){
+  const notice=actionNotices.get(key);
+  if(!notice || notice.action!==action) return;
+  notice.onSaved?.();
+  actionNotices.delete(key);
+  const status=actionNoticeStatus(mounted.get(key) ?? (openItem?.dataset.key===key ? openItem : null));
+  if(status?.textContent===notice.message) showActionFailure(status);
+  showHiddenActionResults();
+ },
  actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
- /** End this reason of a question. A different reason stays. */
- clearQuestionNotice(item,questionKey,message){
-  if(this.actionNotice(item,questionKey)!==message) return;
+ /** End the reason of an item or a question if "ends" accepts it. A different reason stays. */
+ clearActionNotice(item,questionKey,ends){
+  if(!ends(this.actionNotice(item,questionKey))) return;
   actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
-  if(latestActionFailure?.questionKey===questionKey) latestActionFailure=null;
+  if(latestActionFailure?.key===item.dataset.key && latestActionFailure.questionKey===questionKey) latestActionFailure=null;
   showHiddenActionResults();
  },
  applyAction(){apply(false,{animate:true});},

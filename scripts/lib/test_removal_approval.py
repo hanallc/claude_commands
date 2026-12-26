@@ -17,7 +17,7 @@ from unittest import mock
 
 from scripts.lib import finished_output, removal_approval, removal_guard, target_leftovers
 from scripts.lib.removal_approval import ApprovalPlace, RemovalKind
-from scripts.lint import picture_sweep, session_sweep, sweep, tmp_sweep
+from scripts.lint import aws_package_sweep, base_sweep, picture_sweep, session_sweep, sweep, tmp_sweep
 
 DIGEST = "a" * 64
 
@@ -227,6 +227,8 @@ class FirstRunTests(unittest.TestCase):
                              (finished_output.IDLE_WORKTREE_OUTPUT_REASON, RemovalKind.IDLE_WORKTREE_OUTPUT),
                              (finished_output.FINISHED_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
                              (finished_output.IDLE_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (base_sweep.REASON, RemovalKind.LEFT_LIST_BASE),
+                             (aws_package_sweep.REASON, RemovalKind.AWS_TEST_PACKAGE),
                              (picture_sweep.REASON, RemovalKind.UNUSED_PICTURE),
                              (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
                              (sweep.FINISHED_WORKTREE_REASON, RemovalKind.FINISHED_WORKTREE),

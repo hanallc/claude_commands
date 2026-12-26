@@ -51,7 +51,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum, StrEnum
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from hashlib import sha256
 from importlib import import_module
 from itertools import accumulate, combinations
@@ -67,7 +67,7 @@ from scripts.console_text import check as console_text
 from scripts.notify.review import ConsoleDraft
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic  # noqa: E402
-from scripts.lib import build_folders, conf, main_push_lock, unit_runs  # noqa: E402
+from scripts.lib import after_locks, build_folders, conf, main_push_lock, unit_runs  # noqa: E402
 from scripts.lib import urgency, file_lock  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
@@ -1895,25 +1895,25 @@ def _number(row_text: str) -> int:
     return int(found.group(1)) if found else 0
 
 
-def _merged_day(row: dict[str, str], *, sources: list[Path] | None = None) -> datetime | None:
-    """The day the row's Merged cell starts with: the row's age."""
+def _row_day(row: dict[str, str], *, sources: list[Path] | None = None) -> datetime | None:
+    """The day the row's Merged cell starts with, or the day of its verdict: the row's age."""
     merged = row.get("Merged", "")
-    if merged in ("", NOT_YET, "—"):
-        return None
     try:
         return datetime.fromisoformat(merged.split(" ", 1)[0])
     except ValueError:
-        if sources is not None:
+        with suppress(ValueError):
+            return datetime.fromisoformat(row.get("Date", ""))
+        if sources is not None and merged not in ("", NOT_YET, "—"):
             raise
         return None
 
 
 def row_entries(rows: list[dict[str, str]], *, sources: list[Path] | None = None) -> list[urgency.Entry[dict[str, str]]]:
-    """The rows as urgency.py entries, by C number: each with its level, merge day and prerequisite."""
+    """The rows as urgency.py entries, by C number: each with its level, day and prerequisite."""
     entries: list[urgency.Entry[dict[str, str]]] = []
     for row in sorted(rows, key=lambda row: _number(row.get("#", ""))):
         level, after = _rank(row)
-        entries.append(urgency.Entry(row.get("#", ""), row, level, _merged_day(row, sources=sources), after=after))
+        entries.append(urgency.Entry(row.get("#", ""), row, level, _row_day(row, sources=sources), after=after))
     return entries
 
 
@@ -5135,7 +5135,7 @@ def review_delivery_lock(root: Path, *, wait: bool = True) -> Generator[file_loc
     if lock in held:
         yield file_lock.LockResult.ACQUIRED
         return
-    with file_lock.exclusive(lock, wait=wait) as result:
+    with after_locks.lock_scope(), file_lock.exclusive(lock, wait=wait) as result:
         if result is file_lock.LockResult.BUSY:
             yield result
             return
@@ -5298,8 +5298,25 @@ def _remove_unused_image(path: Path, identity: str) -> None:
         image_store.remove_change(change_routing.review_root(), identity)
 
 
+def _corrects_hidden_words(cells: Mapping[str, str], item: Visible | KeepRowText) -> bool:
+    """Whether the row has No visible change before and after the edit.
+
+    List 6588: such a row has nothing to show, so its words change with no image and it keeps its label.
+    New check steps make that row visible, and a visible row needs its image.
+    """
+    from scripts.production import delivery_store
+
+    if not _plain(cells.get("Change", "")).startswith(delivery_store.NO_VISIBLE_CHANGE):
+        return False
+    hidden = Visible("", delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE).how()
+    return isinstance(item, Visible) and all(
+        check.removesuffix(".") == hidden for check in (_plain(cells.get(CHECK, "")), item.how()))
+
+
 def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -> RowWrite[str]:
     """Edit the selected text and image cells without changing the row's identity or position."""
+    from scripts.production import delivery_store
+
     removed_image = ""
 
     def write(lines: list[str]) -> str:
@@ -5308,7 +5325,8 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         current_image = _plain(cells.get(IMAGE, ""))
         # List 2607: a record entry is text only, so its check steps can go on it with no image.
-        entry = not image and not current_image and record_entry(_plain(cells.get(CHECK, "")), hidden=False)
+        hidden = _corrects_hidden_words(cells, item)
+        entry = not image and not current_image and (hidden or record_entry(_plain(cells.get(CHECK, "")), hidden=False))
         if not entry:
             _require_row_image(image or current_image, row)
         resolved_image = "" if entry else _row_image(image or current_image, row)
@@ -5316,7 +5334,9 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         if isinstance(item, Visible):
-            cells.update({"Change": _cell(item.change), CHECK: _cell(item.how())})
+            label = delivery_store.NO_VISIBLE_CHANGE
+            words = f"{label}: {item.change}" if hidden and not item.change.startswith(label) else item.change
+            cells.update({"Change": _cell(words), CHECK: _cell(item.how())})
         removed_image = current_image if current_image != resolved_image else ""
         cells[IMAGE] = _cell(resolved_image)
         written = _row(path, columns, cells)
@@ -5498,7 +5518,8 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
             if _linked_words(event) == verdict:
                 return
             break
-        if event.words == verdict and (event.who == 'nate' or item_changes.moved()) and not event.feedback_request_id:
+        if (event.words == verdict and not event.feedback_request_id
+                and (event.who == "nate" or event.recorded_for_nate() or item_changes.moved())):
             events[index] = replace(event, feedback_request_id=marker)
             cells['Review log'] = _cell(review_events.encode(tuple(events)))
             return
@@ -5520,7 +5541,7 @@ def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime)
 
 
 def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
-                          day: date, attempt: str | None) -> VerdictRecorded:
+                          day: date, attempt: str | None, who: str = 'nate') -> VerdictRecorded:
     """Keep the source fields when a linked change moves between tables."""
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
@@ -5536,7 +5557,7 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
     if attempt is None:
         _retain_reviewed_fault(cells, verdict, stamp)
     else:
-        append_row_review_log(cells, review_events.ReviewLog(stamp, 'nate', verdict, LIST_VERDICT_MARK + attempt))
+        append_row_review_log(cells, review_events.ReviewLog(stamp, who, verdict, LIST_VERDICT_MARK + attempt))
     reopening = attempt is None and item_changes.moved()
     target = REVIEWED if not reopening and lands(verdict) else SECTION
     if target == REVIEWED:
@@ -6539,7 +6560,7 @@ def _review_move_has_answer(cells: Mapping[str, str]) -> bool:
     for event in review_events.decode(_plain(cells.get("Review log", ""))):
         if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
             return True
-        if event.who.casefold() == "nate" and (
+        if (event.who.casefold() == "nate" or event.recorded_for_nate()) and (
                 event.words.casefold().startswith(("answer:", "feedback:", "not works", "not fixed"))
                 or lands(event.words)):
             return True
@@ -6694,6 +6715,7 @@ class LinkedVerdictTarget:
     attempt: str
     validation_attempt: str = ''
     fault_words: str = ''
+    who: str = 'nate'
 
     def apply_fault(self, path: Path, row: str) -> None:
         key = item_changes.row_key(path, row)
@@ -7105,11 +7127,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
 
         if isinstance(cleanup, PendingVerdictCleanup) and cleanup.list_target is not None:
             day = today()
-            attempt = cleanup.list_target.attempt
+            target = cleanup.list_target
             result = _edit(path, production, day,
-                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
+                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, target.attempt, target.who),
                            lambda _: f'verdict {local_row}', publish=publish, row=local_row,
-                           report_warning=warnings.append, validation=(cleanup.list_target.validation_attempt, verdict))
+                           report_warning=warnings.append, validation=(target.validation_attempt, verdict))
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report, validation_id=validation_id)
@@ -7133,28 +7155,90 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
-@item_changes.session
-def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
-    """Record Works for active changes without a verdict after the List saves a close."""
-    for key in reviews:
+def with_close_verdicts(item: list_records.ListItem, closer: str) -> list_records.ListItem:
+    """Give each open change of a closing item Works from the closer. The caller saves the item one time."""
+    verdict = ChangeVerdictKind.WORKS.value
+    for key in item.reviews:
         try:
-            if item_changes.moved():
-                found = item_changes.path_for(lists_directory(), key)
-                if found is None:
-                    continue
-                path = found
-                number = item_changes.index().entries[path.name][key]["#"]
-            else:
-                parts = split_row_key(key)
-                if parts is None:
-                    continue
-                owner, number = parts
-                path = list_file(owner)
-                if not path.parent.is_dir():
-                    continue
+            row = item_changes.cells(item, key)
+            if not row or _withdrawn(row) or current_verdict(row).kind is not ChangeVerdictKind.NONE:
+                continue
+            check = item_changes.pending_validation(cast(new_records.ChangeDetails, item.record_details[key]))
+            attempt = check.get("attempt", "") if check else ""
+            # The attempt of an open check also names its verdict event and its result.
+            write = partial(_write_linked_verdict, item_changes.listing(item, key), row=row["#"], verdict=verdict,
+                            day=today(), attempt=attempt or uuid4().hex, who=closer)
+            changed, _ = _item_write(item_changes.listing(item, key), key, item, write)
+            item = item_changes.finish_validation(changed, key, attempt, verdict)
+        except Exception as error:  # An old row can hold any value. The close must continue.
+            _print_warning(f"{item.id} closes. Could not save Works for {key}: {type(error).__name__}: {error}")
+    return item
+
+
+@item_changes.session
+def finish_close_verdicts(keeper: staff.StaffId, before: list_records.ListItem, item: list_records.ListItem) -> None:
+    """End the check and the scratch folders of each change that got its verdict from this close."""
+    for key in item.reviews:
+        try:
+            details = cast(new_records.ChangeDetails, item.record_details.get(key, {}))
+            earlier = cast(new_records.ChangeDetails, before.record_details.get(key, {}))
+            verdict = details.get("verdict")
+            if not verdict or verdict == earlier.get("verdict"):
+                continue
+            path, number = item_changes.listing(item, key), item_changes.cells(item, key)["#"]
+            check = item_changes.pending_validation(earlier)
+            attempt = check.get("attempt", "") if check else ""
             root = change_routing.review_root()
             root.mkdir(parents=True, exist_ok=True)
-            with review_delivery_lock(root), nullcontext() if item_changes.moved() else _list_lock(path):
+            cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict["words"])
+            # With a target, a recovery also clears the check. Other changes have only scratch folders.
+            cleanup = (replace(cleanup, list_target=LinkedVerdictTarget(keeper, item.id, attempt, attempt)) if attempt
+                       else replace(cleanup, work=VerdictWork.SCRATCH))
+            with review_delivery_lock(root):
+                # The change can be open again, or on a different item. An earlier cleanup takes time, so read it now.
+                item_changes.drop_index()
+                held = item_changes.holder(key)
+                if (isinstance(held, item_changes.NoChangeHolder) or held.item.id != item.id
+                        or cast(new_records.ChangeDetails, held.item.record_details[key]).get("verdict") != verdict):
+                    continue
+                cleanup.save()
+                if attempt:
+                    _clear_closed_check(root, path, number, attempt, verdict["words"])
+            for warning in cleanup.finish(lambda _: None):
+                _print_warning(warning)
+        except Exception as error:
+            _print_warning(f"{item.id} closed. Works is saved for {key}. The cleanup failed: {type(error).__name__}: {error}")
+
+
+def _clear_closed_check(root: Path, path: Path, number: str, attempt: str, verdict: str) -> None:
+    """Clear the delivery and the Later time of a check that a close completed. Keep those of a newer check."""
+    delivery = change_routing.delivery_path(root, path, number)
+    slots = _verdict_slots(path, number, delivery)
+    saved = _saved_validation_retry(delivery, slots, attempt, path, number, verdict)
+    if slots.validation_requested or not isinstance(saved, SavedValidationResult):
+        return
+    with clear_change_later(path, number):
+        if saved.clear_delivery:
+            write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True, completed_attempt=attempt))
+
+
+def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
+    """Record Works from the closer in the change tables after the List saves a close.
+
+    An item that holds its changes gets the verdicts from `with_close_verdicts` in the write of the close.
+    """
+    for key in reviews:
+        try:
+            parts = split_row_key(key)
+            if parts is None:
+                continue
+            owner, number = parts
+            path = list_file(owner)
+            if not path.parent.is_dir():
+                continue
+            root = change_routing.review_root()
+            root.mkdir(parents=True, exist_ok=True)
+            with review_delivery_lock(root), _list_lock(path):
                 target = resolve_row(number, review_list=path)
                 path, number = target.path, target.row
                 snapshot = review_snapshot(path, include_reviewed=False)
@@ -7167,15 +7251,12 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                 if isinstance(production, change_routing.UnavailableProduction):
                     raise ChangeReviewError(production.reason)
                 delivery = change_routing.delivery_path(root, path, number)
-                slots = (_verdict_slots(path, number, delivery) if item_changes.moved()
-                         else change_routing.delivery_slots(delivery, strict=True))
+                slots = change_routing.delivery_slots(delivery, strict=True)
                 validation = slots.validation
                 attempt = "" if isinstance(validation, delivery_state.NoDelivery) else validation.attempt
                 verdict = ChangeVerdictKind.WORKS.value
-                # On an item, the attempt of an open check also names its verdict event and its result.
-                saved_attempt = attempt if attempt and item_changes.moved() else uuid4().hex
                 cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
-                                  list_target=LinkedVerdictTarget(keeper, identity, saved_attempt, attempt))
+                                  list_target=LinkedVerdictTarget(keeper, identity, uuid4().hex, attempt, who=closer))
                 cleanup.save()
                 result = save_verdict(path, number, verdict, production, cleanup=cleanup)
                 if isinstance(result, VerdictRefused):
@@ -7186,8 +7267,8 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                         write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True))
             for warning in (*result.warnings, *cleanup.finish(lambda _: None)):
                 _print_warning(warning)
-        except (ChangeReviewError, OSError, ValueError, VerdictDurabilityUnconfirmed) as error:
-            _print_warning(f"{identity} closed. Could not confirm Works for {key}: {error}")
+        except Exception as error:
+            _print_warning(f"{identity} closed. Could not confirm Works for {key}: {type(error).__name__}: {error}")
 
 
 def _verdict_output(path: Path, local_row: str, shown: str, verdict: str,
@@ -8301,7 +8382,8 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
         existing = next((row for row in review_rows(path) if row["#"] == target.row), None)
         if existing is None:
             raise RowNotListed(f"{target.row} is not on the list to review")
-        _require_row_image(options.image or options.output or existing.get(IMAGE, ""), target.row)
+        if not _corrects_hidden_words(existing, item):
+            _require_row_image(options.image or options.output or existing.get(IMAGE, ""), target.row)
 
         image = ""
 

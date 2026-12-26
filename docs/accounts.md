@@ -333,6 +333,8 @@ Without `--stored`, a role map that cannot be fetched or read from cache refuses
 No Mac job reads account use, renews a Claude login or completes an account move.
 On the Mac, the `account-usage` launchd user agent runs `agent_notes.py usage-only` at login and every 30 seconds.
 Each run saves the GitHub unlock state of the Mac when `github_unlock_remote_read_minutes` has passed since the last save.
+After a failed read of natedev, the job saves the state and reads natedev again when five minutes have passed.
+The command `scripts.whoami.github_unlock publish` does the same work.
 Natedev owns the account notes, quota alerts, login renewal and account moves.
 A command that you type on the Mac still works. It gives the same text as on natedev.
 

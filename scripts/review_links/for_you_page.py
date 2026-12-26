@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime, tzinfo
+from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -47,7 +49,8 @@ class ActionDetails(NamedTuple):
     rebuild: str
 
 
-def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) -> ActionDetails:
+def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo,
+                   link: Callable[[str], str]) -> ActionDetails:
     """Show the request time, the place that no instruction names, and the rebuild history."""
     asked = row.request_time(zone)
     stamp = 'Not recorded'
@@ -69,11 +72,11 @@ def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) 
     for request in row.requests:
         name = names.html(request.requester_reference, request.requested_by or 'Not recorded')
         when = request_stamp(request.created_at, zone)
-        text = ('<span>' + html.escape(request.reason) + '</span>' if request.reason
+        text = ('<span>' + link(html.escape(request.reason)) + '</span>' if request.reason
                 else f'<span class="rebuild-secondary">{need.NO_REASON}</span>')
         why.append(f'<li>{text}<small>{name} · {when}</small></li>')
     history = '<ul class="rebuild-why">' + ''.join(why) + '</ul>' if why else ''
-    comparison = (f'<p>{html.escape(row.reason or rebuild_row.CHANGES_NOT_READ)}</p>'
+    comparison = (f'<p>{link(html.escape(row.reason or rebuild_row.CHANGES_NOT_READ))}</p>'
                   if row.reason or not why else '')
     reason = '<section><h3>Why</h3>' + history + comparison + '</section>'
     if not row.running_revision:
@@ -82,18 +85,40 @@ def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo) 
     return ActionDetails(facts, reason)
 
 
+def _linked_texts(row: ForYouRow) -> Iterator[str]:
+    """Give the HTML of each text of a row that can name items and tags. A command is not one of them."""
+    yield html.escape(row.title)
+    yield html.escape(row.waits)
+    if row.refusal is not None:
+        yield change_page.inline_html(row.refusal.context)
+        yield from (change_page.inline_html(answer.effect) for answer in row.refusal.answers)
+    elif stop_kind(row) == GO_KIND:
+        yield f'<p>{html.escape(row.reason)}</p>'
+    elif row.is_question_card:
+        yield _refusal_body(row.reason).reason
+    elif row.kind == "rebuild":
+        yield from (html.escape(request.reason) for request in row.requests)
+        yield html.escape(row.reason or rebuild_row.CHANGES_NOT_READ)
+    elif (decision := row.decision) is not None:
+        yield from (html.escape(sentence) for sentence in (decision.approves, decision.after_go, decision.if_nothing))
+    else:
+        yield change_browser.question_paragraphs(row.reason)
+
+
 def _item_targets(rows: tuple[ForYouRow, ...],
-                  members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
-    """Read only the List items that the open actions name."""
+                  members: staff.StaffSnapshot) -> item_links.LinkTargets:
+    """Read only the List items that the rows name. Read the known tags only when a text has a #word."""
+    # Read each text apart, so an open code fence in one text does not hide the links of a different text.
+    texts = [text for row in rows for text in _linked_texts(row)]
     numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem) and row.question_target is None}
-    numbers.update(number for row in rows if row.key.startswith("question/")
-                   for number in item_links.reference_numbers(_refusal_body(row.reason).reason))
-    identities = frozenset(f"L{number}" for number in numbers)
-    if not identities:
+    numbers.update(number for text in texts for number in item_links.reference_numbers(text))
+    tags = the_list.known_tags() if any(True for text in texts for _ in item_links.reference_tags(text)) else frozenset[str]()
+    if not numbers and not tags:
         return item_links.NO_ITEM_TARGETS
     aliases: dict[Path, list[staff.StaffId]] = {}
-    items = the_list.display_list_records(include_closed=True, only_items=identities, aliases=aliases)
-    return item_links.item_link_targets(items, members, folder_aliases=aliases)
+    items = the_list.display_list_references(numbers, aliases=aliases)
+    found = (item_links.item_target(keeper, item) for keeper, item in items)
+    return item_links.LinkTargets(item_links.item_link_targets(found, members, folder_aliases=aliases), tags)
 
 
 def question_link(row: ForYouRow, *, label: str = '', control: Literal['', 'ask', 'later'] = '') -> str:
@@ -162,12 +187,8 @@ class RefusalParts(NamedTuple):
 
 def refusal_parts(refusal: update_registration.RefusalCard, *,
                   receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                  targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-                  link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> RefusalParts:
+                  link: Callable[[str], str] = str) -> RefusalParts:
     """Render the context, the answer buttons, and the command detail of one refusal."""
-    def link_prose(markup: str) -> str:
-        return item_links.link_html(markup, targets.get, link_location) if targets else markup
-
     choices: list[RefusalChoice] = []
     for index, answer in enumerate(refusal.answers):
         style = ' class="primary"' if index == 0 else ''
@@ -177,11 +198,11 @@ def refusal_parts(refusal: update_registration.RefusalCard, *,
         else:
             disabled = '' if answerable else ' disabled'
             control = f'<button type="button"{style}{choice}{disabled}>{html.escape(answer.label)}</button>'
-        effect = link_prose(change_page.inline_html(answer.effect))
+        effect = link(change_page.inline_html(answer.effect))
         choices.append(RefusalChoice(html.escape(answer.label), control, effect))
     note = update_registration.refusal_command_cut_note(refusal.omitted)
     cut = f'<p class="refusal-cut">{html.escape(note)}</p>' if note else ''
-    context = link_prose(change_page.inline_html(refusal.context))
+    context = link(change_page.inline_html(refusal.context))
     # The permission check reason is raw check text, so it stays in the closed detail with the command.
     detail = page_frame.refused_command_detail(refusal.command, tool=refusal.tool,
                                                reason=change_page.inline_html(refusal.reason))
@@ -190,13 +211,10 @@ def refusal_parts(refusal: update_registration.RefusalCard, *,
 
 def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
                     receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-                    link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
+                    link: Callable[[str], str] = str) -> str:
     """Render the shared refusal card in Review."""
-    parts = refusal_parts(refusal, receiver=receiver, answerable=answerable, targets=targets, link_location=link_location)
-    heading = html.escape(title)
-    if targets:
-        heading = item_links.link_html(heading, targets.get, link_location)
+    parts = refusal_parts(refusal, receiver=receiver, answerable=answerable, link=link)
+    heading = link(html.escape(title))
     answers = ''.join(f'<div>{choice.control}<p>{choice.effect}</p></div>' for choice in parts.choices)
     return (f'<div class="refusal-card"><h2>{heading}</h2><div class="refusal-context"><p>{parts.context}</p></div>'
             + f'<div class="refusal-answers">{answers}</div>'
@@ -260,25 +278,26 @@ def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_na
 
 def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
              waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False,
-             action_facts: str = "") -> str:
-    """Place the controls beside the facts. The reason, controls, number, requester, waits and action facts contain HTML."""
-    heading = html.escape(title)
+             action_facts: str = "", targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS) -> str:
+    """Place the controls beside the facts. The title, stops and outcome label are plain text. The other texts contain HTML."""
+    heading = item_links.link_html(html.escape(title), targets, item_links.ItemLinkLocation.REVIEW_DIALOG)
     if title_button:
         heading = f'<button type="button" data-wait-title>{heading}</button>'
-    blocked = f'<dt>Stops</dt><dd>{html.escape(stops)}</dd>' if stops and stops != "Not recorded" else ''
+    stops_text = item_links.link_html(html.escape(stops), targets, item_links.ItemLinkLocation.REVIEW_DIALOG)
+    blocked = f'<dt>Stops</dt><dd>{stops_text}</dd>' if stops and stops != "Not recorded" else ''
     return ('<div class="stop-main"><div class="stop-heading">'
             + f'<h2>{heading}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
             + reason + controls + '</div><dl class="stop-facts">'
             + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
-            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd>'
+            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{outcome}</dd>'
             + action_facts + '</dl>')
 
 
-def _number(row: ForYouRow, targets: Mapping[int, item_links.ItemLinkTarget]) -> str:
+def _number(row: ForYouRow, targets: item_links.LinkTargets) -> str:
     if not isinstance(row.item, ActionListItem):
         return NO_ITEM
     label = f"#{row.item.number}"
-    target = row.question_target or targets.get(row.item.number)
+    target = row.question_target or targets.target(row.item.number)
     if target is None:
         return label
     href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
@@ -303,7 +322,7 @@ def go_controls(row: ForYouRow, fields: str) -> str:
 
 def card(row: ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
-         targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+         targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS,
          requesters: Requesters | None = None, zone: tzinfo | None = None, today: datetime | None = None,
          go_fields: str = "") -> str:
     """Show one thing that stops work as a Needs me row: sender, item, kind, what stops, and its controls."""
@@ -332,6 +351,7 @@ def card(row: ForYouRow, *,
                                'Answer saved. Delivery failed.</p>')
         else:
             delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
+    link = partial(item_links.link_html, links=targets, location=item_links.ItemLinkLocation.REVIEW_DIALOG)
     requester = stop_requester(row.requester_chain, names)
     kind = stop_kind(row)
     action_facts = ""
@@ -347,23 +367,23 @@ def card(row: ForYouRow, *,
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
             tools, status = close, delivery_status or question_link(row)
-        parts = refusal_parts(row.refusal, answerable=bool(row.question_href), targets=targets)
+        parts = refusal_parts(row.refusal, answerable=bool(row.question_href), link=link)
         effects = ''.join(f'<p>{choice.label}: {choice.effect}</p>' for choice in parts.choices)
         reason = f'<p>{parts.context}</p>{effects}'
         answers = ''.join(choice.control for choice in parts.choices)
         group = f'<div class="stop-answers">{answers}</div>' if answers else ''
         controls = f'<div class="stop-controls">{group}{tools}</div>{parts.detail}{status}'
     elif go_fields:
-        reason = f'<p>{html.escape(row.reason)}</p>' if row.reason else ''
+        reason = link(f'<p>{html.escape(row.reason)}</p>') if row.reason else ''
         if (target := row.question_target) is not None:
             reason += unapplied_saves.note_html(target.keeper, f"L{target.number}")
         controls = go_controls(row, go_fields)
     elif row.is_question_card:
         legacy = _refusal_body(row.reason)
-        reason = item_links.link_html(legacy.reason, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        reason = link(legacy.reason)
         controls = '<div class="stop-controls">' + (delivery_status or question_link(row)) + close + '</div>' + legacy.detail
     else:
-        shared = action_details(row, names, zone)
+        shared = action_details(row, names, zone, link)
         action_facts = shared.facts
         if shared.rebuild:
             details = shared.rebuild
@@ -371,9 +391,9 @@ def card(row: ForYouRow, *,
             sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                          ("If you do nothing:", decision.if_nothing))
             details = '<div class="for-you-facts">' + "".join(
-                f'<p><strong>{label}</strong> {html.escape(sentence)}</p>' for label, sentence in sentences) + '</div>'
+                f'<p><strong>{label}</strong> {link(html.escape(sentence))}</p>' for label, sentence in sentences) + '</div>'
         else:
-            details = change_browser.question_paragraphs(row.reason)
+            details = link(change_browser.question_paragraphs(row.reason))
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
         reason = details + f'<p class="for-you-instruction">{html.escape(where)}</p>'
@@ -396,7 +416,7 @@ def card(row: ForYouRow, *,
         style += f' data-list-key="{html.escape(f"{question.keeper}/L{question.number}", quote=True)}"'
     content = stop_row(title=row.title, kind=kind, reason=reason, controls=controls, number=_number(row, targets),
                        requester=requester.fact, waits=wait_value(moment, today), stops=row.waits,
-                       outcome_label=outcome_label, outcome=outcome, action_facts=action_facts)
+                       outcome_label=outcome_label, outcome=html.escape(outcome), action_facts=action_facts, targets=targets)
     revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
     attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
                   + f' data-card-revision="{revision}"')
@@ -617,6 +637,10 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
+// Without proof, the server possibly has the answer.
+function goNotSent(reason,message=reason){
+ return reason===''' + json.dumps(page_frame.UNCONFIRMED_SAVE) + r''' ? reason : 'Not sent: '+message;
+}
 // A request for the result of a send reads no answers.
 function goStatusBody(data){
  const body=new URLSearchParams(data);
@@ -645,7 +669,7 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
  hide();
  let response,result;
  try{
-  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,onRequestId,
+  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,onRequestId,keepRefusal:true,
    requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
@@ -663,7 +687,7 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,enabled=true}){
+function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,followGo=(key,send)=>send(),enabled=true}){
  if(!enabled) return {section,count:()=>0,show:()=>0,ask(){},askEnded(){},placeSaved(){}};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
@@ -689,15 +713,18 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
  }});
  /** Find the press that answers this row and waits. */
  function savedPress(card){
-  if(!waitingPresses.any() || !card.dataset.listKey || held(card)) return;
-  const action=card.dataset.action;
-  return waitingPresses.find(itemKey(card.dataset.listKey),
-   action.startsWith('list-go/') ? action.slice(action.lastIndexOf('/')+1) : action);
+  if(!waitingPresses.any()) return;
+  const {action,listKey,clearId}=card.dataset;
+  const press=listKey && waitingPresses.find(itemKey(listKey),
+   action.startsWith('list-go/') ? action.slice(action.lastIndexOf('/')+1) : action) ||
+   clearId && (listKey && waitingPresses.find(itemKey(listKey),clearId) || waitingPresses.find('',clearId)) || undefined;
+  // A press that is not saved brings its row back.
+  return press?.failed || !held(card) ? press : undefined;
  }
- const savedSection=document.createElement('section'),savedCopies=new Map();
+ const savedSection=document.createElement('section'),savedCopies=new Map(),shownPresses=new Set();
  savedSection.className='saved-answers';
  savedSection.dataset.savedAnswers='';
- savedSection.innerHTML='<h2 class="stops-group">Your saved answers · <span data-saved-count></span> · not yet applied</h2>';
+ savedSection.innerHTML='<h2 class="stops-group">Your answers · <span data-saved-count></span> · not yet applied</h2>';
  // A saved row shows the item and the text. It has no button that can send again.
  function savedCopy(card,press){
   const copy=card.cloneNode(true);
@@ -710,8 +737,10 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   return copy;
  }
  function drawSaved(rows){
+  shownPresses.clear();
   const kept=new Set();
   rows.forEach(([card,press],index)=>{
+   shownPresses.add(press.id);
    const key=card.dataset.action,version=card.dataset.cardRevision+' '+savedAnswerText(press);
    let saved=savedCopies.get(key);
    if(saved?.version!==version){
@@ -875,6 +904,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   try{
    const response=await heldFetch(section.dataset.clearPath,{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken ?? '',card:id}),
+    keepRefusal:closing && {item:card.dataset.listKey},
     itemName:title,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
@@ -924,7 +954,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(cardPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
+   const answer=await heldFetch(cardPath,{method:'POST',body:data,hasWords:false,headers:{'X-Review-Delivery-Result':'studio-answer'},
     itemName:card.querySelector('h2').textContent,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
@@ -971,7 +1001,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    target.hidden=false;
   };
   const endRead=card.dataset.listKey ? readShown(data,card.dataset.listKey) : undefined;
-  const result=await sendGoAnswer(form.action,data,()=>{
+  const send=onRequestId=>sendGoAnswer(form.action,data,()=>{
    card.querySelector('[data-go-failure]')?.remove();
    pending.add(key);
    drawCards();
@@ -981,13 +1011,14 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    failure.className='for-you-notice';
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
-   report(failure,'Not sent: '+reason);
+   report(failure,goNotSent(reason));
   },(message,failed)=>{
-   report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   report(notice,failed ? message+' Your answer is saved and waits. You do not need to do anything.' : message);
    // An answer that did not apply has no delivery.
    undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body:goStatusBody(data)};
    drawCards();
-  },card.querySelector('h2').textContent,form.querySelector('button').textContent);
+  },card.querySelector('h2').textContent,form.querySelector('button').textContent,onRequestId);
+  const result=await (endRead ? followGo(card.dataset.listKey,send) : send());
   pending.delete(key);
   if(result && result.applied!==false){
    cleared.add(key);
@@ -1046,11 +1077,12 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   section,
   /** The rows that stop work now and that nate has not answered yet. */
   count:()=>count,
+  showsPress:id=>shownPresses.has(id),
   show(shown,matches){
    let visible=0;
    const saved=[];
    for(const card of cards.querySelectorAll('[data-action]')){
-    const press=savedPress(card),match=!held(card) && matches(card.dataset.listKey,!press);
+    const press=savedPress(card),match=(press || !held(card)) && matches(card.dataset.listKey,!press);
     card.hidden=!match || Boolean(press);
     if(!card.hidden) visible++;
     if(match && press) saved.push([card,press]);

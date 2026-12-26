@@ -56,7 +56,7 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
 from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
-from scripts.style.live_proposals import ProposalFiles, ProposalReader, named_proposals
+from scripts.style.live_proposals import ProposalFiles, ProposalReader, SavedApprovals, named_proposals
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, BindingRename, FileRename, Folder,
@@ -902,8 +902,8 @@ class BareDuplicate:
 @dataclass(frozen=True)
 class SupersedingJudgment:
     """The newest judgment at a finding's cell under the rule's current text, also newer than its own: an exception
-    for a filed finding, any verdict for an unfiled one. Under the text the finding was judged under, it is another
-    ticket's judgment of a changed file, which did not hold the finding."""
+    for a filed finding, any verdict except held for an unfiled one. Under the text the finding was judged under, it
+    is another ticket's judgment of a changed file. A held judgment never settles an older finding."""
 
     judgment_id: int
     verdict: Verdict
@@ -3278,9 +3278,10 @@ class Ledger:
     def ticket_yield(self, id: str, path: str) -> tuple[str, ...]:
         """Give up the assigned ticket's work on path, and return the proposal findings that the yield frees.
 
-        The ticket's verdicts and unfiled held findings on path go. A proposal ticket also yields its findings at path:
-        each stays filed under its decision with no build ticket, so a later proposal ticket takes it, and this ticket
-        no longer lists it. It refuses a path with no finding of the ticket, a path that holds every finding the ticket
+        The ticket's verdicts on path go, so path is read again. Every finding stays, and each finding that such a
+        verdict withdrew opens first. A proposal ticket also yields its findings at path: each stays filed under its
+        decision with no build ticket, so a later proposal ticket takes it, and this ticket no longer lists it. It
+        refuses a path with no finding of the ticket, a path that holds every finding the ticket
         has left, and a yield that a kept finding can need. A structure ticket refuses. A recorded
         yield changes nothing. The git reads run before the write lock; if the ticket, its findings or the commit they
         read change before the lock, the yield starts again.
@@ -5364,6 +5365,13 @@ class Ledger:
         selected = cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-proposal", str(proposal)))
         return tuple(self._held_from(row) for row in selected)
 
+    def built_rename_decisions(self) -> tuple[Path, ...]:
+        """A built rename or type change can prove the new name of another finding's declaration."""
+        rows = cast(list[tuple[str]], self._connection.execute(
+            "SELECT DISTINCT proposal FROM held_findings WHERE state='built' AND kind IN ('rename','type')"
+        ).fetchall())
+        return tuple(Path(path) for path, in rows)
+
     def proposal_paths(self) -> tuple[Path, ...]:
         """Every issue that holds a finding, in any state."""
         return tuple(Path(path) for path in cast(list[str], _decision(self._ticket_writer, "finding-paths")))
@@ -5620,8 +5628,7 @@ class Ledger:
         """The newest judgment at the cell under the finding's rule text, when another ticket recorded it after the
         finding was held (or followed), reading the cell's inputs at tip, which the holding ticket never judged there;
         for a followed finding whose holding ticket never judged its new cell, any such judgment of the inputs at tip.
-        A ticket that holds the finding again takes it over, so that judgment read the changed file and did not hold
-        it."""
+        A held judgment never settles an older finding. A ticket that holds the finding again takes it over."""
         request: dict[str, object] = {
             "id": finding.finding_id, "rule": finding.rule, "path": finding.path, "ticket": finding.ticket,
             "pin": finding.rule_blob, "current": definition.blob, "tier": definition.tier,
@@ -6154,6 +6161,19 @@ class Ledger:
                 self._reader_missing_blobs.clear()
                 self._named_files.clear()
 
+    def _retry_follow[T](self, attempt: Callable[[], T], approved: Callable[[Path], bool]) -> T:
+        """Ask for fresh approvals before each retry outside a transaction."""
+        first = True
+
+        def check() -> T:
+            nonlocal first
+            if not first and isinstance(approved, SavedApprovals) and not self._connection.in_transaction:
+                approved.ask_again()
+            first = False
+            return attempt()
+
+        return retry_on_change(check)
+
     def declaration_reading(self, finding_ids: Iterable[str], approved: Callable[[Path], bool]) -> DeclarationReading:
         """What follow_declarations writes for the findings at the synced tip; it writes nothing.
 
@@ -6161,7 +6181,7 @@ class Ledger:
         """
         ids = tuple(finding_ids)
         if self._ticket_snapshot_available():
-            return retry_on_change(lambda: self._proposal_declarations(ids, self.synced_commit(), approved))
+            return self._retry_follow(lambda: self._proposal_declarations(ids, self.synced_commit(), approved), approved)
         with self.on_demand_tip_facts():
             return self._declaration_reading(ids, self._synced_tip(), approved)
 
@@ -6206,7 +6226,7 @@ class Ledger:
                                                 recheck=recheck, follow=follow,
                                                 scope="batch" if changes is not None else "rows",
                                                 changed=ChangedBeforeLock)
-        except (ChangedBeforeLock, CheckCouldNotRun):
+        except LedgerError:
             raise
         except style_reader.ReaderError as error:
             raise CheckCouldNotRun(f"cannot read cargo style finding declaration proofs: {error}") from error
@@ -6252,11 +6272,14 @@ class Ledger:
 
         at is the synced tip of the caller's reading; when the synced tip is no longer at, the step refuses. A filed
         finding whose item is gone from its file stays filed. approved tells whether the user approved the decision
-        at a path, and it is read again under the write lock. The plan comes before the write lock; if a row it read
+        at a path, and it is called again under the write lock. The plan comes before the write lock; if a row it read
         changes before the lock, the step starts again. A git failure stops before any write.
 
+        Before this step takes the write lock to build a rename or withdraw a finding, the Mac asks natedev again.
+        If selection holds the lock, the Mac uses the answers it got just before selection took the lock.
+
         Reuse reading for the first attempt. Under the lock, read only the findings this step writes.
-        validate checks the plan against a selection reply before each write attempt.
+        validate checks each plan before the lock and checks the changes again under the lock.
         """
         ids = tuple(finding_ids)
         writer = self._ticket_writer
@@ -6299,6 +6322,9 @@ class Ledger:
             renamed = tuple(plan.outcomes[number(index)].finding for index in json_list(changes["renamed"]))
             if not changed:
                 return plan
+            if (isinstance(approved, SavedApprovals) and not self._connection.in_transaction
+                    and any(isinstance(item, (DeclarationRenamed, DeclarationRemoved)) for item in changed)):
+                approved.ask_again()
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
@@ -6331,7 +6357,7 @@ class Ledger:
             return plan
 
         with self.on_demand_tip_facts():
-            return retry_on_change(attempt)
+            return self._retry_follow(attempt, approved)
 
     def _rust_marks(self, writer: style_reader.TicketWriter, operation: str, inputs: dict[str, object]) -> dict[str, object]:
         """Read and apply the marks under one write lock."""
@@ -6882,7 +6908,10 @@ class Ledger:
                 return CleanCellHeldCorrection(ticket, rule, path, judgment_id, tuple(_json_strings(previous)),
                                                HeldCellCorrectionState.ALREADY_CORRECTED)
             identities = self._open_cell_finding_ids(rule, path, self.synced_commit())
-            _ = _decision(self._ticket_writer, "record-correctable", ticket, rule, path, identities)
+            # The reply adds each finding that this judgment, or an earlier clean or waived judgment
+            # of the ticket for the cell, withdrew. The correction opens these.
+            identities = tuple(cast(list[str], _decision(
+                self._ticket_writer, "record-correctable", ticket, rule, path, identities)))
             state = HeldCellCorrectionState.WOULD_CORRECT
             if mode == HeldCellCorrectionMode.APPLY:
                 self._apply_rust_ticket("correct", {

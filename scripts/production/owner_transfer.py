@@ -19,6 +19,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.direct import plan_history, plan_sequence
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.user_zone import user_zone
 from scripts.list_stop import admission, list_stop
 from scripts.production import item_refs, list_records, owner_mapping, owner_work, plan_document, queue_order, staff
 from scripts.production import the_list, unit_queue, unit_queue_list, unit_queue_map
@@ -29,7 +30,7 @@ from scripts.production.owner_mapping import (
 )
 from scripts.style import style_item, style_ledger
 
-SOURCE = "Owner move"
+SOURCE = list_records.OWNER_MOVE_SOURCE
 ENDED = (ItemState.CLOSED, ItemState.DELIVERED)
 
 
@@ -91,7 +92,8 @@ def _takes_lines(path: Path) -> bool:
 def _answer(owner: staff.StaffRow, approval: NateApproval) -> str:
     """Keep the exact words of nate in one log line."""
     words = json.dumps(approval.words, ensure_ascii=False)
-    return f"nate answered the check of the plan of {owner.name} at {approval.said.isoformat()}: {words}"
+    said = list_records.short_list_time(approval.said, user_zone())
+    return f"nate answered the check of the plan of {owner.name} on {said}: {words}"
 
 
 _LABEL: dict[type[Result], str] = {

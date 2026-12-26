@@ -145,7 +145,8 @@ class UnappliedTests(ReviewLinksServerFixture):
                          r"Your Go at [^<]+ was not applied\.</strong> The server lost its record\.\n"
                          + "You wrote: “Keep the &lt;old&gt; notes.”")
         entry, = (entry for entry in list_page.records() if entry.item.id == item.id)
-        self.assertNotIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot())))
+        self.assertNotIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot()),
+                                       list_page.AnswerLinks(entry.keeper, list_page.NO_LINKS, 0)))
         receipt = save_receipts.check(go_ledger.GO_PATH, {}, lost.encode(), "")
         assert isinstance(receipt, save_receipts.Done)
         self.assertTrue(receipt.kept)
@@ -225,7 +226,8 @@ class UnappliedTests(ReviewLinksServerFixture):
 
         def shown() -> str:
             entry, = (entry for entry in list_page.records() if entry.item.id == item.id)
-            return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot()))
+            return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot()),
+                                       list_page.AnswerLinks(entry.keeper, list_page.NO_LINKS, 0))
 
         def states() -> list[list_page.GoWordsState]:
             return list_page.go_words_states(self.root, self.root, [given, "keeper=x"])
@@ -301,7 +303,8 @@ class UnappliedTests(ReviewLinksServerFixture):
             unapplied_saves.clear(self.root, keeper.id, item.id, later.ask_id)
             self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
             entry, = (entry for entry in list_page.records() if entry.item.id == item.id)
-            boxes = list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot()))
+            boxes = list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot()),
+                                       list_page.AnswerLinks(entry.keeper, list_page.NO_LINKS, 0))
             self.assertEqual(boxes.count("Go sent to"), 1, "Only the later Go shows as sent.")
 
     def test_words_of_a_running_go_reach_the_producer_without_a_note(self) -> None:

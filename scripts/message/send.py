@@ -11510,19 +11510,18 @@ def queue_refusal_notice(fault: session_send.SendFault, member: str, reason: str
 
     `program` refused or started the send, and `outcome` is the result that its sender got.
 
-    Each wrong mailbox value gives one notice. A missing program gives one notice for each machine, program name and
-    day (UTC), for all members together. Thus a later loss of the same program gives a new notice.
+    Each wrong mailbox value gives one notice. If cargo-courier is absent, each machine gives one notice per UTC day
+    for all members together.
     """
     match fault:
         case session_send.SendFault.UNKNOWN_MAILBOX:
             key = f"missing-recipient:owner:mailbox:{text_hash(reason)}"
             advice = "Each send to this member is refused. Correct the mailbox field of its staff row."
         case session_send.SendFault.MISSING_PROGRAM:
-            host, courier = machines.this_machine(), courier_index.courier_program()
+            host = machines.this_machine()
             day = datetime.fromtimestamp(time.time(), timezone.utc).date().isoformat()
-            key = f"missing-recipient:owner:courier-program:{host}:{text_hash(courier)}:{day}"
-            advice = (f"cargo-courier delivers no message from {host}. "
-                      + f"Install cargo-courier on {host}, or correct courier.program in send.conf.")
+            key = f"missing-recipient:owner:courier-program:{host}:{day}"
+            advice = f"Install {courier_index.COURIER_PROGRAM} on {host}."
     target = STAFF_PREFIX + member
     if once_accepted(key):
         return
@@ -13460,14 +13459,14 @@ class FailedResume(NamedTuple):
 
 
 def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result:
-    from scripts.agents import detached_runs
+    from scripts.agents import detached_results
 
     start = time.monotonic()
     while True:
         result = _try_worker_result(member, entry, receipt)
         if isinstance(result, Result):
             return result
-        if not detached_runs.retry_pane_change(result.reason, start):
+        if not detached_results.retry_pane_change(result.reason, start):
             break
     reason = " ".join(result.reason.splitlines())
     run_id = (entry["key"] or "").removeprefix("detached-run:")
@@ -13480,7 +13479,7 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
 
 
 def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result | FailedResume:
-    from scripts.agents import detached_runs
+    from scripts.agents import detached_results
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
@@ -13505,22 +13504,22 @@ def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
         instance = passed.get("instance_id")
         if not instance or ("result_pass" in entry and instance != entry["result_pass"]):
             return FailedResume("the worker pass does not match the detached result")
-        record = detached_runs.matching_finished_result(member, run, passed, run_id)
+        record = detached_results.matching_finished_result(member, run, passed, run_id)
         if record is None:
             return FailedResume("no finished run matches the worker pass")
         if passed.get("status") == "canceled":
             return CanceledRunResult("skipped", "The director canceled the worker pass.")
         if progress_history.parked_worker_pass(passed):
-            stage = detached_runs.result_submission_pass(passed)
-            if not isinstance(stage, detached_runs.ResultSubmissionPass):
-                return FailedResume("the parked pass changed", detached_runs.resume_details(record))
+            stage = detached_results.result_submission_pass(passed)
+            if not isinstance(stage, detached_results.ResultSubmissionPass):
+                return FailedResume("the parked pass changed", detached_results.resume_details(record))
             try:
-                failure = detached_runs.resume_result_worker(member, hold, run, stage)
+                failure = detached_results.resume_result_worker(member, hold, run, stage)
             except (Exception, SystemExit) as error:
                 failure = f"cannot restore the parked worker: {error}"
             if failure:
-                return FailedResume(failure, detached_runs.resume_details(record))
-        log = run / detached_runs.DETACHED_RUNS_DIR / (run_id + ".log")
+                return FailedResume(failure, detached_results.resume_details(record))
+        log = run / worker_lifecycle.DETACHED_RUNS_DIR / (run_id + ".log")
         entry["text"] = entry["text"].replace(f"\nLog: {record['log']}\n", f"\nLog: {log}\n", 1)
         if entry["text"].endswith(f"\nLog: {record['log']}"):
             entry["text"] = entry["text"].removesuffix(record["log"]) + str(log)
@@ -16387,7 +16386,7 @@ def _run_courier(options: Options, message: Message, attempt: CourierAttempt, *,
         if not repeated and message.key is not None:
             _forget_delivery(message.key, attempt.slot, attempt.started)
         raise
-    # cargo-courier keeps no record of direct urgent mail, so a second send could be a second copy. Ask for the result first.
+    # A second send of direct urgent mail could be a second copy. Ask for the result first.
     status = repeated and attempt.claim["urgent"]
     try:
         answer = _ask_courier(options, message, attempt.claim, status=status)

@@ -339,6 +339,60 @@ class ProducerImageRequirementTests(ProducerFixture):
         self.assertEqual(code, 1)
         self.assertIn("C76", error)
 
+    def test_edit_corrects_the_words_of_no_visible_change_with_no_image(self) -> None:
+        hidden = f"{delivery_store.HIDDEN_CHECK}. You see: {delivery_store.HIDDEN_SEE}"
+        label = f"{delivery_store.NO_VISIBLE_CHANGE}: "
+        _ = self.listing.write_text(LIST.replace("Panels keep shields | 2026-10-14 | not yet | Launch Hana |",
+                                                 f"{label}old words | 2026-10-14 | not yet | {hidden} |", 1))
+        batch_file = self.root / "batch.json"
+        for command, start in (("edit", label), ("edit", ""), ("batch", label), ("batch", "")):
+            with self.subTest(command=command, start=start):
+                words = f"the {command} text {'with' if start else 'without'} the label"
+                fields = {"production": "top", "list": str(self.listing), "row": "C76", "change": start + words,
+                          "check": delivery_store.HIDDEN_CHECK, "see": delivery_store.HIDDEN_SEE}
+                _ = batch_file.write_text(json.dumps([{"op": "edit", **fields}]))
+                arguments = (("batch", "--file", str(batch_file)) if command == "batch"
+                             else ("edit", *(part for name, value in fields.items() for part in (f"--{name}", value))))
+                code, _, error = run(*arguments)
+                self.assertEqual((code, error), (0, ""))
+                row = change_review.pending(self.listing)[0]
+                self.assertEqual((row["Change"], row[change_review.CHECK], row[change_review.IMAGE]), (label + words, hidden, ""))
+
+    def test_edit_with_no_image_refuses_a_change_that_is_visible_before_or_after_it(self) -> None:
+        hidden = (delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE)
+        unlabeled = LIST.replace("| not yet | Launch Hana |", f"| not yet | {hidden[0]}. You see: {hidden[1]} |", 1)
+        saved = unlabeled.replace("Panels keep shields", f"{delivery_store.NO_VISIBLE_CHANGE}: old words", 1)
+        batch_file = self.root / "batch.json"
+        steps = f"{hidden[0]} on the home page. Open Settings"
+        for name, text, (check, see) in (
+                ("a visible change gets hidden words", LIST, hidden),
+                ("a change without the label has hidden words", unlabeled, hidden),
+                ("a hidden change gets check steps", saved, ("Open the page", "A green light")),
+                ("check steps start with the hidden words", saved, (steps, "A green light")),
+                ("saved steps start with the hidden words", saved.replace(hidden[0], steps, 1), hidden)):
+            _ = self.listing.write_text(text)
+            fields = {"production": "top", "list": str(self.listing), "row": "C76", "change": "Edited",
+                      "check": check, "see": see}
+            _ = batch_file.write_text(json.dumps([{"op": "edit", **fields}]))
+            for arguments in (("edit", *(part for key, value in fields.items() for part in (f"--{key}", value))),
+                              ("batch", "--file", str(batch_file))):
+                with self.subTest(name=name, command=arguments[0]):
+                    code, _, error = run(*arguments)
+                    self.assertEqual(code, 1)
+                    self.assertIn("C76: a visible row requires an image", error)
+                    self.assertEqual(self.listing.read_text(), text)
+
+    def test_batch_edit_of_a_record_entry_with_no_image_is_refused(self) -> None:
+        text = LIST.replace("| not yet | Launch Hana |", f"| not yet | {delivery_store.ENTRY_CHECKS[0]}. You see: x |", 1)
+        _ = self.listing.write_text(text)
+        batch_file = self.root / "batch.json"
+        _ = batch_file.write_text(json.dumps([{"op": "edit", "production": "top", "list": str(self.listing), "row": "C76",
+                                               "change": "Edited", "check": "Open the page", "see": "A green light"}]))
+        code, _, error = run("batch", "--file", str(batch_file))
+        self.assertEqual(code, 1)
+        self.assertIn("C76: a visible row requires an image", error)
+        self.assertEqual(self.listing.read_text(), text)
+
     def test_batch_names_every_imageless_row_and_writes_nothing(self) -> None:
         _ = self.listing.write_text(LIST)
         before = self.listing.read_bytes(), self.listing.stat().st_mtime_ns
@@ -1425,6 +1479,17 @@ class ParseTest(unittest.TestCase):
     def test_the_check_cell_is_how_to_try_it_then_what_you_see(self) -> None:
         self.assertEqual(GRID.how(), "Run `hana` in a natedev terminal. You see: The grid lines fade out farther away")
         self.assertEqual(Visible("A", "Type `x`:", "B").how(), "Type `x`: You see: B")
+
+    def test_a_row_with_no_merge_date_uses_its_verdict_date(self) -> None:
+        verdict_day = datetime(2026, 11, 20)
+        for merged, day, since in (("", "2026-11-20", verdict_day),
+                                   ("4ed9960e42 on main", "2026-11-20", verdict_day),
+                                   ("4ed9960e42 on main", "", None),
+                                   ("", "", None),
+                                   ("2026-11-18 4ed9960e42", "2026-11-20", datetime(2026, 11, 18))):
+            with self.subTest(merged=merged, day=day):
+                entry, = change_review.row_entries([{"#": "C1", "Merged": merged, "Date": day}])
+                self.assertEqual(entry.since, since)
 
 
 class ListTest(unittest.TestCase):

@@ -1029,6 +1029,7 @@ A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
 A page save or a hand move of one idle worker saves the account without a claim, even without a pane.
+If the idle worker already runs on that account, the move saves it for the next task and keeps the pane open.
 A group move leaves the account selection unchanged unless the worker has a pause or exit.
 A role restart with an operation ID takes a claim before it closes an idle pane.
 Without a pane, the role restart saves no account for an idle worker that can run.
@@ -1831,6 +1832,9 @@ It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 On the Mac, the `account-usage` job saves the Mac observation once in each `github_unlock_remote_read_minutes`.
+The job then reads natedev. `<machine>.unanswered` marks a read that has no answer.
+After five minutes the job saves the Mac observation and repeats that read. It removes the mark when it saves the answer.
+The command `scripts.whoami.github_unlock publish` does the same work as the job.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
 The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
@@ -2028,7 +2032,10 @@ A Codex producer uses the workers account. A different Codex account in the prod
 If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
 If a change of program fails, the session returns to its old profile and keeps it as its own profile.
 If a session does not confirm its restart, the role row shows **Pending:** with the session and the reason.
-**Save** again, or the same command again, continues the open move. It restarts only the sessions that did not start again.
+For a parked local worker, **Save** checks the conversation and profile in the saved launch and the account in the staff record.
+A repeat of **Save** or the command continues the latest role move only if it remains open and the target matches. It restarts only the sessions that did not start again.
+A new **Save** on a role ends the older open moves of that role. Their sessions that did not start again use the default at their next start.
+An older move with an open program change stays open.
 Sessions on the Mac and sessions that Accounts cannot read do not restart. They use the default at their next start.
 `agents set-model ROLE MODEL EFFORT --account ACCOUNT` does the same move.
 Without `--account`, the command changes the model in the open sessions and does not restart them.
