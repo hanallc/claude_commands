@@ -11806,8 +11806,9 @@ function bindStudioQuestion(item,card,form,view){
   const submittedDraft=rememberReviewDraft(form,true);
   const asks=action==='question',closes=action==='answer' || asks;
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
-  const staysInPlace=workQuestionKeepsRow(resultItem) || (asks ? sendKeepsRow(resultItem) :
-   studioQuestionKeepsRow(item,card) || action==='answer' && sequenceHasWords(item));
+  const keepSequence=action==='answer' && (sequenceHasWords(item) || resultItem!==item && sequenceHasWords(resultItem));
+  const staysInPlace=keepSequence || workQuestionKeepsRow(resultItem) ||
+   (asks ? sendKeepsRow(resultItem) : studioQuestionKeepsRow(item,card));
   const preview=!staysInPlace && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
   const replyPill=resultItem.dataset.replyPill;
   const showPill=pill=>{
@@ -15625,12 +15626,12 @@ function replaceListRows(fresh){
   keepClosedRows(fresh);
   for(const row of content.querySelectorAll('[data-list-item]')){
    const key=row.dataset.key;
-   if(!rowHasWords(row)) continue;
    const next=rowIn(fresh,key);
    if(next && next.dataset.state!=='Closed'){
     retainedRows.delete(key);
     continue;
    }
+   if(!rowHasWords(row)) continue;
    // A closed card with draft controls takes the words.
    if(!next) studioTable(fresh).append(row);
    else if(!recordDetails(next).querySelector('[data-draft-controls]')) next.replaceWith(row);

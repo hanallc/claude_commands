@@ -5452,12 +5452,26 @@ addEventListener('load',async()=>{
         self.add_after(agent, linked.number)
         _ = the_list.ask_question(MORTY.id, agent.id, OWNER, 'Which width?', waits=False, request='width')
         with self.studio_review_server() as origin:
-            for item, selector, action in ((agent, '[data-agent-reply]', 'answer-question'),
-                                           (studio, '[data-studio-question-card] [data-review-form]', 'answer')):
+            for item, action in ((agent, 'answer-question'), (studio, 'answer')):
                 with self.subTest(action=action):
                     self.chrome().navigate("about:blank")
-                    self.open_studio_review_fixture(origin, "#show=question")
-                    self.studio_review_check(TYPE_IN_FIELD + f"""
+                    self.check_filtered_answer(origin, item, action)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_dialog_answer_keeps_sequence_words_in_the_row(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        studio = self.studio_team_question()
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        linked = self.add('Check the linked card')
+        self.add_after(studio, linked.number)
+        _ = the_list.update(MORTY.id, linked.id, {'related_to': (studio.number,)}, source='morty')
+        with self.studio_review_server() as origin:
+            self.check_filtered_answer(origin, studio, 'answer', in_dialog=True)
+
+    def check_filtered_answer(self, origin: str, item: list_records.ListItem, action: str, *, in_dialog: bool = False) -> None:
+        selector = '[data-agent-reply]' if action == 'answer-question' else '[data-studio-question-card] [data-review-form]'
+        self.open_studio_review_fixture(origin, "#show=question")
+        self.studio_review_check(TYPE_IN_FIELD + f"""
  window.itemRow=()=>row({item.number});
  window.card=()=>recordDetails(itemRow());
  window.reply=()=>card()?.querySelector('{selector} textarea');
@@ -5465,14 +5479,64 @@ addEventListener('load',async()=>{
  if(itemRow().hidden) return failures;
  await openRow(itemRow());
  await until(reply);
-""" + WORDS_IN_ADD_BOX + f"""
+ window.beforeAnswer=itemRow().dataset.listCardVersion;
+""" + WORDS_IN_ADD_BOX)
+        if in_dialog:
+            self.studio_review_check("""
+ card().querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const back=()=>dialog.querySelector('[data-sequence-number="1"] [data-list-linked-card]');
+ const limit=message=>new Promise(done=>setTimeout(()=>done(message),5000));
+ await until(back,limit('The linked card has no link to the question.'));
+ back().click();
+ window.reply=()=>dialog.querySelector('[data-number="1"] [data-studio-question-card] [data-review-form] textarea');
+ await until(reply,limit('The dialog does not show the question.'));
+""")
+        self.studio_review_check(f"""
  reply().focus();type(reply,'The wide one.');
  reply().form.querySelector('[value="{action}"]').click();
 """)
-                    self.studio_wait("!document.sendActive() && (itemRow().hidden || !reply())")
-                    self.studio_review_check("""
+        self.studio_wait("!document.sendActive() && (itemRow().hidden || !reply())")
+        if in_dialog:
+            self.studio_review_check("""
+ check(!itemRow().hidden,'The answer in the dialog must keep the row visible.');
+ if(dialog.open) close();
+""")
+        self.studio_wait("itemRow().dataset.listCardVersion!==beforeAnswer && !reply()")
+        self.studio_review_check("""
+ // The message box can also keep the row when Studio returns the answer words.
+ const message=card().querySelector('[data-feedback-form] textarea[name=words]');
+ if(message?.value){
+  message.value='';message.dispatchEvent(new Event('input',{bubbles:true}));
+  await paint();
+ }
  check(recordIsOpen(itemRow()) && !itemRow().hidden && used()?.checkVisibility() && used().value==='#2',
   'The answer must keep the item open and show #2 in the add box.');
+ card().querySelector('[data-sequence-add][aria-expanded="true"]').click();
+ await paint();
+ check(!itemRow()?.getClientRects().length,'The item must leave Questions to me when the add box closes.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_reopened_item_stays_after_nate_clears_the_sequence_box(self) -> None:
+        item = self.item_with_a_linked_card()
+        with self.studio_review_server() as origin:
+            self.open_table_row(origin)
+            self.studio_review_check("window.itemRow=()=>row(1);" + WORDS_IN_ADD_BOX)
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            self.studio_review_check("window.postMessage('console-shown',location.origin);")
+            self.studio_wait("itemRow()?.dataset.state==='Closed'")
+            self.studio_review_check("""
+ used().value='';used().dispatchEvent(new Event('input',{bubbles:true}));
+""")
+            _ = the_list.reopen(MORTY.id, item.id, source="nate")
+            self.studio_review_check("window.postMessage('console-shown',location.origin);")
+            self.studio_wait("itemRow() && itemRow().dataset.state!=='Closed'")
+            self.studio_review_check("""
+ const words=(await openRow(row(1))).querySelector('[data-feedback-form] textarea[name=words]');
+ words.focus();document.execCommand('insertText',false,'A note.');
+ words.select();document.execCommand('delete');
+ await paint();
+ check(row(1) && !row(1).hidden,'The open item must stay when the message is empty.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
