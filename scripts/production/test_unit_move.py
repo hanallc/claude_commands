@@ -2256,6 +2256,32 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual(file_versions(self.root), before)
         self.assertFalse(os.path.lexists(self.new_checkout))
 
+    def check_rollback_stop(self, *, stopped: bool, wait: int, records: int) -> None:
+        _ = write_config_fixture(self.configuration, f"rename_run_stop_wait_seconds={wait}\nrename_command_timeout_seconds=60\n")
+
+        def stop_row(_row: staff.StaffRow, _client: herdr.Herdr) -> bool:
+            self.live = False
+            return not self.starts or stopped
+
+        with (self.native_session(), mock.patch.object(restart, "stop_row", side_effect=stop_row),
+              mock.patch.object(unit_move, "_wait_folder_rows", side_effect=[True, False, False]),
+              mock.patch.object(limit_stops, "record") as stop):
+            result = self.move_showrunner()
+        self.assertIn("the session did not stop for rollback", result.stderr)
+        self.assertEqual(stop.call_count, records)
+        if records:
+            self.assertEqual(stop.call_args.args[:2], (limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"), wait))
+            self.assertIn(self.showrunner.name, cast(str, stop.call_args.args[2]))
+
+    def test_rollback_records_the_stop_wait_limit(self) -> None:
+        self.check_rollback_stop(stopped=True, wait=1, records=1)
+
+    def test_rollback_skips_the_record_when_stop_fails(self) -> None:
+        self.check_rollback_stop(stopped=False, wait=1, records=0)
+
+    def test_rollback_skips_the_record_for_a_shorter_command_deadline(self) -> None:
+        self.check_rollback_stop(stopped=True, wait=120, records=0)
+
     def test_showrunner_move_rolls_back_after_a_resume_failure(self) -> None:
         transcript = self.transcript_folder / f"{self.showrunner.current_session}.jsonl"
         transcript_before = transcript.read_bytes()

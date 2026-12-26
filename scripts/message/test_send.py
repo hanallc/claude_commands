@@ -40,7 +40,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import file_lock, folder_publication, operation_deadline, peer_reach, session_folder, transcripts
+from scripts.lib import file_lock, folder_publication, limit_stops, operation_deadline, peer_reach, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory, socket_address
 from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
@@ -2542,16 +2542,24 @@ class SendTests(SendFixture):
         for key, options, limit in (("review:limit", ["--review-delivery"], 2), ("notice", [], 3)):
             args = ["--here", "--to", address, "--from", "Sender", "--text", key,
                     "--key", key, "--recipient-key", "stable-recipient", "--repeat-minutes", "60", *options]
-            with mock.patch.object(send, "_owner_released", return_value=True):
+            with mock.patch.object(send, "_owner_released", return_value=True), mock.patch.object(limit_stops, "record") as stop:
                 # Reproduce a claim from before the queue handoff.
                 with mock.patch.object(send, "_can_keep_transport", return_value=False):
                     for attempt in range(limit - 1):
                         with redirect_stdout(io.StringIO()):
                             self.assertEqual(send.main(args), 5 if options else 3 if attempt == 0 else 0)
+                stop.assert_not_called()
                 with redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(send.main(args), 0)
                 self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
                 self.assertNotIn("Delivery failed", output.getvalue())
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(send.main(args), 0)
+                if options:
+                    stop.assert_called_once_with(limit_stops.ConfigLimit("review_links", "delivery_tries"), limit,
+                                                 f"delivery {key} to {address}: no receipt")
+                else:
+                    stop.assert_not_called()
             entry, = send.read_queue(send.queue_for(address))
             self.assertEqual((entry["key"], entry["text"]), (key, key))
             self.assertIn(key, send.pending(address))

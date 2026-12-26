@@ -1852,9 +1852,16 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                     with worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")):
                         if resumed_at_destination and row.id in observe():
                             latest = staff.snapshot().by_id(row.id)
-                            if (latest is None or not stop_row(latest, client)
-                                    or not _wait_folder_rows(observe, {row.id}, running=False)):
-                                raise RenameRefused(f"{row.name}: the session did not stop for rollback")
+                            refusal = f"{row.name}: the session did not stop for rollback"
+                            if latest is None or not stop_row(latest, client):
+                                raise RenameRefused(refusal)
+                            stop_limit = conf.read("production").number("rename_run_stop_wait_seconds")
+                            remaining = worker_lifecycle.effective_deadline() - time.monotonic()
+                            if not _wait_folder_rows(observe, {row.id}, running=False):
+                                if remaining >= stop_limit:
+                                    limit_stops.record(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"),
+                                                       stop_limit, f"Rollback could not stop {row.name}")
+                                raise RenameRefused(refusal)
                         try:
                             showrunner_changes.restore()
                         finally:

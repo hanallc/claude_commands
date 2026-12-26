@@ -175,7 +175,7 @@ from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import courier_index, session_staff, staff, unit_lookup, unit_names
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.lib import agent_program, conf, copy_record, file_lock, machines, operation_deadline, peer_reach, process_start, session_folder
+from scripts.lib import agent_program, conf, copy_record, file_lock, limit_stops, machines, operation_deadline, peer_reach, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicationFailed, prepared_replacement, sync_folder, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -3911,7 +3911,8 @@ WORKER_UNCONFIRMED = "The worker prompt has no receipt."
 RELAY_FAILED = "The relay exhausted its delivery attempts without a receipt. Delivery failed."
 
 
-def count_unconfirmed_relay(pending: PendingDelivery, *, review_delivery: bool, first: bool = False) -> bool:
+def count_unconfirmed_relay(pending: PendingDelivery, key: str, recipient: str, *,
+                            review_delivery: bool, first: bool = False) -> bool:
     """Count the original send and subsequent receipt checks under the key lock."""
     tries = 1 if first else pending.get("relay_tries", 1) + 1
     pending["relay_tries"] = tries
@@ -3924,6 +3925,9 @@ def count_unconfirmed_relay(pending: PendingDelivery, *, review_delivery: bool, 
     pending["postmaster"] = ResolvedPostmaster(stage="resolved", outcome="failed", entry_id=claim["entry_id"],
         owner_pid=claim["owner_pid"], owner_start=claim["owner_start"])
     pending["relay_failed"] = True
+    if review_delivery:
+        limit_stops.record(limit_stops.ConfigLimit("review_links", "delivery_tries"), limit,
+                           f"delivery {key} to {recipient}: no receipt")
     return True
 
 
@@ -4716,7 +4720,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         batch_receipt = receipt if receipt is not None and "body_sha256" not in receipt else None
         if (reservation["stage"] == "relay-unconfirmed" and not receipt_query and not director_batch
                 and "batch_submission" not in state and (owner_released or "relay_tries" in pending)
-                and count_unconfirmed_relay(pending, review_delivery=review_delivery)):
+                and count_unconfirmed_relay(pending, key, recipient, review_delivery=review_delivery)):
             return RelayTriesExhausted(RELAY_FAILED)
         if not owner_released:
             return (RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
@@ -5048,7 +5052,8 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
             if receipt is not None and "transcript_receipt" not in reservation:
                 reservation["transcript_receipt"] = receipt
             if (not message.review_batch
-                    and count_unconfirmed_relay(marker, review_delivery=message.review_delivery, first=True)):
+                    and count_unconfirmed_relay(marker, message.key, message.to,
+                                                review_delivery=message.review_delivery, first=True)):
                 return RelayTriesExhausted(RELAY_FAILED)
             return True
         if result.outcome in ("failed", "refused"):

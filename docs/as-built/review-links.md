@@ -7185,6 +7185,7 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `snapshot_sweep_seconds` and `tailscale_check_seconds` control the server checks.
 `snapshot_allocation_tries` limits folder allocation attempts.
 `delivery_tries` limits relay attempts in `send.py`. Review makes one call per recipient.
+`send.py` writes one line to the shared limit record when a delivery reaches `delivery_tries` without a receipt.
 For each delivery key and recipient, `send_once` records the first failure in the shared limit record (List 1124).
 The process skips repeated failures for that pair until a send to that recipient is confirmed.
 A restart clears the process memory, so the next failure can add another line.

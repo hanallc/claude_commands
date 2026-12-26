@@ -518,10 +518,21 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
             if staff.switch_native_conflicts(current.all_rows, launch.member.id, start.native):
                 raise ValueError(f"{start.native}: the native conversation belongs to another member")
         code_mode.ensure_launch(launch.environment)
-        started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal), environment,
-            launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(),
-            int(conf.read("shutdown").number("start_seconds") * 1000), agent=launch.member.id, client=client,
-            agent_name=launch.agent_name or herdr.AgentNameSource.MEMBER_REFERENCE, configured=configured)
+        timeout = conf.read("shutdown").number("start_seconds")
+        limit = limit_stops.ConfigLimit("shutdown", "start_seconds")
+        work = f"Profile move of {launch.member.name} has no confirmed start"
+        began = time.monotonic()
+        try:
+            started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal),
+                environment, launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(), int(timeout * 1000),
+                agent=launch.member.id, client=client,
+                agent_name=launch.agent_name or herdr.AgentNameSource.MEMBER_REFERENCE, configured=configured)
+        except Exception:
+            limit_stops.record_spent(limit, timeout, timeout, time.monotonic() - began, work)
+            raise
+        if (not isinstance(started.outcome, (herdr.PromptSubmissionNotRequired, herdr.ClaudeTrustNotWritten))
+                and started.outcome.state != "confirmed"):
+            limit_stops.record_spent(limit, timeout, timeout, time.monotonic() - began, work)
         if isinstance(started.outcome, herdr.AgentNotStarted) and isinstance(client.pane_activity(pane), herdr.PaneAtShell):
             raise ProfileDestinationNotStarted(started.outcome.reason)
         if isinstance(started.outcome, herdr.PromptNotSubmitted):
@@ -594,6 +605,11 @@ def resume_proved_profile_destination(launch: ProfileSwitchLaunch, identity: str
     return replace(launch, arguments=("--resume", identity, *launch.arguments[:index], *launch.arguments[index + 2:]))
 
 
+def _record_profile_prompt_stop(row: staff.StaffRow, timeout: float, allowed: float, began: float) -> None:
+    limit_stops.record_spent(limit_stops.ConfigLimit("shutdown", "start_seconds"), timeout, allowed,
+                             time.monotonic() - began, f"Profile move of {row.name} has no confirmed prompt")
+
+
 def _codex_profile_prompt(client: herdr.Herdr, pane: ProfileSwitchPane, row: staff.StaffRow, home: Path, text: str,
                            timeout: float) -> herdr.PromptSubmitOutcome:
     prompt = script_prompt(text)
@@ -607,13 +623,20 @@ def _codex_profile_prompt(client: herdr.Herdr, pane: ProfileSwitchPane, row: sta
                    for entry in worker_admission.transcript_entries(path, set()))
 
     if not received():
-        deadline = time.monotonic() + operation_deadline.remaining(timeout)
+        began = time.monotonic()
+        allowed = operation_deadline.remaining(timeout)
+        deadline = began + allowed
         with operation_deadline.within(deadline):
             pane.verify(client)
-            client.prompt(pane.pane, prompt, target=row.current_session)
+            try:
+                client.prompt(pane.pane, prompt, target=row.current_session)
+            except Exception:
+                _record_profile_prompt_stop(row, timeout, allowed, began)
+                raise
         while not received():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                _record_profile_prompt_stop(row, timeout, allowed, began)
                 return herdr.PromptNotSubmitted("no Codex user turn confirms the continuation")
             time.sleep(min(herdr.PANE_POLL_SECONDS, remaining))
     return herdr.PromptSubmitted(datetime.now(timezone.utc))
@@ -682,7 +705,14 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
     else:
         opening = herdr.OpeningPrompt(text, herdr.SessionTranscript(launch.home.path, published.current_session))
         saved_pane.verify(client)
-        outcome = client.submit_opening_prompt(pane, opening, since, int(timeout * 1000))
+        began = time.monotonic()
+        try:
+            outcome = client.submit_opening_prompt(pane, opening, since, int(timeout * 1000))
+        except Exception:
+            _record_profile_prompt_stop(published, timeout, timeout, began)
+            raise
+        if isinstance(outcome, herdr.PromptNotSubmitted):
+            _record_profile_prompt_stop(published, timeout, timeout, began)
     if not isinstance(outcome, herdr.PromptNotSubmitted) and not isinstance(published.paused, staff.Paused):
         worker_switch.confirm_task(published, task)
     return outcome

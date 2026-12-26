@@ -123,6 +123,52 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                         text = cast(herdr.OpeningPrompt, claude.call_args.args[1]).text
                         self.assertIn(claude_text, text)
 
+    def test_profile_move_records_only_the_call_that_used_start_seconds(self) -> None:
+        member = staff.StaffRow(staff.StaffId(fixture_runtime_id("member")), "producer", "dwight", staff.STAFF_ROOT,
+                                current_session=staff.native_id(fixture_runtime_id("dwight")))
+        client = herdr.Herdr("fixture")
+        pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
+        at = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _ = write_config_fixture(root / "shutdown.conf", "start_seconds=5\n")
+            cases: tuple[tuple[staff.NativeFamily, str, int, int], ...] = (
+                    ("claude", "launch", 10, 5), ("claude", "launch", 10, 1),
+                    ("claude", "prompt", 10, 5), ("codex", "prompt", 10, 5), ("codex", "prompt", 2, 5))
+            for family, action, budget, elapsed in cases:
+                account = (accounts.CodexWorkersAccount("codex1", root) if family == "codex"
+                           else accounts.NamedAccount("claude1", root))
+                launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings(family, "model", "high", ""),
+                    account, root, "workspace", "dwight", {}, (), restart.DirectorSwitchAdmission(),
+                    restart.NewProfileDestination(pane, "marker", Mock()))
+                with (self.subTest(family=family, action=action, budget=budget, elapsed=elapsed),
+                      patch.dict(os.environ, {"CONF_DIR": directory}),
+                      patch.object(time, "monotonic", return_value=0) as clock,
+                      worker_lifecycle.operation_deadline(timeout=budget),
+                      patch.object(limit_stops, "record") as stop,
+                      patch.object(client, "command_terminal", return_value=pane.terminal),
+                      patch.object(client, "pane_activity", return_value=herdr.PaneAtShell()),
+                      patch.object(herdr, "prepare_session_environment"),
+                      patch.object(code_mode, "ensure_launch"),
+                      patch.object(restart, "export_profile_work", return_value={"run": ""}),
+                      patch.object(worker_admission, "codex_transcript_source", side_effect=ValueError)):
+                    def fail(*_args: object, **_kwargs: object) -> None:
+                        clock.return_value = elapsed
+                        raise TimeoutError("fixture timeout")
+
+                    if action == "launch":
+                        with patch.object(herdr, "launch_prepared_agent", side_effect=fail), self.assertRaises(TimeoutError):
+                            _ = restart.start_profile_destination(launch, pane.pane, client, started_at=at)
+                    else:
+                        method = "prompt" if family == "codex" else "submit_opening_prompt"
+                        with patch.object(client, method, side_effect=fail), self.assertRaises(TimeoutError):
+                            _ = restart.resume_profile_work(launch, member, pane.pane, member, "claude", "move", at, client)
+                    if budget >= 5 and elapsed == 5:
+                        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "start_seconds"), 5, ANY)
+                        self.assertIn(member.name, cast(str, stop.call_args.args[2]))
+                    else:
+                        stop.assert_not_called()
+
     def test_profile_history_path_passes_the_scratch_guard(self) -> None:
         source = staff.StaffRow(staff.StaffId(fixture_runtime_id("history")), "producer", "dwight", staff.STAFF_ROOT,
                                 current_session=staff.native_id(fixture_runtime_id("history-source")))
