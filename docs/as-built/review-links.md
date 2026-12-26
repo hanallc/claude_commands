@@ -3305,7 +3305,8 @@ The reader converts old Added, Updated, Parked, Closed, and feedback entries to 
 An old entry keeps its text if the reader cannot parse it.
 The reader requires the fields for each event.
 The reader applies the same field rules to log values and item values.
-Typed feedback and request receipts require the List page source.
+Studio feedback and request receipts require a List page source.
+A message with the origin `Owner move` requires the source `Owner move`.
 All entries use the same label column width.
 The log shows feedback words and delivery status.
 Answer and Mark read store explicit events.
@@ -3964,7 +3965,8 @@ The browser removes each request after confirmed delivery or a final refusal.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
 At startup and each minute, the server retries pending notices and words that need confirmation.
-It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, is a Studio save notice, or is the start message of **Start now**.
+It retries an alerted notice if the record lists missing recipients or sets `typed_words` to true.
+It also retries alerted Studio save notices, **Start now** messages and owner move messages.
 An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
@@ -4703,6 +4705,19 @@ The message does not count as words of nate.
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
 A failed save puts the row back, shows its reason in the queue head and reads the queue again.
+
+#### Messages from an owner move
+
+The item log shows one entry for the message to the former owner.
+The delivery result replaces the waiting state in that entry.
+For example, the log shows one of these lines before the message text.
+
+- Message for workqueue — Owner move
+- Message sent to workqueue — Owner move
+- Message could not reach workqueue — Owner move
+
+Studio excludes this message from **Retry words** and does not forward it to the producer as words of nate.
+The answer to the Plan check shows the time in the user zone in the same format as the log.
 
 #### Move question history on a copy
 

@@ -910,6 +910,49 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual(alert.call_args.args[0], [change_page.DeliveryFailure(DWIGHT.id, str(failure))])
         self.assertIsInstance(outcome, change_page.FailedDelivery)
 
+    def test_owner_move_message_replaces_the_waiting_entry_after_failure_and_retry(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Plan the work", item_type=list_records.ItemType.ENHANCEMENT)
+        plan = the_list.make_plan(MORTY.id, item.id, (), "owner-move-plan-624d3f7d", made_by=list_records.OWNER_MOVE_SOURCE)
+        words = f"The owner move changed {item.id} to a Plan. You no longer own this item."
+        names = staff_names.StaffNames(staff.StaffSnapshot((MORTY, replace(OWNER, name="workqueue"))))
+
+        def check(state: str, label: str) -> None:
+            saved = list_records.load(MORTY.id, plan.id)
+            notice, = [(entry.source, entry.what.state) for entry in saved.log
+                       if isinstance(entry.what, list_records.PageFeedback)]
+            self.assertEqual(notice, ("Owner move", state))
+            log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, names, frozenset()).markup
+            text = html.unescape(re.sub(r"<[^>]+>", "", log))
+            self.assertEqual(text.count(label), 1)
+            self.assertEqual(text.count(words), 1)
+
+        check("pending", "Message for workqueue — Owner move")
+        with (patch.object(change_page, "send_to_staff", side_effect=[OSError("Offline"), change_page.DeliveryConfirmed()]) as send,
+              patch.object(list_page, "alert_showrunners", return_value=(OTHER,)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            list_page.recover_pending(root)
+            check("alerted", "Message could not reach workqueue — Owner move")
+            list_page.recover_pending(root)
+            list_page.recover_pending(root)
+            check("sent", "Message sent to workqueue — Owner move")
+        self.assertEqual([(call.args[0], call.args[2]) for call in send.call_args_list], [(OWNER.id, words)] * 2)
+
+    def test_turn_into_keeps_both_feedback_entries_from_nate(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the layout", item_type=list_records.ItemType.INVESTIGATION)
+        fields = self.fields(item, "turn-into", target="Plan")
+        delivery, _ = list_page.save_action(root, urlencode(fields))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            list_page.deliver(delivery)
+        saved = list_records.load(MORTY.id, item.id)
+        words = f"nate changed {item.id} to a Plan. You no longer own this item."
+        self.assertEqual([(entry.source, entry.what.state, entry.what.words, entry.what.form_words, entry.what.has_user_words)
+                          for entry in saved.log if isinstance(entry.what, list_records.PageFeedback)],
+                         [("nate via Studio", state, words, words, True) for state in ("pending", "sent")])
+
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
         words = "The menu still hides the last choice."

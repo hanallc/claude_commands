@@ -1419,10 +1419,12 @@ The move saves its new document revision on the Plan, so the page shows no butto
 If the shared document has an earlier change that waits for a press, the move saves no revision and the buttons stay.
 The same rule applies if a new document replaces the document of the Plan.
 A replaced document waits for a press only if the Plan has an approval or a moved revision.
-The move writes the words of nate from the mapping, with their time, into the log of the Plan as his answer to the check.
-It records no Plan approval, because nate pressed no button.
-The log and the message to the former owner name the move as the source of a conversion.
-The log line that stores this message has the source "nate via Studio". The record format accepts no other source for a Studio message.
+The move records the exact words of nate from the mapping as his answer to the Plan check.
+The answer shows the time in the user zone, for example `Dec 25 11:54 +07`.
+The move records no Plan approval because nate pressed no button.
+The conversion and the message to the former owner have the source `Owner move`.
+The message also has the origin `Owner move`. It contains no form words and records no action by nate.
+The List updates the delivery state in the original log entry and keeps its time.
 A history entry of a conversion can have the source `plan conversion <number>, request <request>`. The code uses it to recognize a repeat.
 The command preserves existing files and reports a name conflict for review.
 It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
