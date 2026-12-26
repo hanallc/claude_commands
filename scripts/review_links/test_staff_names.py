@@ -18,7 +18,7 @@ def without_role_colors(markup: str) -> str:
     """Keep layout assertions independent of the new name color spans."""
     markup = re.sub(r'<span class="staff-name" data-color-text="role\.[^"]+" style="color:#[a-fA-F0-9]{6}">([^<]*)</span>',
                     r'\1', markup)
-    return re.sub(r'(<option\b[^>]*?) style="color:#[a-fA-F0-9]{6}"', r'\1', markup)
+    return re.sub(r'(<option\b[^>]*?) style="(?:color|--staff-color):#[a-fA-F0-9]{6}"', r'\1', markup)
 
 
 class StaffNameTests(unittest.TestCase):
@@ -88,6 +88,9 @@ class StaffNameTests(unittest.TestCase):
                 self.assertIsInstance(color, account_colors.StaffRoleColor)
                 assert isinstance(color, account_colors.StaffRoleColor)
                 self.assertEqual(color.key, account_colors.ROLE_COLOR_KEYS[group])
+                self.assertEqual(names.style(row.id), f' style="color:{color.css}"')
+                self.assertEqual(names.style(row.name), names.style(row.id))
+                self.assertEqual(names.style(row.name, prop="--staff-color"), f' style="--staff-color:{color.css}"')
                 self.assertIn(f'data-color-text="{color.key}" style="color:{color.css}"', names.html(row.id, row.name))
             self.assertEqual(names.html("nate"), "nate")
             # A unit with no staff entry gets the same span as a registered unit, from the one copy of the markup.
