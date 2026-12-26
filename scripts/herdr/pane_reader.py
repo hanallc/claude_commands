@@ -132,7 +132,6 @@ PANE_NOT_READ = PaneNotRead()
 class PaneIdentity(TypedDict):
     pane_id: str
     terminal_id: NotRequired[str]
-    foreground_cwd: NotRequired[str]
     tab_id: NotRequired[str]
     focused: NotRequired[bool]
     label: NotRequired[str | None]
@@ -490,8 +489,6 @@ class HerdrReader:
                                   "terminal_id": json_text(pane.get("terminal_id", ""), "herdr terminal id"),
                                   "workspace_id": json_text(pane.get("workspace_id"), "herdr pane workspace id"),
                                   "session_id": session_id}
-            if isinstance(folder := pane.get("foreground_cwd"), str):
-                entry["foreground_cwd"] = folder
             if "tab_id" in pane:
                 entry["tab_id"] = json_text(pane["tab_id"], "herdr pane tab id")
             if isinstance(focused := pane.get("focused"), bool):

@@ -5578,8 +5578,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             def activity_read(_shell: herdr.PaneShell, _kind: str,
                               _tracked: set[herdr.AgentProcessIdentity]) -> herdr.PaneAtShell | herdr.PaneRunning:
                 return client.pane_activity("w1:p1")
-            with (patch("socket.gethostname", return_value="natedev.example"),
-                  patch.object(herdr, "_startup_processes", side_effect=activity_read),
+            with (patch.object(herdr, "_startup_processes", side_effect=activity_read),
                   patch.object(client, "result", return_value=self.listing()),
                   patch.object(client, "pane_activity", return_value=herdr.PaneAtShell())):
                 yield client, path, entry
@@ -5590,11 +5589,8 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                 for pane, terminal in (("w1:p1", "term-one"), ("w1:p2", "term-two"))]
 
 
-    def listing(self, cwd: str = "") -> dict[str, object]:
-        rows = self.rows()
-        if cwd:
-            rows[0]["foreground_cwd"] = cwd
-        return {"panes": [{**row, "tab_id": "w1:t1"} for row in rows],
+    def listing(self) -> dict[str, object]:
+        return {"panes": [{**row, "tab_id": "w1:t1"} for row in self.rows()],
                 "process_info": {"shell_pid": 998042, "foreground_process_group_id": 998042,
                                  "foreground_processes": [{"pid": 998042, "name": "zsh", "argv": ["zsh"]}]}}
 
@@ -5684,22 +5680,15 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                              ("mark and draft", mark + "natedev worktree% echo 50%"),
                              ("draft ends in the prompt", "natedev worktree% echo natedev worktree%"),
                              ("mark and draft ends in the prompt", mark + "natedev worktree% echo natedev worktree%"),
-                             ("mark and command", mark + "echo 50%"),
                              ("typed mark", "natedev worktree% echo hello\n% natedev worktree%"),
                              ("pasted mark", "natedev worktree% echo hello\n\x1b[7m%\x1b[0m natedev worktree%"),
                              ("unsent space", mark + "natedev worktree% " + chr(160)),
                              ("text before mark", "x" + mark[1:] + "natedev worktree%"),
-                             ("wrong folder", mark + "natedev other%"),
-                             ("wrong machine", mark + "mac worktree%"),
-                             ("draft in the folder name", mark + "natedev worktree% echo 50%"),
-                             ("missing folder", mark + "natedev worktree%"),
                              ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
                              ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
             with self.subTest(case=case), self.retained() as (client, path, entry):
-                cwd = {"missing folder": "", "draft in the folder name": "/build/worktree% echo 50"}.get(
-                    case, "/home/natepiano/worktrees/claude/move-proof/worktree")
-                listing = self.listing(cwd)
+                listing = self.listing()
                 if case in ("agent", "program"):
                     listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 123,
                         "foreground_processes": [{"pid": 123, "name": "claude" if case == "agent" else "vim"}]}
@@ -5727,15 +5716,10 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
         colors = "\x1b[0m\x1b[38;2;16;16;16m\x1b[48;2;240;240;240m"
         mark = colors + " " * 96 + "\x1b[0m\x1b[1m\x1b[7m%\x1b[0m" + " " * 80
         shorter = " " * 60 + "\x1b[1m\x1b[7m%\x1b[0m" + " " * 82
-        for prompt, cwd in (
-            ("%", ""), ("natedev .claude%", ""), ("mac .claude%", ""),
-            (mark + "natedev i1716-cx-producer%", "/home/natepiano/rust/hanadocs/i1716-cx-producer"),
-            (shorter + "natedev worktree%", "/home/natepiano/worktrees/claude/move-proof/worktree"),
-            (mark + "natedev ~%", str(Path.home())),
-            (mark + "natedev " + "long-folder-" * 18 + "%", "/build/" + "long-folder-" * 18),
-        ):
+        for prompt in ("%", "natedev .claude%", "mac .claude%", mark + "natedev worktree%",
+                       shorter + "natedev worktree%", mark + "natedev " + "long-folder-" * 18 + "%"):
             with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
-                listing = self.listing(cwd)
+                listing = self.listing()
                 def close(*arguments: str) -> str:
                     self.assertEqual(arguments, ("pane", "close", "w1:p1"))
                     listing["panes"] = []

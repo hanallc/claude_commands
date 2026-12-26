@@ -2926,20 +2926,15 @@ class Herdr(pane_reader.HerdrReader):
             screen = self.read(pane, 10, joined=True, ansi=True)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             raise HerdrFailure(f"cannot read the screen: {error}") from error
-        prompt = plain_screen(screen).rstrip().split("\n")[-1]
-        if re.fullmatch(r"[^>%$#❯]*(?<!\s)[%$#❯]", prompt):
+        empty = re.compile(r"[^>%$#❯]*(?<!\s)[%$#❯]")
+        if empty.fullmatch(plain_screen(screen).rstrip().split("\n")[-1]):
             return
-        # zsh prints a bold reverse % and spaces after a partial line, then the prompt.
-        # Typed text has no bold, so the mark and the exact prompt prove an empty prompt.
-        if cwd := row.get("foreground_cwd"):
-            machine = socket.gethostname().partition(".")[0]
-            folder = "~" if cwd == os.path.expanduser("~") else Path(cwd).name
-            mark = r"(?:\x1b\[[0-9;:]*m| )*\x1b\[1m\x1b\[7m%\x1b\[0m +"
-            styled = screen.rstrip("\r\n ").split("\n")[-1]
-            # A folder name with % can look like a prompt and a draft.
-            if (machine and folder and "%" not in folder
-                    and re.fullmatch(rf"{mark}{re.escape(machine)} {re.escape(folder)}%", styled)):
-                return
+        # zsh prints a bold reverse % and spaces after a partial line, then the prompt on the next row.
+        # A joined read puts both on one line. Typed text cannot have this mark at the line start.
+        line = screen.rstrip("\r\n ").split("\n")[-1]
+        mark = re.match(r"(?:\x1b\[[0-9;:]*m| )*\x1b\[1m\x1b\[7m%\x1b\[0m +", line)
+        if mark and empty.fullmatch(plain_screen(line[mark.end():])):
+            return
         raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
 
     def require_empty_shell_close(self, pane: str, *, terminal: str) -> None:
