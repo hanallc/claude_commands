@@ -33,21 +33,27 @@ _ADDRESS_TOKEN = re.compile(r"""[^\s<>"'`]+""")
 _ADDRESS_MARKER = re.compile(
     r"""
     [/\\]
+    | (?:(?P<start>^[\[({]*)|(?<=[\[({]))
+      (?:&(?:quot|apos|\#(?:34|39|x22|x27));)*(?:\#[\w-]+|l?[0-9]+(?:[-–,][0-9]+)*)
+      \.(?(start)[\w-]|[^\W\d_])
     | ^[\[(]*[a-z][a-z0-9+.-]*:[^.,:;!?)]
     | (?:^|(?<=[\w\])]))\?(?=[\w%#=])
     | (?<=[\w\])])\#(?=[\w%])
     """,
     re.IGNORECASE | re.VERBOSE,
 )
-_DIGITS = re.compile(r"[0-9]+")
+# Allow only complete prose forms. A path or a filename around them keeps the token plain.
+_PROSE_ADDRESS = re.compile(
+    r"[\[(]*(?:see:\#\w[\w-]*|\#\w[\w-]*/\#\w[\w-]*)[\])!?.,;:]*", re.IGNORECASE)
+_GROUP_ITEM_NUMBER = re.compile(r"[0-9]{3,}+")
 # List 2517: '#' and a word that starts with a letter can name a tag. '&' keeps '&#x27;' out.
 _TAG_REFERENCE = re.compile(r"(?<![\w#&])#(?P<tag>[^\W\d_][\w-]*)")
 _INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
 _FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
 _NON_ITEM_HASH = re.compile(
     r"(?<![\w#&])(?:color|pr|attempt|bug|step|runs?|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
-    + r"|(?:github|[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
-    + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
+    + r"|(?:github|(?<![.-])[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
+    + _FORMATTED_SPACE + r"(?P<hash>#[0-9]++)(?!\w)(?:/(?P<second>#[0-9]++)(?!\w))?",
     re.IGNORECASE,
 )
 _CSS_QUOTED_VALUE = (
@@ -80,20 +86,21 @@ _REFERENCE = re.compile(
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
         | item[ \t]+[0-9]{1,2}[ \t]+of[ \t]+(?:the[ \t]+)?plan\b
         | (?:review|adhoc|queue)[ \t]+item[ \t]+[0-9]{1,2}(?!\w)
-        | (?:review|adhoc|queue)[ \t]+items[ \t]+[0-9]{1,2}(?!\w)
-            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{1,2}(?!\w))*+
-            (?!(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{3})
+        | (?-i:lists)\b
         | (?-i:list)[ \t]+[0-9]{1,2}(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
         | lines?[ \t]+l[0-9]+(?:(?:[ \t]*[-–][ \t]*|[ \t]+to[ \t]+)l?[0-9]+(?!\w)
             |(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)l?[0-9]{1,3}(?!\w))*(?!\w)
         | l[0-9]{1,3}[-–]l?[0-9]{1,3}(?!\w)
         | issue[ \t]+\#[0-9]+(?!\w)(?=[ \t]+and[ \t]+(?:pr|pull[ \t]+request)[ \t]+\#)
-        | [\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
+        | (?<![:-])[\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+caches?\b
-        | items[ \t]+(?P<sequence>[0-9]+(?!\w)
-            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+(?!\w|\.[0-9]))+)
+        | (?:items|lists)[ \t]+(?P<sequence>[0-9]++(?!\w)
+            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]++(?!\w|\.[0-9]))++)
+        | items[ \t]+(?P<range>[0-9]+(?:[ \t]*[-–][ \t]*|[ \t]+to[ \t]+)[0-9]+)(?!\w|\.[0-9])
+        | item[ \t]+(?P<pair>[0-9]+/[0-9]+)(?!\w|\.[0-9])
+        | items[ \t]+(?P<single>[0-9]{3,})(?!\w|\.[0-9])
         | (?P<label>[#l][0-9]{2,})(?!\w|\.[0-9])
         | (?:item|list)[ \t]+(?P<number>[0-9]+)(?!\w|\.[0-9])
     )
@@ -322,24 +329,31 @@ def code_closing_offsets(text: str) -> Iterator[int]:
 
 def _outside_addresses(pattern: re.Pattern[str], text: str, start: int, end: int) -> Iterator[re.Match[str]]:
     addresses = (token for token in _ADDRESS_TOKEN.finditer(text, start, end)
-                 if _ADDRESS_MARKER.search(token[0]))
+                 if _ADDRESS_MARKER.search(token[0]) and not _PROSE_ADDRESS.fullmatch(token[0]))
     address = next(addresses, None)
     for match in pattern.finditer(text, start, end):
         while address is not None and address.end() <= match.start():
             address = next(addresses, None)
         if address is None or address.start() >= match.end():
             yield match
+        elif match.lastgroup == "pair" and address[0].rstrip(".,;:!?)]") == match["pair"]:
+            yield match
 
 
 def _label_spans(text: str, start: int, end: int, starts_line: bool) -> Iterator[tuple[int, int]]:
     for match in _outside_addresses(_REFERENCE, text, start, end):
-        if match["sequence"] is not None:
-            for number in _DIGITS.finditer(text, *match.span("sequence")):
+        if match.lastgroup == "sequence":
+            for number in _GROUP_ITEM_NUMBER.finditer(text, *match.span("sequence")):
                 yield number.span()
+        elif match.lastgroup in ("range", "pair"):
+            # Match both ends before linking either one.
+            ends = [number.span() for number in _GROUP_ITEM_NUMBER.finditer(text, *match.span(match.lastgroup))]
+            if len(ends) == 2:
+                yield from ends
         elif match["label"] is not None:
             yield match.span("label")
-        elif match["number"] is not None:
-            yield match.span("number")
+        elif match.lastgroup in ("number", "single"):
+            yield match.span(match.lastgroup)
         elif match["heading"] is not None and match.start() == 0 and not starts_line:
             yield match.span("heading")
 
@@ -364,7 +378,15 @@ def _text_references(text: str, segment: TextSegment, start: int, end: int) -> I
 
 def _text_tags(text: str, segment: TextSegment, start: int, end: int) -> Iterator[TagReference]:
     for match in _outside_addresses(_TAG_REFERENCE, text, start - segment.start, end - segment.start):
-        yield TagReference(segment.start + match.start(), segment.start + match.end(), match["tag"].lower())
+        word = match["tag"]
+        if not word[0].isalpha():
+            continue
+        for candidate in (word, word[:-1]) if word.endswith("-") else (word,):
+            try:
+                tag = list_records.Tag(candidate).text
+            except list_records.ListError:
+                continue
+            yield TagReference(segment.start + match.start(), segment.start + match.start("tag") + len(candidate), tag)
 
 
 def _text_segments(markup: str) -> Iterator[TextSegment]:
@@ -381,7 +403,8 @@ def _text_segments(markup: str) -> Iterator[TextSegment]:
             starts_line = True
         elif tag["skip"]:
             starts_line = False
-        block += (tag["tag"] or "").lower() in _BLOCK_TAGS
+        name = (tag["tag"] or "").lower()
+        block += name in _BLOCK_TAGS
         start = tag.end()
     if start < len(markup):
         yield TextSegment(start, len(markup), starts_line, block)
@@ -409,7 +432,10 @@ def _references[R](markup: str, find: Callable[[str, TextSegment, int, int], Ite
 def _item_references(markup: str) -> Iterator[ItemReference]:
     excluded: set[int] = set()
     if "#" in markup:
-        excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
+        for context in _NON_ITEM_HASH.finditer(markup):
+            excluded.add(context.start("hash"))
+            if context["second"] is not None:
+                excluded.add(context.start("second"))
         for declaration in _CSS_DECLARATION.finditer(markup):
             if "\n" not in declaration[0] and "\r" not in declaration[0]:
                 excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
@@ -465,6 +491,9 @@ def link_html(markup: str, links: TextLinks, location: ItemLinkLocation) -> str:
     tags = _tag_references(markup) if links.tags else iter(())
     references = heapq.merge(_item_references(markup), tags, key=lambda reference: reference.start)
     for reference in references:
+        # The exact tag precedes its shorter alternative at the same position.
+        if reference.start < end:
+            continue
         label = markup[reference.start:reference.end]
         if isinstance(reference, TagReference):
             if reference.tag in links.tags:

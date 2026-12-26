@@ -1321,7 +1321,7 @@ const savedStudioTop=""", 1)
  later.elements.words.value='';
  later.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  later.requestSubmit(later.querySelector('[value="unpause"]'));
- const finishLater=finishPost,reason='Item '+number+': '+(action==='park' ? 'HTTP 404' : 'The item is closed.');
+ const finishLater=finishPost,reason='Item '+number+': '+(action==='park' ? 'The server response is unreadable.' : 'The item is closed.');
  if(action==='park') lose();
  else refuse({status:200,applied:false,reason:'The item is closed.'});
  await waitForAction(()=>requests.length>2 || status.textContent.includes(reason));
