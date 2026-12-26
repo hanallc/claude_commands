@@ -121,6 +121,12 @@ class ReturnedMailTests(CourierSendFixture):
         message = CourierMessage(MessageState.WAITING, uuid.UUID(call.option("--id")).hex, "fixture", "", "",
                                  send.now(), True, call.body)
         with send.locked():
+            with (redirect_stderr(io.StringIO()) as warning,
+                  mock.patch.object(send, "_record_kept_handoff", side_effect=KeyError("last"))):
+                send.keep_courier_mail(MEMBER, [message])
+            self.assertIn("the page stays open", warning.getvalue())
+            row, = self.queued(MEMBER)
+            self.assertIsNone(row["key"])
             with mock.patch.object(send, "write_key_states", side_effect=OSError("stop")), self.assertRaises(OSError):
                 send.keep_courier_mail(MEMBER, [message])
             self.assertEqual(len(self.queued(MEMBER)), 1)

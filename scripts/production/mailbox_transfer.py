@@ -461,6 +461,9 @@ def _take_back(member: staff.StaffRow, *, needs_all: bool) -> str:
     if failed := [f"{uuid.UUID(message.id)} from {message.sender}" for message in stopped.messages
                   if message.state is courier_move.MessageState.FAILED]:
         text += f"\nNo program sends a failed message again: {', '.join(failed)}"
+    if uncertain := [f"{uuid.UUID(message.id)} from {message.sender}" for message in stopped.messages
+                     if message.state is courier_move.MessageState.UNCERTAIN]:
+        text += f"\nThe member can have an uncertain message, and no program sends it again: {', '.join(uncertain)}"
     if stopped.faults:
         text += (f"\nMail can stay in cargo-courier, and no program delivers it: {'; '.join(stopped.faults.values())}. "
                  + "When cargo-courier works again, "

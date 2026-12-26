@@ -662,14 +662,14 @@ class MailboxTransferTests(StaffTestCase):
         self.assertEqual(self.transfer("start")[0], 0)
         writer = fixture_member("producer", name="writer", runtime_id=UNIT_SESSION)
         state = courier_move.MessageState
-        failed = self.courier_message(state.FAILED)
+        failed, uncertain = self.courier_message(state.FAILED), self.courier_message(state.UNCERTAIN, sender=writer.id)
         first, last = staff.courier_mailboxes(self.member)
-        self.save_in_courier(first, self.courier_message(state.WAITING, "One."), self.courier_message(state.UNCERTAIN, sender=writer.id),
-                             failed)
+        self.save_in_courier(first, self.courier_message(state.WAITING, "One."), uncertain, failed)
         self.save_in_courier(last, self.courier_message(state.WAITING, "Two.", writer.id, is_urgent=True))
         output = self.take_mail()
         self.assertIn("waiting: 2, uncertain: 1, failed: 1", output)
         self.assertIn(f"No program sends a failed message again: {uuid.UUID(failed.id)} from Writer", output)
+        self.assertIn(f"no program sends it again: {uuid.UUID(uncertain.id)} from Writer", output)
         rows = send.read_queue(send.queue_path(send.staff_queue_key(self.member.id)))
         self.assertEqual({(row["text"], row.get("urgent", False), row.get("sender_staff_id")) for row in rows},
                          {("One.", False, None), ("Two.", True, writer.id)})

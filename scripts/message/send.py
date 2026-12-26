@@ -19060,20 +19060,16 @@ def _courier_sender(message: courier_move.CourierMessage, membership: staff.Staf
 
 
 def _returned_reviews(owner: str, rows: list[QueueRow], returned: set[str]) -> KeyStates:
-    """Move accepted claims to the returned rows. The caller saves the queue before the keys."""
-    try:
-        states = read_key_states(require_readable=True)
-        claims = {claim["id"].replace("-", ""): (key, slot, attempt["started"])
-                  for key, state in states.items() if "pending" in state
-                  for slot, attempt in pending_deliveries(state).items()
-                  if (claim := attempt.get("courier")) and claim.get("accepted") and STAFF_PREFIX + claim["staff_id"] == owner}
-    except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
-        # The key file can also contain a record that the reader cannot decode. The mail is more important than the page.
-        if returned:
-            print(f"send.py: the message keys are not readable: {error!r}. The returned mail is saved. If it has words of a review "
-                  + "page, the page stays open after their delivery. Close it by hand.", file=sys.stderr)
-        return {}
-    changed = False
+    """Move accepted claims to the returned rows. The caller saves the queue before the keys.
+
+    An error leaves `rows` unchanged.
+    """
+    states = read_key_states(require_readable=True)
+    claims = {claim["id"].replace("-", ""): (key, slot, attempt["started"])
+              for key, state in states.items() if "pending" in state
+              for slot, attempt in pending_deliveries(state).items()
+              if (claim := attempt.get("courier")) and claim.get("accepted") and STAFF_PREFIX + claim["staff_id"] == owner}
+    moved: dict[int, QueueRow] = {}
     for index, row in enumerate(rows):
         if not isinstance(row, ReadableQueueRow):
             continue
@@ -19091,9 +19087,10 @@ def _returned_reviews(owner: str, rows: list[QueueRow], returned: set[str]) -> K
         entry = cast(KeyedMessage, cast(object, {**row.message, "key": key, "review_recipient": slot}))
         _keep_review_notice(states, key, entry, slot, ())
         _record_kept_handoff(states, key, entry, owner)
-        rows[index] = _new_queue_row(entry)
-        changed = True
-    return states if changed else {}
+        moved[index] = _new_queue_row(entry)
+    for index, row in moved.items():
+        rows[index] = row
+    return states if moved else {}
 
 
 def keep_courier_mail(identity: staff.StaffId, messages: Iterable[courier_move.CourierMessage]) -> None:
@@ -19127,7 +19124,14 @@ def keep_courier_mail(identity: staff.StaffId, messages: Iterable[courier_move.C
         if item.is_urgent:
             entry["urgent"] = True
         _insert_queue_entry(rows, entry)
-    updates: KeyStates = _returned_reviews(owner, rows, returned) if returned else {}
+    updates: KeyStates = {}
+    if returned:
+        try:
+            updates = _returned_reviews(owner, rows, returned)
+        except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
+            # The key file can also contain a record that the reader cannot decode. The mail is more important than the page.
+            print(f"send.py: the message keys are not readable: {error!r}. The returned mail is saved. If it has words of a review "
+                  + "page, the page stays open after their delivery. Close it by hand.", file=sys.stderr)
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_queue(path, rows)
     if updates:
