@@ -86,7 +86,7 @@ The command builds `cargo-berth`, installs it in
 publication fails.
 
 As its last step, the command runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` (5 tests), from the checkout root.
-The check gets its own test folder in `/tmp`, so the command also works in a detached run and in an agent session.
+The check gets its own test folder in `/tmp/claude` and removes it at the end, so the command also works in a detached run and in an agent session.
 The output shows each failed test.
 A failed check makes the command exit 1. The new engine stays installed.
 ## Registration

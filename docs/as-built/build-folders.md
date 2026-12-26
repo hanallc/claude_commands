@@ -1093,18 +1093,33 @@ It is for one cleanup of the reviewed folders outside the folder model. A review
 The program checks each path again. A path stays when one of these checks fails:
 
 1. The path is absolute and plain, exists, has no link in it, and is a folder or a regular file.
-2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the folder of a running session, or a mount point.
+2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the session folder of a staff row or of a running session, or a mount point. It is not directly in the home folder. Neither its name nor the name of an entry in it has the id of a running session. The session folder of a staff row is the folder with the name of the row, and each folder with a record in `.holds` that names the row or its present session. A record that the program cannot read keeps its folder.
 3. It is not in another path of the review.
 4. It holds no Git repository and no Git objects (a folder with `info` and `pack`), and it is not in one. The one exception is `~/.claude/.git/worktrees/*/cloud-gates/*`, the saved results of cloud tests.
-5. Each entry in it belongs to this user, and none changed after the review. The check reads the change time (ctime), which a copy or a move with an old time also sets. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
-6. No process of this user that the scan can read uses it.
+5. Each entry in it belongs to this user, and none changed after the time `unchanged_since` of the review file. The summary names this time. The check reads the change time (ctime), which a copy or a move with an old time also sets. No entry is a link into `/nix`, because such a link can keep a built system. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
+6. No process of this user that the scan can read uses it, and no process names it, or a path in it, in its command line. The check does not find a relative path, a variable other than `HOME`, a pattern (`*`), or a path with a space in the text of a shell command.
 
 Checks 2, 3 and 6 compare files, not names, because one folder can have two names (`/session`).
 If the process scan is not complete, the program writes no list.
 
 The program prints a summary of each group: the count, the size, what it is, what is not in it, and three examples. Then it prints each path that stays, with the reason.
 The rows have the reason `outside the folder model, no work of a person`. `sweep.py prove outside` uses `outside-removal-proof.json`.
-No code removes a path of this kind yet, also after a yes.
+
+`scripts/lint/outside_sweep.py remove` removes the paths of the approved list on natedev, and no other path. The sweep timer does not start it.
+It needs `removal.mode = remove`, the proof record of `outside`, and nate's yes. The yes must be newer than each stop of the kind.
+The yes holds the rows of one list. A new yes for `outside` replaces the earlier yes, so finish the first list before a second one.
+Each path gets all checks again immediately before its removal, and two more checks:
+
+1. Its fingerprint is the same as in the list. So no entry in the path changed after the list.
+2. No program holds an `flock` lock on it, if it is a file. The program holds the lock itself while it removes the file.
+
+The removal takes only the entries that the last check read. A new or changed entry stops the removal of that path.
+The program reads the permission again before each removal.
+It reads the folders that must stay and the files in use again when the last read is older than the time that it took, about 1.4 seconds.
+Two paths of the list can hold the same file (a hard link). The removal of the first path changes that file, so the second path stays and needs a new list.
+It prints `removed`, or `stays` with the reason, for each path that exists. The totals at the end also count the paths that were gone.
+`sweep.py stop outside`, a changed yes record, a signal or an incomplete process scan ends the run before the next removal.
+If a removal stops in the middle of a folder, the rest of that folder stays and needs a new list.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
