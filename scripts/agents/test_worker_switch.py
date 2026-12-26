@@ -2866,13 +2866,15 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             start = self.change_start(row, "unread", moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1"))
         self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
 
-    def test_the_accounts_preview_gives_no_start_for_a_worker_with_nothing_to_move(self) -> None:
+    def test_a_worker_without_a_conversation_takes_the_saved_account_at_its_next_task(self) -> None:
         row = self.worker("claude", open_task=False)
         with (self.connected(row), patch.object(pane_moves, "_source_account",
                                                 side_effect=restart.NoConversationToResume("Fixture transcript."))):
             self.close_pane(row)
             start = self.change_start(row, "no-conversation", moves.ProfileMoveTarget("", "", "claude2"))
-        self.assertEqual(start, pane_moves.ChangeStart.NOT_KNOWN)
+            self.assertEqual(start, pane_moves.ChangeStart.NEXT_TASK)
+            self.save_idle_account(row, "claude2")
+            self.assert_account_saved(row, "claude2")
 
     def test_the_accounts_preview_promises_no_next_task_during_an_open_move(self) -> None:
         row = self.worker("claude", open_task=False)
