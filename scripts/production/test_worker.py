@@ -5667,6 +5667,8 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("answer delivery unknown: the worker transcript does not show the answer", error)
         self.assertEqual(self.agent.answers, [])
         self.assertEqual(len(list(self.run_dir.glob(".*.pending-answer.json"))), 1)
+        # A Codex transcript has no paste tag of its own, so this text is a different answer.
+        self.agent.append(opened.pane, "user", '<pasted_content id="x">Use JSON.</pasted_content>')
         self.assertEqual(self.command(*answer), (0, "done\n", ""))
         self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
 
@@ -5857,8 +5859,9 @@ class WorkerCommandTests(unittest.TestCase):
         def record_paste(target: str, role: str, text: str) -> None:
             append(target, role, claude_paste(text))
 
+        # The spaces at the start are part of the sent answer.
         with patch.object(self.agent, "append", new=record_paste):
-            self.assertEqual(self.command("answer", "impl", "--text", "Use JSON."), (0, "done\n", ""))
+            self.assertEqual(self.command("answer", "impl", "--text", "  Use JSON."), (0, "done\n", ""))
         self.fixture.world.locations[pane]["agent_status"] = "idle"
         second = ("answer", "impl", "--text", "Use two spaces.")
         self.assertEqual(self.command(*second)[0], worker.ExitCode.BUSY)
