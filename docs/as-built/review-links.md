@@ -313,6 +313,8 @@ A repeated Send of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, staff names in log sources, and showrunner names in the count strip.
 The log shows the staff name for a stored unit ID when the staff snapshot has the ID.
+For a Plan conversion during an owner move, the log shows **Owner move** and omits the request ID.
+The log omits an **Updated** entry if the page supports none of its saved fields.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
