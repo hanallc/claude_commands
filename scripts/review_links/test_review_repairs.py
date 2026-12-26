@@ -746,18 +746,8 @@ const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
                 markup = markup.replace(refresh_binding, refresh_hook, 1)
                 self.assertEqual(self.browser(markup, probe, width=width), [])
 
-    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_showrunner_check_stays_out_of_open_after_refresh_and_returns_only_for_a_problem(self) -> None:
-        decisions = self.case.decisions()
-        snapshot = review_page.build_snapshot(self.case.root)
-        for key in decisions:
-            destination = STUDIO_PAGE_PATH + '?' + urlencode({'report': key})
-            self.case.assert_studio_report(snapshot, key, destination)
-            self.assertIn(snapshot.records[key].title.encode(), snapshot.studio_report(self.case.root, key))
-        question = self.case.question()
-        self.assert_investigation_on_studio(self.case.legacy_investigation())
-        ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
-        completed = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
+    def browser_after_refresh(self, steps: str) -> list[str]:
+        """Run the steps on the current Review page. Each refresh reads a page that is built again."""
         markup = review_page.render(self.case.root).decode()
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
 let allowReviewRefresh=Promise.resolve();
@@ -788,6 +778,18 @@ window.fetch=async(url,options={})=>{
  try{
   const count=value=>Number(showCount(value));
   const counts=()=>['open','all'].map(count);
+''' + steps + r'''
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();'''
+        return self.browser(markup, probe)
+
+    # Each test below has its own page and its own time limit, because each step reads and writes files.
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_showrunner_check_stays_out_of_open_after_refresh_and_returns_only_for_a_problem(self) -> None:
+        _ = self.case.question()
+        _ = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
+        self.assertEqual(self.browser_after_refresh(r'''
   const onList=async id=>(await nativeFetch('/validation-list?row='+id)).json();
   const openChange=async id=>{
    const frame=document.createElement('iframe');
@@ -817,23 +819,6 @@ window.fetch=async(url,options={})=>{
    check(JSON.stringify(counts())===JSON.stringify(expected),'Change actions do not alter the Review counts.');
    await show('open');
   };
-  const ask=async key=>{
-   await show('open');
-   const asked=()=>document.querySelector('[data-key="'+key+'"]');
-   asked().querySelector('.list-toggle').click();
-   const asking=await readyReviewCard(asked());asking.elements.feedback.value='Check the next case.';
-   asking.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
-   const openBeforeAsk=count('open');
-   await save(asking,'question');
-   check(count('open')===openBeforeAsk-1,'F021: Ask question reduces the Open count for '+key);
-   check(!asked() || asked().hidden,'F021: Ask question leaves Open for '+key);
-   for(let pass=0;pass<2;pass++){
-    await refresh();check(!asked() || asked().hidden,'F021: the sent request stays out of Open after refresh for '+key);
-   }
-   await nativeFetch('/owner-answer?item='+encodeURIComponent(key));await refresh();
-   check(!asked().hidden && asked().dataset.state==='Open','F021: the owner answer returns '+key);
-  };
-  check(count('Done')===0,'Done has no rows for these records.');
   const before=counts();
   await saveChange(await openChange('C1'),'question','Check the next case.');
   const waiting=await openChange('C1');
@@ -879,7 +864,21 @@ window.fetch=async(url,options={})=>{
   const works=await openChange('C3');
   check(works.card.dataset.state==='Done','Works completes the change card.');
   works.frame.remove();
-  await changesStayOut(before);
+  await changesStayOut(before);'''), [])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_a_read_item_leaves_open_and_all_and_stays_out_after_refresh(self) -> None:
+        decisions = self.case.decisions()
+        snapshot = review_page.build_snapshot(self.case.root)
+        for key in decisions:
+            destination = STUDIO_PAGE_PATH + '?' + urlencode({'report': key})
+            self.case.assert_studio_report(snapshot, key, destination)
+            self.assertIn(snapshot.records[key].title.encode(), snapshot.studio_report(self.case.root, key))
+        _ = self.case.question()
+        self.assert_investigation_on_studio(self.case.legacy_investigation())
+        completed = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
+        steps = r'''
+  check(count('Done')===0,'Done has no rows for these records.');
   row(COMPLETED_KEY).querySelector('.list-toggle').click();
   const finished=await readyReviewCard(row(COMPLETED_KEY));
   const [openBeforeRead,allBeforeRead]=counts();
@@ -907,7 +906,32 @@ window.fetch=async(url,options={})=>{
   }
   for(const key of STUDIO_KEYS){
    check(!document.querySelector('[data-key="'+key+'"]'),'Review excludes the Studio report '+key);
-  }
+  }'''
+        steps = steps.replace('COMPLETED_KEY', json.dumps(review_items.investigation_record_key(completed)))
+        steps = steps.replace('STUDIO_KEYS', json.dumps(decisions))
+        self.assertEqual(self.browser_after_refresh(steps), [])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_a_sent_request_stays_out_of_open_until_its_owner_answers(self) -> None:
+        question = self.case.question()
+        ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
+        steps = r'''
+  const ask=async key=>{
+   await show('open');
+   const asked=()=>document.querySelector('[data-key="'+key+'"]');
+   asked().querySelector('.list-toggle').click();
+   const asking=await readyReviewCard(asked());asking.elements.feedback.value='Check the next case.';
+   asking.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+   const openBeforeAsk=count('open');
+   await save(asking,'question');
+   check(count('open')===openBeforeAsk-1,'F021: Ask question reduces the Open count for '+key);
+   check(!asked() || asked().hidden,'F021: Ask question leaves Open for '+key);
+   for(let pass=0;pass<2;pass++){
+    await refresh();check(!asked() || asked().hidden,'F021: the sent request stays out of Open after refresh for '+key);
+   }
+   await nativeFetch('/owner-answer?item='+encodeURIComponent(key));await refresh();
+   check(!asked().hidden && asked().dataset.state==='Open','F021: the owner answer returns '+key);
+  };
   const keys=QUESTION_KEYS;
   for(const key of keys) await ask(key);
   location.hash=new URLSearchParams({owner:UNIT_OWNER,show:'open',type:'investigations'});
@@ -930,16 +954,11 @@ window.fetch=async(url,options={})=>{
   await show('all');
   check(ownerChip('').textContent==='All 0' && counts().every(count=>count===0) &&
     !document.querySelector('[data-list-item]:not([hidden])'),
-   'All excludes the completed Bug from the rows and counts.');
- }catch(error){failures.push(String(error));}
- await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();'''
-        probe = probe.replace('QUESTION_KEYS', json.dumps([question, review_items.investigation_record_key(ready)]))
-        probe = probe.replace('COMPLETED_KEY', json.dumps(review_items.investigation_record_key(completed)))
-        probe = probe.replace('STUDIO_KEYS', json.dumps(decisions))
-        probe = probe.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
+   'All excludes the completed Bug from the rows and counts.');'''
+        steps = steps.replace('QUESTION_KEYS', json.dumps([question, review_items.investigation_record_key(ready)]))
+        steps = steps.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
             'UNIT_NAME', json.dumps(review_items.name(ready.owner, staff.snapshot())))
-        self.assertEqual(self.browser(markup,probe),[])
+        self.assertEqual(self.browser_after_refresh(steps), [])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_legacy_list_count_links_keep_the_review_owner(self) -> None:
