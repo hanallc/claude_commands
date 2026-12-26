@@ -1023,23 +1023,49 @@ sys.exit(7)
 
 
 class GateBytecodeTests(unittest.TestCase):
-    def test_compile_writes_hash_checked_files_beside_the_sources_and_skips_tests(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            repo = Path(temporary) / "repo"
-            (repo / "scripts/lib").mkdir(parents=True)
-            source, test = repo / "scripts/lib/helper.py", repo / "scripts/lib/test_helper.py"
-            _ = source.write_text("VALUE = 1\n")
-            _ = test.write_text("VALUE = 2\n")
-            previous = sys.pycache_prefix
-            with mock.patch.object(sys, "pycache_prefix", str(Path(temporary) / "inherited")):
-                gate.compile_bytecode(repo)
-                self.assertEqual(sys.pycache_prefix, str(Path(temporary) / "inherited"))
-            self.assertEqual(sys.pycache_prefix, previous)
-            self.assertFalse((Path(temporary) / "inherited").exists())
-            compiled = source.parent / "__pycache__" / f"helper.{sys.implementation.cache_tag}.pyc"
-            # Flags 3 mark a file that checks the hash of its source at each import.
-            self.assertEqual(int.from_bytes(compiled.read_bytes()[4:8], "little"), 3)
-            self.assertEqual(list(repo.rglob("*.pyc")), [compiled])
+    def test_compile_writes_hash_checked_files_beside_sources_including_tests(self) -> None:
+        for case in ("ordinary", "syntax error", "environment prefix"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary) / "repo"
+                folder = repo / "scripts/lib"
+                folder.mkdir(parents=True)
+                source, test = folder / "helper.py", folder / "test_helper.py"
+                _ = source.write_text("VALUE = 1\n")
+                _ = test.write_text("VALUE = 2\n")
+                if case == "syntax error":
+                    # The child reads the largest source first.
+                    _ = (folder / "broken.py").write_text("BROKEN_VALUE =\n")
+                prefix = Path(temporary) / "environment"
+                environment = {"PYTHONPYCACHEPREFIX": str(prefix)} if case == "environment prefix" else {}
+                previous = sys.pycache_prefix
+                inherited = Path(temporary) / "inherited"
+                with (mock.patch.object(sys, "pycache_prefix", str(inherited)), mock.patch.dict(os.environ, environment),
+                      tempfile.TemporaryFile(mode="w+") as output, redirect_stdout(output), redirect_stderr(output)):
+                    saved = os.dup(1), os.dup(2)
+                    try:
+                        _ = os.dup2(output.fileno(), 1)
+                        _ = os.dup2(output.fileno(), 2)
+                        with mock.patch.object(os, "cpu_count", return_value=1) if case == "syntax error" else nullcontext():
+                            gate.compile_bytecode(repo)
+                    finally:
+                        for descriptor, original in enumerate(saved, 1):
+                            _ = os.dup2(original, descriptor)
+                            os.close(original)
+                    _ = output.seek(0)
+                    self.assertEqual(output.read(), "")
+                    self.assertEqual(sys.pycache_prefix, str(inherited))
+                self.assertEqual(sys.pycache_prefix, previous)
+                self.assertFalse(inherited.exists())
+                self.assertEqual(list(prefix.rglob("*.pyc")), [])
+                compiled = [folder / "__pycache__" / f"{path.stem}.{sys.implementation.cache_tag}.pyc"
+                            for path in (source, test)]
+                self.assertCountEqual(repo.rglob("*.pyc"), compiled)
+                for path, cache in zip((source, test), compiled, strict=True):
+                    header = cache.read_bytes()[:16]
+                    self.assertEqual(header[:4], importlib.util.MAGIC_NUMBER)
+                    # Flags 3 tell Python to check the source hash at each import.
+                    self.assertEqual(int.from_bytes(header[4:8], "little"), 3)
+                    self.assertEqual(header[8:], importlib.util.source_hash(path.read_bytes()))
 
     def test_a_second_compile_keeps_current_files_and_compiles_changed_and_stale_sources(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1049,7 +1075,13 @@ class GateBytecodeTests(unittest.TestCase):
             for name, source in sources.items():
                 _ = source.write_text(f"NAME = {name!r}\n")
             gate.compile_bytecode(repo)
-            compiled = {name: Path(importlib.util.cache_from_source(str(source))) for name, source in sources.items()}
+            compiled = {name: Path(importlib.util.cache_from_source(str(source), optimization=""))
+                        for name, source in sources.items()}
+            current = compiled["unchanged"].stat()
+            with mock.patch.object(sys, "flags", mock.Mock(optimize=1)):
+                gate.compile_bytecode(repo)
+            kept = compiled["unchanged"].stat()
+            self.assertEqual((kept.st_ino, kept.st_ctime_ns), (current.st_ino, current.st_ctime_ns))
             _ = sources["changed"].write_text("NAME = 'changed again'\n")
             _ = py_compile.compile(str(sources["timestamp"]), str(compiled["timestamp"]), doraise=True,
                                    invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)

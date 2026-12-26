@@ -53,17 +53,16 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum, auto
-import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
+import heapq
 from importlib import import_module
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
-import py_compile
 import re
 from secrets import token_hex
 import select
@@ -163,7 +162,7 @@ RERUN_TEST_NAME = re.compile(r"(?!_FailedTest\.)[A-Za-z_]\w*\.[A-Za-z_]\w*")
 MEMORY_SAMPLE_SECONDS = 0.25
 # Restore dispositions and the mask in every child, including types. The runner
 # defers cancellation until the child is registered for cleanup.
-SUITE_BOOTSTRAP = """import ctypes, os, signal, sys
+_CHILD_BOOTSTRAP = """import ctypes, os, signal, sys
 if sys.platform == "linux":
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
@@ -174,8 +173,8 @@ for disposition in signal.valid_signals():
     if disposition not in (signal.SIGKILL, signal.SIGSTOP):
         signal.signal(disposition, signal.SIG_DFL)
 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
-os.execvp(sys.argv[1], sys.argv[1:])
 """
+SUITE_BOOTSTRAP = _CHILD_BOOTSTRAP + "os.execvp(sys.argv[1], sys.argv[1:])\n"
 
 
 class GateOrigin(Enum):
@@ -1827,8 +1826,6 @@ _MODULE_CALLER_VARIABLES = frozenset({
     "HERDR_AGENT_PANE", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SESSION", "HERDR_SOCKET_PATH",
     "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "TMUX", "TMUX_PANE", "TMP", "TEMP",
 })
-# One process imports each test module, so its bytecode file gives no gain.
-_TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
 # Flags 3 mark a bytecode file that checks the hash of its source at each import.
 _CHECKED_HASH_FLAGS = 3
 
@@ -1836,7 +1833,7 @@ _CHECKED_HASH_FLAGS = 3
 def _bytecode_is_current(source: str) -> bool:
     """Return true when the bytecode file of a source checks the hash of that source and the hash matches."""
     try:
-        with open(importlib.util.cache_from_source(source), "rb") as compiled:
+        with open(importlib.util.cache_from_source(source, optimization=""), "rb") as compiled:
             header = compiled.read(16)
         source_hash = importlib.util.source_hash(Path(source).read_bytes())
     except OSError:
@@ -1844,16 +1841,63 @@ def _bytecode_is_current(source: str) -> bool:
     return header == importlib.util.MAGIC_NUMBER + _CHECKED_HASH_FLAGS.to_bytes(4, "little") + source_hash
 
 
-class _SkipTestsAndCurrent:
-    """Tell compileall to skip a test module and a source whose bytecode file is current.
+# A NUL separates paths because a file name can contain a newline.
+_COMPILE_BYTECODE = _CHILD_BOOTSTRAP + r"""
+import compileall, py_compile
+for path in sys.stdin.buffer.read().split(b"\0"):
+    compileall.compile_file(os.fsdecode(path), force=True, quiet=2,
+                            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+"""
 
-    Without force, compileall skips only a source whose file has the timestamp form.
-    A hash-checked file never has that form, so without this check each call compiles each source again.
-    The gate passes force, so this check is the only skip, and a timestamp file is compiled again.
-    """
 
-    def search(self, path: str) -> bool:
-        return _TEST_MODULE_PATH.search(path) is not None or (path.endswith(".py") and _bytecode_is_current(path))
+def _compile_groups(root: Path) -> list[list[bytes]]:
+    """Assign the largest remaining source to the processor with the least work."""
+    pending: list[tuple[int, str]] = []
+    for directory, folders, names in os.walk(root):
+        if "__pycache__" in folders:
+            folders.remove("__pycache__")
+        for name in names:
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(directory, name)
+            with suppress(OSError):
+                info = os.stat(path)
+                if stat.S_ISREG(info.st_mode) and not _bytecode_is_current(path):
+                    pending.append((info.st_size, path))
+
+    count = min(os.cpu_count() or 1, len(pending))
+    groups: list[list[bytes]] = [[] for _ in range(count)]
+    loads = [(0, index) for index in range(count)]
+    for size, path in sorted(pending, reverse=True):
+        total, index = loads[0]
+        groups[index].append(os.fsencode(path))
+        _ = heapq.heapreplace(loads, (total + max(1, size), index))
+    return groups
+
+
+def _compile_in_parallel(groups: list[list[bytes]]) -> None:
+    """Leave failed groups for Python to compile at import."""
+    environment = dict(os.environ, GATE_PARENT_PID=str(os.getpid()))
+    children: list[subprocess.Popen[bytes]] = []
+    with ExitStack() as cleanup:
+        try:
+            for group in groups:
+                with suppress(OSError):
+                    with cancellation.defer_cleanup_signals():
+                        child = cleanup.enter_context(subprocess.Popen(
+                            [sys.executable, "-I", "-S", "-c", _COMPILE_BYTECODE], env=environment,
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                        children.append(child)
+                    assert child.stdin is not None
+                    with child.stdin:
+                        _ = child.stdin.write(b"\0".join(group))
+            for child in children:
+                _ = child.wait()
+        finally:
+            with cancellation.defer_cleanup_signals():
+                for child in children:
+                    if child.returncode is None:
+                        child.kill()
 
 
 def compile_bytecode(repo: Path) -> None:
@@ -1880,10 +1924,11 @@ def compile_bytecode(repo: Path) -> None:
     previous = sys.pycache_prefix
     sys.pycache_prefix = None
     try:
-        _ = compileall.compile_dir(repo / "scripts", force=True, quiet=2, rx=_SkipTestsAndCurrent(),
-                                   invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        groups = _compile_groups(repo / "scripts")
     finally:
         sys.pycache_prefix = previous
+    if groups:
+        _compile_in_parallel(groups)
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
