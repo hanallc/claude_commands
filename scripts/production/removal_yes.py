@@ -6,8 +6,9 @@ a yes record. The record alone proves nothing. The approve command and each late
 1. The transcript is in the project folder of a producer's worktree. A unit, showrunner or subagent does not count.
 2. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate.
 3. The words are a plain yes: only the words in `YES_WORDS` and `OTHER_WORDS` (`plain_yes_problem`).
-4. The last text of the producer before the yes shows the list mark of the kind (`last_text`). nate's turn before the yes
-   ends the search. The time of a prompt from the queue is the time when nate typed it (`turn_times`).
+4. The last producer text before the yes must show the list mark (`last_text`). The previous human turn ends the search.
+   For a queued prompt, `turn_times` uses `sentAtMs` from the user row. Only an absent key permits the newest matching
+   `enqueue` row. Without a valid time, the user must type the yes again.
 
 The record holds the list rows, so a changed list or a changed record approves nothing. It also holds the byte range
 of the producer's text and the yes, because a producer transcript can have more than 1 GB.
@@ -20,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from itertools import chain
 import json
@@ -205,10 +206,22 @@ def last_text(texts: Sequence[tuple[datetime, str]]) -> str:
     return max(reversed(said), key=itemgetter(0))[1] if said else ""
 
 
-def turn_times(source: Path, part: ByteRange) -> dict[datetime, datetime | None]:
-    """Give the time when nate typed each turn, by the time of its row. None: no queue row shows when nate typed it.
+_EPOCH = datetime.fromtimestamp(0, UTC)
 
-    A command, a paste and a prompt that the prompt record does not hold are also turns.
+
+def _sent_time(sent: object, delivered: datetime) -> datetime | None:
+    """Accept only whole Unix milliseconds from the epoch through delivery."""
+    if type(sent) is int and 0 <= sent <= (delivered - _EPOCH) // timedelta(milliseconds=1):
+        return _EPOCH + timedelta(milliseconds=sent)
+    return None
+
+
+def turn_times(source: Path, part: ByteRange) -> dict[datetime, datetime | None]:
+    """Map each row time to the time when the user typed the turn.
+
+    Each delivery consumes the newest matching `enqueue` row. A queued prompt uses its time only if
+    the user row lacks `sentAtMs`. An invalid `sentAtMs` or a missing time gives None.
+    Commands, pastes and prompts outside the prompt record also count as turns.
     """
     turns: dict[datetime, datetime | None] = {}
     waiting: dict[str, list[datetime]] = {}
@@ -241,6 +254,8 @@ def turn_times(source: Path, part: ByteRange) -> dict[datetime, datetime | None]
             queued = take(prompt.full_text, moment)
             if row.get("promptSource") == "queued":
                 turns[moment] = queued
+        if turn is row and row.get("promptSource") == "queued" and "sentAtMs" in row:
+            turns[moment] = _sent_time(row["sentAtMs"], moment)
     return turns
 
 

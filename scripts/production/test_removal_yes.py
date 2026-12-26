@@ -325,47 +325,58 @@ class YesTests(YesCase):
                     self.assertEqual(self.fault(), "")
                 path.unlink()
 
-    def wait_in_queue(self, tab: ProducerTab) -> datetime:
-        return tab.add({"type": "queue-operation", "operation": "enqueue", "content": "yes"})
+    def wait_in_queue(self, tab: ProducerTab, *, with_words: bool = True) -> datetime:
+        tab.clock = tab.clock.replace(microsecond=123000)
+        return tab.add({"type": "queue-operation", "operation": "enqueue", **({"content": "yes"} if with_words else {})})
 
-    def deliver(self, tab: ProducerTab) -> datetime:
+    def deliver(self, tab: ProducerTab, sent: datetime | int | str | float | None = None) -> datetime:
         moment = tab.typed("yes")
         tab.rows[-1]["promptSource"] = "queued"
+        if sent is not None:
+            tab.rows[-1]["sentAtMs"] = round(sent.timestamp() * 1000) if isinstance(sent, datetime) else sent
         tab.save()
         return moment
 
     def test_a_queued_yes_typed_before_the_list_does_not_count(self) -> None:
-        tab = self.tab()
-        _ = tab.show("Merge the docs change?")
-        typed = self.wait_in_queue(tab)
-        _ = tab.show(shown(BUILD).mark)
-        delivered = self.deliver(tab)
-        self.check_refused(tab, "yes", typed, reason="last text before the yes does not show (build-output ")
-        self.check_refused(tab, "yes", delivered)
+        for with_words in (True, False):
+            with self.subTest(with_words=with_words):
+                tab = self.tab()
+                _ = tab.show("Merge the docs change?")
+                typed = self.wait_in_queue(tab, with_words=with_words)
+                _ = tab.show(shown(BUILD).mark)
+                delivered = self.deliver(tab, None if with_words else typed)
+                self.check_refused(tab, "yes", typed, reason="last text before the yes does not show (build-output ")
+                self.check_refused(tab, "yes", delivered)
 
     def test_a_queued_yes_typed_after_the_list_counts(self) -> None:
-        tab = self.tab()
-        _ = self.wait_in_queue(tab)
-        _ = self.deliver(tab)
-        start = tab.transcript.stat().st_size
-        _ = tab.show(shown(BUILD).mark)
-        typed = self.wait_in_queue(tab)
-        _ = tab.show("—")
-        _ = tab.show("The docs change is merged.")
-        _ = self.deliver(tab)
-        end = tab.transcript.stat().st_size
-        _ = tab.show("Done.")
-        _ = removal_yes.approve(PRODUCER, "yes", [shown(BUILD)])
-        record = removal_yes.read_record(BUILD)
-        self.assertEqual((record.time, record.place), (typed, transcripts.ByteRange(start, end)))
-        with mock.patch.object(transcripts, "open_transcript", side_effect=AssertionError("a whole read")):
-            self.assertEqual(self.fault(), "")
+        for delay in (None, timedelta(milliseconds=15), timedelta(seconds=194), timedelta(0)):
+            with self.subTest(delay=delay):
+                tab = self.tab()
+                _ = self.wait_in_queue(tab)
+                _ = self.deliver(tab)
+                start = tab.transcript.stat().st_size
+                _ = tab.show(shown(BUILD).mark)
+                typed = self.wait_in_queue(tab, with_words=delay is None)
+                if delay is None or delay > timedelta(minutes=2):
+                    _ = tab.show("—")
+                    _ = tab.show("The docs change is merged.")
+                if delay is not None:
+                    tab.clock = typed + delay - timedelta(minutes=1)
+                _ = self.deliver(tab, None if delay is None else typed)
+                end = tab.transcript.stat().st_size
+                _ = tab.show("Done.")
+                _ = removal_yes.approve(PRODUCER, "yes", [shown(BUILD)])
+                record = removal_yes.read_record(BUILD)
+                self.assertEqual((record.time, record.place), (typed, transcripts.ByteRange(start, end)))
+                with mock.patch.object(transcripts, "open_transcript", side_effect=AssertionError("a whole read")):
+                    self.assertEqual(self.fault(), "")
 
     def test_a_queued_yes_needs_its_own_queue_row(self) -> None:
         used: dict[str, Callable[[ProducerTab], object]] = {
             "no row": lambda tab: tab.show("—"),
-            "a row with no words": lambda tab: tab.add({"type": "queue-operation", "operation": "enqueue"}),
+            "a row with no words": lambda tab: self.wait_in_queue(tab, with_words=False),
             "a row that another delivery used": lambda tab: (self.wait_in_queue(tab), self.deliver(tab)),
+            "a delivery with sentAtMs": lambda tab: self.deliver(tab, self.wait_in_queue(tab)),
             "a prompt that left the queue": lambda tab: (self.wait_in_queue(tab), tab.add({
                 "type": "queue-operation", "operation": "remove", "content": "yes"})),
         }
@@ -375,6 +386,14 @@ class YesTests(YesCase):
                 _ = add(tab)
                 _ = tab.show(shown(BUILD).mark)
                 self.check_refused(tab, "yes", self.deliver(tab), reason="nate must type the yes again")
+
+        for sent in ("late", "123", -1, 1.5, True, 10**100):
+            with self.subTest(sent=sent):
+                tab = self.tab()
+                _ = tab.show(shown(BUILD).mark)
+                typed = self.wait_in_queue(tab)
+                value = typed + timedelta(minutes=1, milliseconds=1) if sent == "late" else sent
+                self.check_refused(tab, "yes", self.deliver(tab, value), reason="nate must type the yes again")
 
     def test_a_queued_yes_typed_before_a_stop_does_not_count(self) -> None:
         tab = self.tab()
