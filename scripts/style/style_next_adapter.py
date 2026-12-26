@@ -402,6 +402,7 @@ class EffectContext:
     ledger: style_ledger.Ledger
     worktree: Path
     proposals: SelectionProposals = field(default_factory=SelectionProposals)
+    list_effects: list[Mapping[str, object]] = field(default_factory=list)
 
 
 def _texts(value: object) -> tuple[str, ...]:
@@ -527,6 +528,10 @@ def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[st
         writer.refresh(read_proposal(issue))
 
 
+# These effects write the List or its order. On the Mac they wait for natedev.
+_LIST_EFFECTS = frozenset(("close", "refresh", "start", "renumber"))
+
+
 def _refresh_folder(effect: Mapping[str, object]) -> Path | Literal["other_effect"]:
     return Path(json_text(effect["issue"])).parent if effect["kind"] == "refresh" else "other_effect"
 
@@ -537,12 +542,43 @@ def _refresh_group(context: EffectContext, folder: Path, effects: Iterator[Mappi
         return style_proposals.decision_writer(context.ledger, folder, "")
 
     for effect in effects:
-        with context.ledger.selection_effect():
-            _refresh_decision(replace(writer(), parent=json_text(effect["parent"])), effect)
+        _refresh_decision(replace(writer(), parent=json_text(effect["parent"])), effect)
+
+
+def _apply_list_effects(context: EffectContext) -> None:
+    # Use fresh writer inputs after a different effect or a change of proposal folder.
+    for folder, group in groupby(context.list_effects, _refresh_folder):
+        if isinstance(folder, Path):
+            _refresh_group(context, folder, group)
+            continue
+        for effect in group:
+            match effect["kind"]:
+                case "close":
+                    issue = Path(json_text(effect["issue"])).expanduser()
+                    style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
+                case "start":
+                    issue = Path(json_text(effect["issue"])).expanduser()
+                    style_proposals.proposal_command("start", str(issue))
+                case _:
+                    style_proposals.renumber()
+
+
+@contextmanager
+def effects_write(context: EffectContext) -> Generator[None]:
+    """Hold the ledger lock for the ledger effects. Then write the List effects that apply_effects kept.
+
+    The List effects can wait for natedev, so they run without the lock. They run also when a later ledger effect
+    fails, because the ledger keeps the effects before it. The staff record comes from before the lock.
+    """
+    try:
+        with staff.supplied_snapshot(context.ledger.staff_resolver().record), context.ledger.selection_write():
+            yield
+    finally:
+        _apply_list_effects(context)
 
 
 def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
-    """Apply one effect. The Rust extension writes the ledger. The adapter handles external operations."""
+    """Apply one ledger effect. The Rust extension writes the ledger. The adapter writes the pending sync."""
     ledger = context.ledger
     pending = style_ledger.publication_path(context.worktree, "pending-sync")
     match json_text(effect["kind"]):
@@ -574,35 +610,22 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
         case "waive":
             _ = ledger.decline_findings(_texts(effect["finding_ids"]), json_text(effect["reason"]),
                                         style_ledger.WaiveByLedger())
-        case "close":
-            issue = Path(json_text(effect["issue"])).expanduser()
-            style_proposals.proposal_command("close", str(issue), "--reason", json_text(effect["reason"]))
-        case "refresh":
-            issue = Path(json_text(effect["issue"]))
-            writer = style_proposals.decision_writer(ledger, issue.parent, json_text(effect["parent"]))
-            _refresh_decision(writer, effect)
-        case "start":
-            issue = Path(json_text(effect["issue"])).expanduser()
-            style_proposals.proposal_command("start", str(issue))
-        case "renumber":
-            style_proposals.renumber()
         case kind:
             raise style_ledger.LedgerError(f"cargo style next replied with an unknown effect {kind!r}")
 
 
 def apply_effects(context: EffectContext, effects: Sequence[Mapping[str, object]]) -> None:
-    # Use fresh writer inputs after a different effect or a change of proposal folder.
-    for folder, group in groupby(effects, _refresh_folder):
-        if isinstance(folder, Path):
-            _refresh_group(context, folder, group)
-        else:
-            for effect in group:
-                refusal = None
-                with context.ledger.selection_effect():
-                    try:
-                        apply_effect(context, effect)
-                    except RefillNeedsReselection as error:
-                        refusal = error
-                # Release the savepoint before asking for another selection. Keep the ticket drop.
-                if refusal is not None:
-                    raise refusal
+    """Apply the ledger effects in order. Keep each List effect for the end of effects_write."""
+    for effect in effects:
+        if effect["kind"] in _LIST_EFFECTS:
+            context.list_effects.append(effect)
+            continue
+        refusal = None
+        with context.ledger.selection_effect():
+            try:
+                apply_effect(context, effect)
+            except RefillNeedsReselection as error:
+                refusal = error
+        # Release the savepoint before asking for another selection. Keep the ticket drop.
+        if refusal is not None:
+            raise refusal

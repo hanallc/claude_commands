@@ -368,13 +368,17 @@ The Rust extension applies every ledger change on that connection. It can see ch
    Each style command reads its proposals through this module. On the Mac, it asks natedev one time for each list of proposals.
    Without an answer from natedev, the command stops.
 6. Verify the reply against the current Git tips, rule pins, ledger revision and decision inputs.
-7. Send ledger effects to the Rust extension in order. Publish the phase and restore its worker when applicable.
+7. Send ledger effects to the Rust extension in order. Then close, start, refresh and renumber the List items.
+   Publish the phase and restore its worker when applicable.
 8. Repeat selection while the unit has capacity and the selector finds work.
 
 **Refill lock.** `style_ledger.refill_lock(repo)` takes an exclusive lock for one style production.
 It covers the board read, the selector call and publication of its effects.
 A new selection retry for a refused assignment uses the same lock.
 `Ledger.selection_write` holds the ledger write lock during reply verification and the ledger effects.
+No question goes to natedev while the ledger write lock is held.
+On the Mac, a close, start, refresh or renumber waits for natedev, so `effects_write` does it after the lock ends.
+These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.
 `queue` takes no refill lock.
 
 **Selection order.** The Rust selector uses the unit's configured families and pilot scope.

@@ -3193,7 +3193,7 @@ cat "$ANSWER"
                 with (mock.patch.object(style_proposals, "datetime", mock.Mock(now=mock.Mock(return_value=now))),
                       mock.patch.object(style_proposals, "proposal_store_issues",
                                         wraps=proposal_issue.proposal_store_issues) as headers,
-                      ledger.selection_write()):
+                      style_next_adapter.effects_write(context)):
                     style_next_adapter.apply_effects(context, effects)
                 self.assertEqual(headers.call_count, 1)
             finally:

@@ -3292,9 +3292,9 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
     # This List scan is slow, so do it before the write lock.
     current_proposals = live_proposals()
     effects = style_next_adapter.reply_list(reply, "effects")
-    # Get fresh approvals last. Proposal writes can still contact natedev under the lock.
+    # Get fresh approvals last. No question goes to natedev under the lock.
     context = style_next_adapter.EffectContext(ledger, row.worktree, style_next_adapter.selection_proposals(ledger, effects))
-    with ledger.selection_write():
+    with style_next_adapter.effects_write(context):
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
         if reported is None:
