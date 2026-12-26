@@ -4218,7 +4218,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                 return local.strftime("%H:%M %Z")
             return short_list_time(local, today.tzinfo)
 
-        approval_buttons = plan_panel.buttons(entry.keeper, item, definition, plan.press)
+        approval_buttons = plan_panel.buttons(entry.keeper, item, definition, plan)
         approval_status = plan_panel.running(plan.press, definition)
         panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition),
                                definition, result_time)

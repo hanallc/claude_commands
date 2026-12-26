@@ -1117,7 +1117,12 @@ A counted delivery gives no New mark to the Plan. Each member keeps its own deli
 The Plan row shows no ETA or late reason.
 An unapproved New Plan shows New without a count. A Closed Plan keeps its saved state.
 The published page uses the member summaries from its scan.
-The open Plan lists each member by number with its title and state.
+The Items table of an open Plan shows each member with its number, title and state.
+If the latest press is complete, the table also includes its items.
+The server reads the Plan document once for each detail view.
+The table and the active approval buttons use the same revision.
+The table shows these items in Plan document order. Items that the document omits follow in number order.
+If the document is absent or the page cannot read it as UTF-8, the table shows all items in number order.
 The row version includes the local date and the file stamps of the Plan document and the latest press.
 It also includes the revision and the Parked state of each member and of each item of the latest press.
 So an open Plan panel follows each item that it lists, and a park time that ends also refreshes it.
