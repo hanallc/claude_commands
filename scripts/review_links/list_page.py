@@ -8870,7 +8870,6 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask form:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
 .list-ask button:where(:not([name="answer"])){min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
-.list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}.list-ask [data-save-wait]{width:100%}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
@@ -8920,7 +8919,7 @@ overflow-wrap:anywhere}
  overflow:auto;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);box-shadow:0 6px 20px #0006}
 .work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
 .work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.work-item-menu [role=menuitem]:where(:enabled):is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
 .work-item-menu [data-task-choice][aria-expanded=true]{background:color-mix(in srgb,var(--accent) 16%,transparent)}
@@ -8929,7 +8928,7 @@ overflow-wrap:anywhere}
 [data-task-assignment] .page-state-box{padding:10px;margin:0}
 .work-item-menu :is(#review-new-item,[data-task-assignment]) button[type=submit]{display:block;margin:10px 0 0 auto;padding:7px 14px;border-radius:6px;font-weight:600}
 [data-task-assignment] .route-assignees:has([data-assignee-personnel]:not([hidden])){max-width:calc(100% + 32px)}
-.list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
+.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
 [data-words-retry]{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
 [data-words-retry]>div{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}
