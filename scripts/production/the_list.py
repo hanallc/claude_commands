@@ -606,8 +606,6 @@ def active_questions(item: ListItem) -> tuple[question_record.Question, ...]:
 
 def _reply_questions(item: ListItem) -> tuple[question_record.Question, ...]:
     """Include archived questions for late answers. A replacement has no archive entry."""
-    if item.state is not ItemState.CLOSED:
-        return item.questions
     known = {q.question_id for q in item.questions}
     return (*item.questions, *(entry.what.question for entry in item.log
                                if isinstance(entry.what, QuestionClosed) and entry.what.question.question_id not in known))
