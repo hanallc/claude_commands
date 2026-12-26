@@ -124,7 +124,13 @@ Select **Cancel move** before the controller accepts the request.
 Cancellation clears the pending reason.
 Run `accounts.py next list` to find the keys for set-aside profile rows.
 Use `accounts.py next remove profile-moves <key>` to remove one of these rows.
-If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
+**Move** shows the current model, effort and account. The start time is **Now**.
+A failure or pending message opens the window only when the message is a button.
+**Save** closes an unchanged member window without a request.
+If the current account of a running Codex worker has no capacity, **Save** needs a selection.
+On a test role row, **Move** shows the saved **Next** setting when it uses the program of that role.
+The message beside **Next** of the workers opens the **Next** window.
+Select the same values to continue an open move.
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.

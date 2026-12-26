@@ -310,11 +310,16 @@ def investigation_paths(owner: staff.StaffId, identity: str) -> list[Path]:
 
 
 def list_paths_by_owner(*, sources: list[Path] | None = None) -> dict[staff.StaffId, list[Path]]:
+    return report_paths_for_items(list_records.AllItems.INCLUDED, sources=sources)
+
+
+def report_paths_for_items(only_items: frozenset[str] | list_records.AllItems, *,
+                           sources: list[Path] | None = None) -> dict[staff.StaffId, list[Path]]:
     """Group new investigations by the fixed owner in the report key."""
     paths: dict[staff.StaffId, list[Path]] = {}
     if not list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources):
         return paths
-    for row in list_records.scan_list_records(naming=(KEY_START,)):
+    for row in list_records.scan_list_records(naming=(KEY_START,), only_items=only_items):
         report = list_records.ask_report(row.item)
         if not isinstance(report, list_records.ListReport) or report.evidence_key not in row.item.record_details:
             continue

@@ -889,7 +889,8 @@ def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = F
     files.notice.unlink(missing_ok=True)
     if isinstance(answer, admission_client.LeftQueue):
         return PLACE_ONCE_LEFT
-    _ = files.refusal.write_text(f"{answer.reason or 'the placement ended with no machine'}\n")
+    reason = placement.placement_end_text(answer.reason, request.identity.gate_targets)
+    _ = files.refusal.write_text(f"{reason or 'the placement ended with no machine'}\n")
     return PLACE_ONCE_REFUSED
 
 

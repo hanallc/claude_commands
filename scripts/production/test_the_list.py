@@ -1484,6 +1484,19 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(cleared.log[-1].what, list_records.FieldChange("Updated", {
             "related_to": (), "blocked_by": (), "marks": list_records.NO_ITEM_MARKS, "start_delay_hours": 0}))
 
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for links, done_words in (
+                (one.blocked_by, ""),
+                (both.blocked_by, f"The items before it are done: item {done.number} (Done item). ")):
+            with self.subTest(links=links):
+                queued = self.add("Check the labels", changes={
+                    "item_type": ItemType.BUG, "state": ItemState.QUEUED, "blocked_by": links})
+                self.notices.clear()
+                _ = unlink(queued.id)
+                self.assertEqual(self.notices, [(RUNNER.id, f"Item {queued.number} can start: Check the labels\n"
+                                 + done_words + f"The link to item {open_item.number} (Open item) was removed. "
+                                 + "The item is Queued.")])
+
     def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
         def after(*numbers: int) -> the_list.ItemChanges:
             return {"blocked_by": tuple(list_records.ItemDependency(number, list_records.AFTER_CONDITION) for number in numbers)}
