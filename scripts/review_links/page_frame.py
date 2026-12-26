@@ -253,7 +253,7 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
     return content
 
 
-HEADING_MEASURE = '<script>measurePageActions();</script>'
+HEADING_MEASURE = '<script>watchPageTop();</script>'
 HEADING_STYLE = ('.page-heading{box-sizing:border-box;display:flex;align-items:center;margin-bottom:8px}'
                  + '.page-heading>h1{margin:0}'
                  + '[data-page-actions-beside]+.page-heading{min-height:var(--page-controls-height,0px);'
@@ -343,7 +343,7 @@ function measurePageActions(){
  const panel=top.parentElement;
  if(panel.id==='panel') set(panel,'scroll-padding-top',height+parseFloat(getComputedStyle(panel).paddingTop));
 }
-document.addEventListener('DOMContentLoaded',()=>{
+function watchPageTop(){
  const top=document.querySelector('.page-top');
  if(!top) return;
  const measure=()=>{
@@ -359,7 +359,11 @@ document.addEventListener('DOMContentLoaded',()=>{
  if(home) for(const control of home.children) resize.observe(control);
  addEventListener('resize',measure);
  measure();
-},{once:true});
+ // The parser can add sticky bars after the first resize notification.
+ if(document.readyState==='loading') document.addEventListener('readystatechange',()=>{
+  if(document.querySelector('[data-page-top-offset]')) measure();
+ },{once:true});
+}
 </script>"""
 
 # A modal window keeps a copy of the action area in view.

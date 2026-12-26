@@ -188,6 +188,31 @@ class PageStatusTests(unittest.TestCase):
                              [{"id": identity, "name": "morty", "proposal": False}])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the frozen top.")
+    def test_frozen_top_tracks_resize_before_dom_content_loaded(self) -> None:
+        page = ("<!doctype html><style>" + page_frame.PAGE_TOP_STYLE + "</style><main>"
+                + page_frame.PAGE_TOP + '<div class="page-heading" style="height:36px">Title</div>'
+                + '<div style="height:92px">Controls</div></div>'
+                + page_frame.PAGE_TOP_SCRIPT + page_frame.HEADING_MEASURE
+                + '<div style="height:800px"></div><p id="target">Target</p><div style="height:800px"></div></main>')
+        # The server holds /complete until the probe posts its result.
+        probe = b"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  frameElement.style.width='800px';
+  frameElement.style.height='400px';
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const target=document.querySelector('#target');
+  target.scrollIntoView({block:'start',behavior:'instant'});
+  const box=target.getBoundingClientRect(), bottom=document.querySelector('.page-top').getBoundingClientRect().bottom;
+  if(!(scrollY>0 && box.top>=bottom && box.bottom<=innerHeight))
+   failures.push(`Target starts at ${box.top}px. The frozen top ends at ${bottom}px.`);
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script><script src="/complete"></script>"""
+        self.assertEqual(firefox_probe_results(page.encode() + probe), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the frozen top.")
     def test_desktop_frozen_top_keeps_its_position_and_clears_scroll_targets(self) -> None:
         probe = b'''<script>
 (async()=>{

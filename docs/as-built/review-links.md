@@ -434,7 +434,8 @@ When a refresh increases the frozen top height, the Studio keeps a visible open 
 The action area holds the owner name and the New item button.
 The script puts the actions beside the title when they fit on one line.
 When they do not fit, the actions stay above the title.
-The frame measures the frozen top when its size changes.
+The frame measures the frozen top as soon as the browser reads its closing tag.
+It measures again when the window or the frozen top changes size.
 It uses this height as the page scroll padding for anchor jumps and focused rows.
 The root height property does not inherit.
 The frame also sets the height on elements with `data-page-top-offset`.
