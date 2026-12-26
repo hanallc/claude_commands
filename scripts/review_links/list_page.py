@@ -11599,6 +11599,7 @@ function bindLinkedChange(card,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
+   filedReceipt:result=>result.sent_to && 'Sent to '+result.sent_to+'.',
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
    sending:showAll,
    confirmedSave:result=>{

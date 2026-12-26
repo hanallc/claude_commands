@@ -3652,13 +3652,7 @@ def linked_change_receivers(item: ReviewItem, members: staff.StaffSnapshot,
 def linked_change_fields(item: ReviewItem, target: change_page.LinkedChange,
                          browser: change_page.ReviewBrowser) -> dict[str, str]:
     return {'row': item.key, 'token': change_browser.row_token(browser, item.key),
-            'revision': linked_change_revision(item, target), 'studio_item': f'{target.keeper}/{target.item}',
-            'fault_recipients': fault_recipients_field(target)}
-
-
-def fault_recipients_field(target: change_page.LinkedChange) -> str:
-    """Name the recipients of "Not works" by ID. A page can have no name for a recipient."""
-    return ' '.join(target.fault_recipients)
+            'revision': linked_change_revision(item, target), 'studio_item': f'{target.keeper}/{target.item}'}
 
 
 def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange, *, with_recipients: bool = False) -> str:
@@ -4131,12 +4125,12 @@ def submit_response(item: ReviewItem, outcome: str, words: str, status: change_p
 
 
 def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrowser, outcome: str, words: str,
-                  status: change_page.DeliveryStatus, check: Callable[[], ReviewItem], *,
-                  linked: change_page.LinkedChange | None = None) -> ReviewActionSave:
+                  status: change_page.DeliveryStatus,
+                  check: Callable[[], tuple[ReviewItem, change_page.LinkedChange | None]]) -> ReviewActionSave:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    target = change_page.linked_change_actions(linked) if linked is not None else nullcontext()
-    with (change_review.checked_review_write(source.path, root, check) as current, target,
+    with (change_review.checked_review_write(source.path, root, check) as (current, linked),
+          change_page.linked_change_actions(linked) if linked is not None else nullcontext(),
           change_page.file_change_actions(review_actions.file_change_work)):
         action = (change_page.VALIDATION_QUESTION
                   if current.state == ReviewState.VALIDATING and outcome == 'question' else outcome)
@@ -4217,10 +4211,10 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
     retained = read_linked_changes(root, {key}, members, zone=user_zone()).get(key)
     if retained is None:
         raise review_items.ReviewRecordMissing('This change is unavailable.')
-    target = review_actions.read_linked_change_target(address, retained)
+    _ = review_actions.read_linked_change_target(address, retained)
     revision = fields.get('revision', [''])[0]
 
-    def validate() -> ReviewItem:
+    def validate() -> tuple[ReviewItem, change_page.LinkedChange]:
         current_members = staff.snapshot()
         item = review_items.read_current(root, retained, current_members, include_filed=True)
         with opened_change(root, item, revision, current_members) as shown:
@@ -4234,15 +4228,12 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
                 raise question_record.AnswerRefused('Choose an action on this change.')
             if outcome == 'not works':
                 review_actions.require_linked_fault_target(current_target)
-                # "Not works" goes to the owner and the producer of the item. The page must show the same recipients.
-                if not signed_recipients and fields.get('fault_recipients') != [fault_recipients_field(current_target)]:
-                    raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
-            if 'receiver' in fields:
+            elif 'receiver' in fields:
                 receivers = linked_change_receivers(shown, current_members, current_target)
                 receiver = change_browser.action_receiver(receivers, outcome, words)
                 if fields['receiver'][0] != change_browser.receiver_field(receiver):
                     raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
-        return item
+        return item, current_target
 
     if outcome == 'feedback':
         retry = review_actions.retry_action_feedback(status, key, outcome, words, revision, '')
@@ -4252,11 +4243,11 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         if item_changes.moved() and (saved := saved_change_feedback(status, key, words, revision)) is not None:
             return ReviewActionSave(*saved, words_saved=True)
         raise question_record.AnswerRefused('No saved Review words were found.')
-    item = validate()
+    item, _ = validate()
     if outcome == 'feedback':
         delivery, answer = review_actions.linked_change_feedback(item, words, status, revision=revision, check=validate)
         return ReviewActionSave(delivery, answer, words_saved=True)
-    return submit_change(root, item, browser, outcome, words, status, validate, linked=target)
+    return submit_change(root, item, browser, outcome, words, status, validate)
 
 
 def studio_action_review(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]]) -> ReviewItem | None:
@@ -4469,7 +4460,7 @@ def save_snapshot_action(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
         raise question_record.AnswerRefused('choose an action on this card')
     source = item.source
     if isinstance(source, review_items.ChangeSource):
-        return submit_change(root, item, snapshot.browser, outcome, words, status, validate)
+        return submit_change(root, item, snapshot.browser, outcome, words, status, lambda: (validate(), None))
     if isinstance(source, review_items.InvestigationSource):
         delivery, answer = review_actions.investigation_action(
             item, outcome, words, status, verify_revision=validate, feedback_revision=revision,
@@ -5198,7 +5189,7 @@ async function reviewFetch(url,options){
  return response;
 }
 async function saveReviewAction(data,{
- form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
+ form,hold,receiver,button,filedReceipt,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
  unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,foundSaved,postFinished,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
@@ -5228,7 +5219,7 @@ async function saveReviewAction(data,{
   const shownReceiver=later ? undefined : button && sendReceiver(button);
   if(shownReceiver!==undefined) data.set('receiver',shownReceiver ?? '');
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
-  const options={onStored:sending,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
+  const options={onStored:sending,filedReceipt,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
    itemName:draft?.title || recordFromDetail(form)?.querySelector('.review-title')?.title || key,
    buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds,
    hasWords:Boolean(data.get('feedback')?.trim()) && !button?.hasAttribute('data-refusal-answer'),

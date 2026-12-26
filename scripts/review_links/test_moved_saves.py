@@ -830,6 +830,30 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertEqual((reply["applied"], reply["words_saved"], notices[request].words.count(words)), (False, True, 1))
         return request, reply
 
+    def test_fault_goes_to_the_owner_at_the_write_lock(self) -> None:
+        case, row, (key,) = self.filed_changes(1)
+        row = self.link_changes(case, row, (key,))
+        self.move_change(case, row, (key,))
+        words = "The title overlaps."
+        _, form = self.old_form(case, row, "studio", key, "not works", words)
+        write = change_review.checked_review_write
+
+        @contextmanager
+        def change_owner(path: Path, root: Path, check: Callable[[], object]) -> Generator[object]:
+            _ = the_list.update(row.keeper, row.item.id, {"owner": case.fixture.showrunner_id}, source="nate")
+            with write(path, root, check) as current:
+                yield current
+
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_review, "checked_review_write", change_owner),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
+              patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            _, reply = self.press_studio_form(form, words)
+            self.assertNotIn("kept", reply)
+            self.assertCountEqual([call.args[0] for call in sent.call_args_list if words in cast(str, call.args[2])],
+                                  [case.fixture.showrunner_id, row.item.producer])
+
     def check_old_studio_forms_after_a_check_request(self, *, moved: bool) -> None:
         """A check request on one change gives the item to the showrunner. The forms of the other changes stay valid."""
         cases = ("feedback", "question", "validate", "works", "not works", "not works")
@@ -848,7 +872,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.move_change(case, row, (checked, *keys))
         self.assertNotEqual(list_records.load(row.keeper, row.item.id).owner, case.fixture.showrunner_id)
         with (patch.object(self.server, "root", case.root),
-              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
               patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "feature_review_id", return_value=""),
               patch.object(change_review, "end_row_scratch", return_value=[])):
@@ -861,7 +885,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     item = list_records.load(row.keeper, row.item.id)
                     verdict = change_review.current_verdict(item_changes.cells(item, key)).words
                     if outcome == "not works":
-                        self.assertEqual((reply.get("reason"), verdict), ("The recipient changed. Open the change again.", ""))
+                        self.assertEqual(verdict, "not works: " + words[key])
+                        recipients = (case.fixture.showrunner_id, row.item.producer)
+                        self.assertCountEqual([call.args[0] for call in sent.call_args_list
+                                               if words[key] in cast(str, call.args[2])], recipients)
+                        self.assertEqual(reply["sent_to"], " and ".join(map(staff.snapshot().page_name, recipients)))
                         continue
                     self.assertNotIn("kept", reply)
                     self.assertEqual(verdict, "works" if outcome == "works" else "")
@@ -890,7 +918,6 @@ class MovedSaveTests(ReviewLinksServerFixture):
             change = review_page.read_linked_changes(case.root, {key}, members, zone=user_zone())[key]
             target = review_actions.read_linked_change_target(f"{row.keeper}/{row.item.id}", change)
             fields = dict(parse_qsl(self.old_form(case, row, "studio", key, outcome, "Keep the title.")[1], keep_blank_values=True))
-            del fields["fault_recipients"]
             forms.append((outcome, urlencode({**fields, "revision": review_page.linked_change_revision(
                 change, target, with_recipients=True)})))
         with (patch.object(self.server, "root", case.root),
