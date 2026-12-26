@@ -299,6 +299,23 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(record.unit, "last-team")
         self.assertEqual(record.log, saved.log)
 
+    def test_item_log_shows_the_owner_move_and_omits_hidden_updates(self) -> None:
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED, item_type=list_records.ItemType.PLAN)
+        source = "plan conversion 65, request owner-move-plan-4b508888"
+        ready = list_records.ItemChange(NOW, list_records.FieldChange("Updated", {"working_count": 0}), "design-ready")
+        queued = list_records.ItemState.QUEUED
+        cases: tuple[list_records.LogFields, ...] = ({"state": queued}, {"state": queued, "working_count": 0})
+        for fields in cases:
+            with self.subTest(fields=fields):
+                move = list_records.ItemChange(NOW, list_records.FieldChange("Updated", fields), source)
+                detail = self.render_sequence_detail(replace(plan, log=(move, ready)))
+                log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+                rows = re.findall(r'</time><div>(.*?)</div></li>', log, re.DOTALL)
+                self.assertEqual([" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows],
+                                 ["Updated — Owner move State Queued"])
+                for word in ("plan conversion", "owner-move-plan-", "design-ready"):
+                    self.assertNotIn(word, detail)
+
     def test_workflow_words_and_fixed_values(self) -> None:
         root = self.root / "reviews"
         bug = self.add("Check the page", item_type=list_records.ItemType.BUG)

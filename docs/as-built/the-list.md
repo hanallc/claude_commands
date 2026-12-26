@@ -785,7 +785,9 @@ Each action reply supplies the current word or an empty string when the row need
 
 A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
 The writer calculates section lengths, the scheduled check and question push fields again.
-Studio hides unknown log entries. A partial display record cannot replace the full record.
+Studio hides unknown log entries.
+Studio also hides an **Updated** entry when none of its saved fields belong to `DISPLAY_LOG_FIELDS`.
+A partial display record cannot replace the full record.
 
 The List folder can contain three settings files. Atomic writes keep unknown keys.
 No command changes these settings in this release.
@@ -1442,6 +1444,7 @@ The conversion and the message to the former owner have the source `Owner move`.
 The message also has the origin `Owner move`. It contains no form words and records no action by nate.
 The List updates the delivery state in the original log entry and keeps its time.
 A history entry of a conversion can have the source `plan conversion <number>, request <request>`. The code uses it to recognize a repeat.
+For requests that start with `owner-move-plan-`, Studio shows **Owner move** as the source and omits the request ID.
 The command preserves existing files and reports a name conflict for review.
 It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
 The List calculates the displayed state from the lines.

@@ -835,6 +835,8 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
 
 
 def source_label_html(source: str, names: staff_names.StaffNames) -> str:
+    if re.fullmatch(r"plan conversion [0-9]+, request owner-move-plan-\S+", source):
+        return html.escape(list_records.OWNER_MOVE_SOURCE)
     filing = new_item_dialog.command_filing_source(source)
     if isinstance(filing, new_item_dialog.CommandFiling):
         return change_page.command_filing_source_html(filing, names)
@@ -1091,6 +1093,9 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                    if the_list.question_read_kept_updates(item) else set[int]())
     for index, (change, fields) in enumerate(zip(item.log, the_list.log_field_changes(item), strict=True)):
         content = history_links.event(change.what)
+        if (isinstance(content, list_records.FieldChange) and content.action == "Updated"
+                and list_records.DISPLAY_LOG_FIELDS.isdisjoint(content.fields)):
+            continue
         if isinstance(content, list_records.ReturnedAnswer) and content.identity in shown_filed_answers:
             if has_item_link_text(content.words):
                 url_candidates.append(change)
