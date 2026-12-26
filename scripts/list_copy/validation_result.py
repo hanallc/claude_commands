@@ -147,8 +147,6 @@ class Names:
                 return self._time(moment, key)
             return self.items.get(int(match["number"]), match[0])
 
-        # Plan results give the item number before its title.
-        text = re.sub(r"#(\d+)\b", lambda match: self.items.get(int(match[1]), match[0]), text)
         if key in _ITEM_FIELDS and text.isdecimal():
             return self.items.get(int(text), text)
         if key in _PLANNED and re.fullmatch(r"\d{4}-\d\d-\d\d", text):
@@ -161,6 +159,8 @@ class Names:
         if key in ("related_to", "blocked_by", "schedule", "exceptions", "agent_questions") and text.lstrip().startswith(("[", "{")):
             fields = cast(object, json.loads(text))
             return json.dumps(self._value(fields, key), ensure_ascii=False)
+        # Plan results give the item number before its title.
+        text = re.sub(r"#(\d+)\b", lambda match: self.items.get(int(match[1]), match[0]), text)
         if self.questions:
             text = self._question_text(text, key)
         if "change_page.py answer-question " in text:

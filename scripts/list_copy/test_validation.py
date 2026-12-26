@@ -812,6 +812,8 @@ class RunTests(unittest.TestCase):
                                               "item_type": list_records.ItemType.BUG})
             clock = "L5 Clock — Late: the ETA passed"
             question = "L6 Question — Late: no ETA"
+            early = "L7 Early — Late: the ETA passed"
+            late = "L8 Late — Late: the ETA passed"
 
             def fire(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
                 day = at.date().isoformat()
@@ -835,6 +837,10 @@ class RunTests(unittest.TestCase):
                                                           native_question=list_records.NativeQuestionItem(
                                                               list_records.QuestionItemKind.TO_NATE, exchange.source_key),
                                                           filed_exchanges=(exchange,)))
+                    for title, days in (("Early", 2), ("Late", 4)):
+                        _ = fixture.add(title, changes={"state": list_records.ItemState.WORKING, "producer": first,
+                                                        "eta": at + timedelta(days=days, minutes=30),
+                                                        "item_type": list_records.ItemType.BUG})
                 return subprocess.CompletedProcess([str(program), *arguments], 0, stdout="ok", stderr="")
 
             cases = (("correct", (two, one), (three,), ""),
@@ -847,10 +853,15 @@ class RunTests(unittest.TestCase):
                      ("retry", (one, two), (three,), ""),
                      ("scan", (one, two, clock), (three,), ""),
                      ("old model", (one, two, clock, question), (three,), ""),
-                     ("unfinished", (one, two, clock, question), (three,), "L2"))
+                     ("failed", (one, two, clock, question), (), ""),
+                     ("retry", (one, two, clock, question, early), (three,), ""),
+                     ("failed", (one, two, clock, question, early), (), ""),
+                     ("retry", (one, two, clock, question, early), (three,), "L8"),
+                     ("unfinished", (one, two, clock, question, early, late), (three,), "L2"))
             for day_offset, (case, north, south, problem) in enumerate(cases):
                 with self.subTest(case=case), patch.object(ScriptedRole, "tool", fire):
-                    at = validation.START + timedelta(days=6 if case == "retry" else day_offset)
+                    at = validation.START + (timedelta(days=day_offset - 1, hours=1) if case == "retry"
+                                             else timedelta(days=day_offset))
                     wake = run.run_last if case == "unfinished" else run.run
                     with patch.object(the_list, "now", return_value=at + timedelta(seconds=2)):
                         result = wake(Operation("wake", (), Tool(KEEPER, ("fire-scheduled",))), at)

@@ -995,7 +995,6 @@ class Validation:
         self.outbox_read: int = 0
         self.late_day: str = ""
         self.open_lines: set[tuple[str, str]] = set()
-        self.optional_lines: set[tuple[str, str]] = set()
         self.accepted: set[str] = set()
 
     def placeholders(self, operation: Operation, at: datetime) -> Placeholders:
@@ -1227,33 +1226,33 @@ class Validation:
         self.open_lines.clear()
 
     def check_late_notices(self, lines: Sequence[OutboxLine], at: datetime, before: StoreSnapshot, failures: list[str]) -> None:
-        """Keep the lines of each producer open across failed sends and short runs of the job."""
+        """Recheck each producer without an accepted notice at the time of this attempt."""
+        notices = [(producer, line) for line in lines if (producer := late_recipient(line))]
+        if not notices:
+            return
         zone = user_zone()
         day = at.astimezone(zone).date().isoformat()
-        notices = [(producer, line) for line in lines if (producer := late_recipient(line))]
         if day != self.late_day:
             self.finish_late_day(failures)
-            if not notices:
-                return
             self.late_day = day
             self.accepted.clear()
-            self.optional_lines.clear()
-            members = staff.local_snapshot()
-            end = the_list.now()
-            for row in the_list.display_list_records(include_closed=False):
-                item = row.item
-                if item.number in self.names.items or members.by_id(item.producer) is None:
-                    continue
-                # The workflow scan can add items after the job sends the notices.
-                if Path(row.keeper, "list", f"{item.id}.md") not in before.stamps:
-                    continue
-                model = list_settings.Model.OLD
-                if item.question_kind is list_records.QuestionItemKind.TO_NATE and not the_list.has_open_followup(item):
-                    model = list_settings.read_model(list_records.folder(row.keeper))
-                reason = the_list.late_reason(item, at, zone=zone, model=model)
-                target = self.open_lines if reason else self.optional_lines
-                if reason or (reason := the_list.late_reason(item, end, zone=zone, model=model)):
-                    target.add((item.producer, f"L{item.number} {item.title[:80]} — {reason}"))
+        self.open_lines = {pair for pair in self.open_lines if pair[0] in self.accepted}
+        optional_lines: set[tuple[str, str]] = set()
+        members, end = staff.local_snapshot(), the_list.now()
+        for row in the_list.display_list_records(include_closed=False):
+            item = row.item
+            if item.producer in self.accepted or item.number in self.names.items or members.by_id(item.producer) is None:
+                continue
+            # The workflow scan can add items after the job sends the notices.
+            if Path(row.keeper, "list", f"{item.id}.md") not in before.stamps:
+                continue
+            model = list_settings.Model.OLD
+            if item.question_kind is list_records.QuestionItemKind.TO_NATE and not the_list.has_open_followup(item):
+                model = list_settings.read_model(list_records.folder(row.keeper))
+            reason = the_list.late_reason(item, at, zone=zone, model=model)
+            target = self.open_lines if reason else optional_lines
+            if reason or (reason := the_list.late_reason(item, end, zone=zone, model=model)):
+                target.add((item.producer, f"L{item.number} {item.title[:80]} — {reason}"))
         for producer, notice in notices:
             heading, *items = notice["text"].split("\n")
             arguments = notice["arguments"]
@@ -1266,7 +1265,7 @@ class Validation:
                 if number and int(number[1]) in self.names.items:
                     continue
                 pair = producer, text
-                if pair in matched or pair not in self.open_lines and pair not in self.optional_lines:
+                if pair in matched or pair not in self.open_lines and pair not in optional_lines:
                     failures.append(f"Unexpected late line for {producer}. {text}")
                 else:
                     matched.add(pair)

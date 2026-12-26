@@ -234,7 +234,8 @@ Each run checks the late notices against the copied List. It marks each matching
 The check excludes items that the workflow scan adds after the notices.
 If an ETA passes during the operation, the notice can include or omit that item.
 A wrong or extra line fails the operation. A failed send leaves the lines open for another attempt.
-The run reports missing lines when the job completes the day, the day changes, or the part ends.
+Each retry checks the current items for producers without an accepted notice.
+The run reports missing lines when the job completes the day, a later day has a notice, or the part ends.
 
 The error stream reports each real producer who gets a late notice in only one report.
 The notes identify differences between the two copies. They do not change the exit code.

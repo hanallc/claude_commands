@@ -129,7 +129,9 @@ class CompareRulesTest(unittest.TestCase):
             return [names.normalize({"agent_questions": json.dumps([{"number": number, "request": request}])}),
                     names.normalize({"later": f"After #{number} Investigate the plans.study item"})]
 
-        self.assert_records(question(81, "run-study.ask"), question(62, "wrong-id"), "1: records\n")
+        for request in ("wrong-id", "run-#62.ask"):
+            with self.subTest(request=request):
+                self.assert_records(question(81, "run-study.ask"), question(62, request), "1: records\n")
 
     def test_unnamed_numbers_remain_differences_in_each_part(self) -> None:
         with tempfile.TemporaryDirectory() as name:
