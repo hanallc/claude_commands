@@ -6488,6 +6488,9 @@ If the List fails during this check, the server repeats the save.
 Review files an answer on the List after it releases the save lock. The next try files an answer that the List missed.
 The filing reads only the List rows that name the question, its linked row and its reserved row.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
+A server on a copy of the List keeps the fault and sends no message, because the copy can hold real addresses.
+Its save fault alerts are off, and it keeps each delivery alert, so it does not try them again. The journal gets one line for each program.
+`session_send.send_words` refuses each send when `SHOWRUNNER_STATE_DIR` names a folder other than the normal one. A test run has its own guard.
 The server tries the first alert immediately.
 It includes the page, time, a safe card ID and its action when available, and a fixed reason.
 The alert asks the holder to look for an open List item before making one.
