@@ -9643,11 +9643,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       OWNER.id if option == "--owner" else before.owner))
                     self.assertIs(the_list.unread_update(saved), list_records.NoUnreadUpdate.ABSENT)
 
-        # Start each legacy case from a Working record that nate has read. Mark read with words keeps it Working.
+        # Start each legacy case from a Working record that nate has read. Mark read closes a Question now.
         _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
-        read = the_list.mark_read(row.keeper, identity, source=list_records.PAGE_SOURCE,
-                                  page_request=list_records.PageRequest("read", "read", "Thanks."))
-        self.assertIs(read.state, list_records.ItemState.WORKING)
+        _ = the_list.mark_read(row.keeper, identity, source=list_records.PAGE_SOURCE)
+        legacy = path.read_text().replace('state: "Closed"\n', 'state: "Working"\n', 1)
+        _ = path.write_text(re.sub(r'^(closed|closing_words): .+$', r'\1: ""', legacy, count=2, flags=re.MULTILINE))
+        self.assertIs(list_records.load(row.keeper, identity).state, list_records.ItemState.WORKING)
         status = "The gate passed."
         updated = the_list.update(row.keeper, identity, {"latest_status": status}, source="nate")
         before_update = path.read_text().rpartition("\n- ")[0]

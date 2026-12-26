@@ -1148,7 +1148,7 @@ The sweep continues with the next base unless it gets a stop request.
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are `aws-test-package`, `left-list-base`, `unused-picture`, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `aws-test-package`, `left-list-base`, `unused-picture`, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `astra-review`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
@@ -1212,7 +1212,7 @@ It prints `removed`, or `stays` with the reason, for each path that exists. The 
 `sweep.py stop outside`, a changed yes record, a signal or an incomplete process scan ends the run before the next removal.
 If a removal stops in the middle of a folder, the rest of that folder stays and needs a new list.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
-For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
+For `ended-work-folder`, `retired-unit-run`, `astra-review`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
 The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) and reads no folder name (`scripts/lint/ended_work.py`).
@@ -1241,6 +1241,19 @@ A folder with no proof gets no record and stays. The command prints its reason.
 `tmp_sweep.py --work <List item or id>` prints the same judgment for the folders of one piece of work. It removes nothing.
 Remove mode requires `ended-work-folder-removal-proof.json` and nate's approval of `ended-work-folder`.
 The sweep reads the record, the List and the uses of the folder again before removal.
+
+The approval words for `astra-review` are `folders of old Astra reviews`.
+The sweep removes a folder in `/tmp/claude/astra` 7 days after its last change if no document or List item names it.
+The sweep reads the repository documents, the vault and the List.
+It keeps open reviews, questions that await Nate's answer and open passes.
+A review that broke off without an end record goes, because nothing can end it later.
+A worker dispatch, a pending document job or a staff launch folder keeps the review.
+A behavior check's `.run` pointer or clear result alone does not keep it. The next `run` replaces missing proof.
+The sweep keeps unreadable data, unknown names, links, shared files, bare Git repositories and unsaved work.
+It checks current run folders and processes again before removal.
+After the rename it checks changes and both review locks. A failed check restores the folder.
+Removal requires `astra-review-removal-proof.json` and nate's approval of `astra-review`.
+
 The approval words for `retired-unit-run` are `retired unit runs`.
 The sweep lists the whole run folder once when the recorded owner has no staff row.
 A missing worktree alone does not qualify. Open phases, staff run pointers and active workers keep the folder.

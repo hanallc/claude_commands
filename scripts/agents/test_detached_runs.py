@@ -58,6 +58,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.herdr import herdr, pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
+from scripts.list_copy import list_copy_test_support
 from scripts.message import review_hold, send, send_later
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
@@ -3304,6 +3305,35 @@ elif sys.argv[1] == 'over':
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
             self.assertFalse(folder.parent.exists())
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+
+    def killed_list_copy(self) -> list[str]:
+        store = self.root / "store"
+        store.mkdir()
+        (store / "note").touch()
+        return list_copy_test_support.command(store, self.root / "bases", list_copy_test_support.KILLED)
+
+    def test_the_end_step_removes_the_list_copy_of_a_run_that_the_memory_limit_killed(self) -> None:
+        path = self.record(self.killed_list_copy())
+        record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 128 + signal.SIGKILL)
+        copy = Path(Path(record["log"]).read_text().strip())
+        self.assertEqual(copy.parent, self.temp_folder(path))
+        self.assertFalse(copy.exists())
+
+    def test_the_recovery_removes_the_list_copy_of_a_run_that_a_machine_restart_ended(self) -> None:
+        path = self.record(["fixture"])
+        path.with_suffix(detached_runs.COMMAND_ACTIVE_SUFFIX).touch()
+        folder = self.reserve_temp(path)
+        # A restart ends the run and its waiter. No end step runs, and the copy stays.
+        killed = subprocess.run(self.killed_list_copy(), env={**os.environ, "TMPDIR": str(folder)},
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+        copy = Path(killed.stdout.strip())
+        self.assertEqual(copy.parent, folder)
+        self.assertTrue(copy.is_dir())
+        self.update_record(path, pid=DEAD_PID, command_group=DEAD_PID)
+        detached_runs.recover_lost_runs(self.session)
+        self.assertFalse(copy.exists())
 
     def test_private_temp_prune_refuses_a_replacement(self) -> None:
         path = self.finished_run("old", pid=DEAD_PID)

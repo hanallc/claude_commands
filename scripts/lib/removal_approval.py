@@ -63,6 +63,7 @@ class RemovalKind(Enum):
     MAC = "mac"
     OUTSIDE = "outside"
     RETIRED_UNIT_RUN = "retired-unit-run"
+    ASTRA_REVIEW = "astra-review"
     ENDED_WORK_FOLDER = "ended-work-folder"
     SCRATCH = "scratch"
     DATACLASS_CODE = "dataclass-code"
@@ -93,6 +94,7 @@ KIND_WORDS = {
     RemovalKind.MAC: "the Mac",
     RemovalKind.OUTSIDE: "folders outside the model",
     RemovalKind.RETIRED_UNIT_RUN: "retired unit runs",
+    RemovalKind.ASTRA_REVIEW: "folders of old Astra reviews",
     RemovalKind.ENDED_WORK_FOLDER: "folders of ended work",
     RemovalKind.SCRATCH: "scratch folders of ended sessions",
     RemovalKind.DATACLASS_CODE: "expired dataclass code cache files",
