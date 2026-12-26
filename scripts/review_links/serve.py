@@ -1982,7 +1982,7 @@ def reap_children_from_previous_image() -> None:
 
 
 def sweep_snapshots(root: Path, now: float, *, stopping: Callable[[], bool] = lambda: False) -> int:
-    """Expire flat snapshots and legacy session snapshots without following symlinks."""
+    """Expire flat snapshots and legacy session snapshots without following symlinks. Keep each change picture."""
     retention = conf.read("review_links").number("snapshot_retention_seconds")
     removed = 0
     if not root.exists():
