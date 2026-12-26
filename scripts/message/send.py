@@ -16477,8 +16477,8 @@ def _courier_not_started(options: Options, message: Message, attempt: CourierAtt
         return result
     try:
         courier_alarm.report_fault(STATE, now().timestamp(), error, _outbox_times)
-    except (OSError, ValueError) as fault:
-        print(f"send.py: no alert for nate about cargo-courier: {fault}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError) as fault:
+        print(f"send.py: no alert for nate about cargo-courier: {one_line(str(fault))}", file=sys.stderr)
     return result
 
 

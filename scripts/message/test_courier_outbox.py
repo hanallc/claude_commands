@@ -312,6 +312,14 @@ class CourierOutboxTests(CourierSendFixture):
     def test_a_fault_in_the_alert_changes_no_send(self) -> None:
         _ = self.move_readers()
         self.save_run_result()
+        self.assertEqual(self.release_without_program(0), [])
+        for fault in (KeyError("waiting"), TypeError("bad text")):
+            with (self.subTest(fault=fault), mock.patch.object(courier_index, "find_courier", side_effect=ABSENT),
+                  mock.patch.object(push_texts, "render", side_effect=fault)):
+                errors = self.release(minutes=11)
+                self.assertEqual(errors.count(f"no alert for nate about cargo-courier: {fault}"), 1)
+                self.assertEqual(len(self.outbox()), 1)
+        (send.STATE / courier_alarm.FAULT).unlink()
         # This folder stops the read and the removal of the file.
         (send.STATE / courier_alarm.FAULT).mkdir(parents=True)
         self.assertEqual(self.release_without_program(0), [])
