@@ -434,17 +434,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     clear.assert_called_once_with(card)
                     self.assertEqual(json.loads(path.read_bytes())["state"], "released")
 
-    def test_mac_names_a_press_that_natedev_applied_before_its_result(self) -> None:
+    def test_mac_reports_the_save_state_of_a_pending_press(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
         assert mac.forward is not None
         held = (202, [("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
-        for applied, lost in ((False, False), (True, False), (False, True)):
-            with self.subTest(applied=applied, lost=lost):
+        for applied, fault in ((False, None), (True, None), (False, save_fault.SaveFault.NO_ANSWER),
+                               (False, save_fault.SaveFault.DISK_FULL)):
+            with self.subTest(applied=applied, fault=fault):
                 fields = {"pending": True} | ({"save_applied": True} if applied else {})
-                pending = (202, [("X-Send-Hold", "pending")], json.dumps(fields).encode())
+                headers = [("X-Send-Hold", "pending")]
+                if fault is save_fault.SaveFault.DISK_FULL:
+                    fields["save_failed"] = True
+                    headers.append(("X-Save-Fault", "disk_full"))
+                pending = (202, headers, json.dumps(fields).encode())
                 holds = mac.send_holds
                 # A press waits for an older press on the same card, so each case has its own card.
-                key = holds.hold(for_you_page.CLEAR_PATH, {}, f"card={applied}-{lost}".encode(), 60)["hold"]
+                key = holds.hold(for_you_page.CLEAR_PATH, {}, f"card={applied}-{fault}".encode(), 60)["hold"]
                 timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
                 kept, starts = threading.Event(), iter((True,))
 
@@ -455,14 +460,24 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         kept.set()
 
                 # send_now starts the first send. The timer starts one retry with the same result.
-                replies = [held, serve.AnswerLost() if lost else pending] * 2
+                replies = [held, serve.AnswerLost() if fault is save_fault.SaveFault.NO_ANSWER else pending] * 2
                 with (patch.object(mac.forward, "send", side_effect=replies),
                       redirect_stderr(StringIO()) as errors,
                       patch.object(holds, "_start_timer", side_effect=start_once)):
                     self.assertTrue(holds.send_now(key))
                     self.assertTrue(kept.wait(TEST_HANG_GUARD_SECS))
                 self.assertIs(holds.save_applied(key), applied)
-                self.assertIs(holds.fault(key), save_fault.SaveFault.NO_ANSWER if lost else None, errors.getvalue())
+                self.assertIs(holds.fault(key), fault, errors.getvalue())
+                if fault is save_fault.SaveFault.DISK_FULL:
+                    with patch.object(send_hold, "result_wait", return_value=0):
+                        reply = self.request(f"{send_hold.HOLD_PATH}/{key}", headers={"Origin": f"http://127.0.0.1:{self.port}"})
+                    self.assertEqual(reply.status, 202)
+                    self.assertIs(json.loads(reply.body)["save_failed"], True)
+                    self.assertEqual(reply.headers["x-save-fault"], "disk_full")
+                    waiting = (202, [("X-Send-Hold", "pending")], b'{"pending":true}')
+                    with patch.object(mac.forward, "send", side_effect=[held, waiting]):
+                        self.assertFalse(holds._send(key))  # pyright: ignore[reportPrivateUsage]
+                    self.assertIsNone(holds.fault(key))
 
     def test_mac_stored_press_that_natedev_saved_is_no_refusal(self) -> None:
         """The Mac does not refuse a press after a 503, or after a result that another page read.

@@ -8674,19 +8674,23 @@ class MacSendHolds(StudioSendHolds):
             # One signed delete removes the picture, so its other items need no field.
             form = b"&".join(part for part in form.split(b"&") if part.partition(b"=")[0] not in STORED_LIST_FIELDS)
         try:
+            save_failed = False
             result, hold, held = self._ask("POST", route, headers, form)
             if hold:
                 # natedev has the press now. The hold that it names has the result.
                 held = str(cast(dict[str, object], json.loads(result.body)).get("hold", hold_id))
                 result, hold, _ = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
-                if hold and cast(dict[str, object], json.loads(result.body)).get("save_applied") is True:
-                    with self._lock:
-                        self._applied.add(hold_id)
+                if hold:
+                    fields = cast(dict[str, object], json.loads(result.body))
+                    save_failed = fields.get("save_failed") is True
+                    if fields.get("save_applied") is True:
+                        with self._lock:
+                            self._applied.add(hold_id)
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.", save_fault.SaveFault.NO_ANSWER)
         if hold or result.needs_retry():
             return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.",
-                              send_hold.HoldState.PENDING if hold else result.fault)
+                              send_hold.HoldState.PENDING if hold and not save_failed else result.fault)
         self._reported.discard(hold_id)
         if result.status >= 400:
             print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
