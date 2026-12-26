@@ -134,7 +134,7 @@ class FullRunTests(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         document = folder / "console/studio.html"
         document.parent.mkdir()
-        _ = document.write_text(f"""<!doctype html>
+        markup = f"""<!doctype html>
 <style>
 html {{scroll-padding-top:60px}}
 body {{margin:0; height:3500px}}
@@ -143,7 +143,7 @@ body {{margin:0; height:3500px}}
 <div class="page-top"><button data-studio-view-button="org-chart">Org</button>
 <button data-org-person="{RUNNER.id}">Owner</button></div>
 <div id="space" style="height:1200px"></div>
-<section style="border-top:1px solid" data-org-owner="{RUNNER.id}"><div data-org-row>Work</div></section>""", encoding="utf-8")
+<section style="border-top:1px solid" data-org-owner="{RUNNER.id}"><div data-org-row>Work</div></section>"""
 
         class DocumentServer(IndependentServer):
             @override
@@ -152,13 +152,19 @@ body {{margin:0; height:3500px}}
 
         server = DocumentServer()
         server.address = folder.as_uri()
-        browser = shared_firefox()
-        screenshot = browser.screenshot
-        page = Page(browser, server)
         camera = full_run.Camera(server, deepcopy(EMPTY_FULL_RUN))
         self.addCleanup(camera.close)
-        for case in ("queue", "border", "header", "moves twice"):
+        for case in ("queue", "border", "header", "empty", "fraction", "moves twice"):
             with self.subTest(case=case):
+                browser = shared_firefox()
+                screenshot = browser.screenshot
+                page = Page(browser, server)
+                html = markup
+                if case == "empty":
+                    html = markup.replace("data-org-row>Work", 'class="org-empty">Empty')
+                if case == "fraction":
+                    html = markup.replace("margin:0", "margin:0; padding-top:24.25px")
+                _ = document.write_text(html, encoding="utf-8")
                 shots: list[object] = []
 
                 def capture(path: Path) -> None:
@@ -182,15 +188,24 @@ body {{margin:0; height:3500px}}
 
                 camera.page = page
                 with patch.object(proof, "REPORT", folder), patch.object(browser, "screenshot", capture):
-                    camera.take(case, "The queue.", full_run.queue_view(RUNNER.id))
+                    if case == "fraction":
+                        camera.take(case, "Studio.", full_run.studio_view)
+                    else:
+                        camera.take(case, "The queue.", full_run.queue_view(RUNNER.id))
                 picture = camera.data["pictures"][-1]
                 if case == "moves twice":
                     self.assertIn("The picture failed:", picture["caption"])
                     self.assertEqual(len(shots), 2)
                     self.assertNotIn(folder / picture["file"], folder.glob("*.png"))
+                elif case == "fraction":
+                    self.assertEqual(picture["caption"], "Studio.")
+                    self.assertEqual(shots[-1], [0, ""])
                 else:
                     self.assertEqual(picture["caption"], "The queue.")
-                    self.assertEqual(shots[-1], [0, "Work"])
+                    if case == "empty":
+                        self.assertEqual(shots[-1], [0, "Empty"])
+                    else:
+                        self.assertEqual(shots[-1], [0, "Work"])
 
     def test_a_picture_gives_the_studio_page_the_wait_limit(self) -> None:
         limits: list[float] = []
