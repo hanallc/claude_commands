@@ -100,8 +100,9 @@ def _sentence_count(point: str) -> int:
 
 
 def _length_failures(text: str, kind: Kind) -> list[review.RuleFailure]:
-    points = text.splitlines() if kind == "image caption" else [_first_point(text, kind)]
-    failures = [review.RuleFailure(_SENTENCE_RULE, point) for point in points if _sentence_count(point) > 3]
+    point = _first_point(text, kind)
+    points = point.splitlines() if kind == "image caption" else [point]
+    failures = [review.RuleFailure(_SENTENCE_RULE, field) for field in points if _sentence_count(field) > 3]
     choices = _YES_NO.search(text)
     if choices and choices[1].casefold() != choices[2].casefold():
         facts = [line for line in text[:choices.start()].splitlines() if _ITEM.match(line)]
@@ -303,6 +304,17 @@ def _takes_the_refusal(result: review.QuestionOutcome) -> TypeGuard[HeldDraft]:
             or isinstance(result, review.QuestionReviewFailed) and result.model_refusal)
 
 
+def _after_refusal(text: str, kind: Kind, key: review.QuestionKey,
+                   failures: tuple[review.RuleFailure, ...]) -> review.QuestionOutcome:
+    if kind == "image caption":
+        failures = _without_sentence_limit(failures)
+    if not failures:
+        return review.QuestionAccepted(text)
+    fixed = review.QuestionReviewFailed(text, (), failures, model_refusal=False)
+    review.save_question_review(key, fixed)
+    return fixed
+
+
 def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
                  key: review.QuestionKey | None, *, list_item: str | None = None, runner: review.ProcessRunner | None = None,
                  caller_refused: bool = False,
@@ -321,17 +333,12 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
     if kind != "image caption":
         failures = _draft_failures(draft, kind, list_item)
     marker = _refusal_path(key) if key is not None else None
-    refused_before = marker is not None and marker.is_file()
-    if refused_before and kind == "image caption":
-        failures = _without_sentence_limit(failures)
+    if key is not None and marker is not None and marker.is_file():
+        return _after_refusal(draft.text, kind, key, failures)
     fixed = review.QuestionReviewFailed(draft.text, (), failures, model_refusal=False)
-    if failures and (key is None or refused_before):
-        if key is not None:
-            review.save_question_review(key, fixed)
+    if failures and key is None:
         return fixed
     if kind in _FAST_ONLY and key is None:
-        return review.QuestionAccepted(draft.text)
-    if refused_before:
         return review.QuestionAccepted(draft.text)
     words = draft.full_text
     model_key = replace(key or review.QuestionKey(kind, words), console_filing=True)
@@ -356,6 +363,8 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
                 pass
         except FileExistsError:
             # A parallel call took the one refusal.
+            if kind == "image caption" and key is not None:
+                return _after_refusal(draft.text, kind, key, failures)
             if not failures:
                 return review.QuestionAccepted(draft.text)
     if failures:

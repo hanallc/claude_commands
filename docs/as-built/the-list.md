@@ -164,7 +164,8 @@ For other types, the model sees the title once. A refusal includes the title fin
 A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
 The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The length limits and the fixed text rules apply on each call. A successful save clears the refusal.
-The three-sentence rule is an exception. After one refusal, it no longer applies to a List text or a picture caption.
+After one refusal, the Console skips the three-sentence limit for List `add`, List `update`, and picture captions.
+The `ask` command and `/new_item` keep the limit on each call.
 A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
 An `ask` draft gets one refusal too. That refusal names the findings of the question, each choice answer, `--then`, `--stops` and the command limit.
 For a choice, it also names a different Needs me sentence on the item.

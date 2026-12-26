@@ -28,6 +28,22 @@ class ConsoleTextCheckTests(unittest.TestCase):
         caption = f"The card shows the date.\n{line}\nDecision: Approve the date position."
         self.assertEqual(check.fast_check(caption, "image caption"),
                          (review.RuleFailure("point-at-most-three-sentences", line),))
+        self.assertEqual(check.fast_check(f"The card shows the date.\n\n{line}", "image caption"), ())
+
+    def test_parallel_caption_refusal_keeps_only_the_other_fixed_findings(self) -> None:
+        def refuse(key: review.QuestionKey, words: str, **_options: object) -> review.QuestionReviewFailed:
+            check.keep_refusal(key)
+            return review.QuestionReviewFailed(words, ("Name the card.",))
+
+        caption = "Open the card. Select a date. Press Save. The card closes."
+        mixed = caption + "\nLook for: Read /tmp/card.png."
+        path = review.RuleFailure("omit-file-path", "/tmp/card.png")
+        with patch.object(review, "review_question", side_effect=refuse) as reader:
+            self.assertEqual(check.check(caption, "image caption", key=check.draft_key("image-caption", "1")),
+                             review.QuestionAccepted(caption))
+            self.assertEqual(check.check(mixed, "image caption", key=check.draft_key("image-caption", "2")),
+                             review.QuestionReviewFailed(mixed, (), (path,), model_refusal=False))
+            self.assertEqual(reader.call_count, 2)
 
     def test_image_caption_requires_no_work_history(self) -> None:
         words = ("Item 585", "List 585", "L585", "l2929u", "merge", "On main", "branch", "commit",

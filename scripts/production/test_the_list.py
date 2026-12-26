@@ -4090,6 +4090,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(code, 1)
                 findings, _, rules = errors.partition("Keep the fixed rules:")
                 self.assertIn("omit-file-path: /tmp/proof.txt", findings)
+                self.assertNotIn("point-at-most-three-sentences", findings)
                 self.assertIn("omit-file-path", rules)
                 self.assertNotIn("point-at-most-three-sentences", rules)
                 # The model checks each field once.

@@ -5287,9 +5287,10 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
 
 - The Console checks the title, Look for lines, picture names, and three review answers as one caption.
   Each line describes what Nate does and sees without prior knowledge.
-  The first check allows up to three sentences per line. The refusal quotes each line that exceeds the limit.
+  The first check allows up to three sentences per line in the first block. The refusal quotes each line that exceeds the limit.
   The first refusal includes the model findings and any title limit error.
-  After one refusal, the Console skips the model and the sentence limit for that caption.
+  After one refusal, the Console skips the model review and the sentence limit for that caption.
+  If a fixed rule fails, the Console can still ask the model for a rewrite.
   The title limit and all other fixed rules still apply. The Console refuses other List numbers, phase IDs, and internal terms.
 - Name the action and its result in the title. Give one `--look-for` for each additional point the user needs to check.
 - Supply the answers to **What is this for?**, **What changes?**, and **What do you decide?**.
