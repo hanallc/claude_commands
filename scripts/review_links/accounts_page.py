@@ -2021,6 +2021,12 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
             remote.setdefault(route.alias, []).append(move)
     live = reading.live_claude_accounts.union((observed["session"], account.label)
         for account in reading.rows for observed in account.sessions if observed["state"] in ("busy", "idle"))
+    # A paused director can lack a process. Worker counts require a live pane or process.
+    if isinstance(reading.local_sessions, accounts.LocalRoleSessions):
+        counts = reading.local_sessions.counts
+        live = live.union((identity, account.label) for account in reading.rows for role in ("workers", "test_worker")
+                          for identity, state in counts.get((Path(account.folder).expanduser(), role), {}).items()
+                          if state == "paused")
     local_batches = {move.batch_id for move in local}
     checks = moves.local_move_retry_observations(local, live, local_batches)
     for records in remote.values():
@@ -2049,9 +2055,7 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
                 stopped_state=observation.stopped_state if running is None else ""))
         if (isinstance(state, moves.MemberRetainedOnAccount) and reading.checked_at >= confirmed
                 and observation.check is not moves.MoveRetryRefusal.STATE_UNAVAILABLE and batch in local_batches):
-            return replace(row, state=moves.MemberMoveFailed(
-                state.ended, state.elapsed, state.reason, state.target, failure_kind=state.failure_kind,
-                account_unsaved=state.account_unsaved))
+            return replace(row, state=state.without_running_account())
         return row
 
     return tuple(replace(move, members=tuple(checked_member(move.batch_id, row) for row in move.members))
@@ -2139,10 +2143,8 @@ def _member_stage(state: moves.MoveMemberState, destination: moves.MoveDestinati
             if isinstance(target, str) and isinstance(destination, str) and target != destination:
                 return "elsewhere"
             return "kept stopped" if state.kept_stopped else "running"
-        case moves.MemberRetainedOnAccount(account_unsaved=True):
-            return "running"
-        case moves.MemberRetainedOnAccount():
-            return "elsewhere"
+        case moves.MemberRetainedOnAccount(account=account):
+            return "running" if account == destination else "elsewhere"
         case moves.MemberMoving(stopped=True):
             return "starting"
         case moves.MemberMoving():

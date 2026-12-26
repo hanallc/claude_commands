@@ -648,7 +648,7 @@ A worker with nothing to move is not in the record. A move with nothing to move 
 A Codex session of the group keeps the record of its own session move.
 A refusal carries its `MoveFailureKind`. The kinds `program change open` and `no usage` occur only for workers. Only old records have the kind `worker paused`. `accounts_page.move_failure_text` gives the words of each kind.
 The page checks where the worker still runs, even if the move did not save the account.
-For an unsaved account, the page counts the live session as running and shows `Not moved. Runs on <account>.`
+If the account save fails, the page shows `Not moved. Runs on <account>.`
 It shows **Did not start** only with proof that no session runs. Without that proof it shows **Not moved**.
 A Codex worker that did not move shows as moved later only with two facts: its staff row names the target, and its newest pane record is a Codex process that started after the refusal (`moves._codex_starts`).
 The move record keeps this result, because the pane record goes away when the pane closes.
@@ -1174,7 +1174,8 @@ The retry sets `MemberAlreadyOnTarget.kept_stopped` only when it confirms that t
 If the move saved the target, a retry counts a session on that target as running.
 This also applies when a paused or exited worker has an open switch.
 If the session runs on any other account, the Moves window shows **Not moved** and names that account.
-The local page checks the session again at each refresh. It removes `Runs on <account>` when the session stops.
+The local page checks the session list at each refresh and reads missing workers together until their panes confirm a stop.
+It saves each confirmed stop and removes `Runs on <account>` until the session list shows the session again.
 A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry in the first record follows the same rules as a first move.
 If the pane state or the live account is unknown, the retry keeps the failure.
 After a move without a retry, `moves.settle_worker_move` checks that the move saved the target.
@@ -1197,7 +1198,7 @@ For a Claude worker, the page checks the hold at each refresh until it finds the
 For a Codex worker, the record keeps the first confirmed result after its later start.
 If the move did not save its target (`stop_results.NoAccountSaved`), the retry keeps the failure even when the session runs on the target.
 The page keeps **Not moved** until a later move succeeds.
-It counts a live session as running and names its account, even on another account.
+The page names the live account and counts the session as **running** on the target or **elsewhere** on another account.
 These conditions can prevent the save.
 
 - An open switch that does not use the target.

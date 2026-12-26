@@ -2265,9 +2265,9 @@ The line describes the move and stays until the record leaves the history.
 The count line and bar show only states with members.
 Each member counts as **starting** after its stop is confirmed, even while other members stop.
 Each confirmed start on the target counts as **running**.
-If the move did not save the account, a live session counts as **running** on any account.
+After a failed move, a live session counts as **running** on the target or **elsewhere** on another account.
 The row shows `Not moved. Runs on <account>.` The local page removes the account when the session stops.
-For saved accounts, **Elsewhere** counts a session on another account or a start on a different destination.
+**Elsewhere** also counts a start on a different destination.
 It also counts a worker that a later move kept stopped on a different account.
 The time estimate uses the same size and color as the count text.
 The card names the check of the session tabs while it holds a row and if the wait ends without a start.

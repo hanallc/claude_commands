@@ -1778,6 +1778,11 @@ class MemberMoveFailed:
     failure_kind: MoveFailureKind = MoveFailureKind.OTHER
     turn_pending: bool = False
     account_unsaved: bool = False
+    pane_stopped: bool = False
+
+    def without_running_account(self, *, pane_stopped: bool = False) -> MemberMoveFailed:
+        return MemberMoveFailed(self.ended, self.elapsed, self.reason, self.target, failure_kind=self.failure_kind,
+                                turn_pending=self.turn_pending, account_unsaved=self.account_unsaved, pane_stopped=pane_stopped)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2903,7 +2908,8 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         else:
             result = MemberMoveFailed(ended, duration, failure, destination, stopped=fields.get("stopped") is True,
                                       failure_kind=_read_failure_kind(fields, reason), turn_pending=fields.get("turn_pending") is True,
-                                      account_unsaved=fields.get("account_unsaved") is True)
+                                      account_unsaved=fields.get("account_unsaved") is True,
+                                      pane_stopped=fields.get("pane_stopped") is True)
     else:
         raise ValueError("invalid move member state")
     return MoveMemberProgress(member, result, kind, source_account, step_times=step_times,
@@ -2945,6 +2951,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         return fields | {"state": "already on target"}
     if isinstance(state, MemberRetainedOnAccount):
         fields["retained_account"] = state.account
+    if state.pane_stopped:
+        fields["pane_stopped"] = True
     if state.account_unsaved:
         fields["account_unsaved"] = True
     if state.turn_pending:
@@ -3110,6 +3118,10 @@ def write_move_progress(record: TrackedMove) -> None:
             members: list[MoveMemberProgress] = []
             for row in progress.members:
                 kept = saved.get(row.member.reference)
+                if (kept is not None and isinstance(kept.state, MemberMoveFailed) and kept.state.pane_stopped
+                        and isinstance(row.state, MemberMoveFailed)
+                        and kept.state == row.state.without_running_account(pane_stopped=True)):
+                    row = replace(row, state=kept.state)
                 if kept is not None and _later_move_settled(kept, row):
                     row = kept
                 elif confirms and kept is not None and kept.resume_message is MoveResumeMessage.DELIVERED:
@@ -3486,7 +3498,8 @@ def _names_target(row: MoveMemberProgress, accounts: Mapping[str, str]) -> bool:
 
 
 class PaneMoves(Protocol):
-    def running_worker_account(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> str | None: ...
+    def worker_accounts(self, workers: dict[staff.StaffId, staff.StaffRow], record: staff.StaffSnapshot
+                        ) -> dict[staff.StaffId, str | WorkerSessionState]: ...
     def worker_is_stopped(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> bool | None: ...
 
 
@@ -3526,7 +3539,8 @@ class ClaudeMoveTarget:
 
 def _recoverable_claude_account(row: MoveMemberProgress) -> str | None:
     state = row.state
-    if (row.kind is not MoveMemberKind.REQUEST and (_recoverable_failure(state) and not state.turn_pending
+    if (row.kind is not MoveMemberKind.REQUEST
+            and (_recoverable_failure(state) and not state.turn_pending and not state.pane_stopped
             or isinstance(state, MemberMoved) and row.late_resume is not None)
             and not isinstance(state, MemberRetainedOnAccount)
             and isinstance(state.target, str) and state.target.startswith("claude")):
@@ -4266,6 +4280,57 @@ class MoveRetryObservation:
     stopped_state: str = ""
 
 
+def _retry_pane_accounts(failed: Sequence[tuple[str, MoveMemberProgress, datetime, str]], record: staff.StaffSnapshot,
+                         live: Mapping[str, str]) -> dict[tuple[str, str], str]:
+    """Read the selected panes once. Save only confirmed stops on unchanged rows."""
+    workers: dict[staff.StaffId, staff.StaffRow] = {}
+    selected: dict[tuple[str, str], tuple[MoveMemberProgress, staff.StaffId]] = {}
+    for batch, row, _, _ in failed:
+        state = row.state
+        if (not isinstance(state, MemberMoveFailed) or state.pane_stopped
+                or not (state.account_unsaved or isinstance(state, MemberRetainedOnAccount))):
+            continue
+        reference = row.member.reference
+        owner = (record.by_id(staff.StaffId(reference)) if row.kind is MoveMemberKind.STAFF
+                 else record.by_current_session(reference))
+        if owner is None or base_kind(owner.kind) != "worker" or str(owner.current_session) in live:
+            continue
+        workers[owner.id] = owner
+        selected[batch, reference] = row, owner.id
+    if not workers:
+        return {}
+    originals: dict[str, TrackedMove] = {}
+    for (parent, _), (row, _) in selected.items():
+        batch = row.retry_batch or parent
+        if batch in originals:
+            continue
+        with suppress(OSError, ValueError):
+            originals[batch] = read_tracked_move(batch)
+    accounts = _pane_moves().worker_accounts(workers, record)
+    running: dict[tuple[str, str], str] = {}
+    stopped: dict[str, dict[str, MoveMemberProgress]] = {}
+    for (batch, reference), (row, worker) in selected.items():
+        account = accounts.get(worker)
+        if isinstance(account, str):
+            running[batch, reference] = account
+        elif account is WorkerSessionState.STOPPED:
+            stopped.setdefault(row.retry_batch or batch, {})[reference] = row
+    for batch, rows in stopped.items():
+        original = originals.get(batch)
+        if original is None:
+            continue
+        progress = original.progress
+        # The join uses the parent name for a retry. Keep the name in the retry record.
+        members = tuple(
+            replace(row, state=row.state.without_running_account(pane_stopped=True))
+            if isinstance(row.state, MemberMoveFailed) and (shown := rows.get(row.member.reference)) is not None
+            and row == (replace(shown, member=row.member) if shown.retry_batch else shown) else row
+            for row in progress.members)
+        if members != progress.members:
+            _save_recovered_members(original, replace(progress, members=members))
+    return running
+
+
 def local_move_retry_observations(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
                                   batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryObservation]:
     """Check retry eligibility and use the same session read to show the running account."""
@@ -4288,6 +4353,7 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
                 for batch_id, row, _, _ in failed}
     successes = _move_retry_successes(history, record)
     live_by_identity = {identity: account for identity, account in sorted(live)}
+    panes = _retry_pane_accounts(failed, record, live_by_identity)
     checks: dict[tuple[str, str], MoveRetryObservation] = {}
     for batch_id, row, ended, target in failed:
         reference = row.member.reference
@@ -4300,14 +4366,10 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
             identity = str(owner.current_session if owner is not None else staff.native_id(reference))
             owner = owner or record.by_current_session(identity)
             key = (owner.id if owner is not None else reference, target)
-            running = live_by_identity.get(identity)
-            if (running is None and owner is not None and isinstance(row.state, MemberMoveFailed)
-                    and (row.state.account_unsaved or isinstance(row.state, MemberRetainedOnAccount))):
-                running = _pane_moves().running_worker_account(owner, record)
+            running = target if (identity, target) in live else live_by_identity.get(identity, panes.get(candidate))
             success = successes.get(key)
-            if _recoverable_failure(row.state) and (running == target or (identity, target) in live):
+            if _recoverable_failure(row.state) and running == target:
                 check = MoveRetryRefusal.ALREADY_ON_TARGET
-                running = target
             elif success is not None and success.ended > ended:
                 check = MoveRetryRefusal.LATER_SUCCESS
             elif (not isinstance(staff.row_activity(native_row_key(identity)), staff.RowAvailable)

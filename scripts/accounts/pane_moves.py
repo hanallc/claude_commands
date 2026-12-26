@@ -835,14 +835,27 @@ def worker_is_stopped(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool 
     return None
 
 
-def running_worker_account(row: staff.StaffRow, record: staff.StaffSnapshot) -> str | None:
-    """Check the pane when the session list has no account for this worker."""
-    parent = record.parent_of(row)
-    if parent is not None:
-        for state in worker_panes.observe(parent.id, record):
-            if state.row.id == row.id and isinstance(state, worker_panes.OpenWorker):
-                return _open_account(state)
-    return None
+def worker_accounts(workers: dict[staff.StaffId, staff.StaffRow], record: staff.StaffSnapshot
+                    ) -> dict[staff.StaffId, str | stop_results.WorkerSessionState]:
+    """Omit workers whose panes give no clear result."""
+    parents = {parent.id: parent for row in workers.values() if (parent := record.parent_of(row)) is not None}
+    selection = worker_panes.SelectedWorkerRows(frozenset(workers))
+    accounts: dict[staff.StaffId, str | stop_results.WorkerSessionState] = {}
+    try:
+        observed = worker_panes.observe_parents(list(parents.values()), record, selection=selection)
+    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure, staff.StaffRefused):
+        return {}
+    for states in observed.values():
+        for state in states:
+            if isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
+                accounts[state.row.id] = stop_results.WorkerSessionState.STOPPED
+            elif isinstance(state, worker_panes.OpenWorker):
+                try:
+                    if account := _open_account(state):
+                        accounts[state.row.id] = account
+                except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure, staff.StaffRefused):
+                    continue
+    return accounts
 
 
 def _open_account(state: worker_panes.OpenWorker) -> str | None:

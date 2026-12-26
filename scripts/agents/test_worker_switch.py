@@ -29,6 +29,7 @@ from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader, pass_notices, turn_end, worker_panes
 from scripts.lib import file_lock, models_registry, unit_runs
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.recorder_snapshot import OldRecorderState
@@ -41,7 +42,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production.worker_codes import ExitCode
 from scripts.review_links import accounts_page, console, serve
 from scripts.review_links.accounts_move_test_support import program_move, save_program_move
-from scripts.whoami import note_file, quota_alert, quota_state
+from scripts.whoami import agent_accounts, note_file, quota_alert, quota_state
 
 NO_HOLD = staff.Active()
 HOLDS: tuple[staff.Paused | staff.Exited, ...] = (staff.Paused("now", "user", "Fixture pause."), staff.Exited("now", "user", "Fixture exit."))
@@ -1563,23 +1564,88 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             row = moves.MoveMemberProgress(moves.MoveMember(source.id, source.name), state, moves.MoveMemberKind.STAFF)
             progress = moves.MoveProgress("a" * 32, "workers", "claude2", "", moves.MoveInitiator.HAND, now, (row,))
             moves.finish_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), now))
-            for account in ("claude2", "claude3"):
+            for account, stage in (("claude2", "running"), ("claude3", "elsewhere")):
                 reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc),
                                                  live_claude_accounts=frozenset({(str(source.current_session), account)}))
-                history, actions = accounts_page.checked_move_history(moves.read_move_progress(), reading)
+                with patch.object(worker_panes, "observe_parents") as observe:
+                    history, actions = accounts_page.checked_move_history(moves.read_move_progress(), reading)
+                observe.assert_not_called()
                 self.assertIn((progress.batch_id, source.id), actions)
                 board = accounts_page.moves_board(history, reading.checked_at, timezone.utc, actions)
                 self.assertIn(f"<strong>Not moved.</strong> Runs on {account}.", board)
-                self.assertIn('data-move-stage="running">1</b> running', board)
+                self.assertIn(f'data-move-stage="{stage}">1</b> {stage}', board)
 
             failed = moves.MemberMoveFailed(now, timedelta(), "Unknown account.", "claude2")
             for unsaved in (False, True):
                 member = replace(row, state=replace(failed, account_unsaved=unsaved))
                 history = (replace(progress, members=(member,)),)
-                with patch.object(pane_moves, "running_worker_account", return_value="codex1") as pane:
+                with patch.object(pane_moves, "worker_accounts", return_value={source.id: "codex1"}) as pane:
                     observed = moves.local_move_retry_observations(history, (), (progress.batch_id,))
                 self.assertEqual(pane.call_count, int(unsaved))
                 self.assertEqual(observed[progress.batch_id, source.id].running_account, "codex1" if unsaved else None)
+
+                live = {(str(source.current_session), account) for account in ("claude2", "claude3")}
+                observed = moves.local_move_retry_observations(history, live, (progress.batch_id,))
+                self.assertEqual(observed[progress.batch_id, source.id].running_account, "claude2")
+
+    def test_moves_window_saves_confirmed_stops_in_one_read(self) -> None:
+        first = self.worker("claude")
+        second = self.fixture.worker("reviewer")
+        parent = self.fixture.owner
+        with self.connected(first):
+            now = datetime.now(timezone.utc)
+            rows = tuple(moves.MoveMemberProgress(
+                moves.MoveMember(worker.id, worker.name),
+                moves.MemberRetainedOnAccount(now, timedelta(), "Open switch.", "claude2", account="claude1",
+                                              account_unsaved=worker == first), moves.MoveMemberKind.STAFF)
+                for worker in (first, second, parent))
+            progress = moves.MoveProgress("a" * 32, "workers", "claude2", "", moves.MoveInitiator.HAND, now, rows)
+            moves.finish_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), now))
+            unclear = {parent.id: [worker_panes.UncertainWorker(first, "Changing pane.")]}
+            closed = {parent.id: [worker_panes.ClosedWorker(first), worker_panes.ClosedWorker(second)]}
+            with (patch.object(worker_panes, "observe_parents", side_effect=[unclear, closed]) as observe,
+                  patch.object(moves, "write_text_atomic", wraps=write_text_atomic) as write):
+                _ = self.moves_window()
+                write.assert_not_called()
+                self.assertEqual(observe.call_count, 1)
+                self.assertEqual(observe.call_args.kwargs["selection"],
+                                 worker_panes.SelectedWorkerRows(frozenset((first.id, second.id))))
+                _ = self.moves_window()
+                saved, = moves.read_move_progress()
+                for row, unsaved in zip(saved.members[:2], (True, False), strict=True):
+                    self.assertEqual(row.state, moves.MemberMoveFailed(now, timedelta(), "Open switch.", "claude2",
+                                                                       account_unsaved=unsaved, pane_stopped=True))
+                self.assertNotIn("Runs on claude1.", self.moves_window())
+                reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc),
+                                                 live_claude_accounts=frozenset({(str(first.current_session), "claude3")}))
+                history, actions = accounts_page.checked_move_history((saved,), reading)
+                board = accounts_page.moves_board(history, reading.checked_at, timezone.utc, actions)
+                self.assertIn("<strong>Not moved.</strong> Runs on claude3.", board)
+                identity = str(first.current_session)
+                account = accounts.StatusRow("codex1", "codex", "/codex1", "", ("workers",), 60, now, 0, "no", False,
+                                             now, agent_accounts.UsageReadOutcome.OK, now,
+                                             sessions=({"session": identity, "state": "paused"},))
+                local = accounts.LocalRoleSessions({(Path(account.folder), "workers"): {identity: "paused"}},
+                                                   {}, (), (), (), False, frozenset())
+                paused = replace(reading, rows=(account,), live_claude_accounts=frozenset(), local_sessions=local)
+                history, actions = accounts_page.checked_move_history((saved,), paused)
+                board = accounts_page.moves_board(history, paused.checked_at, timezone.utc, actions)
+                self.assertIn("<strong>Not moved.</strong> Runs on codex1.", board)
+                self.assertEqual(observe.call_count, 2)
+                write.assert_called_once()
+
+            attempt = replace(rows[0], member=moves.MoveMember(first.id, "Retry name"))
+            retry = replace(progress, batch_id="b" * 32, retry_of=progress.batch_id, members=(attempt,),
+                            initiator=moves.MoveInitiator.CONSOLE)
+            moves.finish_move_progress(moves.TrackedMove(retry, moves.own_claim_owner(), now))
+            with (patch.object(worker_panes, "observe_parents", return_value=closed) as observe,
+                  patch.object(moves, "write_text_atomic", wraps=write_text_atomic) as write):
+                _ = self.moves_window()
+                write.assert_called_once()
+                self.assertEqual(moves.read_tracked_move(retry.batch_id).progress.members[0].state, saved.members[0].state)
+                self.assertNotIn("Runs on claude1.", self.moves_window())
+                observe.assert_called_once()
+                write.assert_called_once()
 
     def test_a_finished_switch_reports_the_live_account_of_a_paused_worker(self) -> None:
         source = self.worker("claude")
