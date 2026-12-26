@@ -3124,6 +3124,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 [receipt] = self.worker_receipts()
                 self.assertEqual((receipt["state"], receipt["reason"]),
                                  ("failed", "The save did not finish. Select Move and save again."))
+                reason = "The previous move of this worker is still open. Select Move and save again."
+                _, key = self.post_account(row, "claude2", "blocked", {"action": "preview"})
+                with patch.object(moves, "finish_authority_member_move", return_value=False):
+                    failed, _ = self.post_account(row, "claude2", "blocked", {"action": "submit", "preview_id": key})
+                self.assertEqual(failed["reason"], reason)
+                self.assertEqual(self.worker_receipts()[-1]["reason"], reason)
                 preview, key = self.post_account(row, "claude2", "again", {"action": "preview"})
                 self.assertTrue(preview["eligible"])
                 with patch.object(moves, "finish_authority_member_move", return_value=True) as finish:
@@ -3131,10 +3137,11 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     finish.assert_called_once_with(row.id, saved.operation_id, 7)
                 self.assertEqual(reply["state"], "saved", reply)
                 self.assert_account_saved(row, "claude2")
-                older, newer = self.worker_receipts()
+                older, _, newer = self.worker_receipts()
                 self.assertEqual((older["request_id"], newer["request_id"], newer["state"]), ("interrupted", "again", "saved"))
                 self.assertEqual(moves.profile_submission_for_request(saved.request_id), saved)
             with (self.subTest("remote pin"), patch.object(next_moves, "read_profile_next_moves", return_value=()),
+                  patch.object(moves, "profile_submissions", return_value=(saved,)),
                   patch.object(role_map, "is_role_map_host", return_value=False),
                   patch.object(role_map, "read_role_map", side_effect=AssertionError)):
                 with patch.object(role_map, "ssh_role_map", side_effect=OSError("Pin unavailable.")) as remote, redirect_stderr(StringIO()):

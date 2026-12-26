@@ -1793,7 +1793,7 @@ def _supersede_idle_save(row: staff.StaffRow, record: staff.StaffSnapshot) -> No
             and all(entry.controller_request != old.request_id for entry in next_moves.read_profile_next_moves())):
         if (claim.authority_generation and not moves.finish_authority_member_move(row.id, old.operation_id, claim.authority_generation)
                 or not moves.finish_member_move(row.id, claim, expired_save=old)):
-            raise ValueError("The previous worker move is still open.")
+            raise ValueError("The previous move of this worker is still open. Select Move and save again.")
 
 
 def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScope,
