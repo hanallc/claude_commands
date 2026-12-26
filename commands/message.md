@@ -49,7 +49,7 @@ Use batch delivery for such a message only when nate asks for it. nate, 2026-12-
   An active producer receives the urgent text and the kept group in one delivery.
   A paused producer receives messages with the pause continuation.
 - Read the file section named in a group delivery notice. Do not resend a message after `KEPT`.
-- **The first line stands alone.** It is the recipient's preview and the inbox log entry. If it would open mid-thought or with a bare name, open with `Message from <your name>: <gist>`.
+- **The first line stands alone.** It is the recipient's preview. If it would open mid-thought or with a bare name, open with `Message from <your name>: <gist>`.
 - **Carry the context.** The recipient shares no memory with you: name the repo, worktree, branch, paths, commit or test. No tokens or secrets.
 - **Address by ListAgents name.** The first line names your session. Never send to your own session. If a name lookup fails, refresh the list once. If two rows share a name, use a unique roster address such as `session:<id>`.
 - Never poll ListAgents or send "have you answered?". A reply arrives as a `<cross-session-message>` and resumes your turn; answer its wrapper's `from`, except `postmaster` (see Receiving). A relay sender (`quota_alert`, a showrunner timer) cannot be answered.

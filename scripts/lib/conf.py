@@ -877,10 +877,34 @@ def _git(folder: Path, *arguments: str) -> CompletedProcess[str]:
         return subprocess.CompletedProcess(["git", *arguments], 1, "", str(error))
 
 
+def _may_have_history(folder: Path) -> bool:
+    if "GIT_DIR" in os.environ:
+        return True
+
+    from scripts.lib import git_files
+
+    try:
+        try:
+            _ = git_files.locate(folder.absolute())
+        except git_files.NotACheckout:
+            # A bare repository has HEAD but no .git entry. Let Git check its worktree settings.
+            start = folder.resolve()
+            return any(
+                os.path.lexists(parent / "HEAD")
+                and (os.path.lexists(parent / "refs") or os.path.lexists(parent / "commondir"))
+                for parent in (start, *start.parents)
+            )
+    except (git_files.GitFilesError, OSError, RuntimeError):
+        pass
+    return True
+
+
 def capture_recovery_commits(directories: tuple[Path, ...]) -> dict[str, str]:
     """Read one recovery commit per configuration checkout."""
     commits: dict[str, str] = {}
     for directory in directories:
+        if not _may_have_history(directory):
+            continue
         root = _git(directory, "rev-parse", "--show-toplevel")
         if root.returncode:
             continue
@@ -895,6 +919,8 @@ def capture_recovery_commits(directories: tuple[Path, ...]) -> dict[str, str]:
 
 
 def _committed_files(source: Path) -> Iterator[str]:
+    if not _may_have_history(source.parent):
+        return
     root = _git(source.parent, "rev-parse", "--show-toplevel")
     if root.returncode:
         return
