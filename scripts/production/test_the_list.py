@@ -1440,7 +1440,7 @@ class TheListTests(unittest.TestCase):
                 list_records.load(MORTY.id, first.id), filed_exchanges=exchanges,
                 report=list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C13", "Check this."),
                 later_reports=(list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C14", "Check that."),),
-                record_details=new_records.decode('{"runner/C13": {"merge": "abcdef12"}}')))
+                reviews=("proposal/2",), record_details=new_records.decode('{"runner/C13": {"merge": "abcdef12"}}')))
             the_list.save_item(store, replace(list_records.load(MORTY.id, second.id),
                                               part_of=third.number, state=list_records.ItemState.WORKING))
         return first, second, third
@@ -1452,6 +1452,7 @@ class TheListTests(unittest.TestCase):
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW), (third.number, list_records.ItemState.WORKING),
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW)])
         self.assertEqual([cast(object, getattr(row, "changes")) for row in full], [("runner/C13",), (), ()])
+        self.assertEqual([cast(object, getattr(row, "reviews")) for row in full], [("proposal/2",), (), ()])
         self.assertEqual(len(the_list.folder_links(MORTY.id)[1]), 1)
         with patch.object(the_list, "_read_list_projection", return_value=(the_list.UnindexedListRevision.MISSING, True)):
             with patch.object(the_list, "_projection_path", return_value=self.root / "missing"):
@@ -1489,8 +1490,10 @@ class TheListTests(unittest.TestCase):
                                     json.dumps([damaged[0], [float("inf"), *values[1:]]]))
         damaged[1] = [*values[:-2], True, values[-1]]
         boolean = json.dumps(row)
-        damaged[1] = [*values[:-3], [True], *values[-2:]]
+        damaged[1] = [*values[:-4], [True], *values[-3:]]
         changes = json.dumps(row)
+        damaged[1] = [*values[:-3], [True], *values[-2:]]
+        reviews = json.dumps(row)
         damaged[1] = [*values[:-1], "No such state"]
         unknown = json.dumps(row)
         damaged[1] = ["bad"]
@@ -1499,6 +1502,7 @@ class TheListTests(unittest.TestCase):
                                        ("one bad row", json.dumps(row), {second.id}),
                                        ("a bool as the Plan", boolean, {second.id}),
                                        ("a bool as a change key", changes, {second.id}),
+                                       ("a bool as a review key", reviews, {second.id}),
                                        ("unknown state", unknown, {second.id}),
                                        ("infinite number", infinite, {second.id})):
             with self.subTest(damage=damage):
