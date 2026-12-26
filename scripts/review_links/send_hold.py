@@ -184,6 +184,7 @@ class ReplacedPresses(TypedDict):
 
 
 class ReleasedFile(TypedDict):
+    kept: NotRequired[Literal[True]]
     log_offset: NotRequired[int]
     replaces: NotRequired[ReplacedPresses]
     pictures: NotRequired[PictureBatch]
@@ -828,13 +829,21 @@ class Holds:
                     direct = self._direct.get(request)
                 if (direct is not None and isinstance(direct.result, HeldResponse) and 400 <= direct.result.status < 500
                         and not direct.result.kept):
-                    # This refusal has no line in the log yet.
+                    # The direct save can have a result before it writes the hold file.
                     continue
                 saved = self._existing(request)
-                if ((isinstance(saved, NoHold) or saved.get("digest") != digest)
-                        # A refusal that completed after the first read has its line now.
-                        and request in save_log.sends(self._folder.parent, named)):
-                    return request
+                if not isinstance(saved, NoHold) and saved.get("digest") == digest:
+                    continue
+                if request not in save_log.sends(self._folder.parent, named):
+                    continue
+                # The hold file can show a refusal before the log records it.
+                saved = self._existing(request)
+                if (not isinstance(saved, NoHold) and saved["state"] == "released"
+                        and _refused(saved) and not saved.get("kept")):
+                    # Only the log identifies words that rule 3 kept in older files.
+                    if save_log.last_records(self._folder.parent, [request])[request].result != "kept by rule 3":
+                        continue
+                return request
         except OSError as error:
             print(f"review-links save log: {error}", file=sys.stderr)
             return new_hold_id()
@@ -1554,6 +1563,8 @@ class Holds:
     def _record_replay(self, hold_id: str, outcome: HeldResponse) -> None:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
+        if outcome.kept:
+            released["kept"] = True
         target = self._targets[hold_id]
         released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
         saved = self._active[hold_id]

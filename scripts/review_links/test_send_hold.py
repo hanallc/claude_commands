@@ -1343,6 +1343,43 @@ holds.result("f"*24, wait=10)
                 self.assertEqual(last, second if status == 200 or kept else "")
                 self.assertEqual(holds.last_other_send("/images", body + b"feedback", frozenset()), last)
 
+    def test_the_last_send_uses_the_release_before_the_log_records_it(self) -> None:
+        body = b"image=abc123def456&action="
+        record = save_log.record
+        for direct in (False, True):
+            for status, kept in ((200, False), (409, False), (409, True)):
+                with self.subTest(direct=direct, status=status, kept=kept):
+                    folder = self.folder / f"{direct}-{status}-{kept}" / send_hold.HOLD_FOLDER
+                    outcome = HeldResponse(status, "text/plain", b"", kept=kept)
+                    holds = Holds(folder, lambda path, headers, data: outcome)
+                    self.addCleanup(holds.stop_if_idle)
+                    request = send_hold.new_hold_id()
+                    observed: list[str] = []
+
+                    def before_record(parent: Path, key: str, target: save_log.Target, state: save_log.State,
+                                      due: float, *, reply: Mapping[str, object] | None = None) -> None:
+                        if state != "stored":
+                            observed.append(holds.last_other_send("/images", body + b"feedback", frozenset()))
+                        record(parent, key, target, state, due, reply=reply)
+
+                    with patch.object(save_log, "record", before_record):
+                        if direct:
+                            with holds.direct("/images", {}, body + b"delete", request) as action:
+                                assert isinstance(action, send_hold.DirectSave)
+                                action.result = outcome
+                        else:
+                            with patch.object(threading.Timer, "start"):
+                                _ = holds.hold("/images", {}, body + b"delete", 0, request_id=request)
+                            holds._release_admitted(request)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(observed, [request if status == 200 or kept else ""])
+                    if kept:
+                        # Older files have no kept flag. The log still records the saved words.
+                        path = folder / f"{request}.json"
+                        saved = cast(send_hold.ReleasedFile, json.loads(path.read_text()))
+                        _ = saved.pop("kept", None)
+                        _ = path.write_text(json.dumps(saved))
+                        self.assertEqual(holds.last_other_send("/images", body + b"feedback", frozenset()), request)
+
     def test_a_read_error_keeps_the_original_request_for_retry(self) -> None:
         before = Holds(self.folder, Replays())
         self.assertTrue(before.stop_if_idle())
