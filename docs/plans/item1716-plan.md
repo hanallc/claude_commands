@@ -234,7 +234,7 @@ gomez phase 3 restores reservations. pugsley phase 5 supplies fresh jobs, recove
 | 4 | Done: `0cf908b34b`, `ca778a30d7`, `18ea780d0f`. `scripts/review_links/serve.py:2411` supplies the job counts. |
 | 6 | Done: `0cf908b34b`. |
 | 7 | Done: `0cf908b34b`. |
-| Pilot evidence in `agent-registry.md` | Not done. Phase 7 holds this part. |
+| Pilot evidence in `agent-registry.md` | Done with Phase 7, spec 3. |
 
 #### Work Order
 
@@ -284,7 +284,7 @@ Phase 6 supplies the six switch proofs, `switch-1.md` to `switch-6.md`, and the 
 | --- | --- |
 | 1 | Done: the record of pilot run 3 covers each role in both directions. A switch between Claude and Codex starts a new conversation. The staff ID, the name and the task stay. |
 | 2 | Done: all test roles of the pilot are retired. |
-| 3 | Not done: `docs/as-built/agent-registry.md` has no switch record and no rollout result. |
+| 3 | Done: section "Proof of the program switch" in `docs/as-built/agent-registry.md`. |
 | Rollout report to nate | Not done: no report is on record. |
 
 #### Work Order

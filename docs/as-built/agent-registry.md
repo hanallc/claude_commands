@@ -185,6 +185,30 @@ The start fills `profile_commit` in the launch intent from the publication recei
 `add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
 Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
 
+### Proof of the program switch
+
+Pilot run 3 (Lists 2451 and 2452, December 22 and 23) moved test members between Claude and Codex on natedev.
+Each of the four roles passed in both directions.
+
+| Role | Claude to Codex | Codex to Claude |
+| --- | --- | --- |
+| Producer | Switch 1: 41 s | Switch 4: 22 s; switch 9, a second producer: 36 s |
+| Showrunner | Switch 2: 27 s | Switch 5: 25 s |
+| Unit director | Switch 8: 27 s | Switch 7: 29 s |
+| Worker | Switch 6: 46 s | Switch 3: 17 s |
+
+- The staff ID, the name, the task and the work file stay. The new program starts a new conversation.
+- Each member did its next work step after each switch. No step ran two times.
+- Switches 1, 3 and 7 failed one time and passed after a repair. Each failed switch returned the member to its old session.
+- Switch 10, the change of the second producer to Codex, failed and did not run again. Switch 1 proves the same direction.
+- All test members of the run are retired.
+
+Rollout result: eligible. Each of the four roles has a proof in both directions, and the cleanup is complete.
+The run does not prove a switch on the Mac or a full day of work after a switch.
+
+`agents resume <name>` finishes a switch that stopped after the end of the old session.
+This is proved with a test worker (List 6269, December 26): the staff ID and the open task stay.
+
 ### Codex start of a unit or showrunner
 
 A Codex conversation has no session ID until its first turn.
