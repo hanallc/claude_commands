@@ -587,6 +587,36 @@ return [first.top === second.top, first.right <= second.left, row.scrollWidth <=
             answer_sources.file_saved_question(record, staff.snapshot(), required=True)
         return record
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_close_item_shows_a_refusal_after_reload(self) -> None:
+        _ = self.refusal_card_fixture(filed=True)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_wait("document.querySelector('[data-for-you-close]')")
+            self.studio_review_check("""
+ const read=window.fetch;
+ window.fetch=(url,options)=>url===document.querySelector('[data-stops-now]').dataset.clearPath ?
+  Promise.resolve(Response.json({reason:'Try again.'},{status:500})) : read(url,options);
+ document.querySelector('[data-for-you-close]').click();
+""")
+            self.studio_wait("saveOutbox.lastPress()")
+            self.studio_wait("document.querySelector('[data-saved-answers] [data-saved-text]')?.getClientRects().length")
+            self.assertEqual(str(self.studio_evaluate("document.body.innerText")).count("Your action is not saved yet"), 1)
+            browser = self.chrome()
+            added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+const readCloseRequest=window.fetch;
+window.fetch=(url,options)=>url===CLEAR_PATH ?
+ Promise.resolve(Response.json({reason:'The question changed.'},{status:400})) : readCloseRequest(url,options);
+""".replace("CLEAR_PATH", json.dumps(for_you_page.CLEAR_PATH))}, browser.session)
+            try:
+                self.reload_studio()
+                self.studio_wait("document.body.innerText.split('The question changed.').length===2")
+            finally:
+                _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
+
     def test_close_item_saves_the_refusal_and_its_studio_item_once(self) -> None:
         for filed in (False, True):
             with self.subTest(filed=filed):

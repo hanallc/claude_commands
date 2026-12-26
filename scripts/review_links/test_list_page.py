@@ -1815,7 +1815,9 @@ class ListPageTests(ListPageFixture):
         item = the_list.add(MORTY.id, "Review the layout", owner=OWNER.id, source="nate",
                             changes={"item_type": list_records.ItemType.ENHANCEMENT, "state": list_records.ItemState.NEW},
                             mockup=list_design.MockupChoice.FIRST)
-        self.browser_action_sequence("""
+        for reason in ("The priority changed.", "L1 started. The top priority save failed. The priority changed."):
+            with self.subTest(reason=reason):
+                self.browser_action_sequence("""
  const start=form.querySelector('[value="work-on-now"]'),chips=form.querySelector('.mockup-setting');
  submit('top');
  check(row.dataset.state==='Working' && row.querySelector('.list-top-mark'),'preview start and flag');
@@ -1825,7 +1827,14 @@ class ListPageTests(ListPageFixture):
  check(row.dataset.state==='New' && !row.querySelector('.list-top-mark'),'restore state and flag');
  check(start.offsetWidth && chips.offsetWidth,'restore choices');
  check(form.querySelector('[data-send-status]').textContent.includes('Start refused'),'refusal');
-""", add_item=False, open_number=item.number)
+ readback=()=>({item_state:'Working'});
+ submit('top');
+ finishPost({reason:REASON});
+ await flush();await finishRowMotion();
+ const status=form.querySelector('[data-send-status]').textContent;
+ check(status.includes('The top priority save failed.') && status.includes('The priority changed.'),'reason after start');
+ check(status.split('The top priority save failed.').length===2,'one priority failure');
+""".replace("REASON", json.dumps(reason)), add_item=False, open_number=item.number)
 
     def test_late_chip_counts_and_filters_working_items(self) -> None:
         first = self.add("First")
@@ -6453,6 +6462,10 @@ addEventListener('load',async()=>{
  return [immediate,titleText(1),button.parentElement.querySelector('span').textContent];
 }})()
 """), [item.title, revised, "Could not restore the title."])
+                        self.assertEqual(self.title_eval(browser, """
+[recordDetails(titleRow(1)).innerText.includes('Title refused.'),
+ Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'))]
+"""), [True, []])
                     self.assertEqual(self.title_eval(browser, f"""
 (() => {{
  const original=window.fetch;
@@ -7108,12 +7121,19 @@ function refreshAfterNewItem""", 1)
  };
  const opener=document.querySelector('#opener');
  opener.focus();
- studioCard.open(__KEY__,opener);
+ const [keeper,id]=__KEY__.split('/');
+ localStorage.setItem('console-refused:read',JSON.stringify({path:__PATH__,body:String(new URLSearchParams({keeper,id,action:'read'})),
+  reply:{status:400,body:JSON.stringify({reason:'The question changed.'})}}));
+ studioCard.prepare();
  const frame=document.querySelector('iframe[data-studio-card-host]');
+ await wait(()=>frame.contentWindow?.studioCardOnly,'The prepared frame did not load.');
+ check(!frame.contentWindow.saveOutbox.handlesRefusal('read'),'The hidden frame leaves the refusal for the item.');
+ studioCard.open(__KEY__,opener);
  const studio=()=>frame.contentDocument;
  const overlay=()=>studio()?.querySelector('[data-list-linked-overlay]');
  await wait(()=>frame.hasAttribute('data-open') && overlay()?.querySelector('[data-list-item-content]'),
   'The item does not open in the Studio overlay.');
+ await wait(()=>overlay().innerText.includes('The question changed.'),'The opened item did not show its refusal.');
  check(studio().documentElement.hasAttribute('data-list-card-only'),'The frame shows the Studio in item-only mode.');
  check(studio().querySelector('[data-list-review-dialog]').open,'The Studio item overlay is open.');
  check(overlay().querySelector('[data-list-item]').dataset.number==='2626','The overlay shows the asked item.');
@@ -7132,7 +7152,7 @@ function refreshAfterNewItem""", 1)
  studioCard.release();
  check(!document.querySelector('iframe[data-studio-card-host]'),'Release removes the frame.');
 """.replace("__STYLE__", json.dumps(style.group(1))).replace("__SCRIPT__", json.dumps(script.group(1)))
-                .replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
+                .replace("__PATH__", json.dumps(studio_page.PAGE_PATH)).replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)))
             # List 2517: in the console, a tag in the item opens the filtered List. The console does not load again.
             self.chrome().navigate(origin + "/console/?page=builds")
             page = "document.querySelector('iframe[data-console-page=\"%s\"]')"

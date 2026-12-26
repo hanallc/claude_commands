@@ -664,7 +664,7 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
  hide();
  let response,result;
  try{
-  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,onRequestId,
+  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,onRequestId,keepRefusal:true,
    requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
@@ -712,11 +712,11 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   const {action,listKey,clearId}=card.dataset;
   const press=listKey && waitingPresses.find(itemKey(listKey),
    action.startsWith('list-go/') ? action.slice(action.lastIndexOf('/')+1) : action) ||
-   clearId && waitingPresses.find('',clearId) || undefined;
+   clearId && (listKey && waitingPresses.find(itemKey(listKey),clearId) || waitingPresses.find('',clearId)) || undefined;
   // A press that is not saved brings its row back.
   return press?.failed || !held(card) ? press : undefined;
  }
- const savedSection=document.createElement('section'),savedCopies=new Map();
+ const savedSection=document.createElement('section'),savedCopies=new Map(),shownPresses=new Set();
  savedSection.className='saved-answers';
  savedSection.dataset.savedAnswers='';
  savedSection.innerHTML='<h2 class="stops-group">Your answers · <span data-saved-count></span> · not yet applied</h2>';
@@ -732,8 +732,10 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   return copy;
  }
  function drawSaved(rows){
+  shownPresses.clear();
   const kept=new Set();
   rows.forEach(([card,press],index)=>{
+   shownPresses.add(press.id);
    const key=card.dataset.action,version=card.dataset.cardRevision+' '+savedAnswerText(press);
    let saved=savedCopies.get(key);
    if(saved?.version!==version){
@@ -897,6 +899,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   try{
    const response=await heldFetch(section.dataset.clearPath,{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken ?? '',card:id}),
+    keepRefusal:closing && {item:card.dataset.listKey},
     itemName:title,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
@@ -946,7 +949,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(cardPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
+   const answer=await heldFetch(cardPath,{method:'POST',body:data,hasWords:false,headers:{'X-Review-Delivery-Result':'studio-answer'},
     itemName:card.querySelector('h2').textContent,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
@@ -1069,6 +1072,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   section,
   /** The rows that stop work now and that nate has not answered yet. */
   count:()=>count,
+  showsPress:id=>shownPresses.has(id),
   show(shown,matches){
    let visible=0;
    const saved=[];

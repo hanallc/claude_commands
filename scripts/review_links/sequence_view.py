@@ -639,6 +639,7 @@ async function followSequenceHold(group,hold,number,until){
  let saved=false,restoreFailed=false;
  try{
   if(undo) void undo.done.catch(()=>{});
+  if(saveOutbox.handlesRefusal(hold)) return;
   await readSequenceHold(await heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()}));
   saved=true;
  }catch(error){

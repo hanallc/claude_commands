@@ -783,16 +783,17 @@ When neither group shows a row, the empty result returns without a reload.
 A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
 Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+For a press that gives no answer, such as Close, the text says "Your action is saved and waits".
 If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
 For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
-Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
+Go, No, Works, Not fixed, Tell, Ask, the answer to a question and **Later** give an answer. Each other press gives no answer. Without words, its text starts with "Your action is not saved yet".
 If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
 `save_fault.py` has one text for each reason:
 
 | Cause | Reason in the text |
 | --- | --- |
 | The browser has no network. | "because this device has no network" |
-| The server does not reply. | "because the Studio does not answer" |
+| The server does not reply, or natedev does not reply to the Mac. | "because the Studio does not answer" |
 | An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
 | The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
 | The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
@@ -800,7 +801,7 @@ If the browser cannot store the press, a reload loses it. The last sentences are
 
 After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
 After a server restart, a press that failed shows "a fault in the Studio" until its next try.
-Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
+Tabs that share browser storage can read the press before the server has it.
 When the save ends, each tab removes the text at once.
 While a press of the page is not saved, the page refreshes all other items (List 6338).
 The item of the press keeps its row, its words and its text, and shows its other changes after the save.
@@ -812,17 +813,38 @@ An open item shows the same text in the ask and hides its buttons. The item keep
 - The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
 - The browser lists the answers in its own save outbox.
 
-The page that has the press shows its usual result while the save does not fail. After a reload, and in each other window, the item is a saved answer.
-If the save fails, the item is a saved answer on the page of the press also. The buttons of the press stay away until the server refuses it.
+The page that sends the press shows its usual result until a save fails.
+After a reload, the item shows whether the browser still sends the answer or the server holds it.
+If the save fails, the item shows the cause in each window that knows the press.
 This applies to these presses, under each filter:
 
-- Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
+- Go, No, Works, Not fixed, Retry, Mark read, Close, Park and Unpark
 - Tell, Ask, the answer to a question and **Later**
 - **Start now**, **Schedule**, the end of a schedule and **Clear**
+- **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a plan approval, a sequence change and **Send words**
+- A mockup choice, the removal of a picture, and a change of the title, the description or a tag
+- Works, Does not work, Mark read and the feedback on a linked change
 
-A failed save of **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a mockup choice or a tag edit shows no such text.
+`waitingPress` in `waiting_presses.py` is the one place that reads a stored save as a press. A new List action shows the text without more code.
+An item with no message box shows the text at its status line.
+A move in the queue of the Org view shows the text only in the List view.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
+The browser stores each refusal before it gives the reason to the page.
+One reader in a window claims the requests and replies that share a hold.
+The browser marks pending requests when it clears that refusal. A late reply cannot restore it after a reload.
+A Studio frame that shows only an item reads the refusal when that item opens.
+If a picture row is absent, the List shows the reason for the refused deletion.
+If the sender closes before it gets the reply, the open List reads the refusal.
+When the page returns words to a draft, it removes the refusal. A newer draft keeps both texts if the submitted words are missing.
+A failed Undo of a title shows the reason without creating a draft.
+For other presses without an editor draft, the browser removes the refusal five seconds after the page gets the reply.
+If the page or frame closes sooner, the next List can show the reason again.
+Two open windows can each show the same refusal.
+A refused title or description keeps its own draft and reason through each reload.
+The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
+Each change in the editor updates that draft until nate saves again or cancels the edit.
+A closed item shows the reason and the draft on its status line.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
