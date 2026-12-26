@@ -407,6 +407,8 @@ Both verdicts stay available while a change waits for a reply.
 A verdict ends a pending showrunner check.
 An open question can still receive its reply after either verdict.
 **Works** closes the change and keeps the List item in its current state.
+A close of the List item saves **Works** on each linked change without a verdict.
+The log of that change names the closer: nate for a close in the Studio, or else the agent.
 **Does not work** keeps the change open and returns the List item to **Working**.
 The List shows a failed standalone Review verdict as an open change.
 A verdict preserves the linked change's image and other row fields.

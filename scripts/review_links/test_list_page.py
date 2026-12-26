@@ -1910,10 +1910,10 @@ class ListPageTests(ListPageFixture):
         record_verdicts, read_lock = change_review.record_close_verdicts, change_review.linked_answer_read_lock
         closes: list[Future[list_records.ListItem]] = []
 
-        def record_after_the_action_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+        def record_after_the_action_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
             owner_locked.set()
             self.assertTrue(action_waits.wait(TEST_HANG_GUARD_SECS))
-            record_verdicts(keeper, identity, reviews)
+            record_verdicts(keeper, identity, reviews, closer)
 
         @contextmanager
         def lock_for_the_action(root: Path) -> Generator[None]:
@@ -1945,6 +1945,7 @@ class ListPageTests(ListPageFixture):
         self.assertEqual({number: change_review.current_verdict(row).kind for number, row in rows.items()},
                          {"C5": change_review.ChangeVerdictKind.NONE}
                          | {f"C{number}": change_review.ChangeVerdictKind.WORKS for number in range(1, 5)})
+        self.assertEqual({review_events.decode(rows[f"C{number}"]["Review log"])[-1].who for number in range(1, 5)}, {"nate"})
         self.assertFalse(list_page.signed_tag_request(status.root, MORTY.id, shown.id)["change_read"])
 
     def test_studio_can_end_a_refusal_when_its_source_is_missing_or_moved(self) -> None:

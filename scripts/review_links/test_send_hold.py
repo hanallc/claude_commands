@@ -1312,6 +1312,35 @@ holds.result("f"*24, wait=10)
         self.assertEqual([(row["item"], row["state"]) for row in rows if row["request_id"] == first],
                          [("abc123def456", "stored"), ("abc123def456", "refused")])
 
+    def test_a_refusal_that_completes_after_the_log_read_is_not_the_last_send(self) -> None:
+        body = b"image=abc123def456&action="
+        read_log = save_log.sends
+        for status, kept in ((200, False), (409, False), (409, True)):
+            with self.subTest(status=status, kept=kept):
+                holds = Holds(self.folder / f"{status}-{kept}" / send_hold.HOLD_FOLDER, Replays())
+                self.addCleanup(holds.stop_if_idle)
+                with holds.direct("/images", {}, body + b"feedback", send_hold.new_hold_id()) as first:
+                    assert isinstance(first, send_hold.DirectSave)
+                    first.result = OK
+                second = send_hold.new_hold_id()
+                save = holds.direct("/images", {}, body + b"delete", second)
+                entered = save.__enter__()
+                assert isinstance(entered, send_hold.DirectSave)
+                action: send_hold.DirectSave = entered
+
+                def read_then_complete(folder: Path, items: frozenset[str]) -> list[str]:
+                    requests = read_log(folder, items)
+                    if action.result is HoldState.PENDING:
+                        action.result = HeldResponse(status, "text/plain", b"", kept=kept)
+                        _ = save.__exit__(None, None, None)
+                    return requests
+
+                with patch.object(save_log, "sends", read_then_complete):
+                    last = holds.last_other_send("/images", body + b"feedback", frozenset())
+                # A kept save is not applied, but its words are saved.
+                self.assertEqual(last, second if status == 200 or kept else "")
+                self.assertEqual(holds.last_other_send("/images", body + b"feedback", frozenset()), last)
+
     def test_a_read_error_keeps_the_original_request_for_retry(self) -> None:
         before = Holds(self.folder, Replays())
         self.assertTrue(before.stop_if_idle())

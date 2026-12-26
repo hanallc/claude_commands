@@ -820,15 +820,19 @@ class Holds:
     def last_other_send(self, path: str, body: bytes, items: frozenset[str]) -> str:
         """Name the latest save of these items that is not this same form. An unread log makes the form a new send."""
         digest = _digest(path, body)
+        named = (items | {save_log.target(path, body).item}) - {""}
         try:
-            for request in save_log.sends(self._folder.parent, (items | {save_log.target(path, body).item}) - {""}):
+            for request in save_log.sends(self._folder.parent, named):
                 with self._lock:
                     direct = self._direct.get(request)
-                if direct is not None and isinstance(direct.result, HeldResponse) and 400 <= direct.result.status < 500:
+                if (direct is not None and isinstance(direct.result, HeldResponse) and 400 <= direct.result.status < 500
+                        and not direct.result.kept):
                     # This refusal has no line in the log yet.
                     continue
                 saved = self._existing(request)
-                if isinstance(saved, NoHold) or saved.get("digest") != digest:
+                if ((isinstance(saved, NoHold) or saved.get("digest") != digest)
+                        # A refusal that completed after the first read has its line now.
+                        and request in save_log.sends(self._folder.parent, named)):
                     return request
         except OSError as error:
             print(f"review-links save log: {error}", file=sys.stderr)
