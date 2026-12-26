@@ -834,7 +834,8 @@ def _direct_test_work() -> str:
     arguments = sys.argv[1:]
     if script.endswith(".py") and os.path.basename(script) != "__main__.py":
         arguments.insert(0, script)
-    return " ".join(["direct test", *arguments])
+    work = " ".join(["direct test", *arguments])[:1000]
+    return "".join(character if character.isprintable() else "?" for character in work)
 
 
 def _record_direct_test_stop(seconds: int, work: str) -> None:
@@ -853,7 +854,10 @@ def _record_direct_test_stop(seconds: int, work: str) -> None:
         finally:
             _ = sys.path.pop(0)
     except Exception as error:
-        print(f"limit stop not recorded: {work}: {error}", file=sys.stderr)
+        from contextlib import suppress
+
+        with suppress(OSError, ValueError):
+            print(f"limit stop not recorded: {work}: {error}", file=sys.stderr)
 
 
 def _start_direct_test_watchdog(seconds: int) -> None:
@@ -895,7 +899,7 @@ def _watch_direct_test(seconds: int, work: str) -> None:
     if not readable:
         with suppress(ProcessLookupError):
             signal.pidfd_send_signal(0, signal.SIGKILL)
-        _record_direct_test_stop(seconds, work)
+            _record_direct_test_stop(seconds, work)
         print(_direct_test_limit_line(seconds), file=sys.stderr, flush=True)
 
 
@@ -935,8 +939,9 @@ def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
     unit = runtime_test_proof.direct_test_scope(token, _calling_agent())
     arguments = [sys.executable, "-ISB", os.path.realpath(__file__), str(pid), str(seconds), str(memory_max_bytes),
                  unit, _direct_test_work()]
-    environment = [f"{key}={os.environ[key]}" for key in ("HOME", "XDG_STATE_HOME", _TEST_RUN_FOLDER_ENV)
-                   if key in os.environ]
+    environment = [f"{key}={os.environ.get(key, '')}" for key in ("XDG_STATE_HOME", _TEST_RUN_FOLDER_ENV)]
+    if "HOME" in os.environ:
+        environment.append(f"HOME={os.environ['HOME']}")
     reader, writer = os.pipe()
     with os.fdopen(reader, encoding="utf-8") as ready, ExitStack() as close:
         _ = close.callback(os.close, writer)

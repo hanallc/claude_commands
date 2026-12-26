@@ -546,7 +546,7 @@ def report_watchdog(event: str, arguments: tuple[object, ...]) -> None:
     if event != "os.posix_spawn":
         return
     command = arguments[1]
-    if isinstance(command, list) and command[-2:] == ["watchdog", {str(CASE_LIMIT)!r}]:
+    if isinstance(command, list) and command[-3:-1] == ["watchdog", {str(CASE_LIMIT)!r}]:
         print("child watchdog started", flush=True)
 
 sys.addaudithook(report_watchdog)
@@ -858,7 +858,20 @@ unittest.TextTestRunner().run(Example("test_long"))
         self.assert_limit_before_fixture(result)
 
 
+    def test_direct_test_work_limits_long_arguments_and_replaces_surrogates(self) -> None:
+        with mock.patch.object(sys, "argv", ["test_case.py", "case\udcff" + "x" * 1500]):
+            work = startup._direct_test_work()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(work), 1000)
+        self.assertTrue(work.startswith("direct test test_case.py case?"))
+        self.assertTrue(work.isprintable())
+
     def test_observer_requests_scope_deadline_and_reports_timeout(self) -> None:
+        close = os.close
+
+        def close_real_descriptor(descriptor: int) -> None:
+            if descriptor != 12:
+                close(descriptor)
+
         output, errors = io.StringIO(), io.StringIO()
         with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.environment["XDG_STATE_HOME"]}),
               mock.patch.object(startup, "_CGROUP_ROOT", str(self.root)),
@@ -868,7 +881,7 @@ unittest.TextTestRunner().run(Example("test_long"))
               mock.patch("select.select", return_value=([], [], [])),
               mock.patch.object(startup, "_settle_direct_test_scope", return_value=True) as settle,
               mock.patch.object(os, "dup", return_value=12),
-              mock.patch.object(os, "close"),
+              mock.patch.object(os, "close", new=close_real_descriptor),
               contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
             startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31, FIXTURE_SCOPE, HANG_WORK)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (

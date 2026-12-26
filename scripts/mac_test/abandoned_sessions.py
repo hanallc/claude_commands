@@ -58,7 +58,8 @@ def _record_removal(path: Path, minutes: int) -> None:
         limit_stops.record(limit_stops.ConfigLimit("mac_test", "abandoned_session_minutes"), minutes,
                            f"abandoned compiler session {path}")
     except Exception as error:
-        print(f"limit stop not recorded: {path}: {error}", file=sys.stderr)
+        with suppress(OSError, ValueError):
+            print(f"limit stop not recorded: {path}: {error}", file=sys.stderr)
 
 
 def _remove_old_sessions(parent: build_folders.AuthorizedRemovalParent, depth: int, cutoff: float, minutes: int) -> int:
