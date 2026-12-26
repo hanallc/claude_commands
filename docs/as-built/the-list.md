@@ -1,7 +1,6 @@
 # The List
 
-With the `source` route, a new change has a C number and a row in the Markdown change list.
-With the `moved` route, a new change uses the item's L number.
+Each new change uses only the L number of its List item.
 The List saves the change text in the first report or in `later_reports`.
 The same key identifies its facts in `record_details`.
 
@@ -483,19 +482,14 @@ A saved reply link proves the order of a single question and answer when the tim
 A record without a verified message order stays in the archive if the writer cannot save the item.
 See the history move instructions in `review-links.md`.
 
-Staff, Studio and refusal cards use the List writer when they create a question.
-The question route determines the number.
-
-- On the `source` route, the item stores a Q number with the first message.
-  If the system cannot assign a Q number, the refusal command reports the error and stops.
-  The refusal stays pending. Retry the command after you correct the error.
-- On the `moved` route, a new question uses its List number (`L<number>`) for the registration, saved submissions and replies.
-  The writer does not use the Q sequence. Each old Q number still identifies its original question.
+Staff, Studio, refusal cards and the workflow scan use the List writer to create questions.
+Each new question uses its List number (`L<number>`) for registration, submissions and replies.
+The writer leaves the Q sequence unchanged. Each old Q number still identifies its original question.
 
 The owner index at `list-question-links/<owner>/<question number>` contains the store owner and filename.
-Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
-The same writer records replies there. Review gives no public List receipt while the keeper is absent.
-When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
+Review can record replies to existing questions in the recipient’s `unallocated-list` folder while the keeper is absent.
+Review gives no public List receipt while the keeper is absent.
+When the keeper returns, recovery publishes each conversation under one reserved List number and updates the old Q number link.
 A retry keeps public messages and adds missing private messages.
 If two copies disagree on a message, recovery reports the conflict and keeps both copies.
 A registration with an invalid value does not stop recovery of other questions.
@@ -530,9 +524,7 @@ For both directions, Studio shows each question and answer once in the card or l
 If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
 
 `investigation.py file` files an Investigation on the List.
-The route for investigations selects the number for the command and the New item forms.
-With `source`, the investigation has an `I<n>` number and a separate List item.
-With `moved`, the List item is the record. The command prints only `L<n>`.
+The List item is the investigation record. The command prints only `L<n>`.
 The forms for an Investigation, Bug, Enhancement, Feature and Task use the same rule.
 The report key is `investigation/<owner>/L<n>`.
 The optional `record_details` header stores a JSON object by record key.
@@ -803,8 +795,7 @@ No command changes these settings in this release.
   The owner receives the message. A closed item stays closed.
   For a closed record without an item, the server files a New item and sends it to the usual recipient.
   The reply links to the item. A repeat with the same request ID saves and sends nothing twice.
-- On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
-- On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
+- A draft, a form proposal, a style decision or an improvement gets only an L number.
   The List stores a new proposal under `proposal/<owner>/L<n>`. A moved file keeps its original key.
   With the new model, a draft from an agent and a form from nate make a Proposal.
   A style decision and an improvement make an Enhancement. The agent is the requester of its own record.
@@ -817,8 +808,7 @@ No command changes these settings in this release.
   The move adds missing reports and replaces earlier text on open items. Closed items keep earlier reports.
   The check compares the item fields, queue places, file checksums and old links, including keys without files.
   The source route stays active until `family_move.py release proposals`. Before release, `list_stop.py recover` restores the backup.
-- On `source`, a new efficiency candidate gets its E number from its line in the ledger.
-  On `moved`, a new candidate gets only an L number. It keeps the `efficiency` tag.
+- A new efficiency candidate gets only an L number. It keeps the `efficiency` tag.
   The new model gives it the type Enhancement and names the agent as requester. The old model gives it the type Proposal.
   The nightly command prints the L number and title. An old E number or key selects the same item.
   The command reads the queue from the items. The queue keeps the gain order and the pin.
