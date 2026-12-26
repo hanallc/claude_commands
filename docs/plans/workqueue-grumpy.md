@@ -336,7 +336,7 @@ The question family has a row in `FAMILY_MOVES`. It covers each `issues/question
 
 **Gotchas:** Some old files have times with no zone. The tool uses the open time of the item, then the zone of the first log entry, then a saved time with the same clock reading. Without these, the time stays unrecorded. The proof log has planned FAIL lines; the exit code gives the result.
 
-### Phase 14 — The investigations move  · status: todo
+### Phase 14 — The investigations move  · status: done
 
 **Depends on:** Phase 13 and the release of the questions
 
@@ -371,7 +371,7 @@ The question family has a row in `FAMILY_MOVES`. It covers each `issues/question
 
 **Acceptance gate:** The proof for this family exits 0 on a fresh sealed copy, with an interrupted move and a restore. Each old link opens its item. Each action works from Studio on the copy. The full test passes. A completed request keeps its result across the move and the restore, and a partial request sends only its missing message.
 
-### Phase 15 — The proposals move  · status: todo
+### Phase 15 — The proposals move  · status: done
 
 **Owner:** bashful (14D and 14E as one work), not grumpy (workqueue, Dec 22). grumpy changes `serve.py` and `review_actions.py` for it on request.
 
@@ -406,7 +406,7 @@ The question family has a row in `FAMILY_MOVES`. It covers each `issues/question
 
 **Acceptance gate:** The proof for this family exits 0 on a fresh sealed copy, with an interrupted move and a restore. Each study button works on a moved proposal on the copy. The full test passes. A completed request keeps its result across the move and the restore, and a partial request sends only its missing message.
 
-### Phase 16 — The efficiency lines move  · status: todo
+### Phase 16 — The efficiency lines move  · status: done
 
 **Owner:** bashful (14D and 14E as one work), not grumpy (workqueue, Dec 22). grumpy changes `serve.py` and `review_actions.py` for it on request.
 
@@ -441,7 +441,7 @@ The question family has a row in `FAMILY_MOVES`. It covers each `issues/question
 
 **Acceptance gate:** The proof for this family exits 0 on a fresh sealed copy, with an interrupted move and a restore. The four lines answer 404. The full test passes. A completed request keeps its result across the move and the restore, and a partial request sends only its missing message.
 
-### Phase 17 — The changes move  · status: todo
+### Phase 17 — The changes move  · status: done
 
 **Owner:** dopey (14F), not grumpy (workqueue, Dec 22). grumpy changes `serve.py` and `review_actions.py` for it on request.
 
