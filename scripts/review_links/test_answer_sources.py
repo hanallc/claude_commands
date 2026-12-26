@@ -45,7 +45,7 @@ from scripts.review_links import list_question_delivery, prove_list_conversation
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
-    page_frame, reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
+    page_frame, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.review_events import ReviewLog, decode, encode, rows
 
@@ -192,6 +192,28 @@ class AnswerSourceTests(unittest.TestCase):
                          (answer_sources.Direction.ANSWER_TO_NATE, SECOND_ASK,
                           answer_sources.ExchangeAnswer("Ten minutes.", SECOND_REPLY, answer_sources.AnswerRead.UNREAD)))
         self.assertEqual(original.direction, answer_sources.Direction.QUESTION_TO_NATE)
+
+    def test_question_filing_keeps_the_review_source(self) -> None:
+        list_settings.write_model(list_records.folder(KEEPER.id), list_settings.Model.NEW)
+        for number, source in enumerate((list_records.PAGE_SOURCE, "nate via New item"), 1):
+            with self.subTest(source=source):
+                submission = origin(f"r6-{str(number) * 32}-question-{OWNER.id}")
+                if source != list_records.PAGE_SOURCE:
+                    folder = review_submissions.image_folder(submission).parent
+                    folder.mkdir(parents=True)
+                    _ = (folder / "list-filing.json").write_text(json.dumps({
+                        "keeper": KEEPER.id, "owner": OWNER.id, "producer": OWNER.id, "unit": "", "source": source,
+                    }))
+                path = the_list.allocate_question(OWNER.id, MEMBERS)
+                record = update_registration.QuestionRecord(path, OWNER.id, OWNER.id, {
+                    "since": FILED, "text": "Choose a plan", "question": "Which plan?", "review_id": f"Q{number}",
+                    "asked_by": OWNER.id, "review_submission": new_item_dialog.stored_submission(submission),
+                    "followup": {"text": "Which plan?", "sent": FILED},
+                }, "open")
+                answer_sources.create_question(record, MEMBERS)
+                item = list_records.load_question_item(path)
+                self.assertEqual([entry.source for entry in item.log if isinstance(entry.what, list_records.FieldChange)],
+                                 [source, list_records.PAGE_SOURCE])
 
     def test_sent_question_keeps_all_replies_even_while_a_followup_waits(self) -> None:
         log = (ReviewLog(FIRST_REPLY, OWNER.id, "Answer: The first answer."),
@@ -4513,13 +4535,12 @@ class AnswerSourceTests(unittest.TestCase):
         submission = origin(f"r1-{'0' * 32}-{kind}-{OWNER.id}")
         report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.",
                                     submission=submission)
-        proof = reply_tokens.mint()
-        _ = investigation.review_action(OWNER.id, report.id, "question", "How long?", new_reply_proof=proof)
+        _ = investigation.review_action(OWNER.id, report.id, "question", "How long?", next_wait=reply_proofs.new_reply_wait())
         path = investigation.folder(OWNER.id) / (report.id + ".md")
         key = new_item_dialog.read_submission_key(new_item_dialog.submission_key(
             kind, OWNER.id, report.id, submission.request_id))
         with patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given):
-            self.assertTrue(investigation.answer_submission(path, key, "Ten minutes.", reply_tokens.derive(proof), owner=OWNER.id))
+            self.assertTrue(investigation.answer_submission(path, key, "Ten minutes.", OWNER.id, owner=OWNER.id))
         self.assertEqual(self.migrate(apply=True)[0], 0)
         row, = the_list.records(KEEPER.id)
         self.assertEqual(self.saved_pairs(row), {"How long?": "Ten minutes."})

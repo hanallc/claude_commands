@@ -15,6 +15,7 @@ from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, current_thread
@@ -347,7 +348,9 @@ class ItemWrites(ListPageFixture):
         entry = the_list._projection_path(records.folder(MORTY.id), self.identity)  # pyright: ignore[reportPrivateUsage]
         current = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
         shown = {name: value for name, value in cast(dict[str, str], current["studio_fields"]).items() if name != "record_details"}
-        older = zlib.compress(json.dumps({**current, "version": 13, "studio_fields": shown}).encode())
+        self.assertIn("record_details", cast(dict[str, str], current["studio_fields"]))
+        # Version 13 is the last one that can have no record_details.
+        rows = {13: {**current, "version": 13, "studio_fields": shown}, 14: {**current, "version": 14}}
 
         def leave() -> None:
             """A page can read the List before the refresh."""
@@ -357,9 +360,9 @@ class ItemWrites(ListPageFixture):
             saved = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
             self.assertEqual(saved["version"], version)
 
-        for prepare in (leave, refresh):
-            with self.subTest(prepare=prepare.__name__):
-                _ = entry.write_bytes(older)
+        for (older, saved_row), prepare in product(rows.items(), (leave, refresh)):
+            with self.subTest(older=older, prepare=prepare.__name__):
+                _ = entry.write_bytes(zlib.compress(json.dumps(saved_row).encode()))
                 self.clear_list_memory()
                 (self.root / "state/counts/list-links.json").unlink(missing_ok=True)
                 prepare()

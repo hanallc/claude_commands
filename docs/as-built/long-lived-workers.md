@@ -281,6 +281,7 @@ Other answers include the saved completion ID in the DONE instruction.
 A retry for the same request sends no input.
 A transport error keeps the submission pending if input could have reached the pane.
 The transcript must show acceptance and a new question or an ended turn before the next answer.
+When one Claude paste tag encloses the entire message, the worker compares the text inside the tag with the expected answer or prompt.
 The normal hook handles DONE for the same pass.
 If the reply ends with a different DONE ID, the no DONE notice names both IDs.
 The pass stays active and the pane stays open until the reply contains the matching DONE.
@@ -1277,7 +1278,9 @@ A delivered STOPPED notice permits retirement if no verified late reply exists.
 The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
 The next assign in the same run and phase resumes that thread in a new pane. New work starts an empty thread.
-An account move resumes an open or stopped worker in its same pane and closes no pane.
+An account move closes the pane of an idle worker after the close check.
+A move resumes any other open worker, and a stopped worker with an active dispatch, in the same pane.
+A paused or exited worker stays stopped, and the move saves its account.
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
 The helper starts in `/` so the retirement check sees no helper in the unit worktree.
 The pane shell keeps its working directory.

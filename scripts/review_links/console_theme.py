@@ -84,7 +84,20 @@ def scoped_tokens(scope: str) -> str:
     return palette(_LIGHT, _DARK, _CONTRAST, scheme=True, scope=scope)
 
 
-TOKENS = scoped_tokens("") + _CONTRAST_RULES
+# Scale lightness and chroma together to keep the hue in the sRGB gamut.
+_STAFF_INK = """
+[style*="--producer-label-color"] th[data-list-producer] button,
+[style*="--producer-label-color"] .list-row td[data-label="Producer"]::before,
+.staff-name,:is(.org-name,.org-by,.org-queue-head>b,select[name=assignee] option,option[data-showrunner])[style]{
+ --staff-source:var(--staff-color,currentColor);
+ --staff-ink:light-dark(oklch(from var(--staff-source) min(l,0.44) calc(c * 0.44 / max(l,0.44)) h),var(--staff-source));
+ -webkit-text-fill-color:var(--staff-ink)}
+option[data-showrunner][style]{color:var(--staff-ink)}
+th[data-list-producer] [data-sort-mark],
+.record-filter-row button[aria-pressed=true] .staff-name{-webkit-text-fill-color:currentColor}
+"""
+
+TOKENS = scoped_tokens("") + _CONTRAST_RULES + _STAFF_INK
 QUOTA_TOKENS = palette(_LIGHT_QUOTA, _DARK_QUOTA, _CONTRAST_QUOTA)
 TOOLTIP_STYLE = palette("--tooltip-bg:#192339;--tooltip-ink:#fff",
                         "--tooltip-bg:#e4eaf4;--tooltip-ink:#10151e",

@@ -61,6 +61,9 @@ class ReadTests(unittest.TestCase):
     def setUp(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(home), "SHOWRUNNER_STATE_DIR": str(home / "state")}))
+        docs = home / "docs"
+        docs.mkdir()
+        _ = self.enterContext(mock.patch.object(scratch_references, "DOCS", docs))
         self.vault = home / "rust/hanadocs"
         (self.vault / "issues").mkdir(parents=True)
         self.items = record_store.list_root() / KEEPER / "list"
@@ -80,6 +83,21 @@ class ReadTests(unittest.TestCase):
                   mock.patch.dict(scratch_references.read_files, clear=True)):
                 _ = note.write_text(" " * (100 - cut) + path + " " * cut)
                 self.assertEqual(self.reason(), f"a note names a path in this folder: {note}")
+
+    def test_astra_names_in_notes_and_items(self) -> None:
+        note = self.vault / "review.md"
+        item = self.items / "L1.md"
+        legacy = "20261111T110829Z-2404584"
+        _ = note.write_text(f"/{SESSION}/log and /tmp/claude/astra/behavior-a1_bc234/review.md and {legacy}")
+        _ = item.write_text('---\nid: "L1"\n---\n\nSee consultation-q_31abcd.\n')
+        doc = scratch_references.DOCS / "guide.md"
+        _ = doc.write_text(rf"/{OTHER}/log BEHAVIOR-A1\_bC235 behavior\-a1\_bc236 behavior-behavior-abc12345 {legacy.lower()[:-1]}1")
+        found = scratch_references.read()
+        self.assertEqual(found.keep_reason(OTHER), "")
+        for name, source in ((SESSION, note), (legacy, note), ("behavior-a1_bc234", note), ("consultation-q_31abcd", item),
+                             ("behavior-a1_bc235", doc), ("behavior-a1_bc236", doc),
+                             ("behavior-abc12345", doc), (legacy[:-1] + "1", doc)):
+            self.assertIn(str(source), found.keep_reason(name))
 
     def test_a_file_that_cannot_be_read_keeps_each_folder(self) -> None:
         damaged = self.items / "L1.md"

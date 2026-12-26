@@ -629,7 +629,8 @@ def listing_row(row: staff.StaffRow) -> staff.StaffRow:
     """Use the local host name and the SSH alias for the peer."""
     if isinstance(row.worktree, staff.PresentWorktree) and development_roles.base_kind(row.kind) != "producer":
         row = replace(row, worktree=replace(row.worktree, machine=staff_machine(row.worktree.machine)))
-    if row.kind == "showrunner" and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
+    if (development_roles.base_kind(row.kind) == "showrunner"
+            and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))):
         row = replace(row, doc=replace(row.doc, machine=staff_machine(row.doc.machine)))
     return row
 
@@ -647,7 +648,7 @@ def remote_holds(machine: str, repository: Path, origin: Origin, snapshot: staff
             if tree.machine != machine:
                 raise Refused(f"machine {tree.machine} has no configured connection")
             units.append((row.name, str(tree.path), kind == "unit"))
-    documents = [row.to_json() for row in snapshot.find(kind="showrunner")
+    documents = [row.to_json() for row in production_doc.showrunners_with_production_documents(snapshot)
                  if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and row.doc.machine == machine]
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(REMOTE_BRANCHES)],
@@ -667,7 +668,7 @@ def list_protections(repository: Path, origin: Origin) -> dict[str, str]:
     snapshot = replace(snapshot, rows=tuple(listing_row(row) for row in snapshot.rows))
     machine = remote.other_machine()
     reasons: dict[str, str] = {}
-    for row in snapshot.find(kind="showrunner"):
+    for row in production_doc.showrunners_with_production_documents(snapshot):
         if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) or row.doc.machine == machine:
             continue
         result = production_doc._registered_branch_protection(row)  # pyright: ignore[reportPrivateUsage]

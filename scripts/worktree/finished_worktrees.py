@@ -33,11 +33,11 @@ def belongs_to_unit(path: Path, unit_folder: Path, unit: str, snapshot: staff.St
     if isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
         return record.layout.unit == unit
     owner = snapshot.owner_of(record.owner)
-    if owner is not None and owner.kind == "unit":
+    if owner is not None and base_kind(owner.kind) == "unit":
         return owner.name == unit
     if record.owner == unit:
         return True
-    if any(row.kind == "unit" and row.name == record.owner for row in snapshot.rows):
+    if any(base_kind(row.kind) == "unit" and row.name == record.owner for row in snapshot.rows):
         return False
     return path.parent == unit_folder
 

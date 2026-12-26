@@ -95,10 +95,9 @@ Rules for the five runs, in this row and in row 1B:
    Start it again when rule 3 permits it. Before a second start of a part, move its old report folder away, as in step 3.
 5. Look for a waiting notice two times for each part: directly before its start and about 3 minutes after it.
 
-Set the two values of this row:
+Set the report folder of this row:
 
 ```sh
-STAGE=1A
 OUT="$REPORT/validation"
 ```
 
@@ -127,17 +126,25 @@ Step 2. Start the part:
 
 ```sh
 # Director, check this command on today's main before the stop.
-mkdir -p "$RUN/tmp/$STAGE/$PART"
-scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --parent "$RUN/tmp/$STAGE/$PART" --report "$OUT/$PART" --part "$PART"
+scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --report "$OUT/$PART" --part "$PART"
 ```
 
 Step 3. About 3 minutes after the start, look in the copy of the part. A notice can come between the first look and the copy:
 
 ```sh
-scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$RUN/tmp/$STAGE/$PART"
+# Give the run ID that step 2 printed.
+RUN_ID=
+COPIES=$(jq -r 'select(.temp_root) | "\(.temp_root)/\(.temp_name)/tmp"' "$RUN/detached_runs/$RUN_ID.json")
+echo "copies: $COPIES"
+```
+
+If the line shows no folder, the part ended. Its copy is removed, so this step cannot check it: go to step 4.
+
+```sh
+scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$COPIES"
 echo "$PART notices rc=$?"
-grep -H . "$RUN/tmp/$STAGE/$PART"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
-for F in "$RUN/tmp/$STAGE/$PART"/list-copy-*; do
+grep -H . "$COPIES"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
+for F in "$COPIES"/list-copy-*; do
   echo "$PART $(date -Iseconds -d "$(stat -c %w "$F")")"
 done
 ```
@@ -297,10 +304,9 @@ git rev-parse HEAD
 printf '%s\n' "$R"
 ```
 
-Stop if the three commits are not the same. Set the two values of this row:
+Stop if the three commits are not the same. Set the report folder of this row:
 
 ```sh
-STAGE=1B
 OUT="$REPORT/validation-R"
 ```
 

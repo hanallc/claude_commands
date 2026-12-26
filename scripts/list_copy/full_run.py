@@ -52,7 +52,7 @@ from scripts.production.list_records import (
 )
 from scripts.review_links import page_frame
 
-type View = Callable[[Page], AbstractContextManager[None]]
+type View = Callable[[Page], AbstractContextManager[str]]
 
 PROGRAM = "scripts/list_copy/full_run.py"
 MAPPING = INSTALLED / "scripts/production/owner_mapping.py"
@@ -381,33 +381,35 @@ def captured(action: Callable[[], int]) -> tuple[int, str]:
 
 
 @contextmanager
-def studio_view(page: Page) -> Generator[None]:
+def studio_view(page: Page) -> Generator[str]:
     with page.open(""):
         page.wait("Studio does not show.", "return !document.querySelector('[data-studio-old]')"
                   + " && !!document.querySelector('[data-studio-view-button]');")
-        yield
+        yield "body"
 
 
 def item_view(item: Item) -> View:
     @contextmanager
-    def view(page: Page) -> Generator[None]:
+    def view(page: Page) -> Generator[str]:
         record = item.record
         index = validation.last_shown_entry(item.keeper, record)
+        selector = f'[data-list-item][data-key="{item.key}"]'
         with page.open(page_frame.list_item_fragment(item.keeper, record.number)):
             page.wait(f"The page does not show the saved {item.identity}.", validation.CURRENT_ITEM,
-                      f'[data-list-item][data-key="{item.key}"]', index, record.log[index].time.isoformat(), "")
-            yield
+                      selector, index, record.log[index].time.isoformat(), "")
+            yield selector
     return view
 
 
 def queue_view(owner: staff.StaffId) -> View:
     @contextmanager
-    def view(page: Page) -> Generator[None]:
+    def view(page: Page) -> Generator[str]:
         with page.open(""):
             page.press('[data-studio-view-button="org-chart"]')
             page.press(f'[data-org-person="{owner}"]')
-            page.wait("The queue does not show.", "return !!document.querySelector('[data-org-row]');")
-            yield
+            selector = f'[data-org-owner="{owner}"]'
+            page.wait("The queue does not show.", "return !!document.querySelector(arguments[0]);", selector)
+            yield selector
     return view
 
 
@@ -432,8 +434,8 @@ class Camera:
                 self.page = Page(browser, self.server)
             # Studio serves a kept render to a navigation. This request makes a current one. It can be slow on a busy machine.
             _ = self.server.page("/console/studio.html", manifest.wait_seconds())
-            with view(self.page):
-                self.page.picture(name)
+            with view(self.page) as selector:
+                self.page.picture_of(name, selector)
         except Exception:
             self.close()
             raise

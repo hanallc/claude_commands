@@ -6,7 +6,11 @@ The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`
 
 ## The copy
 
-`box.fresh_copy(settings)` makes the copy and removes it at the end of the block.
+`box.fresh_copy(settings)` makes the copy in `TMPDIR` and removes it at the end of the block.
+Start each long run through `detached_runs.py start`. Its `TMPDIR` belongs to that run.
+The end step of the run then removes the copy that a hard stop or the memory limit left.
+After a machine restart, the next recovery of detached runs removes it.
+That recovery reads the folder of each open run and of each staff member. Use no other `--session-dir`.
 Each `store.<name>` row selects a file or folder.
 The run copies private stores into `root`. The folder `work` holds the outbox and the results.
 For each store in `shared_copy.stores`, the run makes empty write and work folders in `layers`.
@@ -37,7 +41,7 @@ A new run waits until removal ends. A failed copy removes its own unfinished bas
 A stop signal ends the run through its normal exit. The run removes its copy and releases its base.
 A stop that comes during the removal takes effect after the removal ends.
 A stop through the run record gives the run `stop_grace_seconds` from `shutdown.conf`.
-A longer removal is killed. It leaves a part of the base or of the copy.
+A longer removal is killed. It leaves a part of the base. The end step of the run removes the rest of the copy.
 A killed program can leave a base without a holder.
 The tool reports the path and size of each such base. It never uses or removes that base.
 The tool reports the path of an unreadable record and skips that base.
@@ -61,7 +65,7 @@ The copy reads its private staff file once. It includes each local showrunner's 
 Paused and exited showrunners count. The copy skips producer folders and documents on other machines.
 It skips documents that another store holds. A missing document or a nested store stops the copy.
 The proof checks the real document paths for the marker of the run.
-The copy leaves out each credential and the reply key. The server of the copy makes its own key.
+The copy leaves out each credential and an old reply key file.
 Each `checkout.<name>` row names one main Git checkout.
 Before the box starts, `production_merge_git` reads the **Merge checkout** field and the real Git branch.
 The box creates each empty main checkout and adds each distinct merge worktree once on its branch.
@@ -219,8 +223,10 @@ A missing result does not change the exit code. Read the page to see if the run 
 
 ## Validate the List
 
-1. Run `./scripts/lib/py scripts/list_copy/list_copy.py validate --report <folder>` from a worktree.
-2. Read `<folder>/report.json`.
+1. Run each part in its own detached run, from a worktree. Give each part its own report folder.
+   The command is `./scripts/lib/py scripts/list_copy/list_copy.py validate --part <part> --report <folder>`.
+   A detached run has a memory limit of 8 GiB, and the four parts together need more.
+2. Read `<folder>/report.json` of each part.
 3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
 
 The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.

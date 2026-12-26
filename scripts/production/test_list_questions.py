@@ -14,6 +14,7 @@ from typing import override
 from unittest.mock import patch
 from uuid import uuid4
 
+from scripts.lib import file_lock
 from scripts.production import list_exchange, list_questions, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production import list_records as r
 from scripts.production.staff_rows_test_support import RUNNER
@@ -82,6 +83,7 @@ class NativeQuestionTests(unittest.TestCase):
                 item, = (row for row in the_list.records(keeper)
                          if row.native_question == r.NativeQuestionItem(r.QuestionItemKind.TO_NATE, key))
                 self.assertEqual((item.state, item.marks), (r.ItemState.WORKING, {r.ItemMark.NEEDS_ME}))
+                self.assertEqual([entry.source for entry in item.log], [sources.ASKER.id] * 3)
                 self.assertIs(r.shown_step(item), r.NoStep.ABSENT)
                 self.assertEqual(the_list.late_reason(item, START), "")
                 with self.assertRaisesRegex(r.ListError, "You cannot set a question's state directly"):
@@ -119,6 +121,7 @@ class NativeQuestionTests(unittest.TestCase):
         retry = replace(prompt, exchange_id="refusal:2", answer=list_exchange.QuestionWithoutAnswer.OPEN)
         reopened = file(prompt, retry)
         self.assertEqual((reopened.state, reopened.marks), (r.ItemState.WORKING, {r.ItemMark.NEEDS_ME}))
+        self.assertEqual([entry.source for entry in reopened.log[-2:]], [sources.ASKER.id] * 2)
         ask = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "How long?", sources.SECOND_ASK, list_exchange.Nate.USER,
             sources.ASKER.id, list_exchange.QuestionWithoutAnswer.OPEN)
@@ -135,10 +138,27 @@ class NativeQuestionTests(unittest.TestCase):
         pending = update_registration.QuestionRecord(private.path("L1"), sources.OWNER.id, sources.ASKER.id,
             {"text": "Select a runner", "question": "Which runner?", "since": sources.FILED,
              "asked_by": sources.ASKER.id, "review_id": "Q1"}, "open")
+        public = replace(pending, path=the_list.allocate_question(sources.ASKER.id, members),
+                         item={**pending.item, "review_id": "Q2"})
+        answer_sources.create_question(public, members)
         answer_sources.create_question(pending, members)
         original = r.load_question_item(pending.path)
         self.assertIs(original.state, r.ItemState.WORKING)
         the_list.allocate_saved_question(pending, members)
+        allocated, = (row for row in the_list.records(keeper) if row.native_question == original.native_question)
+        offline = staff.StaffSnapshot((replace(sources.ASKER, name="nate via Studio"), sources.OWNER))
+        delayed = replace(pending, path=private.path("L2"), item={**pending.item, "review_id": "Q3"})
+        answer_sources.create_question(delayed, offline)
+        waiting = r.load_question_item(delayed.path)
+        self.assertIs(waiting.state, r.ItemState.NEW)
+        the_list.allocate_saved_question(delayed, members)
+        published, = (row for row in the_list.records(keeper) if row.native_question == waiting.native_question)
+        self.assertIs(published.state, r.ItemState.WORKING)
+        saved = r.load_question_item(public.path)
+        for stage, question in (("public", saved), ("private", original), ("allocated", allocated),
+                                ("published", published)):
+            with self.subTest(stage=stage):
+                self.assertEqual([entry.source for entry in question.log], [sources.ASKER.id] * 3)
         # Restore the private copy as if the link write stopped after the public save.
         conversation = original.conversation
         assert conversation is not None
@@ -184,8 +204,11 @@ class QuestionTests(unittest.TestCase):
         changed = the_list.withdraw_question(*key, RUNNER, first.question_id, "I found the page.")
         self.assertIn(mark, changed.marks)
         self.assertEqual(changed.unread_since, START)
-        with self.assertRaises(the_list.ActionChanged):
-            _ = the_list.answer_question(*key, first.question_id, r.WordsOnly.ANSWER, "Home", "late")
+        for question_id, reason in ((first.question_id, f"This question on {item.id} is no longer open."),
+                                    ("W4", f"{item.id} does not have this question.")):
+            with self.assertRaises(the_list.ActionChanged) as error:
+                _ = the_list.answer_question(*key, question_id, r.WordsOnly.ANSWER, "Home", "late")
+            self.assertEqual(str(error.exception), reason)
         list_settings.write_model(self.store.folder(), list_settings.Model.OLD)
         changed = the_list.answer_question(*key, second.question_id, r.WordsOnly.ANSWER, "Home", "reply")
         self.assertNotIn(mark, changed.marks)
@@ -327,14 +350,34 @@ done_when_length: "0"
         self.assertEqual(self.store.path(item.id).read_bytes(), before)
 
     def test_interrupted_answer(self) -> None:
-        from scripts.review_links import list_page
+        from scripts.production import update_registration
+        from scripts.review_links import answer_sources, list_page
 
         write = record_store.NumberedRecords.write
         choices = (r.FoundWorkAnswer.START, r.FoundWorkAnswer.QUEUE)
-        routes = ("owner", "withdraw", "close", "same", "different", "restart")
+        registrations = ("registered-answer", "registered-close")
+        routes = ("closing-reply", *registrations, "owner", "withdraw", "close", "same", "different", "restart", "locked-message")
         for choice, child_saved, route in product(choices, (False, True), routes):
             with self.subTest(choice=choice, child_saved=child_saved, route=route):
-                identity = self.fixture.add().id
+                if route in registrations or route == "closing-reply":
+                    members = staff.snapshot()
+                    path = the_list.allocate_question(RUNNER.id, members)
+                    fields = update_registration.OutstandingItem(
+                        since=START.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch",
+                        asked_by=RUNNER.id, question="Which switch?")
+                    record = update_registration.QuestionRecord(path, KEEPER, RUNNER.id, fields, "open")
+                    answer_sources.create_question(record, members)
+                    identity = path.stem
+                    self.assertIs(r.load(KEEPER, identity).state, r.ItemState.WORKING)
+                    if route == "closing-reply":
+                        the_list.save_question_registration(replace(
+                            record, status="closed", closing_action="answer", answer_words="Use the blue switch."))
+                        _ = the_list.reopen(KEEPER, identity, source="nate")
+                        _ = the_list.save_message(
+                            KEEPER, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                            words="Did it work?", request="followup", recipient=RUNNER.id)
+                else:
+                    identity = self.fixture.add().id
                 key = KEEPER, identity
                 q = the_list.found_work(*key, RUNNER, WORK, request="ask")
                 before = set(self.store.folder().glob("L*.md"))
@@ -349,7 +392,38 @@ done_when_length: "0"
                     _ = the_list.answer_question(*key, q.question_id, choice, "Use Studio.", "original")
                 self.assertEqual(len(set(self.store.folder().glob("L*.md"))), len(before) + int(child_saved))
                 refusal_text = ""
-                if route == "owner":
+                if route in registrations:
+                    registered = update_registration.read_question_record(self.store.path(identity))
+                    outstanding = update_registration.outstanding_path_for_owner(registered.owner)
+                    closing = replace(registered, status="closed", closing_action="answer",
+                                      answer_words="Use the blue switch." if route == "registered-answer" else "")
+                    original = registered.path.read_bytes()
+                    pending = claim.read_bytes()
+                    with (file_lock.wait_limit(1), update_registration.outstanding_lock(outstanding),
+                          self.assertRaisesRegex(r.ListError, "Retry the change after the saved answer")):
+                        the_list.save_question_registration(closing)
+                    self.assertEqual(registered.path.read_bytes(), original)
+                    self.assertEqual(claim.read_bytes(), pending)
+                    the_list.recover_found_answers()
+                    with file_lock.wait_limit(1), update_registration.outstanding_lock(outstanding):
+                        the_list.save_question_registration(closing)
+                    self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
+                elif route == "closing-reply":
+                    original = self.store.path(identity).read_bytes()
+                    pending = claim.read_bytes()
+                    question, = the_list.ListQuestionStore(KEEPER).questions(identity)
+                    reply = ("answer", identity, "--question", question.question_id, "--text", "It worked.")
+                    with file_lock.wait_limit(1):
+                        code, _, error = self.fixture.command(*reply)
+                    self.assertEqual(code, 1)
+                    self.assertIn("Retry the change after the saved answer", error)
+                    self.assertEqual(self.store.path(identity).read_bytes(), original)
+                    self.assertEqual(claim.read_bytes(), pending)
+                    the_list.recover_found_answers()
+                    with file_lock.wait_limit(1):
+                        self.assertEqual(self.fixture.command(*reply), (0, f"answered {identity}\n", ""))
+                    self.assertIs(r.load(*key).state, r.ItemState.CLOSED)
+                elif route == "owner":
                     self.assertTrue(the_list.move_owner(*key, RUNNER.id, BOB.id, source="nate"))
                     self.assertEqual(r.load(*key).owner, BOB.id)
                 elif route == "close":
@@ -360,6 +434,19 @@ done_when_length: "0"
                     args = *key, q.question_id, choice, "", "repeat"
                     saved = the_list.answer_question(*args)
                     self.assertEqual(the_list.answer_question(*args), saved)
+                elif route == "locked-message":
+                    pending = claim.read_bytes()
+                    with file_lock.wait_limit(1), the_list.locked_store(KEEPER) as locked:
+                        saved_message = the_list.save_message(
+                            *key, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                            words="Which link?", request="link", recipient=RUNNER.id, locked_store=locked)
+                    assert saved_message is not None
+                    current = r.load(*key)
+                    assert current.conversation is not None
+                    self.assertIn(saved_message.message, current.conversation.messages)
+                    self.assertEqual(current.agent_questions, (q,))
+                    self.assertEqual(claim.read_bytes(), pending)
+                    the_list.recover_found_answers()
                 elif route == "restart":
                     deliveries: list[list_page.ListFeedbackDelivery] = []
                     broken = claim.with_name(".found-work-L999-W1")
@@ -383,7 +470,9 @@ done_when_length: "0"
                 if route in ("different", "withdraw"):
                     self.assertIn(f"See {child.id}.", refusal_text)
                     if route == "withdraw":
-                        self.assertIn("is no longer open", refusal_text)
+                        self.assertEqual(refusal_text, f"This question on {identity} is no longer open. See {child.id}.")
+                    else:
+                        self.assertEqual(refusal_text, f"This question already has an answer. See {child.id}.")
                 parent = r.load(*key)
                 status = parent.agent_questions[0].status
                 assert isinstance(status, r.AgentQuestionAnswer)

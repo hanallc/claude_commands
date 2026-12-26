@@ -1,6 +1,7 @@
 """Check the shared copies and the private changes of each run."""
 
 import io
+import os
 import shutil
 import signal
 import subprocess
@@ -19,7 +20,7 @@ from unittest.mock import patch
 
 from scripts.lib import cancellation
 from scripts.lib.file_lock import LockResult, exclusive
-from scripts.list_copy import base, box, list_copy, manifest, proof
+from scripts.list_copy import base, box, list_copy, list_copy_test_support, manifest, proof
 
 
 class BaseTests(unittest.TestCase):
@@ -186,26 +187,16 @@ with base.acquire(manifest.BaseSettings(Path(sys.argv[2]), 1, (store,)), box.cop
 
     @unittest.skipUnless(shutil.which("bwrap"), "this machine has no bwrap")
     def test_stopped_run_removes_its_copy_and_its_base(self) -> None:
-        child = """
-import sys
-from functools import partial
-from pathlib import Path
-from unittest.mock import patch
-from scripts.list_copy import box, list_copy, manifest
-store = manifest.Store("example", Path(sys.argv[1]))
-settings = manifest.CopySettings("", 5, (store,), base=manifest.BaseSettings(Path(sys.argv[2]), 60, (store,)))
-with (patch.object(manifest, "read", return_value=settings),
-      patch.object(list_copy, "fresh_copy", new=partial(box.fresh_copy, with_library=False))):
-    raise SystemExit(list_copy.main(["run", "--parent", sys.argv[3], "--", "/bin/sh", "-c", "echo ready; exec sleep 60"]))
-"""
         copies = self.root / "copies"
         copies.mkdir()
+        command = list_copy_test_support.command(self.store.path, self.settings.folder,
+                                                 "/bin/sh", "-c", "echo ready; exec sleep 60")
         for number in (signal.SIGTERM, signal.SIGINT):
             for held in (False, True):
                 with self.subTest(signal=number.name, held=held), ExitStack() as other:
                     if held:
                         _ = other.enter_context(base.acquire(self.settings, box.copy_store))
-                    with subprocess.Popen([sys.executable, "-c", child, self.store.path, self.settings.folder, copies],
+                    with subprocess.Popen(command, env={**os.environ, "TMPDIR": str(copies)},
                                           stdout=subprocess.PIPE, text=True) as process:
                         assert process.stdout is not None
                         self.assertEqual(process.stdout.readline(), "ready\n")
@@ -214,6 +205,12 @@ with (patch.object(manifest, "read", return_value=settings),
                     self.assertEqual(list(copies.iterdir()), [])
                     # A base and its lock file stay only for the other run.
                     self.assertEqual(len(list(self.settings.folder.glob("base-*"))), 2 if held else 0)
+
+    def test_a_missing_tmpdir_stops_the_copy(self) -> None:
+        settings = manifest.CopySettings("", 5, (), base=self.settings)
+        with (patch.dict(os.environ, TMPDIR=str(self.root / "missing")), self.assertRaises(FileNotFoundError),
+              box.fresh_copy(settings, with_library=False)):
+            self.fail("The copy used another folder")
 
     def test_stop_during_the_removal_waits_for_its_end(self) -> None:
         settings = manifest.CopySettings("", 5, (), base=self.settings)

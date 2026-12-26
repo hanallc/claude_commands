@@ -41,9 +41,10 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.review_links import (
     answer_sources, change_browser, change_page, console, for_you, record_table, review_items, review_page,
     question_path, question_record, review_link, for_you_page, list_page, staff_names, test_change_page,
-    efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug,
+    efficiency_reviews, new_item_dialog, review_actions, review_events, review_later, review_save_bug,
     review_submissions,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner, calling_as, calling_as_owner
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
@@ -352,8 +353,8 @@ class ReviewPageTests(ReviewPageFixture):
             _ = cache.save(self.card_body(pending, key, 'question', 'Send an update?'), self.status)
         self.assertEqual(len(self.fixture.messages), 1)
         words = 'The macOS release build is still running.'
-        self.assertTrue(change_page.answer_item(key, words, slots.question.question_id, self.status))
-        self.assertFalse(change_page.answer_item(key, words, slots.question.question_id, self.status))
+        self.assertTrue(answer_as_owner(key, words, slots.question.question_id, self.status))
+        self.assertFalse(answer_as_owner(key, words, slots.question.question_id, self.status))
         answered, _ = cache.publish_record(cache.get(), key)
         self.assertEqual(answered.records[key].state, review_items.ReviewState.VALIDATING)
         self.assertEqual(self.status.slots(check.page, check.row).validation, validation)
@@ -466,7 +467,7 @@ class ReviewPageTests(ReviewPageFixture):
         now = datetime.now(user_zone())
         until = now + timedelta(days=1)
         review_later.save(key, until)
-        self.assertTrue(change_page.answer_item(key, 'The spacing is adjusted.', request.question_id, self.status))
+        self.assertTrue(answer_as_owner(key, 'The spacing is adjusted.', request.question_id, self.status))
         returned = next(item for item in review_items.read(self.root) if item.key == key)
         self.assertEqual(returned.state, review_items.ReviewState.OPEN)
         with self.subTest(finding='F007'):
@@ -498,7 +499,8 @@ class ReviewPageTests(ReviewPageFixture):
         renamed = replace(members, rows=tuple(replace(member, name='new-owner') if member.id == self.fixture.showrunner_id
                                               else member for member in members.rows))
         retired = replace(members, rows=tuple(member for member in members.rows if member.id != self.fixture.unit.id))
-        for row, moved, current in (('C1', False, renamed), ('C2', True, retired)):
+        # The unit of C2 left the staff, so the List producer answers.
+        for row, moved, current, answerer in (('C1', False, renamed, self.fixture.showrunner_id), ('C2', True, retired, keeper)):
             with self.subTest(row=row, moved=moved):
                 key = 'page-owner/' + row
                 words = f'The margin in {row} is wider now.'
@@ -519,7 +521,7 @@ class ReviewPageTests(ReviewPageFixture):
                     list_settings.write_routes(list_records.folder(keeper), routes)
                 _ = change_review.record_verdict(path, row, verdict, day, self.fixture.production)
                 before = list_records.load(keeper, item.id)
-                with staff.supplied_snapshot(current):
+                with staff.supplied_snapshot(current), calling_as(answerer):
                     self.assertTrue(change_page.answer_item(key, words, request.question_id, self.status))
                     self.assertEqual(self.status.slots(delivery.page, row).question,
                                      change_page.CompletedFeedback(request.question_id, request.text, words))
@@ -562,7 +564,7 @@ class ReviewPageTests(ReviewPageFixture):
         assert isinstance(request, change_page.QuestionDelivery)
         row = change_page.answer_row(self.fixture.page, 'C1')
         self.assertFalse(row.get('Review log'))
-        self.assertTrue(change_page.answer_item(key, 'The spacing is adjusted.', request.question_id, self.status))
+        self.assertTrue(answer_as_owner(key, 'The spacing is adjusted.', request.question_id, self.status))
         row = change_page.answer_row(self.fixture.page, 'C1')
         events = review_events.decode(row['Review log'])
         self.assertEqual([event.words for event in events],
@@ -608,7 +610,7 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual([event.words for event in waiting.log[1:]], ['feedback: ' + words])
         self.assertEqual(review_page.build_snapshot(self.root).body(key).count(words.encode()), 1)
 
-        self.assertTrue(change_page.answer_item(key, answer, legacy_open.question_id, self.status))
+        self.assertTrue(answer_as_owner(key, answer, legacy_open.question_id, self.status))
         returned = next(item for item in review_items.read(self.root) if item.key == key)
         self.assertEqual([event.words for event in returned.log[1:]], ['feedback: ' + words, 'Answer: ' + answer])
         self.assertEqual(review_page.build_snapshot(self.root).body(key).count(words.encode()), 1)
@@ -1852,7 +1854,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             return save(store, item, path)
 
         scoped = new_item_dialog.read_submission_key(old.key)
-        self.assertTrue(investigation.answer_submission(old.path, scoped, "Check the final choice.", old.reply_token,
+        self.assertTrue(investigation.answer_submission(old.path, scoped, "Check the final choice.", old.owner,
                                                         owner=owner.id))
         with patch.object(investigation, "_save", side_effect=fail_archive):
             with self.assertRaisesRegex(OSError, "interrupted the archive write"):
@@ -2103,7 +2105,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         request = self.status.slots(saved.delivery.page, saved.delivery.row).question
         assert isinstance(request, change_page.OpenFeedback)
         words = 'The margin is wider now.'
-        self.assertTrue(change_page.answer_item(key, words, request.question_id, self.status))
+        self.assertTrue(answer_as_owner(key, words, request.question_id, self.status))
 
         original, report_item = the_list.records(keeper)
         self.assertEqual(original, holder)
@@ -2133,7 +2135,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         request = self.status.slots(saved.delivery.page, saved.delivery.row).question
         assert isinstance(request, change_page.OpenFeedback)
         reply = 'The margin is wider now.'
-        self.assertTrue(change_page.answer_item(key, reply, request.question_id, self.status))
+        self.assertTrue(answer_as_owner(key, reply, request.question_id, self.status))
         report_item, = the_list.records(keeper)
         _ = the_list.unlink(keeper, report_item.id, (key,), source='test')
 
@@ -2345,7 +2347,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(report_item.reviews, ())
         review_records = {item.key: item for item in review_items.read(self.root)}
         result_html = '<h3>Validation result</h3><p>' + words + '</p>'
-        links = list_page.AnswerLinks(keeper.id, list_page.NO_LINKS, 0)
+        links = list_page.AnswerLinks(keeper.id, list_page.ListLinks.empty(keeper.id), 0)
         details = list_page.review_links(report_item, review_records, the_list.now(), links)
         self.assertIn(result_html, details)
         self.assertNotIn('data-list-review-card', details)
@@ -3057,7 +3059,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 until = now + timedelta(days=1)
                 if item.type == review_items.ReviewType.CHANGE:
                     review_later.save(key, until)
-                with patch.object(the_list, "_save", side_effect=OSError("The List save failed.")):
+                with (calling_as_owner(key, self.root),
+                      patch.object(the_list, "_save", side_effect=OSError("The List save failed."))):
                     self.assertEqual(change_page.main(args),0)
                 returned = next(item for item in review_items.read(self.root) if item.key == key)
                 self.assertEqual(returned.state, review_items.ReviewState.OPEN)
@@ -3482,13 +3485,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     if case == "response":
                         current = review_page.build_snapshot(self.root)
                         self.assertEqual(current.records[key].state, review_items.ReviewState.WAITING)
-                        with patch.object(reply_tokens, 'path', return_value=self.root / 'absent-reply-token.key'):
-                            for source in (current, None):
-                                with self.assertRaises(review_items.ReviewRecordChanged):
-                                    _ = review_page.submit(self.root, body, self.status, snapshot=source)
-                                replayed = self.status.slots(delivery.page, delivery.row).verdict
-                                assert isinstance(replayed, change_page.DeliveryIntent)
-                                self.assertEqual(replayed.attempt, delivery.attempt)
+                        for source in (current, None):
+                            with self.assertRaises(review_items.ReviewRecordChanged):
+                                _ = review_page.submit(self.root, body, self.status, snapshot=source)
+                            replayed = self.status.slots(delivery.page, delivery.row).verdict
+                            assert isinstance(replayed, change_page.DeliveryIntent)
+                            self.assertEqual(replayed.attempt, delivery.attempt)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 send_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
                 self.assertEqual(seen, [send_key] * 2)
@@ -3765,7 +3767,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         event = replace(owner_answer, time=before)
         with (patch.object(change_page, 'datetime', EventClock),
               patch.object(change_review, 'record_review_log', new=write_delayed_log)):
-            self.assertTrue(change_page.answer_item(key, new_reply, request.question_id, self.status))
+            self.assertTrue(answer_as_owner(key, new_reply, request.question_id, self.status))
         expected.append((key, (new_reply,), question_path.Queue.VALIDATING, False))
 
         for kind, legacy in ((investigation.InvestigationKind.INVESTIGATION, False),
@@ -3832,6 +3834,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         _ = efficiency_reviews.path(ledger).write_text(json.dumps(stored))
 
         snapshot = review_page.build_snapshot(self.root)
+        self.assertIn('<span>Marked read <small>', retained_body(snapshot, 'page-owner/C4').decode())
         late_event, = [entry for entry in snapshot.records['page-owner/C10'].log
                        if entry.feedback_request_id == question_path.answer_log_id(request.question_id)]
         self.assertEqual(late_event.time, before)
@@ -4111,7 +4114,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     request = self.status.slots(delivery.page, delivery.row).question
                     assert isinstance(request, change_page.OpenQuestion)
                     with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
-                        self.assertTrue(change_page.answer_item(key, 'The check passed.', request.question_id, self.status))
+                        self.assertTrue(answer_as_owner(key, 'The check passed.', request.question_id, self.status))
                     item = review_page.build_snapshot(self.root).records[key]
                     self.assertTrue(item.unread_answer)
                 body = self.body(key,'later','Read this tomorrow.')+'&'+urlencode({'later':until.isoformat()})
@@ -4289,7 +4292,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         with legacy_question_store():
             created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id))
         with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
-            self.assertTrue(review_submissions.answer(created.saved.key, 'The test passed.', created.saved.reply_token))
+            self.assertTrue(review_submissions.answer(created.saved.key, 'The test passed.', created.saved.owner))
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(created.key, {row['key'] for row in snapshot.entries})
         card = snapshot.body(created.key).decode()

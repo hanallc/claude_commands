@@ -218,7 +218,10 @@ class CourierSendTests(CourierSendFixture):
     def test_a_program_that_exceeds_its_time_stays_pending(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
+        _ = write_config_fixture(self.root / "config/send.conf", "courier.urgent.total_seconds=40\n")
         with mock.patch.object(send, "run", return_value=(None, "", "")) as run:
+            short = self.send_report("--timeout", "7")
+            self.assertEqual((short.outcome, run.call_args.args[2]), ("pending", 40 + courier_send.COURIER_EXIT_SECONDS))
             result = self.send_report(*ONCE, "--timeout", "50")
         self.assertEqual((result.outcome, run.call_args.args[2]), ("pending", 50 + courier_send.COURIER_EXIT_SECONDS))
         self.assertTrue(self.claimed())

@@ -4,7 +4,7 @@ from scripts.review_links import review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_settings, issues as issue_store, list_exchange, refused_actions, change_review,
-    change_routing, investigation, investigation_items, proposal_issue, record_store, staff, the_list,
+    change_routing, investigation, investigation_items, new_item_answer, proposal_issue, record_store, staff, the_list,
     update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -47,6 +47,7 @@ from scripts.review_links import (
     decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
     review_later, review_submissions, staff_names,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.review_links.refusal_answer_index import RefusalAnswerSending
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results, source_retry_results
 from scripts.review_links.test_review_submissions import PNG
@@ -913,7 +914,7 @@ class ReviewPageTests(ReviewPageFixture):
                     self.assertNotIn(created.key, entries)
                 else:
                     self.assertEqual(entries[created.key].get('waitingWhy'), f'{recipient.name} answers this')
-                self.assertNotIn(created.saved.reply_token.encode(), retained_body(snapshot, created.key))
+                self.assertNotIn(created.saved.details.reply_exchange.encode(), retained_body(snapshot, created.key))
                 self.assertNotIn(created.saved.key.encode(), snapshot.index_response())
                 self.assertNotIn(created.key, initial.records)
         snapshot = review_page.build_snapshot(self.root)
@@ -925,7 +926,13 @@ class ReviewPageTests(ReviewPageFixture):
                 self.assertEqual(snapshot.records[created.key], cache.get().records[created.key])
                 self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
                 with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-                    self.assertTrue(change_page.answer_item(created.saved.key, 'The check passed.', created.saved.reply_token, self.status))
+                    if review_submissions.list_place(created.saved.key) is None:
+                        # The Question and the Proposal have no List item, so the fault does not stop the answer.
+                        self.assertIn(created, published[:2])
+                        self.assertTrue(review_submissions.answer(created.saved.key, 'The check passed.', created.saved.owner))
+                    else:
+                        with self.assertRaisesRegex(new_item_answer.AnswerNotOnList, "The List save failed."):
+                            _ = review_submissions.answer(created.saved.key, 'The check passed.', created.saved.owner)
         open_keys = {item.key for item in review_items.read_open(self.root)}
         new_keys = {item.key for item in published}
         self.assertEqual(open_keys & new_keys, {item.key for item in published[:2]})
@@ -945,7 +952,7 @@ class ReviewPageTests(ReviewPageFixture):
         created = cache.create_submission(request)
         before = cache.get().render(show='all').decode()
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-            self.assertTrue(review_submissions.answer(created.saved.key, 'Use the wide layout.', created.saved.reply_token))
+            self.assertTrue(review_submissions.answer(created.saved.key, 'Use the wide layout.', created.saved.owner))
         fresh = review_page.build_snapshot(self.root)
         self.assertEqual(fresh.records[created.key].type, review_items.ReviewType.RESPONSE)
 
@@ -1003,7 +1010,7 @@ window.fetch=(url,options)=>{
         with legacy_question_store():
             saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
-            self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
+            self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.owner))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         initial = cache.get()
         source = browser_pages(initial, ('open',))['open']
@@ -2406,7 +2413,7 @@ function installCardTransport(view){
         card = retained_body(cache.get(), created.key)
         self.assertNotIn(b'<h3>Page data</h3>', card)
         self.assertNotIn(b'Open &lt;1&gt;', card)
-        answered = change_page.answer_item(created.saved.key, 'The display is correct.', created.saved.reply_token, self.status)
+        answered = review_submissions.answer(created.saved.key, 'The display is correct.', created.saved.owner)
         self.assertTrue(answered)
         self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
         record = investigation.load(created.saved.owner, created.saved.id)
@@ -2643,12 +2650,12 @@ function installCardTransport(view){
                 assert isinstance(outcome.item, review_items.ReviewItem)
                 self.assertEqual(outcome.item.urgency, expected)
 
-    def test_asking_a_sent_proposal_keeps_its_card_after_the_reply_token_changes(self) -> None:
+    def test_asking_a_sent_proposal_keeps_its_card_after_the_reply_wait_changes(self) -> None:
         owner = self.ready_submission_recipient()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id))
-        self.assertTrue(change_page.answer_item(created.saved.key, 'The proposal is ready.',
-                                                created.saved.reply_token, self.status))
+        self.assertTrue(review_submissions.answer(created.saved.key, 'The proposal is ready.',
+                                                created.saved.owner))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         words = 'Which checks should the proposal run?'
         before = cache.get()
@@ -2662,7 +2669,7 @@ function installCardTransport(view){
         origin = review_items.submission_origin(record)
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.request_id, created.saved.request_id)
-        self.assertNotEqual(origin.reply_token, created.saved.reply_token)
+        self.assertNotEqual(origin.reply_exchange, created.saved.details.reply_exchange)
         self.assertEqual(snapshot.submission_keys[origin.request_id], created.key)
         self.assertIn(words.encode(), retained_body(snapshot, created.key))
 
@@ -3035,7 +3042,7 @@ function installCardTransport(view){
                     assert isinstance(saved.delivery, change_page.MessageDelivery)
                     request = self.status.slots(saved.delivery.page, saved.delivery.row).question
                     assert isinstance(request, change_page.OpenQuestion)
-                    _ = change_page.answer_item(key, 'The new check passes.', request.question_id, self.status)
+                    _ = answer_as_owner(key, 'The new check passes.', request.question_id, self.status)
                     refreshed = review_page.build_snapshot(self.root)
                     self.assertEqual(refreshed.records[key].state, review_items.ReviewState.OPEN)
                     self.assert_studio_report(refreshed, key,
@@ -3068,9 +3075,11 @@ function installCardTransport(view){
             self.assert_studio_report(after, key, page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': key}))
 
     def test_delivered_efficiencies_share_list_reads(self) -> None:
-        def full_scans(reads: Mock) -> int:
+        def check_reads(reads: Mock, expected_full: int) -> None:
             all_items = list_records.AllItems.INCLUDED
-            return sum(call.kwargs.get("only_items", all_items) is all_items for call in reads.call_args_list)
+            selections: list[object] = [call.kwargs.get("only_items", all_items) for call in reads.call_args_list]
+            self.assertEqual(sum(ids is all_items for ids in selections), expected_full)
+            self.assertEqual([ids for ids in selections if ids is not all_items], [holders] if holders else [])
 
         keeper = fixture_member("producer", name="morty").id
         list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.EFFICIENCY: list_settings.Route.MOVED})
@@ -3080,13 +3089,15 @@ function installCardTransport(view){
         before = review_page.build_snapshot(self.root)
         index = the_list.handoff_index_path()
         keys: list[str] = []
-        counts: list[tuple[int, int]] = []
+        holders: set[str] = set()
+        _ = the_list.add(keeper, "Other work", owner=keeper, source="test", changes={})
         for count in (0, 1, 4):
             pending = [candidates.ledger_candidate(f"- 2026-11-01 tests: Faster check {n} — proposed")
                        for n in range(len(keys), count)]
             with redirect_stdout(io.StringIO()):
                 filed = decision_items.file_new_efficiencies(ledger, self.root / "report.md",
                                                              pending, before.members)
+            holders.update(filed)
             for identity in filed:
                 _ = the_list.update(keeper, identity, {"state": list_records.ItemState.WORKING}, source="morty")
                 item = the_list.update(keeper, identity, {"state": list_records.ItemState.DELIVERED,
@@ -3097,15 +3108,15 @@ function installCardTransport(view){
             with patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as reads:
                 refreshed = review_page.refresh_list_handoffs(
                     before, {index: review_page.source_stamp(index)}, review_root=self.root)
-                refresh_reads = full_scans(reads)
+                with self.subTest(count=count, build="refresh"):
+                    check_reads(reads, 0)
                 reads.reset_mock()
                 full = review_page.build_snapshot(self.root)
-                full_reads = full_scans(reads)
-                counts.append((refresh_reads, full_reads))
+                with self.subTest(count=count, build="full"):
+                    check_reads(reads, 1)
             for snapshot in (refreshed, full):
                 for key in keys:
                     self.assertEqual(snapshot.list_detail_records[key].state, review_items.ReviewState.DONE)
-        self.assertEqual(counts, [(0, 1), (1, 2), (1, 2)])
 
     def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")

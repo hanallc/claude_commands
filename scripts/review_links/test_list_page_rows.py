@@ -188,6 +188,96 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_saved_edits_with_no_detail_keep_the_saved_text(self) -> None:
+        item = self.add("Read the report", number=1)
+        other = self.add("Publish the report", number=202)
+        root = self.root / "reviews"
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        for edit in ("title", "description", "sequence"):
+            if edit == "title":
+                _ = the_list.update(MORTY.id, item.id, {"title": "Check the report"}, source="nate")
+            elif edit == "description":
+                _ = the_list.update(MORTY.id, item.id, {"description": "Check item #202."}, source="nate")
+            else:
+                self.add_after(other, item.number)
+            after = self.render_card_fixture(root, include_counts=False).decode()
+            for failed_read in ((False,) if edit == "title" else (False, True)):
+                with self.subTest(edit=edit, failed_read=failed_read):
+                    steps = r"""
+ const edit=EDIT,sequence=edit==='sequence',failedRead=FAILED_READ,after=AFTER;
+ const words=edit==='title' ? 'Check the report' : 'Check item #202.';
+ window.rowIn=(page,key)=>page.querySelector('[data-list-item][data-key="'+key+'"]');
+ const find=selector=>rowIn(document,row.dataset.key).querySelector(selector);
+ if(sequence){
+  find('[data-sequence-add="after"]').click();
+  const input=find('[data-link-add-input]');
+  input.value='#202';
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ }else{
+  find('[data-edit-'+edit+']').click();
+  const editor=find('[data-'+edit+'-editor]');
+  editor.elements[edit].value=words;
+  editor.requestSubmit();
+ }
+ if(failedRead) initialCards.delete(row.dataset.key);
+ else if(edit==='description'){
+  // Only the detail request can supply the link.
+  const page=new DOMParser().parseFromString(after,'text/html');
+  initialCards.set(row.dataset.key,recordDetails(rowIn(page,row.dataset.key)).innerHTML);
+ }else refreshMarkup=after;
+ finishPost({state:'saved',delivery_pending:false,detail_unavailable:true});
+ await flush();
+ const error=find(sequence ? '[data-unlink-error]' : '[data-'+edit+'-error]');
+ if(failedRead) check(!error.hidden && error.textContent==='Saved; the item could not refresh.',
+                      'The notice confirms the save when the read fails.');
+ else check(error.hidden,error.textContent);
+ if(sequence){
+  check(find('[data-link-add]').hidden,'The Add box closes.');
+  check(!find('[data-link-add-input]').value,'The Add box clears the number.');
+  const added=()=>find('[data-sequence]').textContent.includes('Publish the report');
+  if(failedRead){
+   refreshMarkup=after;
+   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+   await waitForAction(added);
+   check(find('[data-unlink-error]').hidden,'The new Sequence clears the notice.');
+  }else check(added(),'The Sequence shows the added item.');
+ }else{
+  const text=find(edit==='title' ? '[data-label="Item"] strong' : '[data-description-text]');
+  check(!text.hidden && text.textContent.includes(words),'The page shows the saved '+edit+'.');
+  if(edit==='description' && !failedRead)
+   check(text.querySelector('a')?.title==='Publish the report','The description links to the second item.');
+  check(find('[data-'+edit+'-editor]').hidden,'The editor closes.');
+  refreshMarkup=after;
+  find('.list-toggle').click();
+  await openItem();
+  check(find('[data-'+edit+'-editor]').hidden,'The draft stays closed when the item opens again.');
+ }
+"""
+                    steps = steps.replace("EDIT", json.dumps(edit)).replace("FAILED_READ", json.dumps(failed_read))
+                    steps = steps.replace("AFTER", json.dumps(after).replace("<", "\\u003c"))
+                    self.browser_action_sequence(steps, markup=before, add_item=False, reduced_motion=True)
+            before = after
+        with self.subTest(edit="start-delay", failed_read=True):
+            self.browser_action_sequence(r"""
+ const detail=recordDetails(row),choice=detail.querySelector('[data-start-delay-choice]');
+ const first=choice.value;
+ const choose=hours=>{
+  choice.value=hours;
+  choice.dispatchEvent(new Event('change',{bubbles:true}));
+ };
+ choose('24');
+ initialCards.delete(row.dataset.key);
+ finishPost({state:'saved',delivery_pending:false,detail_unavailable:true});
+ await flush();
+ const notice=detail.querySelector('[data-unlink-error]');
+ check(choice.checkVisibility() && choice.value==='24','The menu shows the saved delay.');
+ check(!notice.hidden && notice.textContent==='Saved; the item could not refresh.','The notice confirms the saved delay.');
+ choose(first);
+ check(requests[1]?.get('words')===JSON.stringify([24,Number(first)]),
+       'The second save changes the delay from 24 hours to the first choice.');
+""", markup=before, open_number=other.number, add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_failed_title_save_restores_the_editor_after_the_row_reopens(self) -> None:
         self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
  const toggle=()=>row.querySelector('.list-toggle').click();
@@ -1327,8 +1417,13 @@ const savedStudioTop=""", 1)
  await waitForAction(()=>requests.length>2 || status.textContent.includes(reason));
  check(requests.length===2,'The older action is not sent again.');
  check(status.textContent.includes(reason),'The older action shows its reason: '+status.textContent);
- finishLater({item_state:'Working',item_marks:'[]',needs_me:'false',reply_chip:'',reply_pill:'',unread:'false'});
+ finishLater({reason:'Disk full.'});
  await waitForAction(()=>!later.dataset.sending);
+ // The item has an answer that nate did not read. A failed action leaves it in Answered.
+ const listed=document.querySelector('[data-list-item][data-number="'+number+'"]');
+ listed.dataset.replyChip='answered';
+ show('answered');
+ check(!listed.hidden,'The answer is unread again after the two actions fail.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2742,13 +2837,13 @@ const savedStudioTop=""", 1)
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn(sent, text(without_role_colors(markup)))
-        self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
+        self.assertIn("Go request is running", text(without_role_colors(markup)))
         # List 6185: a Go whose action did not start waits for its start again, with no new request for nate.
         _ = the_list.return_go(MORTY.id, item.id, ask.ask_id, "0" * 32, reason="The session stopped.", caller=merge)
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
-        self.assertIn("Go request A1 is given — natemerge: The session stopped.", text(without_role_colors(markup)))
+        self.assertIn("Go request is given — natemerge: The session stopped.", text(without_role_colors(markup)))
         self.assertEqual(list_page.go_rows(self.root / "reviews"), ())
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=list_records.AskKind.GO, target=merge.id, what="Merge.",
@@ -2756,7 +2851,7 @@ const savedStudioTop=""", 1)
         closed = the_list.close(MORTY.id, closed.id, "Done.", source="nate")
         self.assertEqual((len(the_list.open_asks(closed)), the_list.answerable_asks(closed, members)), (1, ()))
         entry = next(entry for entry in list_page.records(include_closed=True) if entry.item.id == closed.id)
-        self.assertEqual(list_page.ask_boxes(entry, "secret", names, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)), "")
+        self.assertEqual(list_page.ask_boxes(entry, "secret", names, list_page.AnswerLinks(MORTY.id, list_page.ListLinks.empty(MORTY.id), 0)), "")
 
     def test_withdrawn_ask_loses_its_button_and_cannot_grant_a_go(self) -> None:
         item = self.add("Merge the needsme unit", number=1)
@@ -2771,7 +2866,7 @@ const savedStudioTop=""", 1)
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(root).decode()
         self.assertEqual(list_page.go_rows(root), ())
-        self.assertIn("Ask A1 withdrawn", markup)
+        self.assertIn("Ask withdrawn", markup)
         self.assertIn("The merge is complete.", markup)
         with self.assertRaisesRegex(list_records.ListError, "This ask is no longer open"):
             _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, entry["go_id"], source="nate")
