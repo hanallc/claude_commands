@@ -10603,7 +10603,10 @@ function returnRefusals(){
   saveOutbox.readHere(refusal.id,window)(refusal.response);
   const reason=refusal.reason || reviewUnreadableSave;
   if(index>=0){
-   giveBackWords(sentWords[index],reason);
+   const [key,sent,kind]=sentWords[index];
+   const returned=waitingPressPaths.go.includes(path) &&
+    ('\n\n'+(drafts.get(key)?.words ?? '').trim()+'\n\n').includes('\n\n'+sent.words.trim()+'\n\n');
+   giveBackWords(returned ? [key,{...sent,words:''},kind] : sentWords[index],reason);
    sentWords.splice(index,1);
   }else showRefusal(press,refusal,reason);
  }
