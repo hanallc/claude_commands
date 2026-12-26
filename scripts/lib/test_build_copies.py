@@ -806,7 +806,8 @@ class BuildCopiesTests(unittest.TestCase):
     def test_expired_copy_checks_processes_after_child_leases(self) -> None:
         with self.take_queue_copy() as copy:
             path = copy.path
-        os.utime(path / build_folders.COPY_USE_STAMP, (0, 0))
+        for used in (path / build_folders.COPY_USE_STAMP, path / "target"):
+            os.utime(used, (0, 0))
         before = build_folders.numbered_copy_record(path)
         staging_identity = cast(Callable[[os.stat_result], dict[str, object]],
                                 getattr(build_folders, "_staging_identity"))
