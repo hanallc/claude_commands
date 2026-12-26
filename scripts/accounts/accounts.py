@@ -5104,7 +5104,7 @@ def move_result_line(result: SessionMoveOutcome) -> str:
 _COMMAND_NAMES = frozenset(("agents", "git", "herdr", "ssh"))
 # An error text can start with the name of its command. The row does not show this prefix.
 _COMMAND_PREFIX = re.compile(r"^(?:(?:accounts|next): )+")
-# A first word with a digit, a colon or a different sign can be a name, for example codex1, morty: or w1:p1.
+# A first word with a digit, a colon or a different sign can be a name, for example codex1, alpha: or w1:p1.
 # "anomaly:" and "unconfirmed:" are words, not names.
 _PLAIN_FIRST_WORD = re.compile(r"[a-z]+(?=[ ,]|$)|(?:anomaly|unconfirmed)(?=:)")
 

@@ -55,7 +55,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
 from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, pane_starts, worker_panes
 from scripts.direct import progress_history
-from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
+from scripts.agents import detached_results, detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 LAUNCH_PREPARED_AGENT = herdr.launch_prepared_agent
@@ -5447,7 +5447,7 @@ worker.{row.id}=320000
             self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
             incomplete = self.observation(row)
             assert isinstance(incomplete, worker_panes.UncertainWorker)
-            self.assertFalse(detached_runs.retry_pane_change(incomplete.reason, time.monotonic()))
+            self.assertFalse(detached_results.retry_pane_change(incomplete.reason, time.monotonic()))
             self.assertIn("pane evidence is unknown: process permission denied", errors.getvalue())
             self.assertIn("pane evidence is incomplete; absence is unproved", errors.getvalue())
 
@@ -5455,7 +5455,7 @@ worker.{row.id}=320000
             self.world.record(row, pane, family="codex")
             starting = self.observation(row)
             assert isinstance(starting, worker_panes.ProcessUnknownWorker)
-            self.assertTrue(detached_runs.retry_pane_change(starting.reason, time.monotonic()))
+            self.assertTrue(detached_results.retry_pane_change(starting.reason, time.monotonic()))
             self.world.unknown[pane] = "process permission denied"
             with redirect_stderr(io.StringIO()) as unreadable:
                 self.assertEqual(worker.restore(self.parent.id), worker.ExitCode.UNCERTAIN)

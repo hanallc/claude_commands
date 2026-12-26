@@ -101,7 +101,7 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
                             + ' aria-haspopup="dialog">Answer</button>')
             case YourAnswer(sentence, opened):
                 requester = item.owner
-                reason = html.escape(below_title(sentence, item.title))
+                reason = text(below_title(sentence, item.title))
                 controls = '<button type="button" class="primary" data-wait-answer aria-haspopup="dialog">Answer</button>'
             case MissingQuestionText(opened):
                 requester = item.owner
@@ -109,9 +109,9 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
                 controls = '<button type="button" class="primary" data-wait-open aria-haspopup="dialog">Open</button>'
                 then = ""
         name = owner_name(requester)
-        outcome = f"{name} {then}" if then else "Not recorded"
+        outcome = html.escape(f"{name} {then}") if then else "Not recorded"
         if isinstance(wait, Choice) and isinstance(wait.ask.details, list_records.ChoiceDetails):
-            outcome = wait.ask.details.then
+            outcome = text(wait.ask.details.then)
         moment = opened if isinstance(opened, datetime) else None
         start = "Infinity"
         if moment:

@@ -139,7 +139,7 @@ class FindingComparisons(LedgerTestCase):
 
             with copy.rules_from_checkout(self.repo):
                 first = hold()
-            repeated = hold()
+            repeated = self.refusal(hold)
             copy.file_held(first.finding_id, self.root / "issue.md")
             denied = self.refusal(lambda: copy.file_held(first.finding_id, self.root / "other.md"))
             return first, repeated, denied, copy.fold_test_files()
@@ -325,6 +325,45 @@ class FindingComparisons(LedgerTestCase):
 
         self.check_recorded_tickets(seed, (), exercise, proves=(
             "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"), other_writer=True)
+        self.check_held_judgment(seed, finding, outside=self.sources[0], inside=finding.path)
+
+    def test_manifest_withdrawal(self) -> None:
+        rule = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
+        self.set_tip(self.initial_tip)
+        seed = self.ledger()
+        finding = seed.hold(rule, self.sources[1], 1, "Change manifest", "restructure", "before", "after", self.blob(rule), "outside")
+        seed.record(rule, "crates/alpha", self.initial_tip, self.blob(rule), "held", ticket="outside")
+        # A finding at another file of the crate is at the same crate cell.
+        self.check_held_judgment(seed, finding, outside=self.sources[2], inside=self.sources[0])
+
+    def check_held_judgment(self, seed: ledger.Ledger, finding: ledger.HeldFinding, *, outside: str, inside: str) -> None:
+        """Check that a later held judgment never settles the finding, and that the same judgment settles it when clean."""
+        definition = next(item for item in rules.load_rules(self.repo) if item.rule_id == finding.rule)
+
+        def settled(*statements: tuple[str, tuple[str, ...]]) -> bool:
+            with closing(sqlite3.connect(seed.database)) as db, db:
+                for sql, values in statements:
+                    _ = db.execute(sql, values)
+            later = isinstance(seed.judged_again_without(finding, definition), ledger.SupersedingJudgment)
+            withdrawn = seed.superseded_findings({finding.rule: definition}).withdrawn
+            self.assertEqual([row.finding.finding_id for row in withdrawn], [finding.finding_id] if later else [])
+            return later
+
+        # The later ticket has no finding, then one at another cell, then one at this cell, then an equal finding.
+        self.assertFalse(settled(
+            ('INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,'
+             + 'ticket,worker,recorded_at,generation) SELECT rule,rule_blob,input_scope,input_fingerprint,path,"commit",'
+             + "'held','','later',worker,'9',generation FROM judgments WHERE ticket=?", (finding.ticket,)),
+            ("UPDATE judgments SET input_fingerprint='old' WHERE ticket=?", (finding.ticket,)),
+            ("UPDATE held_findings SET state='unfiled',proposal='' WHERE finding_id=?", (finding.finding_id,))))
+        self.assertFalse(settled(
+            ("CREATE TEMP TABLE later AS SELECT * FROM held_findings WHERE finding_id=?", (finding.finding_id,)),
+            ("UPDATE later SET finding_id='later',ticket='later',created_at='9',path=?", (outside,)),
+            ("INSERT INTO held_findings SELECT * FROM later", ())))
+        self.assertFalse(settled(("UPDATE held_findings SET path=? WHERE finding_id='later'", (inside,))))
+        self.assertFalse(settled(
+            ("UPDATE held_findings SET state='withdrawn',duplicate_of=? WHERE finding_id='later'", (finding.finding_id,))))
+        self.assertTrue(settled(("UPDATE judgments SET verdict='clean' WHERE ticket='later'", ())))
 
     def test_saved_cells(self) -> None:
         def exercise(copy: ledger.Ledger) -> object:
@@ -700,14 +739,18 @@ class FindingComparisons(LedgerTestCase):
         seed.set_tip(self.initial_tip, "main")
         first, second = seed.proposal_findings(issue)
         ids = first.finding_id, second.finding_id
+        kept = seed.hold(first.rule, first.path, 22, "another binding", "rename", "another", "fresh_name",
+                         first.rule_blob, "outside")
+        seed.file_held(kept.finding_id, issue)
         seed.ticket_add("2", ticket_owner_id("names"), "proposal", "names", "crates/alpha", list(self.sources[:2]),
-                        [first.rule], proposal=str(issue), finding_ids=ids)
+                        [first.rule], proposal=str(issue), finding_ids=(*ids, kept.finding_id))
         seed.ticket_assign("2", "main")
 
         def exercise(copy: ledger.Ledger) -> object:
             with copy.selection_write():
                 refused = copy.ticket_refuse("2", ids[:1], "holder", "unrelated")
                 released = observed.bulk_release(copy, "2", {ids[1]: "blocked"})
+                self.assertEqual(copy.ticket_get("2")["finding_ids"], [kept.finding_id])
                 return refused, released
 
         self.check_recorded_tickets(seed, ("refuse", "refuse"), exercise, proves=(
