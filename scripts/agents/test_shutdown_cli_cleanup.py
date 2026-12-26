@@ -890,6 +890,7 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_retirement_reports_remote_completion_errors_and_preserves_race_refusals(self) -> None:
         row = self.move_to_other_machine()
+        reference = staff.authority_snapshot().qualified_name(row)
         journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
         with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
             code, output = self.retire()
@@ -907,7 +908,7 @@ class RetireUnitTests(RetireUnitFixture):
             })
 
         with mock.patch.object(shutdown, "run_remote", side_effect=fail_completion):
-            code, output = self.retire()
+            code, output = self.retire(reference=reference)
         self.assertEqual(code, 0, output)
         self.assertEqual(output.splitlines(), [
             "Remote cleanup is incomplete: fixture remote completion failed. Cleanup journal retained. "
@@ -916,7 +917,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertTrue(journal.exists())
         self.assertTrue(unit_retirement.retirement_journal(row).exists())
         _ = git(self.worktree, "switch", "-qc", "replacement")
-        code, output = self.retire()
+        code, output = self.retire(reference=reference)
         self.assertEqual(code, 1, output)
         self.assertEqual(output.splitlines(), [
             "The local branch changed after the merge check. The checkout is present. "
@@ -925,6 +926,89 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(git(self.worktree, "branch", "--show-current"), "replacement")
         self.assertTrue(journal.exists())
         self.assertTrue(unit_retirement.retirement_journal(row).exists())
+
+    def test_staff_id_retirement_retry_exits_one_when_ssh_fails(self) -> None:
+        row = self.move_to_other_machine()
+        journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+
+        def fail_completion(args: list[str], stdin: str = "",
+                            limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            del limit
+            self.assertEqual(args, ["_retired-retry-journal", row.id])
+            self.assertEqual(stdin, "")
+            return 255, "fixture remote completion failed"
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=fail_completion):
+            code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.splitlines(), [
+            "Remote cleanup is incomplete: fixture remote completion failed. Cleanup journal retained. "
+            + f"Run agents retire {row.id} again.",
+        ])
+        self.assertTrue(journal.exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
+
+    def test_retirement_reports_a_remote_checkout_race(self) -> None:
+        row = self.move_to_other_machine()
+        journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        _ = git(self.worktree, "switch", "-qc", "replacement")
+
+        def retry_reply(args: list[str], stdin: str = "",
+                        limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            self.assertEqual(args, ["_retired-retry-journal", row.id])
+            try:
+                return self.remote_call(args, stdin, limit)
+            except shutdown.RetirementRace:
+                # The SSH reply omits an uncaught exception on stderr.
+                return 1, ""
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=retry_reply):
+            code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.splitlines(), [
+            "The local branch changed after the merge check. The checkout is present. "
+            + f"This attempt removed no branch refs. Run agents retire {row.id} again.",
+        ])
+        self.assertEqual(git(self.worktree, "branch", "--show-current"), "replacement")
+        self.assertTrue(journal.exists())
+        self.assertTrue(unit_retirement.retirement_journal(row).exists())
+
+    def test_retirement_retries_forwarding_journal_removal_after_remote_cleanup(self) -> None:
+        row = self.move_to_other_machine()
+        journal = unit_retirement.retirement_journal(row)
+        worktree_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn(row.id, staff.authority_snapshot().retirement_cleanup)
+        unlink = Path.unlink
+
+        def fail_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == journal:
+                raise PermissionError("fixture journal unlink failed")
+            unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", fail_unlink):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn(
+            "Journal cleanup is incomplete: fixture journal unlink failed. Cleanup journal retained. "
+            + f"Run agents retire {row.id} again.", output.splitlines(),
+        )
+        self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertFalse(worktree_journal.exists())
+        self.assertFalse(self.worktree.exists())
+        self.assertTrue(journal.exists())
+
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(journal.exists())
 
     def test_retirement_reports_missing_cleanup_facts_at_both_journal_reads(self) -> None:
         for when in ("before the first read", "before the second read"):

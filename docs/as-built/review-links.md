@@ -915,6 +915,7 @@ Other browsers then show the item with its buttons. The browser that holds the p
 The producer gets one alert for the damaged file. See “Receipts for held saves”.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
+After a reload, the List shows each refusal reason above the rows unless the open item shows it.
 The browser keeps a refusal only if it can write the refusal to its store.
 One reader in a window claims the requests and replies that share a hold.
 The browser marks pending requests when it clears that refusal.
@@ -1455,7 +1456,11 @@ Closing the draft aborts the preview upload and polling. The browser asks the se
 Expiry removes an unfiled capture if the discard request reaches the server before it reserves the key.
 A retry after closing uses the saved capture key and viewport.
 The dialog keeps **Send** available while it takes the screenshot.
-Send uses page data if the preview is still pending.
+If you select a screenshot and it fits, the preview determines what Send includes.
+For a ready preview, Send uses only the capture key for the screenshot.
+For a pending or failed preview, Send keeps the page data and includes the prepared copy and its capture key.
+After a failed preview, the server tries again for the saved item.
+The item shows the picture or the reason that this attempt failed.
 If you press Send while the browser still compresses the copy of the page, the words go first.
 The words give the capture key in `X-Save-Page-Copy`. The last picture in the batch is the screenshot.
 The outbox keeps the compressed copy in IndexedDB.
@@ -1464,6 +1469,14 @@ A failed image gets one more try.
 If the page closes before the copy is complete, or the server refuses the copy, the outbox sends an empty picture.
 The browser marks the empty picture with `X-No-Page-Copy` only if it has no copy.
 The server records the arrival of the page copy in the picture batch before Firefox starts.
+It keeps the key so each attempt can find the items that still need the picture.
+If Firefox fails, each item shows the reason under **Attachments**, even if the page closes.
+An empty picture without `X-No-Page-Copy` keeps that reason.
+The item keeps its reason during a retry. A new failure replaces the reason. A stored picture removes it.
+Only the outbox sends the picture to the item.
+If a picture arrives during an attempt, a later failure of that attempt does not affect that item.
+The worker can report a queue timeout even after the preview expires.
+After a restart, the server resumes unfinished copies that have not expired.
 The receipt survives a restart and the expiry of the preview.
 At the picture alert time, the server checks the batch for a missing last picture and a missing page copy.
 The alert stays the same.
@@ -1475,7 +1488,12 @@ Each item that needs the same missing page copy shows the message.
 A late page copy removes the message from all those items.
 A late picture removes the message only from its item.
 The server keeps the result after a restart.
-Questions do not show the message.
+A Question from New item shows the screenshot and pasted pictures under **Attachments**.
+If the screenshot fails, the Question shows the same message there.
+A late screenshot replaces the message, even when the agent receives the screenshot in a separate message.
+Without pictures or a failure reason, the Question has no **Attachments** section.
+If the server cannot read the saved submission, it logs the item number and shows the Question without **Attachments**.
+If the Review copy lacks a picture, the server reads the current Question for that picture.
 When Send includes `defer_capture`, the server saves the capture intent with the native item.
 It links the List draft to that item.
 The capture key belongs to the browser draft, even when The List saves a different request ID.
@@ -2765,7 +2783,27 @@ A page load does not wait for a render that only brings news from the files.
   - A stop of the server ends each wait, and the job does not run.
   - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
     The first Review build and the first Studio render then start at once. The other jobs wait for them, with the same limits.
-  - The recovery of open sends never waits.
+  - The server restores held sends before it starts the recovery threads.
+    The threads for deliveries, captures, Review words, refusal answers and image answers wait for the same quiet time.
+    They have no turn in the job order. They can run together.
+    A request for the Review build or Studio render ends their wait.
+    A request for a pending send result also ends the wait during startup recovery. The same 15-second limit applies.
+    A stop cancels recovery work that still waits. The next start checks interrupted sends again.
+- Before the first Review publication, Studio reads a linked card or its image as an item read.
+  The read does not start the Review build. Its snapshot serves one request and has no publication version.
+  - Review reads the requested key. For a question, it also checks the List file in the link.
+    A moved question can keep the name of its old file.
+    If only a closed copy matches an old question name, Review waits for publication.
+  - Review checks the handoff index against the current files. A change to another item does not require a full build.
+    The card uses the same settings, actions and List copy rules as the full build.
+    Review reads only the items that the text names. It reads the known tags only for a tag reference.
+  - A pasted link with `list-item` gets an immediate 404 only if its file is absent or the item does not name the key.
+    A broken folder link does not prove absence. Another item can name an old report key.
+  - Review uses the first publication for uncertain matches, damaged copies and direct navigation that needs a saved address.
+    An invalid Later time delays only the card for that key.
+    List proposals and efficiencies with an L number wait for the first publication.
+    A browser can retry a data request while the build runs. A document or frame waits.
+  - After publication, Studio uses the published snapshot and the usual List caches. An ordinary Review save needs a published snapshot.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -3429,6 +3467,8 @@ The owner corner shows the page owner.
 Ask question and Tell sit below the box at its right edge, beside the send status.
 Both buttons stay disabled until the box contains words.
 Clearing the box disables both buttons.
+Disabled buttons on item and review forms look grey and show the default cursor.
+This includes the buttons on a question card while the page sends the answer.
 Record text uses the shared review formatter for bold text, headings, lists, code spans, and links.
 Code spans take priority over links and bold text.
 URLs keep unmatched backticks and interior `*` characters, but a URL never ends with `*`.
@@ -5440,7 +5480,8 @@ The writer checks that the question is still open.
 
 The server sends the answer to the owner's staff id.
 For a linked picture, the server saves the verdict and the user's words in the List log before it sends.
-The same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
+If the item is open after the answer, the same List write sets Next step to `<producer name>: act on nate's answer to picture <id>`.
+An item that stays Delivered or Closed keeps its next step.
 It clears only the unread replies of that picture. Other unread List replies stay unread.
 It keeps open List questions.
 It closes open asks that name the picture id and keeps other asks open.
@@ -6236,6 +6277,10 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
   - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
+    The local server starts the List links thread before it checks the refusal index.
+    The thread prepares the links of each Studio List folder with the same reader as an item detail.
+    A detail that arrives during this read uses the result when the folder version still matches.
+    The server can save the rows for the next restart even if nobody opens an item.
     A row holds the item number, After numbers, Related numbers, tags, dependencies, the keys of the changes that the item holds, the Plan number, the state and the answers that name a new item.
     The detail of a List item and a linked change card read only the items that hold their changes. The rows name these items.
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
@@ -6268,7 +6313,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     It runs once at each quiet moment after a request or a page build.
     At a quiet moment, no request and no build is in progress, and the last one ended 2 seconds ago or earlier.
     With no quiet moment, it runs 5 seconds after the new work started, and then every 5 seconds.
-    Known limit: after a build of a large page, it takes 0.1 to 0.33 seconds. The first one after a start took 0.19 seconds.
+    Known limit: after a build of a large page, it takes 0.1 to 0.37 seconds. The first one after a start took 0.19 seconds.
   - Full cleanup with no page open: it reads each object, also the old ones, so it removes loops of old objects.
     It runs at a quiet moment when no request came for 60 seconds and the memory grew to 1.1 times its size after the last full cleanup.
   - Full cleanup at the memory limit: it runs when the memory grew to 3 times that size, also while a page is open.

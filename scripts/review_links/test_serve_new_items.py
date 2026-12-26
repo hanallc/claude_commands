@@ -5237,7 +5237,114 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(row.report.evidence_key, confirmed["key"])
             deliver.assert_called_once()
 
+    def test_question_attachments_in_item_detail(self) -> None:
+        from scripts.review_links import moved_saves
+        from scripts.review_links.test_pasted_image import PNG as preview
+        from scripts.review_links.test_review_submissions import EVIDENCE, PNG, identify_fixture_image
+
+        _, cache, request = self.page_bug_fixture()
+        keeper = self.map_list_recipient(request.recipient_id)
+        server = self.server
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\npage.review.owner={request.recipient_id}\n")
+        image = base64.b64decode(PNG)
+        prefix = "There is no screenshot of the page that you sent this from."
+
+        def detail(identity: str) -> str:
+            answer = server.kept_item_detail(identity) or server.item_details.read(identity, time.monotonic())
+            assert isinstance(answer, item_details.ItemDetail)
+            return answer.body().decode()
+
+        def version(identity: str) -> str:
+            body = server.studio_cache.read("").body.decode()
+            row = body.split(f'data-key="{identity}"', 1)[1]
+            return row.split('data-list-card-version="', 1)[1].split('"', 1)[0]
+
+        with (patch.object(change_page, "send_to_staff"),
+              patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve, "page_screenshot", return_value=preview)):
+            for case in ("none", "ready", "pasted", "late", "message", "damaged", "damaged time"):
+                with self.subTest(case=case):
+                    draft = replace(request, kind=new_item_dialog.SubmissionKind.QUESTION, request_id="r6-" + uuid4().hex,
+                                    page_recipient=new_item_dialog.PageRecipient.PRODUCER,
+                                    page_state=None, evidence=new_item_dialog.NoEvidence(),
+                                    images=(new_item_dialog.PastedImage("image/png", PNG),) if case == "pasted" else ())
+                    fields = {**asdict(draft), "token": server.new_item_token}
+                    hold = send_hold.new_hold_id()
+                    headers = {send_hold.REQUEST_HEADER: hold}
+                    if case in ("late", "message"):
+                        headers.update({send_hold.PICTURES_HEADER: "1", send_hold.PAGE_COPY_HEADER: draft.request_id + uuid4().hex})
+                    elif case != "none":
+                        key = self.start_page_capture()
+                        self.assertEqual(self.page_capture_preview(key).body, preview)
+                        fields["capture_key"] = key
+                    status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, json.dumps(fields).encode(), headers=headers)
+                    self.assertEqual(status, 200, reply)
+                    if case != "ready":
+                        _ = cache.get()
+                    identity = f"{keeper.id}/L{reply['list_number']}"
+                    if case in ("damaged", "damaged time"):
+                        store = list_records.item_store(keeper.id)
+                        item_id = f"L{reply['list_number']}"
+                        header, body = store.read(item_id)
+                        registration = header["question_registration"]
+                        if case == "damaged time":
+                            metadata = update_registration.read_question_metadata(item_id, registration)
+                            submission = cast(dict[str, object], metadata.fields["review_submission"])
+                            submission["evidence"] = new_item_dialog.evidence_fields(replace(EVIDENCE, captured_at="invalid"))
+                            header["question_registration"] = json.dumps(metadata)
+                        else:
+                            header["question_registration"] = registration.replace("image.png", "bad.png")
+                        store.write(item_id, header, body)
+                        with redirect_stderr(StringIO()) as errors:
+                            content = self.studio_detail(keeper.id, list_records.load(keeper.id, item_id)).body.decode()
+                        self.assertIn(draft.words, content)
+                        self.assertNotIn("<h3>Attachments</h3>", content)
+                        self.assertEqual(errors.getvalue().count(f"{item_id}: Question attachments"), 1)
+                        continue
+                    if case == "none":
+                        self.assertNotIn("<h3>Attachments</h3>", detail(identity))
+                        continue
+                    if case == "late":
+                        path = f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png"
+                        options = {"Content-Type": "image/png"}
+                        self.assertNotIn(prefix, detail(identity))
+                        before = version(identity)
+                        server.page_captures.missing_copy(headers[send_hold.PAGE_COPY_HEADER], str(reply["picture_submission"]))
+                        with self.subTest(step="Studio version"):
+                            self.assertNotEqual(before, version(identity))
+                        with self.subTest(step="missing"):
+                            missing = detail(identity).partition("<h3>Attachments</h3>")[2].partition("</section>")[0]
+                            self.assertIn(prefix + " Your browser did not send a copy of the page.", missing)
+                        status, _, result = self.held_http("POST", path, image, headers=options)
+                        self.assertEqual((status, result["result"]), (200, "stored"))
+                        # Publish the current List stamp with the earlier Review copy.
+                        snapshot = cache.retained()
+                        question = snapshot.records[str(reply["key"])]
+                        source = review_items.source_path(question)
+                        refreshed = review_page.refresh_list_handoffs(
+                            snapshot, {source: record_store.file_stamp(source)}, review_root=cache.root)
+                        _ = cache.publish_item(refreshed, question.key, question, refreshed.members)
+                    if case == "message":
+                        picture = review_submissions.save_picture_bytes("image/png", image)
+                        target = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
+                        _ = moved_saves.save_message(server.delivery_status, str(reply["key"]),
+                                                     "screenshot/" + target.request_id, "Screenshot", str(picture))
+                    content = detail(identity)
+                    self.assertNotIn(prefix, content)
+                    attachments = content.partition("<h3>Attachments</h3>")[2].partition("</section>")[0]
+                    sources = attachments.split('src="')[1:]
+                    self.assertEqual(len(sources), 2 if case == "pasted" else 1)
+                    self.assertEqual(content.count("<img "), len(sources))
+                    expected = [preview] if case == "ready" else [image]
+                    if case == "pasted":
+                        expected.append(preview)
+                    pictures = [self.request(html.unescape(tag.partition('"')[0])) for tag in sources]
+                    self.assertCountEqual(pictures, [HttpReply(200, "image/png", data) for data in expected])
+
     def test_page_screenshot_failure_in_item_detail(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
+
         _, cache, request = self.page_bug_fixture(screenshot=True)
         keeper = self.map_list_recipient(request.recipient_id)
         server = self.server
@@ -5280,7 +5387,8 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(server, "start_capture_worker", side_effect=hold_capture),
               patch.object(capture_profile, "remove_left_profiles")):
             for failure, reason in (
-                    ("off", ""), ("before Send", ""),
+                    ("off", ""), ("before Send", ""), ("retry succeeds", ""),
+                    ("retry fails", f"Firefox on {machine} stopped with an error."),
                     ("no copy", "Your browser did not send a copy of the page."),
                     ("before bind", f"Firefox on {machine} stopped with an error."),
                     ("timeout", f"{machine} did not finish it in 7 seconds."),
@@ -5302,11 +5410,12 @@ addEventListener('DOMContentLoaded', async () => {
                             self.assertTrue(server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT), number)
                     if failure != "off":
                         fields.update(capture_key=key, defer_capture=None if failure == "no copy" else capture_fields())
-                    if failure == "before Send":
+                    if failure in ("before Send", "retry succeeds", "retry fails"):
                         _ = server.page_captures.reserve(key, serve.PageCapturePending(live_capture()), limit=1)
                         with patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed")):
                             server.capture_queued_page(key, "/test/firefox", f"http://127.0.0.1:{self.port}/", live_capture())
-                        fields["defer_capture"] = asdict(FIXTURE_CAPTURE)
+                        if failure == "before Send":
+                            fields["defer_capture"] = asdict(FIXTURE_CAPTURE)
                     if failure == "before bind":
                         _ = server.page_captures.reserve(key, serve.PageCapturePending(live_capture()), limit=1)
                         fields["defer_capture"] = asdict(FIXTURE_CAPTURE)
@@ -5324,11 +5433,15 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertIsNotNone(server.kept_item_detail(identity))
                         before = versions() if failure == "timeout" else {}
                         run = workers.pop()
-                        if failure == "queue":
+                        if failure == "retry succeeds":
+                            with (patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)),
+                                  patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+                                run()
+                        elif failure == "queue":
                             with patch.object(server.capture_slot, "acquire", return_value=False):
                                 run()
                         else:
-                            errors = {"timeout": timeout,
+                            errors = {"timeout": timeout, "retry fails": OSError("Firefox failed"),
                                       "error": subprocess.CalledProcessError(1, "firefox")}
                             with (patch.object(serve, "run_process_group", side_effect=errors.get(failure)),
                                   patch.object(serve, "PAGE_CAPTURE_FIREFOX_SECONDS", 7) if failure == "timeout" else nullcontext()):
@@ -5341,6 +5454,10 @@ addEventListener('DOMContentLoaded', async () => {
                                 self.assertEqual(before, after)
                     kept = server.kept_item_detail(identity)
                     content = kept.body().decode() if kept else detail(identity)
+                    if failure == "retry succeeds":
+                        attachment = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode(
+                            {"key": saved["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
+                        self.assertEqual(attachment, HttpReply(200, "image/png", base64.b64decode(PNG)))
                     if not reason:
                         self.assertNotIn(prefix, content)
                         continue
@@ -5367,7 +5484,10 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = self.map_list_recipient(request.recipient_id)
         server = self.server
         folder = self.root / serve.PAGE_CAPTURE_FOLDER
-        line = "There is no screenshot of the page that you sent this from. Your browser did not send a copy of the page."
+        _ = write_config_fixture(conf.path("machines"))
+        prefix = "There is no screenshot of the page that you sent this from."
+        line = f"{prefix} Your browser did not send a copy of the page."
+        firefox = f"{prefix} Firefox on {machines.this_machine()} stopped with an error."
 
         def detail(identity: str) -> str:
             answer = server.kept_item_detail(identity) or server.item_details.read(identity, time.monotonic())
@@ -5389,9 +5509,49 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(self.new_item_http(payload).status, 202)
                 self.assertEqual(self.page_capture_preview(key).status, 404 if failed else 200)
 
+        def overlap_picture(key: str, path: str, data: bytes) -> None:
+            holds = server.send_holds
+            record = holds.record_page_copy
+            receipt = holds.picture_receipt_turn
+            reached = threading.Event()
+            responses: list[tuple[int, str, dict[str, object]]] = []
+
+            def picture() -> None:
+                try:
+                    responses.append(self.held_http("POST", path, data, headers={"Content-Type": "image/png"}))
+                finally:
+                    reached.set()
+
+            @contextmanager
+            def at_receipt(hold: str, batch: send_hold.PictureBatch) -> Generator[send_hold.PictureBatch]:
+                # If the copy owns the turn, the receipt cannot finish until the copy continues.
+                if getattr(holds, "page_copy_turn", threading.Lock()).locked():
+                    reached.set()
+                with receipt(hold, batch) as current:
+                    yield current
+                reached.set()
+
+            def after_read(copy_key: str) -> tuple[str, ...]:
+                submissions = record(copy_key)
+                _ = worker.submit(picture)
+                self.assertTrue(reached.wait(TEST_HANG_GUARD_SECS))
+                return submissions
+
+            with (patch.object(holds, "picture_receipt_turn", at_receipt),
+                  patch.object(holds, "record_page_copy", after_read), ThreadPoolExecutor(1) as worker):
+                if data:
+                    body = {"token": server.new_item_token, "page_capture": capture_fields(), "capture_key": key}
+                    with patch.object(shutil, "which", side_effect=fake_firefox):
+                        self.assertEqual(self.new_item_http(json.dumps(body).encode()).status, 202)
+                else:
+                    post_copy(key)
+            (status, _, result), = responses
+            self.assertEqual((status, result["result"]), (200, "stored" if data else "unreadable"))
+
         with (patch.object(change_page, "send_to_staff"),
               patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
-            for case in ("empty", "image failed", "expired", "prior reason", "interrupted", "stop", "late"):
+            for case in ("empty", "image failed", "retry", "expired", "prior reason", "interrupted", "stop", "late",
+                         "during capture", "overlap", "retry at reserve", "queue", "resume"):
                 with self.subTest(case=case):
                     hold = send_hold.new_hold_id()
                     draft = replace(request, request_id="r6-" + uuid4().hex)
@@ -5407,7 +5567,87 @@ addEventListener('DOMContentLoaded', async () => {
                     path = f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png"
                     options = {"Content-Type": "image/png"}
                     key = headers["X-Save-Page-Copy"]
-                    if case == "image failed":
+                    if case in ("during capture", "overlap", "retry at reserve", "queue", "resume"):
+                        target = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
+                        captures = server.page_captures
+
+                        def reserve_copy() -> serve.CaptureReservation:
+                            return captures.reserve(key, serve.PageCapturePending(live_capture()),
+                                                    limit=FIXTURE_CAPTURE_LIMIT, failure_items=(target,))
+
+                        self.assertEqual(reserve_copy(), serve.CaptureReservation.STARTED)
+                        error = item_details.UnavailableScreenshot(item_details.ScreenshotFailure.FIREFOX)
+                        if case == "overlap":
+                            overlap_picture(key, path, base64.b64decode(PNG))
+                            _ = captures.complete(key, error)
+                            for store in (captures, serve.PageCaptures(folder)):
+                                with patch.object(server, "page_captures", store), self.subTest(restart=store is not captures):
+                                    answer = server.item_detail_build(identity)
+                                    assert isinstance(answer, item_details.ItemDetail)
+                                    content = answer.body().decode()
+                                    self.assertIn('alt="Attachment 1"', content)
+                                    self.assertNotIn(prefix, content)
+                            continue
+                        if case == "during capture":
+                            status, _, result = self.held_http("POST", path, base64.b64decode(PNG), headers=options)
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            _ = captures.complete(key, error)
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                content = detail(identity)
+                                self.assertIn('alt="Attachment 1"', content)
+                                self.assertNotIn(prefix, content)
+                            continue
+                        if case == "resume":
+                            def run_worker(name: str, operation: Callable[[], None]) -> bool:
+                                self.assertEqual(name, "Page capture")
+                                operation()
+                                return True
+
+                            with (patch.object(server, "page_captures", serve.PageCaptures(folder)),
+                                  patch.object(server, "start_capture_worker", side_effect=run_worker),
+                                  patch.object(shutil, "which", side_effect=fake_firefox),
+                                  patch.object(serve, "page_screenshot", side_effect=OSError("Firefox failed"))):
+                                server.retry_page_attachments()
+                                self.assertIn(firefox, detail(identity))
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                self.assertIn(firefox, detail(identity))
+                            continue
+                        if case == "retry at reserve":
+                            # The first worker fails just before the second request reserves the key.
+                            _ = captures.complete(key, error)
+                            self.assertIn(firefox, detail(identity))
+                            _ = reserve_copy()
+                            with self.subTest(step="retry pending"):
+                                self.assertIn(firefox, detail(identity))
+                        with (patch.object(time, "time", return_value=time.time() + serve.PAGE_CAPTURE_TTL_SECONDS)
+                              if case == "queue" else nullcontext()):
+                            with patch.object(server.capture_slot, "acquire", return_value=False):
+                                server.capture_queued_page(key, "/test/firefox", "/", live_capture())
+                        queue = f"{prefix} Too many screenshots waited before it."
+                        self.assertIn(queue, detail(identity))
+                        if case == "retry at reserve":
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                restored = server.item_detail_build(identity)
+                                assert isinstance(restored, item_details.ItemDetail)
+                                content = restored.body().decode()
+                                self.assertIn(queue, content)
+                                self.assertNotIn(firefox, content)
+                        continue
+                    if case in ("image failed", "retry"):
+                        post_copy(key, failed=True)
+                        with self.subTest(step="closed page"):
+                            self.assertIn(firefox, detail(identity))
+                        if case == "retry":
+                            post_copy(key)
+                            with self.subTest(step="before picture"):
+                                self.assertIn(firefox, detail(identity))
+                            status, _, result = self.held_http("POST", path, base64.b64decode(PNG), headers=options)
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            content = detail(identity)
+                            self.assertNotIn(prefix, content)
+                            self.assertEqual(content.count('alt="Attachment '), 1)
+                            self.assertEqual(content.count("<img "), 1)
+                            continue
                         post_copy(key, failed=True)
                     if case == "expired":
                         start = time.time()
@@ -5454,14 +5694,14 @@ addEventListener('DOMContentLoaded', async () => {
                                 self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
                         else:
                             self.assertEqual(self.held_http("POST", path, b"", headers=options)[0], 200)
+                    expected = firefox if case == "image failed" else line
                     if case == "image failed":
                         self.assertNotIn(line, detail(identity))
-                        continue
-                    self.assertIn(line, detail(identity))
+                    self.assertIn(expected, detail(identity))
                     with patch.object(server, "page_captures", serve.PageCaptures(folder)):
                         restored = server.item_detail_build(identity)
                         assert isinstance(restored, item_details.ItemDetail)
-                        self.assertIn(line, restored.body().decode())
+                        self.assertIn(expected, restored.body().decode())
                         if case == "late":
                             status, _, result = self.held_http("POST", path, base64.b64decode(PNG), headers=options)
                             self.assertEqual((status, result["result"]), (200, "stored"))
@@ -5476,7 +5716,8 @@ addEventListener('DOMContentLoaded', async () => {
 
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.receipt_alert_minutes=60\n")
             for method, order in (("alert", (0, 1)), ("alert", (1, 0)), ("empty", (0, 1)), ("empty", (1, 0)),
-                                  ("null", (0, 1))):
+                                  ("null", (0, 1)), ("Firefox", (0, 1)), ("partial retry", (0, 1)),
+                                  ("overlap", (0, 1))):
                 with self.subTest(method=method, order=order):
                     state = request.page_state
                     assert state is not None
@@ -5514,9 +5755,12 @@ addEventListener('DOMContentLoaded', async () => {
                         elif method == "empty":
                             options = {"Content-Type": "image/png", "X-No-Page-Copy": "1"}
                             self.assertEqual(self.held_http("POST", paths[index], b"", headers=options)[0], 200)
+                    if method in ("Firefox", "partial retry", "overlap"):
+                        post_copy(key, failed=True)
+                    expected = firefox if method in ("Firefox", "partial retry", "overlap") else line
                     for identity in identities:
                         with self.subTest(item=identity):
-                            self.assertIn(line, detail(identity))
+                            self.assertIn(expected, detail(identity))
                     check_alerts(stopped=True)
                     with patch.object(server, "page_captures", serve.PageCaptures(folder)):
                         server.page_captures.expire()
@@ -5524,18 +5768,41 @@ addEventListener('DOMContentLoaded', async () => {
                             restored = server.item_detail_build(identity)
                             assert isinstance(restored, item_details.ItemDetail)
                             with self.subTest(restart=identity):
-                                self.assertIn(line, restored.body().decode())
+                                self.assertIn(expected, restored.body().decode())
                         if method == "null":
                             continue
-                        if method == "alert":
+                        if method in ("partial retry", "overlap"):
+                            if method == "overlap":
+                                overlap_picture(key, paths[0], b"")
+                            else:
+                                self.assertEqual(self.held_http("POST", paths[0], b"", headers={"Content-Type": "image/png"})[0], 200)
+                                post_copy(key)
+                            status, _, result = self.held_http("POST", paths[1], base64.b64decode(PNG),
+                                                              headers={"Content-Type": "image/png"})
+                            self.assertEqual((status, result["result"]), (200, "stored"))
+                            with self.subTest(step="retry"):
+                                self.assertIn(firefox, detail(identities[0]))
+                                self.assertNotIn(prefix, detail(identities[1]))
+                            with patch.object(server, "page_captures", serve.PageCaptures(folder)):
+                                for index, identity in enumerate(identities):
+                                    restored = server.item_detail_build(identity)
+                                    assert isinstance(restored, item_details.ItemDetail)
+                                    self.assertEqual(firefox in restored.body().decode(), index == 0)
+                            continue
+                        if method in ("alert", "Firefox"):
                             status, _, result = self.held_http("POST", paths[order[0]], base64.b64decode(PNG),
                                                               headers={"Content-Type": "image/png"})
                             self.assertEqual((status, result["result"]), (200, "stored"))
-                            self.assertNotIn(line, detail(identities[order[0]]))
-                            self.assertIn(line, detail(identities[order[1]]))
+                            self.assertNotIn(expected, detail(identities[order[0]]))
+                            self.assertIn(expected, detail(identities[order[1]]))
                         post_copy(key)
+                        if method == "Firefox":
+                            status, _, result = self.held_http("POST", paths[order[1]], base64.b64decode(PNG),
+                                                              headers={"Content-Type": "image/png"})
+                            self.assertEqual((status, result["result"]), (200, "stored"))
                         for identity in identities:
-                            self.assertNotIn(line, detail(identity))
+                            self.assertNotIn(expected, detail(identity))
+                        server.page_captures.discard(key)
 
     def test_deferred_capture_failure_keeps_the_item_and_page_data(self) -> None:
         document_limit = 4096

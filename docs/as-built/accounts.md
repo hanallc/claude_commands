@@ -1546,6 +1546,13 @@ The Accounts table shows each next move beside its role.
 Sorting keeps each next move with its role.
 A selected Claude group shows its first target, or `none`, and an arrow button opens its move dialog.
 A reset entry adds a muted `at reset`; the hover text gives the reset time.
+The first profile in `[roles] worker` sets the default program for the `workers` row in Roles.
+A Codex default keeps the Codex selection even when the role map names a Claude account.
+For a Claude default or an unreadable registry, `_read_status` checks the named Claude route.
+It selects that account if it exists and the route has not expired.
+Otherwise, it keeps the Codex selection.
+The page and `accounts status` count running workers on their actual accounts.
+When no worker account has capacity, the Accounts page shows zero worker sessions, but `accounts status` still counts running workers.
 The selected Codex workers row shows its first target or `auto`.
 Its arrow button opens the move dialog.
 While it shows `auto`, each spare Codex line also shows `auto`; together these lines are the codex pair.
@@ -1988,6 +1995,15 @@ At zero, the browser removes the entry and removes the card if no entries remain
 
 Accounts and `?view=move-form` show the same Role profiles table.
 Select **Move** beside a member to change its account, model or effort.
+**Move** opens the current member or role settings with **Now**.
+A failure or pending message opens the window only when the message is a button.
+**Save** closes an unchanged member or live role window without a request.
+If the current account of a running Codex worker has no capacity, **Save** needs a selection.
+On a test role row, **Move** shows the saved **Next** setting when it uses the program of that role.
+The message beside **Next** of the workers opens the **Next** window.
+If you select the target of an open member move, the browser reuses its request ID and preview ID.
+**Retry removal** repeats the removal. **Next** keeps its queued target.
+If a failed save opens the same window again, the window keeps your changes.
 A live member moves immediately. The move does not wait for the running step.
 **Model** lists the Claude and Codex models for each producer, showrunner, unit and worker.
 A model of the other program starts the [program change](shutdown-and-restart.md#program-change).

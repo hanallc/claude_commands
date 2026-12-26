@@ -196,6 +196,7 @@ A later link change or manual move to Queued excludes an earlier end.
 The new model omits unchanged `blocked_by` values from the update log.
 A move to Queued at the end of the wait keeps that end until the List saves the notice.
 Removing the last open dependency also ends the wait in the same write.
+The start notice lists finished items as done and identifies removed links to open items.
 
 - An item loses Blocked when After links alone explain the mark. Its owner gets the notice.
 - When the next step names other work, a Queued item keeps Blocked and gets no notice until its owner removes the mark.
@@ -1078,6 +1079,10 @@ Its description holds the original words. Its status names the item and question
 A Bug, Enhancement or Feature starts with design needed. An Investigation or Task has no design field.
 The List saves the answer in `.found-work-L42-W2` with the new number, choice, words and request ID.
 After a stop, the next item change or server start finishes the saved answer with the same number.
+A Sequence change and a message save under the List lock leave that saved answer for the next change or server start.
+If an answer stops during an ordinary save that conflicts with it, the save finishes that answer and occurs one more time.
+`the_list.py owner-move` and a save in an open lock scope do not do this. They give a refusal, and the next try works.
+If the filing of an answered staff question meets this conflict in an open lock scope, it logs the conflict and does not try again.
 The List removes the reservation after it saves the answer on L42.
 
 ### Turn into
@@ -1615,6 +1620,8 @@ Only `done` and `refused` store `result` and `result_at`.
 A picture answer closes a matching Go request with team details.
 Approval saves `closed_in_tab`. Other answers save `closed_no`.
 Older asks and approval asks keep the picture answer's reference.
+If the item stays Delivered or Closed, the answer keeps the existing next step.
+Otherwise, the next step tells the producer to act on the answer, including when a No returns the item to Working.
 
 The List calls `go_notice.changed` after each saved Go state change.
 The key is `<item>/<ask>`, such as `L12/A1`.

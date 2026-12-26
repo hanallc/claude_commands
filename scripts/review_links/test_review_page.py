@@ -1227,6 +1227,8 @@ window.fetch=(url,options)=>{
   if(expected==='unconfirmed' && (!field.isConnected || field.value!==words ||
     form.querySelector('[data-send-status]').textContent))
    failures.push('A missing or invalid confirmation keeps the form and its words.');
+  if(expected==='unconfirmed' && content.querySelector('[data-hidden-action-status]').textContent)
+   failures.push('A missing confirmation must leave the line above the rows empty.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""

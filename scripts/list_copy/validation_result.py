@@ -157,9 +157,11 @@ class Names:
         if key == "repeat":
             text = re.sub(r"(?<=UNTIL=)\d{8}T\d{6}Z",
                           lambda match: self._time(datetime.fromisoformat(match[0]), key), text)
-        if key in ("related_to", "blocked_by", "schedule", "exceptions") and text.lstrip().startswith(("[", "{")):
+        if key in ("related_to", "blocked_by", "schedule", "exceptions", "agent_questions") and text.lstrip().startswith(("[", "{")):
             fields = cast(object, json.loads(text))
             return json.dumps(self._value(fields, key), ensure_ascii=False)
+        # Plan results give the item number before its title.
+        text = re.sub(r"#(\d+)\b", lambda match: self.items.get(int(match[1]), match[0]), text)
         if self.questions:
             text = self._question_text(text, key)
         if "change_page.py answer-question " in text:
@@ -245,7 +247,8 @@ class Names:
                 if label == "text" and key.startswith(".list-exchanges/") and key.endswith(".saved"):
                     child = "saved_exchange"
                 # An exception number identifies a run in the series.
-                if key == "exceptions" and label == "number":
+                # A question from the validation has a fixed request ID.
+                if (key, label) in (("exceptions", "number"), ("agent_questions", "request")):
                     result[label] = part
                 else:
                     result[self._text(str(label), "item")] = self._value(part, child)
@@ -441,9 +444,7 @@ def compare_reports(approved: Path, new: Path) -> Comparison:
                 changes.append((name, part))
     changes.extend((key[0], "removed") for key in before if key not in after)
     changes.extend((key[0], "added") for key in after if key not in before)
-    distances = [values.distance_note(part) for (part, _), values in run_values.items()]
-    return Comparison([f"{name}: {part}" for name, part in changes],
-                      [*(late or ["Late notices: no such producer."]), *distances])
+    return Comparison([f"{name}: {part}" for name, part in changes], list(late) or ["Late notices: no such producer."])
 
 
 def compare(approved: Path, new: Path) -> int:

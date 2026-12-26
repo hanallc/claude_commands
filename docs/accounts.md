@@ -124,7 +124,13 @@ Select **Cancel move** before the controller accepts the request.
 Cancellation clears the pending reason.
 Run `accounts.py next list` to find the keys for set-aside profile rows.
 Use `accounts.py next remove profile-moves <key>` to remove one of these rows.
-If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
+**Move** shows the current model, effort and account. The start time is **Now**.
+A failure or pending message opens the window only when the message is a button.
+**Save** closes an unchanged member window without a request.
+If the current account of a running Codex worker has no capacity, **Save** needs a selection.
+On a test role row, **Move** shows the saved **Next** setting when it uses the program of that role.
+The message beside **Next** of the workers opens the **Next** window.
+Select the same values to continue an open move.
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
@@ -184,7 +190,13 @@ In a terminal:
 | Read | When those numbers were read. |
 | Login ends | The Claude login's server time limit in the user's zone. A dash means unknown or Codex. |
 
-Each Codex account can stay signed in in its own home. The table's `workers` role follows natedev's shared role map. An unset workers role refuses the launch. It does not select `~/.codex` as a fallback. A caller's `CODEX_HOME` does not change the `workers` role. Signed-in spares get usage readings too; their notes stay inactive and raise no quota alerts. Freestanding Codex sessions keep their own process home.
+The `workers` row shows the Codex account when Codex is the default program for workers.
+When Claude is the default, the row shows the named Claude account if the route remains valid and the account exists.
+Otherwise, the row keeps the Codex selection.
+The session counts include workers that still run on other accounts.
+When no worker account has capacity, the Accounts page shows zero worker sessions, but `accounts status` still counts running workers.
+
+Each Codex account can stay signed in in its own home. The shared role map on natedev selects the Codex account for workers. An unset workers role refuses the launch. It does not select `~/.codex` as a fallback. A caller's `CODEX_HOME` does not change the `workers` role. Signed-in spares get usage readings too; their notes stay inactive and raise no quota alerts. Freestanding Codex sessions keep their own process home.
 
 Times are in the user's zone setting (`config/user_zone.conf`). The numbers are each account's last good reading: the usage service refuses many reads, so the two-minute updater saves each one it gets, and an account with none in the last 10 minutes is read once more. `unavailable` means no reading is held for a window that is still open. Credits older than ten minutes show `stale since <time>` rather than a balance. The board fetches stale Codex readings itself on both Linux and the Mac; `--stored` makes no live usage request. Each Codex login has one row, even when two homes hold it; duplicate-home problems still name the homes. The Read cell shows the last good read. A `*` marks a failed latest attempt. An old read also shows its month and day, such as `10-17 20:15 EDT*`. One footnote per failed account gives the cause and the next step. Its reading time includes the month and day when it is not from today. It names the last usage attempt time, or says "the attempt time is not recorded". It does not promise when another read will run. A good read clears the star and footnote. The default table shows accounts and upcoming moves; `--detail` also shows unknown entries. Lines under the table name failed checks and MCP servers that differ from `~/.claude`.
 
