@@ -2293,6 +2293,10 @@ def prepared_efficiency_rows(path: Path, revision: record_store.FileStamp) -> tu
     return prepared.rows
 
 
+class EfficiencyCandidateRead(Enum):
+    FROM_LIST = 'Read the candidates from the List.'
+
+
 class EfficiencyLedgerRead(Enum):
     DISCOVER = 'Discover the ledgers named in the production documents.'
 
@@ -2303,6 +2307,8 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                      owner_options: dict[staff.StaffId, str] | None = None,
                      shown_id: ReviewShownId | AllReviewRecords = ALL_RECORDS,
                      selection: ReviewSelection = ALL_RECORDS,
+                     saved_candidates: tuple[candidates.ListCandidate, ...] | EfficiencyCandidateRead
+                     = EfficiencyCandidateRead.FROM_LIST,
                      prepared_ledgers: tuple[tuple[Path, staff.StaffId], ...] | EfficiencyLedgerRead
                      = EfficiencyLedgerRead.DISCOVER) -> list[ReviewItem]:
     found: list[ReviewItem] = []
@@ -2317,7 +2323,9 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
         ledgers = prepared_ledgers
     identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) and new_records.list_path(selection.path) else ""
     on_list: set[str] = set()
-    for saved in candidates.list_candidates(identity_filter):
+    list_rows = (candidates.list_candidates(identity_filter) if isinstance(saved_candidates, EfficiencyCandidateRead)
+                 else saved_candidates)
+    for saved in list_rows:
         on_list.add(saved.key)
         old_path = Path(saved.key.removeprefix("efficiency/").rpartition("/")[0])
         if not selection.includes(saved.path, saved.key) and not (old_path.is_absolute() and selection.includes(old_path, saved.key)):
