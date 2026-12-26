@@ -2364,6 +2364,8 @@ class Ledger:
 
     @contextmanager
     def _locked_attempt(self) -> Generator[None]:
+        # An earlier attempt can end before it reads the staff record.
+        self._read_staff_before_lock()
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             self._lock_before_reads = True
@@ -3032,6 +3034,18 @@ class Ledger:
             except staff.StaffUnreachable as error:
                 self._staff_resolver = error
 
+    def _read_remote_facts_before_lock(self) -> None:
+        """Read the unit settings on natedev now. The first read of the resolver gets all of them with one question."""
+        from scripts.agents import remote
+
+        resolver = self._staff_resolver
+        if staff.is_owner() or not isinstance(resolver, session_staff.RowResolver):
+            return
+        for row in resolver.record.rows:
+            if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine != remote.local_machine():
+                _ = resolver.unit_branch(row)
+                return
+
     def unit_row(self, reference: str) -> staff.StaffRow:
         """Resolve a ticket holder through the staff join."""
         return ticket_holder(reference, self.staff_resolver().record)
@@ -3067,6 +3081,7 @@ class Ledger:
         # A migration cannot reuse ownership from before a clear or a rename.
         self._staff_resolver = None
         self._read_staff_before_lock()
+        self._read_remote_facts_before_lock()
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             return self._migrate_staff_ids(references, stop_after_first)
@@ -3450,13 +3465,14 @@ class Ledger:
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
         keeps_decisions = operation == "ticket_refuse" or inputs.get("keep_decisions") is True
         saved: LiveProposals | None = None
+        decisions: ProposalReader | None = None
 
         def ask_now() -> bool:
             # On the Mac, the last attempt holds the write lock. It uses the answers of the attempt before it.
             return staff.is_owner() or not self._connection.in_transaction
 
         def release() -> tuple[BulkRefusal, ...]:
-            nonlocal saved
+            nonlocal saved, decisions
             request = dict(inputs)
             if keeps_decisions:
                 if saved is None or ask_now():
@@ -3467,7 +3483,8 @@ class Ledger:
             edit = style_reader.json_object(reply["edit"]) if reply["status"] != "matching" else {}
             rules = edit.get("decision_rules")
             expected = {} if rules is None else {Path(path): rule for path, rule in style_reader.json_object(rules).items()}
-            decisions = ProposalReader(expected) if expected and ask_now() else None
+            if expected and ask_now():
+                decisions = ProposalReader(expected)
             with self._proof_write():
                 if reply["revision"] != self.revision():
                     raise ChangedBeforeLock(f"{id}: the ticket changed before release")
@@ -3479,8 +3496,8 @@ class Ledger:
                     raise ChangedBeforeLock(f"{id}: the refusals changed before release")
                 if reply["status"] == "matching":
                     return recorded
-                if decisions is not None and any(decisions.read(issue).value("style_rule") != rule
-                                                 for issue, rule in expected.items()):
+                if expected and (decisions is None or any(decisions.read(issue).value("style_rule") != rule
+                                                          for issue, rule in expected.items())):
                     raise ChangedBeforeLock(f"{id}: the decision changed before release")
                 self._rust_ticket_edit(ticket, "refuse", _now(), edit)
             return self.bulk_refusals(id)
@@ -3502,24 +3519,24 @@ class Ledger:
         reason, by = reason.strip(), by.strip()
         normalized = tuple(cast(list[str], _decision(self._ticket_writer, "reservation-authorize",
                                                      id, paths, reason, by)))
-        root = self.repo.resolve()
-        resolved = [(path, str((root / path).resolve()), repr(path)) for path in normalized]
 
         def widen() -> tuple[WidenedPath, ...]:
             # The approval can wait for natedev, so it comes before the lock. A repeated widen needs no approval.
-            before = self._widen_plan(id, resolved, reason, root)
+            before = self._widen_plan(id, normalized, reason)
             allowed = approved() if before.added else frozenset[str]()
             self._read_staff_before_lock()
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                plan = self._widen_plan(id, resolved, reason, root)
+                plan = self._widen_plan(id, normalized, reason)
                 if plan != before:
                     raise ChangedBeforeLock(f"{id}: the ticket changed before widening")
                 return self._rust_widen(self._ticket_writer, id, plan, reason, by, allowed)
 
         return retry_on_change(widen)
 
-    def _widen_plan(self, identity: str, resolved: list[tuple[str, str, str]], reason: str, root: Path) -> _WidenPlan:
+    def _widen_plan(self, identity: str, paths: tuple[str, ...], reason: str) -> _WidenPlan:
+        root = self.repo.resolve()
+        resolved = [(path, str((root / path).resolve()), repr(path)) for path in paths]
         return _WidenPlan(*cast(tuple[int, str, list[tuple[str, str, str, str]], list[str]], _decision(
             self._ticket_writer, "reservation-widen", identity, resolved, reason, str(root))))
 
@@ -4780,7 +4797,9 @@ class Ledger:
         """Get the worktree from the staff record for a ticket that predates worktree recording."""
         from scripts.direct import phase_reservation
 
-        row = self.unit_row(unit).worktree
+        # natedev reads the record again under the lock. The Mac uses the record from before the lock.
+        record = staff.snapshot() if staff.is_owner() else self.staff_resolver().record
+        row = ticket_holder(unit, record).worktree
         selected = str(_decision(self._ticket_writer, "claim-staff-tree", True,
                                  str(row.path) if isinstance(row, staff.PresentWorktree) else "",
                                  str(row.path) if isinstance(row, staff.RemovedWorktree) else ""))

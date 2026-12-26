@@ -382,6 +382,7 @@ No style command on the Mac asks natedev a question while it holds the ledger wr
 This order has two known limits. List 1684 Part 5 closes them in Rust.
 - A refill does not compare the last approval with its first approval when a finding did not change (`_publish_rust_reply`).
 - An approval can end while the command waits for the lock after the read. The command then uses the old approval.
+  The staff record has the same limit.
 
 On the Mac, a close, start, refresh or renumber can wait for natedev, so `effects_write` does it after the lock ends.
 These List changes also run when a later ledger effect fails, because the ledger keeps the effects before the failure.

@@ -27,7 +27,7 @@ import sys
 import time
 from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
-from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from dataclasses import replace
 from typing import cast, final, override
@@ -5091,6 +5091,47 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
                       mock.patch.object(staff, "owner_read", new=proposal_answer)):
                     _ = command(ledger)
                 self.assertTrue(questions)
+
+        def last_attempt[T](attempt: Callable[[], T], last: Callable[[], AbstractContextManager[None]] = nullcontext) -> T:
+            with last():
+                return attempt()
+
+        # The attempts before the last one can end before they read the staff record.
+        seed.ticket_add("3", ticket_owner_id("names"), "read", "names", "crates/beta", list(self.sources[2:]), [rule])
+        questions.clear()
+        busy = False
+        with (closing(style_ledger.open_ledger(self.repo)) as ledger,
+              mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "authority_snapshot", new=staff_record),
+              mock.patch.object(staff, "owner_read", new=proposal_answer),
+              mock.patch.object(style_ledger, "retry_on_change", new=last_attempt)):
+            ledger.ticket_assign("3", "main")
+        self.assertIn("staff", questions)
+
+    def test_the_last_refuse_attempt_on_the_mac_keeps_the_answer_that_stopped_the_attempt_before(self) -> None:
+        ledger, issue, ids = self.refusal_ticket()
+        proposal = proposal_issue.read_proposal(issue)
+        changed = {**proposal.fields, "style_rule": ["global:rust/other.md"]}
+        record = staff.snapshot()
+        records = 0
+
+        def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            nonlocal records
+            answer: object = live_proposals.supplied(proposal)
+            if arguments[0] == "records":
+                records += 1
+                answer = proposal.fields if records == 1 else changed
+                if records == 1:
+                    with closing(sqlite3.connect(ledger.database, timeout=0)) as other, other:
+                        _ = other.execute("UPDATE ledger_revision SET revision=revision+1")
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+
+        with (mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev),
+              mock.patch.object(staff, "authority_snapshot", return_value=record),
+              self.assertRaisesRegex(style_ledger.LedgerError, "the decision changed before release")):
+            _ = ledger.ticket_refuse("2", ids[:1], "Nate", "blocked")
+        self.assertEqual(records, 2)
+        self.assertEqual(ledger.bulk_refusals("2"), ())
 
     def test_ticket_refuse_keeps_other_findings_and_the_approved_gate_in_both_active_states(self) -> None:
         ledger, issue, ids = self.refusal_ticket()
