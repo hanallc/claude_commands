@@ -553,7 +553,8 @@ class RecordComparisons(LedgerTestCase):
         _ = seed.hold(rule, self.sources[3], 1, "unfiled", "restructure", "before", "after", self.blob(rule), "outside")
         withdrawn = seed.hold(rule, self.sources[3], 2, "withdrawn", "restructure", "before", "after", self.blob(rule), "outside")
         with closing(sqlite3.connect(seed.database)) as db, db:
-            _ = db.execute("UPDATE held_findings SET state='withdrawn' WHERE finding_id=?", (withdrawn.finding_id,))
+            _ = db.execute("UPDATE held_findings SET state='withdrawn',declaration_gone_at=? WHERE finding_id=?",
+                           (checkpoint, withdrawn.finding_id))
         built: list[tuple[str, ...]] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
