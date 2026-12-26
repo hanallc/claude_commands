@@ -279,25 +279,34 @@ class ProfileSwitchPaneTests(unittest.TestCase):
             nonlocal clock
             clock += seconds
 
-        for case, holders, starts, waited, outcome in (
-            ("the name becomes free", itertools.chain((held, held), itertools.repeat(free)), 1, 2 * herdr.PANE_POLL_SECONDS,
-             herdr.PromptSubmissionNotRequired()),
-            ("the name stays held", itertools.repeat(held), 0, 1,
-             herdr.AgentNotStarted("fixture: the stopped agent holds the name")),
-            ("another pane holds the name", itertools.repeat(other), 0, 0,
+        not_free = herdr.AgentNotStarted("fixture: the name was not free before the start deadline")
+        for case, holders, read_seconds, starts, waited, outcome in (
+            ("the name becomes free", itertools.chain((held, held), itertools.repeat(free)), 0, 1,
+             2 * herdr.PANE_POLL_SECONDS, herdr.PromptSubmissionNotRequired()),
+            ("the name stays held", itertools.repeat(held), 0, 0, 10, not_free),
+            ("the read ends after the deadline", itertools.repeat(free), 11, 0, 11, not_free),
+            ("another pane holds the name", itertools.repeat(other), 0, 0, 0,
              herdr.AgentNotStarted("fixture: agent name is taken")),
         ):
             with self.subTest(case):
                 clock = 0.0
                 client = herdr.Herdr("fixture")
+
+                def read_holder(*_arguments: str) -> dict[str, dict[str, str]]:
+                    advance(read_seconds)
+                    holder = next(holders)
+                    if isinstance(holder, herdr_types.HerdrFailure):
+                        raise holder
+                    return holder
+
                 with (patch.object(herdr, "reboot_lock", return_value=nullcontext()),
                       patch.object(time, "monotonic", side_effect=lambda: clock),
                       patch.object(time, "sleep", side_effect=advance),
                       patch.object(client, "command_terminal", return_value="saved"),
-                      patch.object(client, "result", side_effect=holders),
+                      patch.object(client, "result", side_effect=read_holder),
                       patch.object(client, "start_command", return_value=started) as start,
                       redirect_stderr(io.StringIO())):
-                    result = client.start_agent("fixture", "w1:p1", "codex", [], herdr.NoOpeningPrompt(), 1000,
+                    result = client.start_agent("fixture", "w1:p1", "codex", [], herdr.NoOpeningPrompt(), 10_000,
                                                 publication=herdr.LaunchPublicationTiming.AFTER_FORK_CHECKS,
                                                 codex_switch_terminal="saved")
                 self.assertEqual(result, outcome)

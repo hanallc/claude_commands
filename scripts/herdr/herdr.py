@@ -3302,8 +3302,11 @@ class Herdr(pane_reader.HerdrReader):
                             raise HerdrFailure(f"{pane}: the switch terminal changed", "wrong_target")
                     try:
                         # Herdr keeps the name of the stopped agent until it sees the shell.
-                        if codex_switch_terminal and self._pane_holds_name(agent_name, pane, codex_switch_terminal):
-                            raise HerdrFailure(f"{agent_name}: the stopped agent holds the name", "agent_pane_busy")
+                        if codex_switch_terminal and (
+                                self._pane_holds_name(agent_name, pane, codex_switch_terminal)
+                                or deadline <= time.monotonic()):
+                            raise HerdrFailure(f"{agent_name}: the name was not free before the start deadline",
+                                               "agent_pane_busy")
                         result = self.start_command(
                             self.argv("agent", "start", agent_name, "--kind", kind, "--pane", pane,
                                       "--timeout", str(attempt_timeout_ms), "--", *agent_arguments),
