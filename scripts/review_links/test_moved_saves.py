@@ -94,6 +94,8 @@ class QuestionAgents:
 
 @dataclass
 class RunnerFixture:
+    family: Family
+    route: Route
     case: ReviewPageFixture
     keeper: staff.StaffId
     runner: staff.StaffRow
@@ -101,7 +103,8 @@ class RunnerFixture:
 
 
 class MovedSaveTests(ReviewLinksServerFixture):
-    # Keep separate Lists when later cases can send orders for earlier items.
+    # A test can file its team question one time for each store. A moved family keeps its own List, so no other family moves with it.
+    # A test keeps separate Lists when its later cases can send orders for earlier items.
     share_runner_fixture: bool = False
     runner_fixture: RunnerFixture | None = None
 
@@ -1927,10 +1930,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
         A filer is an agent that files the item with its own words.
         """
         question = form.kind is new_item_dialog.SubmissionKind.QUESTION
-        if not self.share_runner_fixture or self.runner_fixture is None:
-            case, _, row = self.filed_studio_team_question()
-            self.runner_fixture = RunnerFixture(case, row.keeper, case.ready_submission_recipient(), QuestionAgents())
         base = self.runner_fixture
+        if not self.share_runner_fixture or base is None or (base.family, base.route) != (form.family, form.route):
+            case, _, row = self.filed_studio_team_question()
+            base = RunnerFixture(form.family, form.route, case, row.keeper, case.ready_submission_recipient(), QuestionAgents())
+            self.runner_fixture = base
         recipient = base.agents.asked if form.to_producer or assigned else base.runner
         if form.route is Route.MOVED:
             if not question:
@@ -2703,11 +2707,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
         del cast(dict[str, str], row["studio_fields"])["waiting_question_ids"]
         _ = entry.write_bytes(zlib.compress(json.dumps({**row, "version": version}).encode()))
 
-    def test_the_studio_row_of_a_report_shows_each_state_in_both_stores(self) -> None:
-        # A route stays moved, so the source store comes first.
-        for route in (Route.SOURCE, Route.MOVED):
-            with self.subTest(route=route):
-                self.check_report_rows(route)
+    def test_the_studio_row_of_a_report_shows_each_state(self) -> None:
+        self.check_report_rows(Route.MOVED)
+
+    def test_the_studio_row_of_a_report_in_its_source_store_shows_each_state(self) -> None:
+        self.check_report_rows(Route.SOURCE)
 
     def check_report_rows(self, route: Route) -> None:
         """The chip follows the answer and its read. The Late mark follows the wait for the first answer."""
@@ -2928,12 +2932,17 @@ class MovedSaveTests(ReviewLinksServerFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_the_page_puts_a_report_row_under_its_chip(self) -> None:
         """Check the chips that the script of the page gives to a Late, an answered and a read report."""
+        rows: list[dict[str, str]] = []
         for form in SENT_FORMS:
             if form.route is Route.MOVED and form.kind is not new_item_dialog.SubmissionKind.QUESTION:
                 with self.subTest(form=form):
-                    self.check_page_chips(form)
+                    rows += self.page_chip_rows(form)
+        self.assertEqual(len(rows), 9)
+        with redirect_stdout(io.StringIO()):
+            prove_list_conversation.check_filters(review_link.review_root(), rows)
 
-    def check_page_chips(self, form: SentForm) -> None:
+    def page_chip_rows(self, form: SentForm) -> list[dict[str, str]]:
+        """Return the row of one report when it is Late, answered and read, each with its expected chip."""
         saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
         first, second, *_ = self.route_agents(saved)
         receivers = self.question_job(saved, identity, keeper, set(), [])
@@ -2953,8 +2962,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         rows.append(page_row("answered"))
         _ = the_list.mark_read_after_action(keeper, identity, list_records.load(keeper, identity))
         rows.append(page_row(""))
-        with redirect_stdout(io.StringIO()):
-            prove_list_conversation.check_filters(review_link.review_root(), rows)
+        return rows
 
     def test_an_old_receipt_of_a_question_is_from_its_producer(self) -> None:
         """An owner receipt has no name. Its order went to the owner of the record, so the assignee gets no late first order."""
@@ -3890,10 +3898,10 @@ class MovedSaveTests(ReviewLinksServerFixture):
     def test_an_answer_to_a_new_item_never_waits_for_a_delivery(self) -> None:
         """A close takes the delivery lock before the owner lock. The save of an answer has the owner lock."""
         self.share_runner_fixture = True
-        delivery = review_link.review_root().resolve() / ".review-link-delivery.lock"
         for form in SENT_FORMS:
             with self.subTest(form=form):
                 saved, identity, _ = self.runner_item(form, "Find why the label moved.")
+                delivery = review_link.review_root().resolve() / ".review-link-delivery.lock"
                 asked, *_ = self.route_agents(saved)
                 question = self.first_wait(saved)
                 # The limit makes a wait for the delivery lock fail.
