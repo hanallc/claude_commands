@@ -790,6 +790,33 @@ class ItemWrites(ListPageFixture):
         self.assertEqual(review_events.decode(result["Review log"])[0], REPLY)
         self.assertEqual(item_changes.cells(saved, KEY)["Verdict"], review.WITHDRAWN)
 
+    def test_take_back_during_a_press(self) -> None:
+        native = self.native()
+        merge = "bcdef123" + "0" * 32
+        delivery_lock = review.review_delivery_lock
+        withdrawal_at_delivery = Event()
+
+        @contextmanager
+        def withdrawal_lock(root: Path) -> Generator[file_lock.LockResult]:
+            withdrawal_at_delivery.set()
+            with delivery_lock(root) as result:
+                yield result
+
+        def withdraw() -> list[str]:
+            with file_lock.wait_limit(5):
+                return review.take_back_changes([merge], self.root)
+
+        with (patch.object(delivery_store, "records_for_merge", return_value=[True]),
+              patch.object(review, "review_delivery_lock", withdrawal_lock), ThreadPoolExecutor(1) as worker):
+            with delivery_lock(change_routing.review_root()):
+                result = worker.submit(Context().run, withdraw)
+                self.assertTrue(withdrawal_at_delivery.wait(TEST_HANG_GUARD_SECS))
+                with file_lock.wait_limit(2), record_store.list_destination_lock():
+                    pass
+            line, = result.result(TEST_HANG_GUARD_SECS)
+        self.assertIn("took back " + native, line)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], review.WITHDRAWN)
+
     def test_take_back_with_verdict(self) -> None:
         native = self.native()
         merge = "bcdef123" + "0" * 32
