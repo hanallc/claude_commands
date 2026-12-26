@@ -5126,14 +5126,15 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
             claim_gone = identity not in current.retirement_cleanup
             if claim_gone and current.by_id(identity) is None:
                 completion = StringIO()
-                with redirect_stdout(completion):
-                    retirement = finish_forwarded_retirement(identity)
-                # The host can report the same facts to both requests.
-                reported = set(output.splitlines())
-                for line in completion.getvalue().splitlines():
-                    if line not in reported:
-                        print(line)
-                return retirement.code
+                try:
+                    with redirect_stdout(completion):
+                        return finish_forwarded_retirement(identity).code
+                finally:
+                    # The host can report the same facts to both requests.
+                    reported = set(output.splitlines())
+                    for line in completion.getvalue().splitlines():
+                        if line not in reported:
+                            print(line)
             if claim_gone or output:
                 return 0
         result = complete_from_retirement_receipt(name, record)
