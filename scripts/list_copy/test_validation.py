@@ -39,7 +39,8 @@ from scripts.list_copy.validation_result import (
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
-    list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list, the_list,
+    list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list,
+    test_workflow_scan_job, the_list, workflow_scan_job,
 )
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import image_store, item_links, list_page, review_link, staff_names
@@ -236,6 +237,7 @@ class ResultTests(unittest.TestCase):
                 planned = {"start": offset, "repeat": "FREQ=DAILY;UNTIL=+345600s",
                            "exceptions": [{"number": number, "start": "+259200s"}]}
                 actual = names.normalize({
+                    "message": f"List {number} changed type.",
                     "schedule": json.dumps(schedule),
                     "log": [{"time": opened.isoformat(), "schedule": schedule}],
                     "eta": {"after": "2030-01-01/2030-01-01T06:00Z"},
@@ -246,6 +248,7 @@ class ResultTests(unittest.TestCase):
                     "work": {owner: [{"item": number, "reason": f"after L{number}0"}]},
                 })
                 self.assertEqual(actual, {
+                    "message": "repair changed type.",
                     "schedule": json.dumps(planned),
                     "log": [{"time": "add", "schedule": planned}],
                     "eta": {"after": "+18000s/+21600s"},
@@ -462,6 +465,27 @@ class WorkReadTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
+    def test_a_scheduled_turn_leaves_the_copied_scan_unchanged(self) -> None:
+        fixture = test_workflow_scan_job.WorkflowScanJobTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_workflow_scan_job.KEEPER
+        folder = list_records.folder(keeper)
+        with self.subTest(scan="absent"):
+            validation.close_copied_scan(keeper)
+            self.assertIs(workflow_scan_job.read_state(folder), workflow_scan_job.NoScan.ABSENT)
+        scan = workflow_scan_job.start(keeper)
+        assert isinstance(scan, list_records.ListItem)
+        state = fixture.state()
+        validation.close_copied_scan(keeper)
+        before = list_records.load(keeper, scan.id)
+        self.assertIs(before.state, list_records.ItemState.CLOSED)
+        with redirect_stderr(io.StringIO()) as errors:
+            fixture.fire(1)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(fixture.state(), state)
+        self.assertEqual(list_records.load(keeper, scan.id), before)
+
     def test_placeholders_give_the_values_of_the_operation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with temporary_run(root) as run:

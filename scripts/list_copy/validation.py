@@ -48,7 +48,7 @@ from scripts.list_copy.validation_result import (
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
     list_records, list_settings, owner_work, plan_document, plan_press, queue_order, readiness, record_store, staff,
-    the_list,
+    the_list, workflow_scan_job,
 )
 from scripts.production.work_read import WorkRow, prepare
 from scripts.review_links import image_store, list_page, page_frame, review_link, staff_names, workflow_page
@@ -1305,6 +1305,17 @@ def first_operations(part: Part, first: int) -> tuple[Operation, ...]:
     return part.operations if first == ALL_OPERATIONS else part.operations[:first]
 
 
+def close_copied_scan(keeper: staff.StaffId) -> None:
+    # The validation clock makes the daily scan due. Its results depend on the items in the copy.
+    state = workflow_scan_job.read_state(list_records.folder(keeper))
+    if isinstance(state, workflow_scan_job.NoScan) or state.ended:
+        return
+    identity = f"L{state.scheduled}"
+    if list_records.load(keeper, identity).state is not list_records.ItemState.CLOSED:
+        _ = the_list.close(keeper, identity, "Skip the daily scan during validation.",
+                           source="List validation", schedule_scope=the_list.ScheduleScope.ALL)
+
+
 def main(revision: str, part: Part, first: int) -> int:
     """Run the first operations of one part in the box."""
     operations = first_operations(part, first)
@@ -1312,7 +1323,9 @@ def main(revision: str, part: Part, first: int) -> int:
     set_clock(CLOCK_OFFSET, START)
     roles = make_roles(part.roles)
     # Only the copy uses the new model. The setting of the real List does not change.
-    list_settings.write_model(list_records.folder(staff.list_keeper_id()), list_settings.Model.NEW)
+    keeper = staff.list_keeper_id()
+    list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+    close_copied_scan(keeper)
     _ = the_list.refresh_list_projections()
     with PageServer() as server, ExitStack() as resources:
         pages = Pages(server)
@@ -1322,7 +1335,6 @@ def main(revision: str, part: Part, first: int) -> int:
         if faults.is_file():
             state = cast(dict[str, dict[str, dict[str, str]]], json.loads(faults.read_text(encoding="utf-8")))
             validation.names.copied_faults.update(fault["generation"] for fault in state["faults"].values())
-        keeper = staff.list_keeper_id()
         with cancellation.deferred_stops():
             for row in staff.local_snapshot().rows:
                 cancellation.check()

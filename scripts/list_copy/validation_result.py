@@ -38,10 +38,11 @@ _PLANNED = {"eta", "next_check", "scheduled_check", "not_before", "parked_until"
             "schedule", "start", "repeat", "exceptions", "reasons"}
 _ITEM_FIELDS = {"number", "item", "part_of", "related_to", "blocked_by", "items", "earlier"}
 _TIME = r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)"
+_ITEM_PREFIX = r"\b(?:L|[Ii]tem |[Pp]lan |[Ll]ist )"
 _REFERENCE = re.compile(
     rf"(?P<time>{_TIME})"
     + r"|(?P<shown>[A-Z][a-z]{2} [0-3][0-9], [0-9]{4}, [0-2][0-9]:[0-5][0-9]) (?P<zone>[+-][0-9]{2}(?:[0-9]{2})?|[A-Z]{2,5})"
-    + r"|\b(?:L|[Ii]tem |[Pp]lan )(?P<number>\d+)\b"
+    + rf"|{_ITEM_PREFIX}(?P<number>\d+)\b"
 )
 _ITEM_LIST = re.compile(r"\b[Ii]tems \d+(?:, \d+)*(?: and \d+)?\b")
 _WAKE_KEY = re.compile(rf"\bnot-before:(?P<number>\d+):(?P<time>{_TIME})")
@@ -52,7 +53,7 @@ _TEMPORARY = re.compile(r"\.\d+\.[^.\s'\"]+\.tmp\b")
 _RANDOM_LABEL = re.compile(_HASH.pattern + r"|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b")
 # An item number has another value in each run. So does each hexadecimal character of a time or an ID.
 _RUN_VALUE = re.compile(
-    r'(?P<before>\b(?:L|[Ii]tem |[Pp]lan )|"(?:' + "|".join(sorted(_ITEM_FIELDS)) + r')\\*": \\*"?)(?P<number>\d+)\b|[0-9a-f]')
+    rf'(?P<before>{_ITEM_PREFIX}|"(?:' + "|".join(sorted(_ITEM_FIELDS)) + r')\\*": \\*"?)(?P<number>\d+)\b|[0-9a-f]')
 
 
 def item_numbers(words: str) -> set[int]:

@@ -239,6 +239,8 @@ Read the notes, because `compare` cannot tell if a notice is lost or if all numb
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It makes a fresh sealed copy. It then gives each part its own copy with the same start.
+Each part closes the daily workflow scan item if it is open in the copy.
+The validation clock would trigger the scan and add results that depend on the copied items.
 The parts run at the same time. Each part has its own process, producer, two units, page server and browser.
 No part sees the items of another part.
 `PARTS` in `validation_list.py` holds the four parts. `validation_actions.py` holds the types of the actions.
