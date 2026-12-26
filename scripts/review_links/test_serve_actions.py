@@ -2,7 +2,7 @@
 from __future__ import annotations
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, change_review, change_routing, investigation, next_item,
+    list_destination, list_records, list_exchange, change_review, change_routing, investigation, new_item_answer, next_item,
     proposal_issue, record_store, staff, the_list, unrouted_alert, update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -41,6 +41,7 @@ from scripts.build_queue import kill_action, memory_feed
 from scripts.for_you.action import ActionClearCheck, ActionListItem, ActionStore, NoActionListItem, UserAction
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
+from scripts.review_links.old_reply_test_support import save_old_proof
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome, write_workflow_fixture
 from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
@@ -53,6 +54,7 @@ from scripts.review_links import (
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page, unapplied_saves,
     test_review_page,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner, calling_as_owner
 from scripts.lib.user_zone import user_zone
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.feature_log import feature_log
@@ -287,8 +289,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(pending["text"], words)
 
         answer = "Yes, it fits."
-        self.assertTrue(change_page.answer_item(key, answer, first_id, restarted))
-        self.assertFalse(change_page.answer_item(key, answer, first_id, restarted))
+        self.assertTrue(answer_as_owner(key, answer, first_id, restarted))
+        self.assertFalse(answer_as_owner(key, answer, first_id, restarted))
         record = update_registration.read_question_record(first.page.review_list)
         self.assertNotIn("followup", record.item)
         self.assertEqual(restarted.slots(source, source.rows[0]).question,
@@ -391,10 +393,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                      "--row", "C1", "--question", question.question_id, "--text", "Use the wide layout."]
         keeper = record_store.list_keeper(conf.read("console"), staff.snapshot())
         assert keeper is not None
-        with patch.object(the_list, "_save", side_effect=OSError("The List write failed.")):
+        with calling_as_owner("page-owner/C1", case.root):
+            with patch.object(the_list, "_save", side_effect=OSError("The List write failed.")):
+                self.assertEqual(change_page.main(arguments), 0)
+            self.assertEqual(the_list.records(keeper.id), [])
             self.assertEqual(change_page.main(arguments), 0)
-        self.assertEqual(the_list.records(keeper.id), [])
-        self.assertEqual(change_page.main(arguments), 0)
         item, = the_list.records(keeper.id)
         exchange, = item.filed_exchanges
         self.assertEqual(exchange.exchange_id, "question:" + question.question_id)
@@ -414,7 +417,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         saved = status.save_question_answer(page, "C1", question.question_id, words, author=keeper.id)
         self.assertIsInstance(saved, datetime)
         self.assertEqual(the_list.records(keeper.id), [])
-        self.assertFalse(change_page.answer_item("page-owner/C1", words, question.question_id, status))
+        self.assertFalse(answer_as_owner("page-owner/C1", words, question.question_id, status))
         item, = the_list.records(keeper.id)
         exchange, = item.filed_exchanges
         self.assertEqual((exchange.exchange_id, exchange.question), ("question:" + question.question_id, "Which layout?"))
@@ -435,7 +438,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             origin = review_items.submission_origin(cache.get().records[key])
             assert isinstance(origin, new_item_dialog.ReviewSubmission)
             reply = new_item_dialog.submission_key(kind, owner.id, sent["id"], request.request_id)
-            self.assertTrue(change_page.answer_item(reply, "Use the wide layout.", origin.reply_token, case.status))
+            self.assertTrue(review_submissions.answer(reply, "Use the wide layout.", owner.id))
             updated, _ = cache.publish_record(cache.get(), key)
             self.assertNotIn(key, {entry["key"] for entry in updated.entries})
             target = updated.filed_item_url(case.root, key)
@@ -487,7 +490,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             origin = review_items.submission_origin(cache.get().records[key])
             assert isinstance(origin, new_item_dialog.ReviewSubmission)
             reply = new_item_dialog.submission_key(kind, owner.id, sent["id"], request.request_id)
-            self.assertTrue(change_page.answer_item(reply, "Use the wide layout.", origin.reply_token, case.status))
+            self.assertTrue(review_submissions.answer(reply, "Use the wide layout.", owner.id))
             answered, = the_list.records(keeper.id)
             self.assertEqual(answered.id, working.id)
             self.assertIs(answered.state, list_records.ItemState.ANSWERED)
@@ -832,7 +835,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(working.native_question, question)
         _ = the_list.unlink(keeper.id, working.id, (key,), source="nate")
         reply = new_item_dialog.submission_key(kind, owner.id, sent["id"], request.request_id)
-        self.assertTrue(change_page.answer_item(reply, "Use the wide layout.", origin.reply_token, case.status))
+        self.assertTrue(review_submissions.answer(reply, "Use the wide layout.", owner.id))
         answered, = the_list.records(keeper.id)
         self.assertEqual((answered.id, answered.reviews, answered.native_question), (working.id, (), question))
         self.assertIs(answered.state, list_records.ItemState.ANSWERED)
@@ -847,7 +850,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         key = review_items.submission_review_key(question)
         _ = the_list.link(keeper.id, item.id, (key,), source="nate")
         words = "Use the links on the right."
-        self.assertTrue(change_page.answer_item(question.key, words, question.details.reply_token, case.status))
+        self.assertTrue(review_submissions.answer(question.key, words, question.owner))
         snapshot = review_page.build_snapshot(case.root)
         self.assertNotIn(key, {entry["key"] for entry in snapshot.entries})
         current = list_records.load(keeper.id, item.id)
@@ -868,7 +871,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         saved = list_records.load(keeper.id, item.id)
         self.assertEqual((saved.state, saved.native_question), (item.state, item.native_question))
         self.assertFalse(list_records.unread_answer_ids(saved))
-        self.assertFalse(change_page.answer_item(question.key, words, question.details.reply_token, case.status))
+        self.assertFalse(review_submissions.answer(question.key, words, question.owner))
         self.assertEqual(list_records.load(keeper.id, item.id), saved)
 
     def test_question_state_rejects_ordinary_close_remove_and_update(self) -> None:
@@ -959,7 +962,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
         reply = new_item_dialog.submission_key(kind, owner.id, sent["id"], request.request_id)
         words = "Use the compact layout on narrow screens."
-        self.assertTrue(change_page.answer_item(reply, words, origin.reply_token, case.status))
+        self.assertTrue(review_submissions.answer(reply, words, owner.id))
         snapshot = review_page.build_snapshot(case.root)
         self.assertIn(key, {row["key"] for row in snapshot.entries})
         self.assertIn(b'<button type="button" hidden id="filter-type-question"', snapshot.page)
@@ -1056,9 +1059,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("Could not save the List receipt.")
             atomic_file.write_text_atomic(path, text, new_file_mode=new_file_mode)
 
-        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), redirect_stderr(StringIO()) as errors:
-            self.assertTrue(change_page.answer_item(reply, words, origin.reply_token, case.status))
-        self.assertIn("Could not save the List receipt.", errors.getvalue())
+        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), \
+                self.assertRaisesRegex(new_item_answer.AnswerNotOnList, "Could not save the List receipt."):
+            _ = review_submissions.answer(reply, words, owner.id)
         first, = the_list.records(keeper.id)
         self.assertEqual(first.id, item.id)
         self.assertIs(first.state, list_records.ItemState.ANSWERED)
@@ -1087,7 +1090,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(questions.count(words.encode()), 1)
         self.assertEqual(detail.count(words.encode()), 1)
 
-        self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
+        self.assertFalse(review_submissions.answer(reply, words, owner.id))
         self.assertEqual(list_records.load(keeper.id, item.id), first)
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), {exchange})
         snapshot, _ = cache.publish_record(cache.get(), key)
@@ -1095,7 +1098,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(snapshot.filed_item_url(case.root, key), review_page.report_url(destination) + "&reveal=1")
 
         read = the_list.mark_read(keeper.id, item.id, source=list_records.PAGE_SOURCE)
-        self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
+        self.assertFalse(review_submissions.answer(reply, words, owner.id))
         self.assertEqual(list_records.load(keeper.id, item.id), read)
         self.assertEqual(list_records.unread_answer_ids(read), frozenset())
         self.assertIs(read.state, list_records.ItemState.CLOSED)
@@ -1147,9 +1150,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("Could not save the List receipt.")
             atomic_file.write_text_atomic(path, text, new_file_mode=new_file_mode)
 
-        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), redirect_stderr(StringIO()) as errors:
-            self.assertTrue(change_page.answer_item(reply, words, origin.reply_token, case.status))
-        self.assertIn("Could not save the List receipt.", errors.getvalue())
+        with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), \
+                self.assertRaisesRegex(new_item_answer.AnswerNotOnList, "Could not save the List receipt."):
+            _ = review_submissions.answer(reply, words, owner.id)
         destination = list_destination.ListDestination(keeper.id, item.number)
         first = list_records.load(keeper.id, item.id)
         exchange, = first.filed_exchanges
@@ -1161,7 +1164,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertTrue(snapshot.records[key].unread_answer)
         self.assertIn(words.encode(), test_review_page.retained_body(snapshot, key))
 
-        self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
+        self.assertFalse(review_submissions.answer(reply, words, owner.id))
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), {exchange})
         self.assertEqual(list_records.load(keeper.id, item.id), first)
         snapshot = review_page.build_snapshot(case.root)
@@ -2214,7 +2217,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         assert isinstance(request, change_page.MessageDelivery)
         pending = case.status.slots(request.page, request.row).question
         assert isinstance(pending, change_page.OpenQuestion)
-        _ = change_page.answer_item('page-owner/C2', 'The check passed.', pending.question_id, case.status)
+        _ = answer_as_owner('page-owner/C2', 'The check passed.', pending.question_id, case.status)
         path = case.question_path(other)
         _ = path.write_text(path.read_text().replace('registration: {', 'registration: {bad'))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
@@ -2788,7 +2791,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                               cwd="/fixture/admin-console", requested_by=keeper.id, reason="Check the link.",
                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
                               item=ActionListItem(2403))
-        target = review_page.build_snapshot(self.root).item_targets[2403]
+        target = review_page.build_snapshot(self.root).item_targets.items[2403]
         self.assertEqual(target.keeper, alias)
         fragment = page_frame.list_item_fragment(target.keeper, target.number, only_item=True)
         self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
@@ -2813,7 +2816,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                               cwd="/fixture/admin-console", requested_by=main.id, reason="Check the link.",
                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
                               item=ActionListItem(2403))
-        target = review_page.build_snapshot(self.root).item_targets.get(item.number)
+        target = review_page.build_snapshot(self.root).item_targets.target(item.number)
         assert target is not None, "The main List item must have a link."
         self.assertEqual((target.keeper, target.title), (alias, item.title))
         fragment = page_frame.list_item_fragment(alias, item.number, only_item=True)
@@ -4783,7 +4786,7 @@ const until=async(test,message)=>{
         open_bytes = saved.path.read_bytes()
         scope = new_item_dialog.read_submission_key(saved.key)
         self.assertTrue(investigation.answer_submission(
-            saved.path, scope, 'The selected report has this answer.', saved.reply_token, owner=owner))
+            saved.path, scope, 'The selected report has this answer.', saved.owner, owner=owner))
         _ = investigation.mark_read(owner, native.id)
         archive = saved.path.parent / 'archive' / saved.path.name
         archive.parent.mkdir()
@@ -5157,6 +5160,8 @@ const until=async(test,message)=>{
         owner = fixture_member('producer', name='proof-owner').id
         saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner))
         other = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, 'other', recipient=owner))
+        for sent in (saved, other):
+            _ = save_old_proof(sent)
         proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         other_proof = reply_proofs.path_for(other.details.proof_identity(other.id))
         self.assertTrue(other_proof.is_file())
@@ -5225,6 +5230,7 @@ const until=async(test,message)=>{
         for kind in (new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL):
             with self.subTest(kind=kind):
                 saved = review_submissions.submit(request(kind, recipient=owner))
+                _ = save_old_proof(saved)
                 proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
                 original = proof.read_bytes()
                 cache = list_page.LinkedReviewCache()
@@ -5491,6 +5497,7 @@ const until=async(test,message)=>{
             review_submissions.submit(replace(request, request_id="r2-" + uuid4().hex, words=words))
             for words in ("Read a report from a former page.", "Read a damaged report.", "Read a current report.")
         )
+        _ = save_old_proof(bad)
 
         def with_field(text: str, name: str, value: str) -> str:
             return re.sub(rf"^{name}: .*", lambda _: f"{name}: {value}", text, count=1, flags=re.MULTILINE)

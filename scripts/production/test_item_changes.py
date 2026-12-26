@@ -5,15 +5,17 @@ import gc
 import json
 import os
 import shutil
+import sys
 import weakref
 import zlib
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, current_thread
@@ -22,7 +24,7 @@ from unittest import mock
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.lib import conf, file_lock, urgency
+from scripts.lib import after_locks, conf, file_lock, urgency
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
@@ -37,6 +39,78 @@ from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, Li
 
 
 type HeldChange = tuple[str, dict[str, str]] | item_changes.NoChangeHolder
+
+
+def registered_question() -> update_registration.QuestionRecord:
+    members = staff.snapshot()
+    record = update_registration.QuestionRecord(the_list.allocate_question(OWNER.id, members), MORTY.id, OWNER.id,
+        update_registration.OutstandingItem(since=MOMENT.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch",
+                                            asked_by=OWNER.id, question="Which switch?", review_id="Q1"), "open")
+    answer_sources.create_question(record, members)
+    return record
+
+
+class TableCloseTests(ListPageFixture):
+    path: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.path = review.list_file(OWNER.name)
+        self.path.parent.mkdir(exist_ok=True)
+        _ = self.enterContext(patch.object(change_routing.StaffRouting, "production", return_value=self.root))
+        _ = self.enterContext(patch.object(review, "end_row_scratch", return_value=[]))
+
+    def link_rows(self, item: records.ListItem, *numbers: str) -> None:
+        _ = self.path.write_text(table(*(row(number, item) for number in numbers)))
+        _ = the_list.link(MORTY.id, item.id, [f"{OWNER.name}/{number}" for number in numbers], source=OWNER.name)
+
+    def test_answer_by_key_records_the_session_on_the_table(self) -> None:
+        record = registered_question()
+        self.link_rows(records.load_question_item(record.path), "C1")
+        argv = ["update_registration.py", "answer", "--production", MORTY.id, "--key", update_registration.open_item_key(record)]
+        with (patch.object(sys, "argv", argv), patch.object(staff, "caller_identity", return_value=OWNER.current_session),
+              redirect_stdout(StringIO()) as output):
+            result = update_registration.main()
+        self.assertEqual(result, 0, output.getvalue())
+        self.assertIs(records.load_question_item(record.path).state, records.ItemState.CLOSED)
+        saved, = review.review_snapshot(self.path).reviewed
+        event, = review_events.decode(saved["Review log"])
+        self.assertEqual((saved["Verdict"], event.who, event.words), ("works", f"nate, recorded by {OWNER.name}", "works"))
+
+    def test_a_bad_table_row_does_not_stop_the_next_verdict(self) -> None:
+        item = self.add("Check both switches")
+        self.link_rows(item, "C1", "C2")
+        resolve = review.resolve_row
+
+        def read_row(number: str, *, review_list: Path) -> review.ReviewRowTarget:
+            if number == "C1":
+                raise KeyError("old column")
+            return resolve(number, review_list=review_list)
+
+        with patch.object(review, "resolve_row", read_row), redirect_stderr(StringIO()) as error:
+            closed = the_list.close(MORTY.id, item.id, "Done.", source=OWNER.name)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertIn(f"{KEY}: KeyError: 'old column'", error.getvalue())
+        saved, = review.review_snapshot(self.path).reviewed
+        self.assertEqual((saved["#"], saved["Verdict"]), ("C2", "works"))
+
+    def test_the_table_checks_the_saved_close_again(self) -> None:
+        for reason in ("reopened", "unreadable"):
+            with self.subTest(reason=reason), redirect_stderr(StringIO()) as error:
+                item = self.add("Check the switch")
+                self.link_rows(item, "C" + item.id[1:])
+                with ExitStack() as locks, after_locks.lock_scope():
+                    closed = the_list.close(MORTY.id, item.id, "Done.", source=OWNER.name)
+                    if reason == "reopened":
+                        _ = the_list.reopen(MORTY.id, item.id, source=OWNER.name)
+                    else:
+                        _ = locks.enter_context(patch.object(records, "load", side_effect=OSError("read failed")))
+                self.assertIs(closed.state, records.ItemState.CLOSED)
+                warning = f"{item.id}: cannot read the item to save Works for its changes: read failed"
+                expected = [] if reason == "reopened" else [warning]
+                self.assertEqual(error.getvalue().splitlines(), expected)
+                self.assertEqual([entry["#"] for entry in review.pending(self.path)], ["C" + item.id[1:]])
 
 
 class ItemWrites(ListPageFixture):
@@ -266,7 +340,7 @@ class ItemWrites(ListPageFixture):
                 self.assertEqual([] if isinstance(found, item_changes.NoChangeHolder) else [found[0]], holders)
 
     def test_a_named_read_finds_a_change_of_an_older_projection(self) -> None:
-        """The older version of a projection has no change keys. A named read must not show its change as absent."""
+        """A projection before version 14 has no change keys. A named read must not show its change as absent."""
         self.assertFalse(the_list.refresh_list_projections().unindexed)
         expected = self.held_change(KEY)
         self.assertIsInstance(expected, tuple)
@@ -274,7 +348,9 @@ class ItemWrites(ListPageFixture):
         entry = the_list._projection_path(records.folder(MORTY.id), self.identity)  # pyright: ignore[reportPrivateUsage]
         current = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
         shown = {name: value for name, value in cast(dict[str, str], current["studio_fields"]).items() if name != "record_details"}
-        older = zlib.compress(json.dumps({**current, "version": version - 1, "studio_fields": shown}).encode())
+        self.assertIn("record_details", cast(dict[str, str], current["studio_fields"]))
+        # Version 13 is the last one that can have no record_details.
+        rows = {13: {**current, "version": 13, "studio_fields": shown}, 14: {**current, "version": 14}}
 
         def leave() -> None:
             """A page can read the List before the refresh."""
@@ -284,9 +360,9 @@ class ItemWrites(ListPageFixture):
             saved = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
             self.assertEqual(saved["version"], version)
 
-        for prepare in (leave, refresh):
-            with self.subTest(prepare=prepare.__name__):
-                _ = entry.write_bytes(older)
+        for (older, saved_row), prepare in product(rows.items(), (leave, refresh)):
+            with self.subTest(older=older, prepare=prepare.__name__):
+                _ = entry.write_bytes(zlib.compress(json.dumps(saved_row).encode()))
                 self.clear_list_memory()
                 (self.root / "state/counts/list-links.json").unlink(missing_ok=True)
                 prepare()
@@ -1066,6 +1142,147 @@ class ItemWrites(ListPageFixture):
         review.save_item_link(self.path, native, self.identity, self.root)
         self.assertEqual(item_changes.cells(self.saved(), native)["Item"], self.identity)
 
+    def close_item(self) -> None:
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            _ = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+
+    def open_check(self, key: str, attempt: str = SLOT) -> Path:
+        """Start a check of this change that waits for its result. Give its delivery file."""
+        _ = review.mark_row(self.path, key, MOMENT, self.root)
+        validation = {"attempt": attempt, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, key)
+        _ = delivery.write_text(json.dumps({"validation": validation}))
+        item = self.saved()
+        details = item.record_details[key] | {"validation": validation}
+        store = records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(item, record_details=item.record_details | {key: details}))
+        item_changes.drop_index()
+        return delivery
+
+    def test_a_repeated_close_leaves_changes_added_after_reopening(self) -> None:
+        notice = the_list.PageItemNotice("request", "The item was removed.", "remove")
+
+        def remove() -> records.ListItem:
+            return the_list.close(MORTY.id, self.identity, "Removed by nate.", source=records.PAGE_SOURCE, notice=notice)
+
+        with self.cleanup_without_locks():
+            _ = remove()
+        _ = the_list.reopen(MORTY.id, self.identity, source=OWNER.name)
+        native = self.native()
+        reopened = self.saved()
+        self.assertEqual(remove(), reopened)
+        self.assertFalse(item_changes.cells(self.saved(), native).get("Verdict"))
+
+    def test_a_failed_action_keeps_the_close_and_runs_the_cleanup(self) -> None:
+        native = self.native()
+
+        def fail() -> None:
+            raise TypeError("bad value")
+
+        with self.cleanup_without_locks(), redirect_stderr(StringIO()) as error, after_locks.lock_scope():
+            after_locks.run_after_locks(fail)
+            closed = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+        self.assertIn("TypeError: bad value", error.getvalue())
+
+    def test_a_close_that_stops_after_its_write_has_each_verdict(self) -> None:
+        """A stop between the close and the verdicts left a Closed item with an open change (List 6486)."""
+        native = self.native()
+        _ = self.open_check(native)
+        with patch.object(review, "finish_close_verdicts", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.close_item()
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        for key in (KEY, native):
+            with self.subTest(key=key):
+                self.assertEqual(item_changes.cells(saved, key).get("Verdict"), "works")
+                self.assertEqual(review_events.decode(item_changes.cells(saved, key)["Review log"])[-1].who, "nate")
+        details = cast(new_records.ChangeDetails, saved.record_details[native])
+        self.assertIsNone(item_changes.pending_validation(details))
+
+    def test_a_change_that_cannot_get_a_verdict_does_not_stop_the_close(self) -> None:
+        native, write = self.native(), item_changes.changed_cells
+
+        def fail(item: records.ListItem, key: str, row: dict[str, str]) -> records.ListItem:
+            if key == KEY:
+                raise ValueError("The row is damaged.")
+            return write(item, key, row)
+
+        with patch.object(item_changes, "changed_cells", fail), redirect_stderr(StringIO()) as output:
+            self.close_item()
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        self.assertIn(f"Could not save Works for {KEY}: ValueError: The row is damaged.", output.getvalue())
+        self.assertEqual([item_changes.cells(saved, key).get("Verdict") for key in (KEY, native)], [None, "works"])
+
+    def test_a_close_keeps_a_withdrawn_change_and_a_fault(self) -> None:
+        native = self.native()
+        self.assertTrue(review.withdraw_row(self.path, "C1", "Wrong switch.", MOMENT, self.root))
+        fault = "not works: The light stays off."
+        cleanup = replace(review.PendingVerdictCleanup.for_row(self.root / "reviews", self.path, native),
+                          list_target=review.LinkedVerdictTarget(MORTY.id, self.identity, SLOT), verdict=fault)
+        _ = review.save_verdict(self.path, native, fault, self.root, cleanup=cleanup)
+        before = self.saved()
+        self.close_item()
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        for key in (KEY, native):
+            self.assertEqual(item_changes.cells(saved, key), item_changes.cells(before, key))
+
+    def check_again(self, key: str) -> None:
+        """Open this change again and start a newer check with a Later time."""
+        self.assertTrue(review.withdraw_row(self.path, key, "Wrong switch.", MOMENT, self.root))
+        review.reopen_row(self.path, key, "Try again.", MOMENT, self.root)
+        _ = self.open_check(key, "f" * 24)
+        review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+
+    def test_a_close_leaves_a_change_that_opens_again_during_the_cleanup_of_another(self) -> None:
+        native, ended = self.native(), list[str]()
+        delivery = self.open_check(native)
+
+        def end(_path: Path, key: str) -> list[str]:
+            if not ended:
+                Context().run(self.check_again, native)
+            ended.append(key)
+            return []
+
+        with patch.object(review, "end_row_scratch", end):
+            _ = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+        self.assertEqual(len(ended), 1)
+        self.assertNotIn(native, ended)
+        self.assertIn("f" * 24, delivery.read_text())
+        self.assertIn(native, review_later.times())
+
+    def test_a_close_leaves_the_check_of_a_change_that_is_open_again(self) -> None:
+        native, finish = self.native(), review.finish_close_verdicts
+        delivery = self.open_check(native)
+
+        def finish_after_a_new_check(keeper: staff.StaffId, before: records.ListItem, item: records.ListItem) -> None:
+            self.check_again(native)
+            finish(keeper, before, item)
+
+        with (patch.object(review, "finish_close_verdicts", finish_after_a_new_check),
+              patch.object(review, "end_row_scratch", return_value=[]) as ended):
+            _ = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+        self.assertNotIn(native, [cast(str, call.args[1]) for call in ended.call_args_list])
+        self.assertIn("f" * 24, delivery.read_text())
+        self.assertIn(native, review_later.times())
+
+    def test_a_restart_clears_the_check_after_a_stop_in_the_cleanup(self) -> None:
+        native = self.native()
+        delivery = self.open_check(native)
+        review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        with patch.object(review, "_clear_closed_check", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.close_item()
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            change_page.recover_pending(change_page.DeliveryStatus(self.root / "reviews"))
+        self.assertNotIn(native, review_later.times())
+        self.assertNotIn('"state": "sent"', delivery.read_text() if delivery.exists() else "")
+        self.assertFalse(list((self.root / "reviews").glob(review.VERDICT_CLEANUP_PREFIX + "*")))
+
     def test_close(self) -> None:
         native = self.native()
         with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
@@ -1077,39 +1294,31 @@ class ItemWrites(ListPageFixture):
         event, = review_events.decode(cells["Review log"])
         self.assertEqual((event.who, event.words), (MORTY.name, "works"))
 
-    def test_close_tells_the_missing_agent_holder(self) -> None:
+    def test_a_read_tells_the_missing_agent_holder(self) -> None:
         native = self.native(DWIGHT.id)
         _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
         _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, MORTY.id)
         _ = staff.set_hold(DWIGHT.id, staff.Exited(MOMENT.isoformat(), "nate", "The work ended."))
         _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         with (production_staff_record(), patch.object(unrouted_alert, "send_message") as send,
-              patch.object(change_routing.StaffRouting, "production", return_value=self.root),
-              patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
-        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+              patch.object(change_routing.StaffRouting, "production", return_value=self.root)):
+            _ = review.review_routing((self.path,)).owner_and_production(self.path, item_changes.cells(self.saved(), native))
         send.assert_called_once()
         self.assertEqual(cast(str, send.call_args.args[0]), f"staff:{MORTY.id}",
-                         "Close sent the alert to the unrouted-alerts holder.")
+                         "The read sent the alert to the unrouted-alerts holder.")
 
     def test_close_completes_an_open_check(self) -> None:
         native = self.native()
-        _ = review.mark_row(self.path, native, MOMENT, self.root)
-        validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
-        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
-        _ = delivery.write_text(json.dumps({"validation": validation}))
-        item = self.saved()
-        details = item.record_details[native] | {"validation": validation}
-        store = records.item_store(MORTY.id)
-        with store.locked():
-            the_list.save_item(store, replace(item, record_details=item.record_details | {native: details}))
-        item_changes.drop_index()
-        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
-              patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
+        delivery = self.open_check(native)
+        validation = cast(dict[str, object], json.loads(delivery.read_text())["validation"])
+        review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        self.close_item()
         saved = self.saved()
         self.assertEqual(saved.record_details[native].get("validation"),
                          {**validation, "completed_validation": SLOT, "result": "works"})
+        self.assertEqual(json.loads(delivery.read_text()), {"validation": None, "completed_validation": SLOT})
+        self.assertNotIn(native, review_later.times())
+        self.assertFalse(list((self.root / "reviews").glob(review.VERDICT_CLEANUP_PREFIX + "*")))
         event, = review_events.decode(item_changes.cells(saved, native)["Review log"])
         day = event.time.date().isoformat()
         for stage in ("closed", "withdrawn", "reopened"):
@@ -1158,7 +1367,7 @@ class ItemWrites(ListPageFixture):
         image_lock = self.root.resolve() / "reviews/.change-image-references.lock"
         adding = Event()
         closer = current_thread()
-        image_references, record_verdicts = review.image_reference_lock, review.record_close_verdicts
+        image_references, finish_verdicts = review.image_reference_lock, review.finish_close_verdicts
         added: list[Future[list[str]]] = []
 
         @contextmanager
@@ -1177,16 +1386,16 @@ class ItemWrites(ListPageFixture):
             return review.append_rows(self.path, [change], MOMENT.date(), "", self.root, producers=[MORTY.id],
                                       record=staff.snapshot(), bind_items=True)
 
-        def record_after_the_add_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
-            # The close holds the destination lock here.
+        def finish_after_the_add_waits(keeper: staff.StaffId, before: records.ListItem, item: records.ListItem) -> None:
+            # The close saved the item. It holds no lock here.
             added.append(worker.submit(add))
             added[0].add_done_callback(lambda _: adding.set())
             self.assertTrue(adding.wait(TEST_HANG_GUARD_SECS))
-            record_verdicts(keeper, identity, reviews, closer)
+            finish_verdicts(keeper, before, item)
 
         # The limit ends the wait for the image lock when the new Change holds it and waits for the destination lock.
         with (patch.object(review, "image_reference_lock", images),
-              patch.object(review, "record_close_verdicts", record_after_the_add_waits),
+              patch.object(review, "finish_close_verdicts", finish_after_the_add_waits),
               ThreadPoolExecutor(1) as worker, file_lock.wait_limit(2)):
             closed = self.close_staff_question()
             line, = added[0].result(TEST_HANG_GUARD_SECS)
@@ -1220,6 +1429,145 @@ class ItemWrites(ListPageFixture):
         self.assertEqual(held, [file_lock.LockAvailability.HELD] * 2)
         self.assertIs(closed.state, records.ItemState.CLOSED)
         self.assertEqual(item_changes.cells(self.saved(), native).get("Verdict"), "works")
+
+    @contextmanager
+    def cleanup_without_locks(self) -> Generator[None]:
+        """The cleanup waits for the delivery lock. A holder of that lock can wait for a List lock or an owner lock."""
+        finish, ended = review.finish_close_verdicts, list[str]()
+
+        def finish_without_locks(keeper: staff.StaffId, before: records.ListItem, item: records.ListItem) -> None:
+            self.assertFalse(record_store.holds_list_lock())
+            for owner in (MORTY.id, OWNER.id):
+                lock = update_registration.outstanding_path_for_owner(owner).with_suffix(".lock")
+                self.assertIsNot(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.HELD)
+            finish(keeper, before, item)
+            ended.append(item.id)
+
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "finish_close_verdicts", finish_without_locks),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            yield
+        self.assertEqual(ended, [self.identity])
+
+    def assert_no_verdict_at_close(self, native: str, delivery: Path) -> None:
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        self.assertFalse(item_changes.cells(saved, native).get("Verdict"))
+        self.assertEqual(json.loads(delivery.read_text())["validation"]["attempt"], SLOT)
+
+    def assert_works_at_close(self, native: str, delivery: Path, who: str = "nate") -> None:
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        cells = item_changes.cells(saved, native)
+        self.assertEqual(cells.get("Verdict"), "works")
+        event = review_events.decode(cells["Review log"])[-1]
+        self.assertEqual((event.who, event.words), (who, "works"))
+        self.assertEqual(json.loads(delivery.read_text()), {"validation": None, "completed_validation": SLOT})
+
+    def open_staff_question(self) -> tuple[update_registration.QuestionRecord, str, Path]:
+        """Save a question on its List item. Link one Change with an open check."""
+        record = registered_question()
+        self.identity = record.path.stem
+        native = self.native()
+        return record, native, self.open_check(native)
+
+    def test_an_answer_in_a_question_gives_works_to_its_open_change(self) -> None:
+        _, native, delivery = self.open_staff_question()
+        conversation = self.saved().conversation
+        assert conversation is not None
+        with self.cleanup_without_locks():
+            _ = the_list.save_message(MORTY.id, self.identity, sender=list_exchange.Nate.USER, words="The blue switch.",
+                                      action=list_exchange.ConversationAction.ANSWER, reply_to=conversation.first,
+                                      request="answer")
+        self.assert_works_at_close(native, delivery)
+
+    def test_answer_words_in_a_closed_registration_give_works(self) -> None:
+        for recorder, who in (("", "nate"), ("nate", "nate"), (OWNER.id, f"nate, recorded by {OWNER.name}")):
+            with self.subTest(recorder=recorder):
+                record, native, delivery = self.open_staff_question()
+                if recorder:
+                    record.item["closed_by"] = recorder
+                with self.cleanup_without_locks():
+                    the_list.save_question_registration(replace(record, status="closed", answer_words="The blue switch.",
+                                                                closing_action="answer" if recorder else None))
+                self.assert_works_at_close(native, delivery, who)
+
+    def test_an_answer_in_a_session_gives_works_and_a_withdrawal_gives_no_verdict(self) -> None:
+        scope = update_registration.ProducerQuestions(MORTY)
+        actions: tuple[update_registration.QuestionAction, ...] = ("answer", "withdraw")
+        for action in actions:
+            with self.subTest(action=action):
+                record, native, delivery = self.open_staff_question()
+                with self.cleanup_without_locks() if action == "answer" else nullcontext():
+                    _ = update_registration.write_selected_item(record, scope, action, lambda item, moment: None,
+                                                                close=True, closed_by=OWNER.name, protect_followup=True)
+                if action == "answer":
+                    self.assert_works_at_close(native, delivery, f"nate, recorded by {OWNER.name}")
+                else:
+                    self.assert_no_verdict_at_close(native, delivery)
+
+    def test_a_filed_question_that_ended_with_no_answer_gives_no_verdict(self) -> None:
+        linked, _ = self.answered_staff_question()
+        native = self.native()
+        delivery = self.open_check(native)
+        exchange, = linked.filed_exchanges
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            _ = the_list.file_exchanges(source, (replace(exchange, answer=list_exchange.QuestionWithoutAnswer.CLOSED),),
+                                        exchange.question, linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id,
+                                        members=staff.snapshot())
+        self.assert_no_verdict_at_close(native, delivery)
+
+    def test_an_answer_in_the_private_copy_gives_works_to_the_open_change(self) -> None:
+        members = staff.snapshot()
+        private = records.UnallocatedQuestions(MORTY.id)
+        record = update_registration.QuestionRecord(private.path("L1"), MORTY.id, OWNER.id,
+            update_registration.OutstandingItem(since=MOMENT.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch",
+                                                asked_by=OWNER.id, question="Which switch?", review_id="Q1"), "open")
+        answer_sources.create_question(record, members)
+        original = records.load_question_item(record.path)
+        the_list.allocate_saved_question(record, members)
+        public, = (item for item in the_list.records(MORTY.id) if item.native_question == original.native_question)
+        self.identity = public.id
+        native = self.native()
+        delivery = self.open_check(native)
+        # Restore the private copy with a later answer, as if the link write stopped after the public save.
+        assert original.conversation is not None
+        answer = list_exchange.Message("answer", list_exchange.Nate.USER, "The blue switch.", MOMENT,
+            reply_to=original.conversation.first, action=list_exchange.ConversationAction.ANSWER)
+        with private.locked():
+            the_list.save_item(private, replace(original, conversation=original.conversation.append(answer)))
+        _ = update_registration.question_link(record).write_text(f"{record.owner}/{record.path.name}\n")
+        with self.cleanup_without_locks():
+            the_list.allocate_saved_question(record, members)
+        self.assert_works_at_close(native, delivery)
+
+    def test_a_migrated_question_gives_works_to_its_open_change(self) -> None:
+        native = self.native()
+        delivery = self.open_check(native)
+        key = f"question/{MORTY.id}/which-switch.md"
+        answer = list_exchange.ExchangeAnswer("The blue switch.", MOMENT, list_exchange.AnswerRead.NOT_TRACKED)
+        exchange = list_exchange.FiledExchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which switch?", MOMENT, OWNER.id, list_exchange.Nate.USER, answer)
+        store = records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(self.saved(), item_type=records.ItemType.QUESTION, filed_exchanges=(exchange,)))
+        with self.cleanup_without_locks():
+            the_list.migrate_question_item(MORTY.id, self.identity,
+                                           records.NativeQuestionItem(records.QuestionItemKind.TO_NATE, key))
+        self.assert_works_at_close(native, delivery)
+
+    def test_an_old_row_with_a_wrong_value_does_not_stop_the_close(self) -> None:
+        native = self.native()
+        good = self.saved().record_details[native]
+        for name, value, cause in (("live", None, "TypeError"), ("verdict", "works", "TypeError"),
+                                   ("validation", "sent", "AttributeError")):
+            with self.subTest(name=name), redirect_stderr(StringIO()) as output:
+                item = self.saved()
+                item = replace(item, record_details=item.record_details | {native: good | {name: value}})
+                closed = review.with_close_verdicts(item, "nate")
+                self.assertIn(f"Could not save Works for {native}: {cause}: ", output.getvalue())
+                self.assertEqual(closed.record_details[native], item.record_details[native])
+                self.assertEqual(item_changes.cells(closed, KEY).get("Verdict"), "works")
 
     def test_answer_read_takes_the_image_lock_without_a_lists_folder(self) -> None:
         root = self.root.resolve() / "reviews"

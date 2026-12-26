@@ -45,7 +45,7 @@ from scripts.review_links import list_question_delivery, prove_list_conversation
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
-    page_frame, reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
+    page_frame, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.review_events import ReviewLog, decode, encode, rows
 
@@ -891,7 +891,7 @@ class AnswerSourceTests(unittest.TestCase):
         saved = list_records.load(KEEPER.id, item.id)
         self.assertIn("Image:", [question.words for question in saved.questions])
         names = staff_names.StaffNames(MEMBERS)
-        links = list_page.AnswerLinks(KEEPER.id, list_page.ListLinks.loaded(KEEPER.id))
+        links = list_page.AnswerLinks(KEEPER.id, list_page.ListLinks.loaded(KEEPER.id), item.number)
         cards = "".join(card.markup for card in list_page.filed_exchange_cards(saved, START, names, frozenset(), answer_links=links))
         cards += list_page.pending_followup_cards(saved, START, frozenset(), links)
         self.assertIn("Picture not found", cards)
@@ -4513,13 +4513,12 @@ class AnswerSourceTests(unittest.TestCase):
         submission = origin(f"r1-{'0' * 32}-{kind}-{OWNER.id}")
         report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.",
                                     submission=submission)
-        proof = reply_tokens.mint()
-        _ = investigation.review_action(OWNER.id, report.id, "question", "How long?", new_reply_proof=proof)
+        _ = investigation.review_action(OWNER.id, report.id, "question", "How long?", next_wait=reply_proofs.new_reply_wait())
         path = investigation.folder(OWNER.id) / (report.id + ".md")
         key = new_item_dialog.read_submission_key(new_item_dialog.submission_key(
             kind, OWNER.id, report.id, submission.request_id))
         with patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given):
-            self.assertTrue(investigation.answer_submission(path, key, "Ten minutes.", reply_tokens.derive(proof), owner=OWNER.id))
+            self.assertTrue(investigation.answer_submission(path, key, "Ten minutes.", OWNER.id, owner=OWNER.id))
         self.assertEqual(self.migrate(apply=True)[0], 0)
         row, = the_list.records(KEEPER.id)
         self.assertEqual(self.saved_pairs(row), {"How long?": "Ten minutes."})

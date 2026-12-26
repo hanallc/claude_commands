@@ -853,7 +853,7 @@ TEST_CONFIG_DEFAULTS = {
         "account.claude6=#beffdb\n"
     ),
     "style_reader.conf": (
-        "cargo_style_commit=088ba3f3d7637af83542af43b8bc4dff80cef793\n"
+        "cargo_style_commit=5a1869ab2b75a4c90c888787c3c8c84eed123f97\n"
         "protocol=1\n"
         "minimum_version=0.1.0\n"
     ),

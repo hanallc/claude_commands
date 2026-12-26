@@ -196,7 +196,8 @@ def open_questions(item: ListItem) -> Iterator[tuple[str, question_record.Questi
     """Read each waiting question as the reminder job takes it. A question with no saved time has an empty time."""
     for key, message in waiting_questions(item):
         asked = message.time.isoformat() if isinstance(message.time, datetime) else ""
-        yield key, question_record.Question(message.source_slot, asked, message.words)
+        recipient = message.recipient or question_record.DefaultQuestionRecipient.PAGE
+        yield key, question_record.Question(message.source_slot, asked, message.words, recipient=recipient)
 
 
 @dataclass(frozen=True)
@@ -419,6 +420,12 @@ def selected_rows(path: Path, numbers: Collection[str]) -> list[dict[str, str]]:
     """Give the rows with these numbers, in the order of rows()."""
     entries = _rows_of([row_key(path, number) for number in numbers]).entries.get(path.name, {})
     return [row.copy() for row in entries.values() if row["#"] in numbers]
+
+
+def listing(item: ListItem, key: str) -> Path:
+    """Give the review list of one change of this item."""
+    details = cast(ChangeDetails, item.record_details[key])
+    return change_routing.lists_directory() / Path(details["listing"]).name
 
 
 def row_key(path: Path, row: str) -> str:

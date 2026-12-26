@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.agents import remote
 from scripts.berth import work_name
 from scripts.lib.fsync_test_support import disk_syncs_skipped
+from scripts.lib.git_test_support import copy_fixture_file, make_fixture_repository, pack_fixture_repository
 
 import io
 import json
@@ -182,9 +183,22 @@ class _StaffRecordTemplate:
     text: str
 
 
-# The first fixture of each assignment set writes the record through the staff API (about 50 writes).
+# The first fixture of each assignment set writes the record through the staff API.
 # Later fixtures write the same record with their own folders in its paths.
 _staff_records: dict[tuple[StyleUnitAssignment, ...], _StaffRecordTemplate] = {}
+
+
+def _give_each_unit_a_worktree(record_file: Path, example: str) -> None:
+    """Copy the worktree that the staff API wrote for one unit to each other unit, in one write.
+
+    The staff API writes the whole record for each worktree, which is about 50 files for one fixture.
+    """
+    record = cast(dict[str, object], json.loads(record_file.read_text(encoding="utf-8")))
+    units = [row for row in cast(list[dict[str, object]], record["rows"]) if row["kind"] == "unit"]
+    worktree = next(cast(dict[str, str], row["worktree"]) for row in units if row["id"] == example)
+    for row in units:
+        row["worktree"] = {**worktree, "path": str(Path(worktree["path"]).with_name(f"unused-{row['name']}"))}
+    _ = record_file.write_text(json.dumps(record), encoding="utf-8")
 
 
 @contextmanager
@@ -210,11 +224,11 @@ def style_staff_fixture(root: Path, repo: Path,
                 staff.SeedMember(name, "unit", name, staff.NewSeedMember(), staff.SeedParent("owner"), style_unit_id(name))
                 for name in dict.fromkeys((*STYLE_UNIT_NAMES, *(row.unit for row in assignments)))
             ))
-            record = staff.apply_seed(staff.SeedInput(tuple(members)))
-            for row in record.find(kind="unit", parent=owner.id):
-                _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + row.name)),
-                                      expected=row.worktree)
+            units = staff.apply_seed(staff.SeedInput(tuple(members))).find(kind="unit", parent=owner.id)
+            _ = staff.set_worktree(units[0].id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + units[0].name)),
+                                  expected=units[0].worktree)
             _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), document))
+            _give_each_unit_a_worktree(record_file, str(units[0].id))
             _staff_records[assignments] = _StaffRecordTemplate(root, repo, record_file.read_text(encoding="utf-8"))
         else:
             text = template.text.replace(json.dumps(str(template.repo))[1:-1], json.dumps(str(repo))[1:-1])
@@ -293,12 +307,25 @@ def remove_finding_anchor_schema(connection: sqlite3.Connection) -> None:
     _ = connection.execute("ALTER TABLE held_findings DROP COLUMN followed_from_commit")
 
 
-def _copy_fixture_file(source: str, destination: str) -> str:
-    """Link a Git object file, which Git never changes in place; copy each other file, which a test can change."""
-    if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
-        os.link(source, destination)
-        return destination
-    return shutil.copy2(source, destination)
+# An older schema has none of these. Each open of the ledger makes them again.
+LEDGER_GUARDS = ("guard_finding_delete", "guard_withdrawing_judgment_delete", "guard_finding_withdrawal",
+                 "guard_ticket_decision", "finding_withdrawing_judgment")
+LAST_DECISION_REFUSAL = "a ticket keeps at least one decision with a finding: drop the ticket"
+
+
+def remove_ledger_guards(connection: sqlite3.Connection, *names: str) -> Callable[[], None]:
+    """Remove these guards from a fixture's own ledger. Call the result to put them back after the damage."""
+    guards: list[str] = []
+    for name in names:
+        kind, sql = cast(tuple[str, str], connection.execute(
+            "SELECT type,sql FROM sqlite_schema WHERE name=?", (name,)).fetchone())
+        _ = connection.execute(f"DROP {kind} {name}")
+        guards.append(sql)
+
+    def put_back() -> None:
+        for sql in guards:
+            _ = connection.execute(sql)
+    return put_back
 
 
 def seeded_ledger_init(seed: Path) -> Callable[..., None]:
@@ -420,24 +447,26 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
 def _writes_after_each_read(database: Path) -> Generator[None]:
     """Let another session write after each read of the Rust writer. A write lock of the writer keeps it out."""
     writes = 0
+    # One connection, with its journal in memory, does not make two files for each write.
+    peer = sqlite3.connect(database, timeout=0)
+    _ = peer.execute("PRAGMA journal_mode=MEMORY").fetchall()  # An unread row keeps the connection from a commit.
 
     def after[**P, T](read: Callable[P, T]) -> Callable[P, T]:
         def run(*args: P.args, **options: P.kwargs) -> T:
             nonlocal writes
             result = read(*args, **options)
-            with closing(sqlite3.connect(database, timeout=0)) as peer:
-                try:
-                    with peer:
-                        _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
-                    writes += 1
-                except sqlite3.OperationalError as error:
-                    if str(error) != "database is locked":
-                        raise
+            try:
+                with peer:
+                    _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                writes += 1
+            except sqlite3.OperationalError as error:
+                if str(error) != "database is locked":
+                    raise
             return result
         return run
 
     decide = cast(Callable[..., object], getattr(style_ledger, "_decision"))
-    with (mock.patch.object(style_ledger, "_decision", after(decide)),
+    with (closing(peer), mock.patch.object(style_ledger, "_decision", after(decide)),
           mock.patch.object(_rule_request, "read", after(_rule_request.read))):
         yield
     if not writes:
@@ -680,16 +709,9 @@ class LedgerTestCase(TicketResultCase):
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
         _ = config_environment(config)
         _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
-        cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
-        _ = fixture.git("init", "-q", "--initial-branch=main")
-        for sample in (cls.template_repo / ".git/hooks").glob("*.sample"):
-            sample.unlink()  # Git never runs a sample hook, and each test copies fewer files.
-        _ = fixture.git("config", "maintenance.auto", "false")
-        _ = fixture.git("config", "core.fsync", "none")
-        _ = fixture.git("config", "user.name", "Ledger tests")
-        _ = fixture.git("config", "user.email", "ledger-tests@example.invalid")
+        make_fixture_repository(cls.template_repo, "Ledger tests", "ledger-tests@example.invalid")
         fixture.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\nresolver = "2"\n')
         for member in ("alpha", "beta"):
             fixture.write(
@@ -703,6 +725,7 @@ class LedgerTestCase(TicketResultCase):
         fixture.write("crates/alpha/vendor/embedded.rs", "pub fn embedded() {}\n")
         fixture.write("README.md", "A sample workspace\n")
         cls.template_tip = fixture.commit("Create workspace")
+        pack_fixture_repository(cls.template_repo)
         with style_staff_fixture(cls.template_repo.parent, cls.template_repo):
             cls.staff_seed = (cls.template_repo.parent / "staff.json").read_text(encoding="utf-8")
         cls.ledger_seed = cls.template_repo.parent / "ledger-seed.sqlite"
@@ -713,7 +736,7 @@ class LedgerTestCase(TicketResultCase):
         self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo: Path = self.root / "sample"
         self.rule_dir = self.root / "nate_style" / "rust"
-        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True, copy_function=_copy_fixture_file)
+        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True, copy_function=copy_fixture_file)
         self.rule_dir.mkdir(parents=True)
         self.initial_tip = self.template_tip
         record = cast(dict[str, object], json.loads(self.staff_seed))
@@ -960,10 +983,10 @@ class LedgerTestCase(TicketResultCase):
         ledger.ticket_drop("1")
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE tickets SET updated_at='withdrawal-time' WHERE id='1'")
+            _ = connection.executemany("INSERT INTO rule_body_withdrawals VALUES (?,?)", [(id, "new-body") for id in ids])
             _ = connection.executemany(
                 "UPDATE held_findings SET state='withdrawn',build_ticket='',updated_at='withdrawal-time' WHERE finding_id=?",
                 [(id,) for id in ids])
-            _ = connection.executemany("INSERT INTO rule_body_withdrawals VALUES (?,?)", [(id, "new-body") for id in ids])
         return ledger, rule, issue, ids, checkpoint
 
     def assert_build_time_survives_reading(self, ledger: style_ledger.Ledger, finding_id: str) -> None:
@@ -993,31 +1016,49 @@ class LedgerTestCase(TicketResultCase):
         ledger.file_held(finding.finding_id, issue)
         return finding, issue
 
-    def judging_ticket(self, ledger: style_ledger.Ledger, rule: str, path: str) -> str:
+    def judging_ticket(self, ledger: style_ledger.Ledger, rule: str, *paths: str) -> str:
         """Record the source revision before holding a fixture finding, independently of its build ticket."""
         identity = ledger.next_ticket_id()
-        ledger.ticket_add(identity, ticket_owner_id("judging"), "read", "names", ".", [path], [rule])
+        ledger.ticket_add(identity, ticket_owner_id("judging"), "read", "names", ".", list(paths), [rule])
         ledger.ticket_assign(identity, "main")
         _ = ledger.ticket_base(identity)
         return identity
 
-    def binding_ticket(self, source: str, pairs: tuple[tuple[int, str, str], ...]) -> tuple[style_ledger.Ledger, Path, str]:
+    def binding_ticket(self, source: str, pairs: tuple[tuple[int, str, str], ...], *,
+                       kept: bool = False) -> tuple[style_ledger.Ledger, Path, str]:
+        """An assigned ticket with these renames. With kept, it also has a finding of a second decision that can stay."""
+        return self.bindings_ticket({self.sources[0]: (source, pairs)}, kept=kept)
+
+    def bindings_ticket(self, files: dict[str, tuple[str, tuple[tuple[int, str, str], ...]]], *,
+                        kept: bool = False) -> tuple[style_ledger.Ledger, Path, str]:
+        """An assigned ticket with the source and the renames of each file. With kept, the first file also has a finding
+        of a second decision that can stay."""
         rule = self.rule("prefer-type-named-fields-and-bindings")
-        path = self.sources[0]
-        self.write(path, source)
+        for path, (source, _) in files.items():
+            self.write(path, source)
         base = self.commit("Binding declarations before the ticket")
         ledger = self.ledger()
         issue = self.root / "bindings.md"
         _ = ledger.next_ticket_id()
-        judging = self.judging_ticket(ledger, rule, path)
+        blob = self.blob(rule)
+        judging = self.judging_ticket(ledger, rule, *files)
         ids: list[str] = []
-        for line, old, new in pairs:
-            finding = ledger.hold(rule, path, line, source.splitlines()[line - 1], "rename", old, new, self.blob(rule), judging)
-            ledger.file_held(finding.finding_id, issue)
-            ids.append(finding.finding_id)
+        for path, (source, pairs) in files.items():
+            for line, old, new in pairs:
+                finding = ledger.hold(rule, path, line, source.splitlines()[line - 1], "rename", old, new, blob, judging)
+                ledger.file_held(finding.finding_id, issue)
+                ids.append(finding.finding_id)
+        others: tuple[Path, ...] = ()
+        if kept:
+            ledger.set_tip(base, "main")
+            others = (self.root / "kept.md",)
+            path, (source, _) = next(iter(files.items()))
+            stays = ledger.hold(rule, path, 1, source.splitlines()[0], "type", "u8", "u16", blob, judging)
+            ledger.file_held(stays.finding_id, others[0])
+            ids.append(stays.finding_id)
         ledger.ticket_drop(judging)
-        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
-                          proposal=str(issue), finding_ids=tuple(ids))
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", list(files), [rule],
+                          proposal=str(issue), proposals=others, finding_ids=tuple(ids))
         ledger.ticket_assign("1", "main")
         self.assertEqual(ledger.ticket_base("1"), base)
         return ledger, issue, base

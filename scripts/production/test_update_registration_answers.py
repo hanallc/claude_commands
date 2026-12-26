@@ -54,7 +54,7 @@ class RegistrationTests(RegistrationFixture):
 
         with mock.patch.object(review, "review_question", side_effect=read_draft) as reader:
             with self.assertRaisesRegex(record_store.SubmissionError, "The selected Question changed"):
-                _ = registration.reply_to_submission(saved.path, key, text, saved.reply_token, owner=owner.id)
+                _ = registration.reply_to_submission(saved.path, key, text, saved.owner, owner=owner.id)
         reader.assert_called_once()
         self.assertNotIn(text, saved.path.read_text())
 

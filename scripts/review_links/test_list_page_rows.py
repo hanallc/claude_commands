@@ -1290,14 +1290,19 @@ const savedStudioTop=""", 1)
  later.elements.words.value='';
  later.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  later.requestSubmit(later.querySelector('[value="unpause"]'));
- const finishLater=finishPost,reason='Item '+number+': '+(action==='park' ? 'HTTP 404' : 'The item is closed.');
+ const finishLater=finishPost,reason='Item '+number+': '+(action==='park' ? 'The server response is unreadable.' : 'The item is closed.');
  if(action==='park') lose();
  else refuse({status:200,applied:false,reason:'The item is closed.'});
  await waitForAction(()=>requests.length>2 || status.textContent.includes(reason));
  check(requests.length===2,'The older action is not sent again.');
  check(status.textContent.includes(reason),'The older action shows its reason: '+status.textContent);
- finishLater({item_state:'Working',item_marks:'[]',needs_me:'false',reply_chip:'',reply_pill:'',unread:'false'});
+ finishLater({reason:'Disk full.'});
  await waitForAction(()=>!later.dataset.sending);
+ // The item has an answer that nate did not read. A failed action leaves it in Answered.
+ const listed=document.querySelector('[data-list-item][data-number="'+number+'"]');
+ listed.dataset.replyChip='answered';
+ show('answered');
+ check(!listed.hidden,'The answer is unread again after the two actions fail.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2725,7 +2730,7 @@ const savedStudioTop=""", 1)
         closed = the_list.close(MORTY.id, closed.id, "Done.", source="nate")
         self.assertEqual((len(the_list.open_asks(closed)), the_list.answerable_asks(closed, members)), (1, ()))
         entry = next(entry for entry in list_page.records(include_closed=True) if entry.item.id == closed.id)
-        self.assertEqual(list_page.ask_boxes(entry, "secret", names), "")
+        self.assertEqual(list_page.ask_boxes(entry, "secret", names, list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)), "")
 
     def test_withdrawn_ask_loses_its_button_and_cannot_grant_a_go(self) -> None:
         item = self.add("Merge the needsme unit", number=1)
@@ -2790,7 +2795,12 @@ const savedStudioTop=""", 1)
  const section=document.querySelector('[data-stops-now]'),cards=section.querySelector('[data-for-you-cards]');
  cards.innerHTML=ROW_MARKUP;
  const card=cards.querySelector('[data-action^="list-go/"]');
- for(const answer of ['go','no']){
+ for(const [answer,reply,text] of [
+  ['go',{reason:'The server refused this answer.',status:409},'Not sent: The server refused this answer.'],
+  ['no',{reason:'The server refused this answer.',status:409},'Not sent: The server refused this answer.'],
+  // Another page confirmed this press, and no fact proves the save.
+  ['go',{hold_state:'confirmed',headers:{'X-Send-Hold-Outcome':'confirmed'}},UNCONFIRMED_SAVE],
+ ]){
   const restored=new Promise(resolve=>{
    const observer=new MutationObserver(()=>{
     if(card.hidden) return;
@@ -2803,10 +2813,10 @@ const savedStudioTop=""", 1)
   card.querySelector('[data-go-box-form="'+answer+'"] button').click();
   check(requests.length===before+1,answer+' starts one POST');
   check(card.hidden,answer+' hides the request before the reply');
-  finishPost({reason:'The server refused this answer.',status:409});
+  finishPost(reply);
   await restored;
   const failure=card.querySelector('[data-go-failure]');
-  check(failure?.textContent.startsWith('Not sent: The server refused this answer.'),answer+' shows the failure on its row');
+  check(failure?.textContent.startsWith(text),answer+' shows the failure on its row');
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
  const notice=section.querySelector('[data-for-you-notice]');
@@ -2890,7 +2900,7 @@ const savedStudioTop=""", 1)
   check(notice.checkVisibility() && notice.textContent.startsWith('The sender has not confirmed delivery.'),
    answer+' reports a refused read of its result');
  }
-""".replace("ROW_MARKUP", json.dumps(row)), add_item=False)
+""".replace("ROW_MARKUP", json.dumps(row)).replace("UNCONFIRMED_SAVE", json.dumps(page_frame.UNCONFIRMED_SAVE)), add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_needs_me_count_includes_stops_once(self) -> None:

@@ -1830,6 +1830,9 @@ It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 On the Mac, the `account-usage` job saves the Mac observation once in each `github_unlock_remote_read_minutes`.
+The job then reads natedev. `<machine>.unanswered` marks a read that has no answer.
+After five minutes the job saves the Mac observation and repeats that read. It removes the mark when it saves the answer.
+The command `scripts.whoami.github_unlock publish` does the same work as the job.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
 The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
@@ -1934,11 +1937,29 @@ At zero, the browser removes the entry and removes the card if no entries remain
 
 Accounts and `?view=move-form` show the same Role profiles table.
 Select **Move** beside a member to change its account, model or effort.
-A live member stays in its current family and moves immediately.
-The move does not wait for the running step.
-You can select any account in that family with capacity for the model.
-A live Codex worker can move only to the configured workers account.
-**Keep current account** allows a model change if the current account has capacity for that model.
+A live member moves immediately. The move does not wait for the running step.
+**Model** lists the Claude and Codex models for each producer, showrunner, unit and worker.
+A model of the other program starts the [program change](shutdown-and-restart.md#program-change).
+A live worker with no open task changes its account or its program at its next assignment.
+Its open pane takes a new model or effort of the same program at once.
+For a change that waits, the window does not show **When**.
+Below the choices, it shows: "NAME has no task now. Save makes the change, and its next task starts with it."
+For a live worker, the window does not show **When** and does not say "now" in these cases:
+
+- The selection has no change or is not ready.
+- The preview fails, or the worker cannot move.
+- The server cannot read the worker.
+- The worker is paused or exited.
+- The selection changes the program while a different move of the worker is open.
+- The selection changes the account while a program change of the worker is open.
+
+For a live worker, the window keeps **When** or the line of the last preview while the next preview loads.
+
+The window shows only the accounts of the selected program.
+When you select the other program, the window selects the account that the role uses for that program.
+You can select any account in the selected program with capacity for the model.
+With a Codex model, a live worker can move only to the configured workers account.
+**Keep current account** allows a model change in the same program if the current account has capacity for that model.
 This also applies when the workers account has no capacity.
 Keep saves no account pin. A paused worker saves only the profile.
 Use `accounts.py move workers <label>` to move all live workers.
@@ -1947,6 +1968,7 @@ For a live member, Accounts uses the recorded family, then the account home, the
 For a test member, Accounts reads the assigned profile and shows the recorded family or, if absent, the profile family.
 The preview checks capacity for the current model on an account-only move.
 The machine that runs a unit moves it and checks its new account and model.
+A program change runs only on the machine of the member. On a different machine, the row shows the command to run there.
 A refused move keeps the previous account pin.
 If the group changes before resume, resume publishes the profile and discards the pending pin.
 The member then follows the group.
@@ -1959,7 +1981,8 @@ A later group move replaces the account pin unless it skips the member.
 A move of all Claude workers leaves an idle worker’s saved account unchanged.
 A model or effort change saves a named profile.
 A role default change leaves that profile in effect.
-**Remove** deletes the named profile and restores the role default. A live worker keeps its current family.
+**Remove** deletes the named profile and restores the role default.
+If the role default uses the other program, a live member changes its program.
 Retirement removes the selected member’s pins and unshared named profile.
 A document job keeps its saved profile and has no member row.
 
@@ -2002,7 +2025,6 @@ A worker of the role with an open task on the other program changes its program 
 It uses the [program change of a worker](shutdown-and-restart.md#program-change-of-a-worker). The window names it.
 A worker with no open task changes at its next task.
 A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
-Units and showrunners accept only Claude models.
 
 If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
 If a change of program fails, the session returns to its old profile and keeps it as its own profile.

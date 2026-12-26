@@ -8,11 +8,12 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
-    console_paths, list_question_delivery, new_item_dialog, page_frame, question_record, receipt_alert, reply_proofs, reply_tokens, review_submissions,
+    console_paths, list_question_delivery, new_item_dialog, page_frame, receipt_alert, reply_proofs, reply_tokens, review_submissions,
     answer_sources, change_browser, change_page, console, image_store, images, list_page, review_actions,
     review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_cache, studio_page,
     test_review_page,
 )
+from scripts.review_links.change_answer_test_support import answer_as_owner
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 import base64
@@ -48,6 +49,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from scripts.review_links.test_page_question import question_outcome
+from scripts.review_links.old_reply_test_support import OLD_NONCE, old_code, old_proof, put_old_proof_in_note
 from unittest.mock import ANY, Mock, ThreadingMock, patch
 from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -94,7 +96,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_studio_builds_only_for_changes_to_the_inputs_it_uses(self) -> None:
         case = self.review_fixture()
         keeper, identity, key, _, _ = case.linked_question_copies()
-        linked = case.fixture.file_user_question("Check the link", question=f"Should we change {identity}?")
+        linked = case.fixture.file_user_question("Check the link", question=f"Should we change item {identity[1:]}?")
         answer_sources.file_saved_question(update_registration.read_question_record(case.question_path(linked)),
                                            staff.snapshot())
         unrelated = case.question("Unlinked question")
@@ -146,7 +148,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertIsNot(cache.read(""), page)
             page = cache.read("")
             number = int(identity[1:])
-            targets = {**snapshot.item_targets, number: replace(snapshot.item_targets[number], title="New target")}
+            items = snapshot.item_targets.items
+            targets = replace(snapshot.item_targets, items={**items, number: replace(items[number], title="New target")})
             with (self.subTest(change="inline question target"),
                   patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
                 self.assertIsNot(cache.read(""), page)
@@ -1890,7 +1893,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
 const submit=fetch.bind(window);
 const heldFetch=(url,options)=>window.fetch(url,options);
 heldFetch.newId=()=>'a'.repeat(24);
-const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply:()=>{}};
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply(){},clearSavedPressNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1902,11 +1905,11 @@ tagSaves.set(key,{edits:[edit],latest:edit});
 window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status:202});
 (async()=>{
  await saveListTag(key,edit,{},false);
- const reason=tagErrors.get(key);
+ const reason=tagErrors.get(key).message;
  tagErrors.clear();
  let reads=0;
  window.fetch=async(url,options)=>{
-  if(options.method==='POST') return Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  if(options.method==='POST') return Response.json({state:'saved',answer:'',delivery_pending:false,detail_unavailable:true});
   if(new URL(url,location.href).searchParams.get('item-state')==='L1') reads++;
   return Response.json({tags:['red']});
  };
@@ -1923,7 +1926,8 @@ const submit=fetch.bind(window);
 const heldFetch=(url,options)=>window.fetch(url,options);
 const row=document.createElement('div');
 let drawing=false;
-const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},apply:()=>{}};
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},
+ apply(){},clearSavedPressNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1949,13 +1953,13 @@ window.fetch=(url,options)=>{
  const saved=await newer;
  replies.read.resolve(Response.json({tags:[]}));
  await older;
- const late=[tagErrors.get(key) ?? '',row.dataset.tags];
+ const late=[tagErrors.get(key)?.message ?? '',row.dataset.tags];
  replies.red=Promise.withResolvers();
  replies.red.resolve(Response.json({reason:'The red tag is refused.'},{status:409}));
  replies.read=Promise.withResolvers();
  replies.read.resolve(Response.json({tags:['blue']}));
  await queueTagSave(key,'add-tag','red');
- const refused=tagErrors.get(key) ?? '';
+ const refused=tagErrors.get(key)?.message ?? '';
  for(const tag of ['red','blue']) replies[tag]=Promise.withResolvers();
  const slow=queueTagSave(key,'add-tag','red'), quick=queueTagSave(key,'add-tag','blue');
  replies.blue.resolve(Response.json({tags:['blue']}));
@@ -2998,10 +3002,7 @@ return [new URL(location.href).searchParams.get('page'),
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
         saved = review_submissions.submit(request(review_submissions.SubmissionKind.INVESTIGATION,
                                                   recipient=source_owner.id))
-        proof = review_submissions.current_reply_proof(saved.key)
-        token = saved.reply_token
-        identity = saved.details.proof_identity(saved.id)
-        reply_proofs.path_for(identity).unlink()
+        proof, token = old_proof(saved), old_code(saved)
         clean = saved.path.read_bytes()
         marker = json.dumps('"images": []')[1:-1].encode()
 
@@ -3038,7 +3039,7 @@ return [new URL(location.href).searchParams.get('page'),
         self.assertTrue(journal.with_name("moved.json").exists())
         self.assertFalse(saved.path.exists())
         self.assertTrue(target.read_bytes() == clean_target)
-        self.assertTrue(review_submissions.answer(saved.key, "Recovered reply", token))
+        self.assertTrue(review_submissions.answer(saved.key, "Recovered reply", saved.owner))
 
     def test_server_binds_with_an_unavailable_staff_authority(self) -> None:
         bind = serve.ReviewLinksServer.server_bind
@@ -3077,7 +3078,7 @@ return [new URL(location.href).searchParams.get('page'),
         producer = fixture_member("producer", name="restored-state")
         members = staff.StaffSnapshot((owner, producer))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
-        fixtures: list[tuple[review_submissions.SavedSubmission, str, bytes, reply_tokens.ReplyTokenProof]] = []
+        fixtures: list[tuple[review_submissions.SavedSubmission, str, bytes, reply_tokens.LegacyReplyProof]] = []
         for kind, recipient in ((new_item_dialog.SubmissionKind.QUESTION, owner.id),
                                 (new_item_dialog.SubmissionKind.QUESTION, producer.id),
                                 (new_item_dialog.SubmissionKind.INVESTIGATION, producer.id),
@@ -3088,7 +3089,8 @@ return [new URL(location.href).searchParams.get('page'),
                         saved = review_submissions.submit(request(kind, f"archive-{archive_inside}", recipient=recipient))
                     self.assertEqual(saved.path.parent, issues if recipient == owner.id else
                                      record_store.state_root() / recipient / (kind.value + "s"))
-                    proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
+                    old = put_old_proof_in_note(saved)
+                    proof, token, clean = old.proof, old.code, old.clean
                     archive = (saved.path.parent if archive_inside else saved.path.parent.parent) / "archive"
                     archive.mkdir(exist_ok=True)
                     path = saved.path.rename(archive / saved.path.name)
@@ -3111,7 +3113,7 @@ return [new URL(location.href).searchParams.get('page'),
               patch.object(serve.ReviewLinksServer, "server_bind", autospec=True, side_effect=check_bind)):
             _ = self.enterContext(started_review_server(("127.0.0.1", 0), self.root, initialize_review=True))
         for saved, token, _, _ in fixtures:
-            self.assertTrue(review_submissions.answer(saved.key, "Restored reply", token, members=members))
+            self.assertTrue(review_submissions.answer(saved.key, "Restored reply", saved.owner, members=members))
 
     def test_server_ignores_fenced_store_examples_in_the_vault(self) -> None:
         vault = self.root.parent / "vault"
@@ -3141,7 +3143,8 @@ return [new URL(location.href).searchParams.get('page'),
         with staff.supplied_snapshot(members):
             with legacy_question_store():
                 saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner.id))
-        proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
+        old = put_old_proof_in_note(saved)
+        proof, clean = old.proof, old.clean
         owner_line = f"production_id: {owner.id}\n".encode()
         self.assertTrue(owner_line in clean)
         legacy = saved.path.read_bytes().replace(owner_line, b"", 1)
@@ -3167,7 +3170,7 @@ return [new URL(location.href).searchParams.get('page'),
             authority.assert_called()
         self.assertTrue(saved.path.read_bytes() == clean.replace(owner_line, b"", 1))
         self.assertTrue(reply_proofs.read(saved.details.proof_identity(saved.id)).reply == proof)
-        self.assertTrue(review_submissions.answer(saved.key, "Restored reply", token, members=members))
+        self.assertTrue(review_submissions.answer(saved.key, "Restored reply", saved.owner, members=members))
 
     def test_server_moves_proofs_before_a_waiting_wrap(self) -> None:
         from scripts.review_links.test_review_submissions import request
@@ -3186,7 +3189,8 @@ return [new URL(location.href).searchParams.get('page'),
         with staff.supplied_snapshot(members):
             with legacy_question_store():
                 saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=child.id))
-        proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
+        old = put_old_proof_in_note(saved)
+        proof, clean = old.proof, old.clean
         old_owner = f"production_id: {child.id}\n".encode()
         new_owner = f"production_id: {parent.id}\n".encode()
         expected = clean.replace(old_owner, new_owner, 1)
@@ -3239,7 +3243,7 @@ return [new URL(location.href).searchParams.get('page'),
                 self.assertFalse(saved.path.exists())
                 self.assertTrue(target.read_bytes() == expected)
                 self.assertTrue(reply_proofs.read(saved.details.proof_identity(saved.id)).reply == proof)
-                self.assertTrue(review_submissions.answer(saved.key, "Reply after wrap", token, members=members))
+                self.assertTrue(review_submissions.answer(saved.key, "Reply after wrap", saved.owner, members=members))
 
     def test_server_skips_notes_that_vanish_during_the_reply_proof_scan(self) -> None:
         from scripts.review_links.test_review_submissions import request
@@ -3251,7 +3255,7 @@ return [new URL(location.href).searchParams.get('page'),
             with self.subTest(stage=stage), staff.supplied_snapshot(members):
                 with legacy_question_store():
                     saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, stage, recipient=owner.id))
-                _ = self.put_legacy_reply_proof_in_note(saved)
+                _ = put_old_proof_in_note(saved)
                 self.check_vanished_proof_source(saved.path, stage)
                 self.assertFalse(saved.path.exists())
                 self.assertFalse(reply_proofs.path_for(saved.details.proof_identity(saved.id)).exists())
@@ -3264,7 +3268,7 @@ return [new URL(location.href).searchParams.get('page'),
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
         saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
-        _ = self.put_legacy_reply_proof_in_note(saved)
+        _ = put_old_proof_in_note(saved)
         proof_path = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         old = saved.path.read_bytes()
         header = review_submissions._proof_move_header  # pyright: ignore[reportPrivateUsage]
@@ -3302,11 +3306,9 @@ return [new URL(location.href).searchParams.get('page'),
         notes = [review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, seed, recipient=owner.id))
                  for seed in ("first", "second")]
         clean: dict[Path, bytes] = {}
-        tokens: list[str] = []
         for saved in notes:
-            _, token, content = self.put_legacy_reply_proof_in_note(saved)
+            content = put_old_proof_in_note(saved).clean
             clean[saved.path] = content
-            tokens.append(token)
 
         journal = reply_proofs.move_journal_path()
         rewritten: list[Path] = []
@@ -3351,9 +3353,9 @@ return [new URL(location.href).searchParams.get('page'),
         self.assertTrue(journal.read_bytes().startswith(prefix))
         self.assertEqual(len(journal.read_bytes().splitlines()), 2)
         self.assertEqual(reply_proofs.read_move_report(), dict.fromkeys(clean, names))
-        for saved, token in zip(notes, tokens, strict=True):
+        for saved in notes:
             self.assertTrue(saved.path.read_bytes() == clean[saved.path])
-            self.assertTrue(review_submissions.answer(saved.key, "Reply after restart", token))
+            self.assertTrue(review_submissions.answer(saved.key, "Reply after restart", saved.owner))
 
     def test_server_reuses_a_synced_journal_line_when_startup_stops_before_rewrite(self) -> None:
         from scripts.review_links.test_review_submissions import request
@@ -3363,7 +3365,7 @@ return [new URL(location.href).searchParams.get('page'),
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
-        _, token, clean = self.put_legacy_reply_proof_in_note(saved)
+        clean = put_old_proof_in_note(saved).clean
         original = saved.path.read_bytes()
         journal = reply_proofs.move_journal_path()
         names = ("reply_token_sha256", "reply_token_nonce")
@@ -3395,7 +3397,7 @@ return [new URL(location.href).searchParams.get('page'),
         self.assertEqual(journal.read_bytes(), line)
         self.assertEqual(journal.stat().st_ino, inode)
         self.assertEqual(reply_proofs.read_move_report(), {saved.path: names})
-        self.assertTrue(review_submissions.answer(saved.key, "Reply after restart", token))
+        self.assertTrue(review_submissions.answer(saved.key, "Reply after restart", saved.owner))
 
     def test_server_moves_reply_proofs_before_serving(self) -> None:
         from scripts.review_links.test_review_submissions import request
@@ -3405,14 +3407,13 @@ return [new URL(location.href).searchParams.get('page'),
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
         saved = review_submissions.submit(request(review_submissions.SubmissionKind.INVESTIGATION, recipient=owner.id))
-        proof = review_submissions.current_reply_proof(saved.key)
+        proof = old_proof(saved)
         identity = saved.details.proof_identity(saved.id)
-        reply_proofs.path_for(identity).unlink()
         clean = saved.path.read_text(newline="")
         marker = json.dumps('"images": []')[1:-1]
 
         def legacy_note(digest: str) -> str:
-            fields = {"reply_token_sha256": digest, "reply_token_nonce": proof.nonce}
+            fields = {"reply_token_sha256": digest, "reply_token_nonce": OLD_NONCE}
             addition = json.dumps(", " + json.dumps(fields)[1:-1])[1:-1]
             return clean.replace(marker, marker + addition, 1)
 
@@ -3436,7 +3437,7 @@ return [new URL(location.href).searchParams.get('page'),
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root, initialize_review=True))
         self.assertTrue(saved.path.read_text(newline="") == clean)
         self.assertTrue(reply_proofs.read(identity).reply == proof)
-        self.assertTrue(review_submissions.current_reply_proof(saved.key) == proof)
+        self.assertTrue(review_submissions.current_reply_details(saved.key).reply_proof == proof)
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
@@ -4053,7 +4054,7 @@ return [new URL(location.href).searchParams.get('page'),
         self.assertIsInstance(question, change_page.OpenQuestion)
         assert isinstance(question, change_page.OpenQuestion)
         self.assertEqual(question.question_id, asked.question_id)
-        self.assertTrue(change_page.answer_item(key, 'The layout changed.', asked.question_id, recovered))
+        self.assertTrue(answer_as_owner(key, 'The layout changed.', asked.question_id, recovered))
 
     def test_review_reports_whether_each_action_saved_words(self) -> None:
         case = self.review_fixture(changes=2)
@@ -4066,7 +4067,7 @@ return [new URL(location.href).searchParams.get('page'),
         pending = case.status.slots(delivery.page, delivery.row).question
         assert isinstance(pending, change_page.OpenQuestion)
         with patch.object(answer_sources, 'file_saved_review'):
-            self.assertTrue(change_page.answer_item(change, 'The check passed.', pending.question_id, case.status))
+            self.assertTrue(answer_as_owner(change, 'The check passed.', pending.question_id, case.status))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         with (patch.object(self.server, 'review_cache', cache),
@@ -5508,7 +5509,7 @@ return [new URL(location.href).searchParams.get('page'),
             initial = review_items.submission_origin(waiting)
             assert isinstance(initial, new_item_dialog.ReviewSubmission)
             reply_key = new_item_dialog.submission_key(kind, owner.id, sent['id'], request.request_id)
-            self.assertTrue(change_page.answer_item(reply_key, 'Use the wide layout.', initial.reply_token, case.status))
+            self.assertTrue(review_submissions.answer(reply_key, 'Use the wide layout.', owner.id))
             response, _ = cache.publish_record(cache.get(), key)
             self.assertEqual(response.records[key].type, review_items.ReviewType.RESPONSE)
             card_url = review_page.PAGE_PATH + '?' + urlencode({'body': key})
@@ -5530,15 +5531,11 @@ return [new URL(location.href).searchParams.get('page'),
             self.assertIn(followup, message)
             command = shlex.split(next(line for line in message.splitlines() if ' answer-question ' in line))
             self.assertEqual(command[command.index('--item')+1], reply_key)
-            token = command[command.index('--question')+1]
-            self.assertNotEqual(token, initial.reply_token)
+            self.assertEqual(command[command.index('--question')+1], new_item_dialog.read_submission_key(reply_key).item_id + '-2')
             _ = self.post_kept(review_page.PAGE_PATH, post, "Ask question", followup)
             send.assert_called_once()
-            with self.assertRaises(question_record.AnswerRefused):
-                _ = change_page.answer_item(reply_key, 'Old reply.', initial.reply_token, case.status)
-
-            self.assertTrue(change_page.answer_item(reply_key, 'Yes, use the narrow layout.', token, case.status))
-            self.assertFalse(change_page.answer_item(reply_key, 'Yes, use the narrow layout.', token, case.status))
+            self.assertTrue(review_submissions.answer(reply_key, 'Yes, use the narrow layout.', owner.id))
+            self.assertFalse(review_submissions.answer(reply_key, 'Yes, use the narrow layout.', owner.id))
             returned, _ = cache.publish_record(cache.get(), key)
             _ = self.post_kept(review_page.PAGE_PATH, post, "Ask question", followup)
             self.assertEqual(returned.records[key].type, review_items.ReviewType.RESPONSE)
@@ -5566,7 +5563,7 @@ return [new URL(location.href).searchParams.get('page'),
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
         created = cache.create_submission(request)
         sent = created.saved
-        self.assertTrue(change_page.answer_item(sent.key, 'Use the wide layout.', sent.reply_token, case.status))
+        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.owner))
         response, _ = cache.publish_record(cache.get(), created.key)
         self.assertEqual(response.records[created.key].type, review_items.ReviewType.RESPONSE)
 
@@ -5595,7 +5592,7 @@ return [new URL(location.href).searchParams.get('page'),
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         created = cache.create_submission(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         sent = created.saved
-        self.assertTrue(change_page.answer_item(sent.key, 'Use the wide layout.', sent.reply_token, case.status))
+        self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.owner))
         response, _ = cache.publish_record(cache.get(), created.key)
         words = 'Thank you for the answer.'
         form = case.card_body(response, created.key, 'read', words)
@@ -6217,7 +6214,7 @@ return [new URL(location.href).searchParams.get('page'),
                         record, reply, record.owner, identities=update_registration.QuestionStaff.read(),
                         question_id=question.question_id)()
                 else:
-                    self.assertTrue(change_page.answer_item(key, reply, question.question_id, case.status))
+                    self.assertTrue(answer_as_owner(key, reply, question.question_id, case.status))
                 saved = list_records.load(row.keeper, row.item.id)
                 assert saved.conversation is not None
                 self.assertEqual([message.words for message in saved.conversation.messages][-2:], [words, reply])

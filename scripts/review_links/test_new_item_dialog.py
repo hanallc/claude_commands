@@ -2510,8 +2510,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                                else new_item_dialog.read_page_capture(cast(object, value), limits=capture_limits))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
                 with (environment_lock, patch.dict(os.environ, fixture.environment()),
-                      patch.object(Path, "home", return_value=fixture.root),
-                      patch.object(reply_tokens, "platform", "linux")):
+                      patch.object(Path, "home", return_value=fixture.root)):
                     item = review_submissions.submit(
                         request, screenshot=image, capture_intent=intent,
                         capture_requested=request.page == "list" and "capture_key" in fields and "defer_capture" not in fields)
@@ -3349,9 +3348,8 @@ window.fetch = (path, options) => {
         fields["reply_token"] = token
         fields["reply_token_sha256"] = proof.sha256
         restored = new_item_dialog.read_submission(fields)
-        with self.assertRaises(record_store.SubmissionError):
-            new_item_dialog.require_reply_token(restored, token)
-        new_item_dialog.require_reply_token(restored.with_reply_proof(proof), token)
+        self.assertFalse(new_item_dialog.matches_reply_reference(restored, token))
+        self.assertTrue(new_item_dialog.matches_reply_reference(restored.with_reply_proof(proof), token))
 
     def test_legacy_reply_token_has_the_same_digest_as_the_stored_proof(self) -> None:
         token = reply_tokens.RawReplyToken("a" * 43)
@@ -3366,9 +3364,8 @@ window.fetch = (path, options) => {
                 self.assertEqual((remaining, moved, count), (fields, proof, 1))
                 restored = new_item_dialog.read_submission(remaining).with_reply_proof(moved)
                 self.assertEqual(restored, details)
-                new_item_dialog.require_reply_token(restored, token)
-                with self.assertRaises(record_store.SubmissionError):
-                    new_item_dialog.require_reply_token(restored, "b" * 43)
+                self.assertTrue(new_item_dialog.matches_reply_reference(restored, token))
+                self.assertFalse(new_item_dialog.matches_reply_reference(restored, "b" * 43))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_send_reports_when_only_the_review_item_is_saved(self) -> None:
@@ -3465,15 +3462,16 @@ window.fetch = (path, options) => {
                 self.assertEqual(fixture.results, [])
                 self.assertEqual(len(fixture.posts), 1)
 
-    def test_a_submission_with_a_lost_proof_reads_and_matches_no_token(self) -> None:
+    def test_a_submission_with_no_proof_reads_and_matches_no_code(self) -> None:
         fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,
                                      "evidence": {"kind": "none"}, "images": []}
         details = new_item_dialog.read_submission(fields)
         self.assertIs(details.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
-        self.assertEqual((details.reply_token_sha256, details.reply_token), ("", ""))
+        self.assertEqual(details.reply_token_sha256, "")
         for token in ("a" * 43, ""):
-            with self.subTest(token=token), self.assertRaises(record_store.SubmissionError):
-                new_item_dialog.require_reply_token(details, token)
+            with self.subTest(token=token):
+                self.assertFalse(new_item_dialog.matches_reply_reference(details, token))
+        self.assertTrue(new_item_dialog.matches_reply_reference(details, details.reply_exchange))
 
     def test_a_present_but_bad_reply_token_hash_still_refuses(self) -> None:
         # The join moves submission proofs into the reply proof store; the move refuses a bad hash.
@@ -3483,7 +3481,7 @@ window.fetch = (path, options) => {
             with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "Invalid saved reply hash"):
                 _ = reply_proofs.extract_submission(fields)
 
-    def test_a_lost_proof_is_written_back_without_a_hash(self) -> None:
+    def test_a_submission_with_no_proof_is_written_back_without_a_hash(self) -> None:
         details = new_item_dialog.read_submission({"request_id": "fixture", "request_digest": "b" * 64,
                                                    "evidence": {"kind": "none"}, "images": []})
         fields = new_item_dialog.stored_submission(details)
@@ -4099,6 +4097,62 @@ window.fetch = async (path, options = {}) => {
   check(event.detail.id === 'I1' && posts.length === 3 && !dialog.open &&
         posts.every(post => JSON.stringify(post) === JSON.stringify(posts[0])), 'Each Send uses the same draft.');
   check(sessionStorage.getItem('console.new-item.submitted') === null, 'The save clears the stored draft.');
+ } catch (error) { failures.push(String(error)); }
+ await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_a_send_that_the_browser_cannot_store_says_why_the_dialog_is_closed(self) -> None:
+        probe = r"""
+const failures = [], nativeFetch = window.fetch, store = Storage.prototype.setItem;
+const dialog = document.querySelector('#review-new-item'), words = dialog.querySelector('textarea');
+const send = dialog.querySelector('[type="submit"]'), error = dialog.querySelector('.new-item-error');
+const state = dialog.querySelector('[data-saved-confirmation]');
+const check = (ok, message) => { if (!ok) failures.push(message); };
+const until = async (test, message) => {
+ const end = performance.now() + 8000;
+ while (!test()) {
+  if (performance.now() > end) throw new Error(message);
+  await new Promise(resolve => setTimeout(resolve, 10));
+ }
+};
+let reply;
+window.fetch = async (path, options = {}) => {
+ if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
+ if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc'}]});
+ const item = JSON.parse(options.body);
+ if (!item.request_id || item.page_capture) return Response.json({}, {status:503});
+ return new Promise(resolve => { reply = resolve; });
+};
+Storage.prototype.setItem = function(key, value) {
+ if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+ store.call(this, key, value);
+};
+(async () => {
+ try {
+  document.querySelector('[data-owner-new]').click();
+  await until(() => dialog.querySelector('[name="recipient_id"]:checked'), 'The recipient did not load.');
+  dialog.querySelector('[name="kind"][value="investigation"]').click();
+  dialog.querySelector('[name="include_page"]').click();
+  words.value = 'Keep these words until the server confirms.';
+  words.dispatchEvent(new Event('input', {bubbles:true}));
+  send.click();
+  await until(() => reply, 'The Send did not start.');
+  check(dialog.open && words.disabled, 'The dialog stays closed for changes in view.');
+  check(error.hidden && !state.hidden && state.textContent === 'Sending your words. Keep this page open.',
+        'The closed dialog says why.');
+  reply(Response.json({error:'The server refused this Send.'}, {status:409}));
+  await until(() => !words.disabled, 'The refusal did not open the dialog.');
+  check(state.hidden && !state.textContent && !error.hidden && error.textContent.startsWith('The server refused this Send.'), 'The refusal replaces the reason.');
+  reply = undefined;
+  send.click();
+  await until(() => reply, 'The second Send did not start.');
+  check(!state.hidden && state.textContent === 'Sending your words. Keep this page open.', 'The second wait shows the line.');
+  reply(Response.json({id:'I1',key:'investigation/owner/I1'}));
+  await until(() => !dialog.open, 'The accepted Send did not close the dialog.');
+  check(state.hidden && !state.textContent, 'The line goes away after the accepted Send.');
  } catch (error) { failures.push(String(error)); }
  await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();

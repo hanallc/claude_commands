@@ -40,8 +40,13 @@ A stop through the run record gives the run `stop_grace_seconds` from `shutdown.
 A longer removal is killed. It leaves a part of the base or of the copy.
 A killed program can leave a base without a holder.
 The tool reports the path and size of each such base. It never uses or removes that base.
-A person decides whether to remove it.
 The tool reports the path of an unreadable record and skips that base.
+
+The full nightly sweep on natedev lists free bases under `left-list-base`.
+A missing or unreadable lock file keeps the base. An empty lock file permits the lock test.
+Removal needs a proof and nate's approval. The kind is off until then.
+The sweep takes `bases.lock` and the exclusive base lock again before it removes one base and its lock file.
+A timeout, a new holder or a changed fingerprint keeps the base.
 
 Each base uses about 2.2 GB. Allow space for these bases.
 
@@ -56,7 +61,7 @@ The copy reads its private staff file once. It includes each local showrunner's 
 Paused and exited showrunners count. The copy skips producer folders and documents on other machines.
 It skips documents that another store holds. A missing document or a nested store stops the copy.
 The proof checks the real document paths for the marker of the run.
-The copy leaves out each credential and the reply key. The server of the copy makes its own key.
+The copy leaves out each credential and an old reply key file.
 Each `checkout.<name>` row names one main Git checkout.
 Before the box starts, `production_merge_git` reads the **Merge checkout** field and the real Git branch.
 The box creates each empty main checkout and adds each distinct merge worktree once on its branch.

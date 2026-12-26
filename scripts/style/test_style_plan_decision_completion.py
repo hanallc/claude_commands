@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import remove_ledger_guards, ticket_owner_id
 
 import io
 import sqlite3
@@ -166,7 +166,9 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [finding.path], [rule],
                           proposal=str(issue), finding_ids=(finding.finding_id,))
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            put_back = remove_ledger_guards(connection, "guard_ticket_decision")
             _ = connection.execute("UPDATE tickets SET finding_ids='[]'")
+            put_back()
             _ = connection.execute("UPDATE held_findings SET build_ticket=''")
         with mock.patch.object(style_proposals, "proposal_command"):
             code, output, errors = self.run_next()

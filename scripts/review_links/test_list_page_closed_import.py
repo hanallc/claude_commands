@@ -97,7 +97,7 @@ class ClosedImportTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_import_visibility_search_and_direct_link(self) -> None:
         item = self.save_import()
-        targets = item_links.item_link_targets([list_records.ScannedListRow(MORTY.id, item)], staff.snapshot(),
+        targets = item_links.item_link_targets([item_links.item_target(MORTY.id, item)], staff.snapshot(),
                                                folder_aliases={})
         link = targets[item.number].fragment()
         self.assertFalse(studio_shows_closed(self.root / "reviews"))

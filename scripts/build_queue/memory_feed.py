@@ -373,7 +373,8 @@ def page_document(interval_seconds: float) -> str:
             .replace("__SCHEDULED_RUN_LOG_PATH__", json.dumps(scheduled_runs.LOG_PATH))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
-    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
+    # The Kill dialog reads the outcome of its sent words after a reload.
+    held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}{page_frame.SENT_WORDS_SCRIPT}</script>'
     return page.replace('</head>', staff_names.script({}) + held_send + page_frame.STUDIO_CARD_HOST + '</head>', 1)
 
 

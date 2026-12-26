@@ -41,7 +41,7 @@ import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
 from scripts.agents.detached_run_record import stop_committed
-from scripts.agents import detached_runs, pane_record, remote, shutdown_record, stop_results, worker_lifecycle
+from scripts.agents import detached_results, detached_runs, pane_record, remote, shutdown_record, stop_results, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, moves, session_state
 from scripts.direct import phase_paths, progress_history, recorder_state
@@ -3846,7 +3846,7 @@ class ParkedRestoreRequest:
     started_panes: dict[StaffId, str]
     codex: herdr.CodexConversations | herdr.CodexLaunchRead
     held_workers: dict[StaffId, hold_registry.Hold] = field(default_factory=dict)
-    started_passes: dict[StaffId, detached_runs.ResultSubmissionPass] = field(default_factory=dict)
+    started_passes: dict[StaffId, detached_results.ResultSubmissionPass] = field(default_factory=dict)
     worker_hold: WorkerHold = WorkerHold.KEEP
 
 
@@ -3917,8 +3917,8 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
                                       account=account, codex=restore_request.codex)
         if isinstance(result, worker_panes.OpenWorker):
             restore_request.started_panes[row.id] = result.pane
-            stage = detached_runs.result_submission_pass(passed)
-            if isinstance(stage, detached_runs.ResultSubmissionPass):
+            stage = detached_results.result_submission_pass(passed)
+            if isinstance(stage, detached_results.ResultSubmissionPass):
                 restore_request.started_passes[row.id] = stage
     code, reason = _startup_failure(result)
     return True if code == ExitCode.OK else reason
@@ -4352,7 +4352,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if (isinstance(state, worker_panes.OpenWorker)
                             and state.pane == reaped_panes.get(state.row.id)
                             and state.status in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING)
-                            and request.started_passes.get(state.row.id) == detached_runs.result_submission_pass(passed)):
+                            and request.started_passes.get(state.row.id) == detached_results.result_submission_pass(passed)):
                         report_restored(state.row)
                         continue
                     if recover_first:

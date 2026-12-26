@@ -123,8 +123,8 @@ def guard(event, arguments):
         if program == "busctl" and command[-2:] == ["RuntimeMaxUSec", "KillSignal"]:
             queries.append(command)
             return
-    # The write guard reads the session root here: this child has no inherited value.
-    if event == "open" and str(arguments[0]).endswith("/config/build_folders.conf"):
+    # The write guard reads the session root and the notes folder here: this child has no inherited value.
+    if event == "open" and str(arguments[0]).endswith(("/config/build_folders.conf", "/config/accounts.conf")):
         return
     if event == "subprocess.Popen" or event == "open" and str(arguments[0]).endswith(".conf"):
         raise AssertionError(f"Unexpected setup: {event} {arguments[0]}")

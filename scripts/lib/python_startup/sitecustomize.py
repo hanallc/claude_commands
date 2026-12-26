@@ -99,6 +99,7 @@ MULTI_TEST_REFUSAL = (
 )
 _TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 _LIVE_SESSIONS_ENV = "DEVTOOLS_TEST_LIVE_SESSIONS"
+_LIVE_NOTES_ENV = "DEVTOOLS_TEST_LIVE_NOTES"
 _DIRECT_LOCK_FOLDER = "direct-test"
 _CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55\n"
 _WATCHDOG_READY = b"ready\n"
@@ -321,6 +322,7 @@ def start_process(arguments: list[str]) -> str:
             and not any(type(finder).__name__ == DataclassCodeFinder.__name__ for finder in sys.meta_path)):
         sys.meta_path.insert(0, DataclassCodeFinder())
     if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        _name_live_folders()
         _message_guard().install()
     _install_unittest_boundary()
     return selected
@@ -584,6 +586,22 @@ def _unittest_boundary(module: ModuleType) -> None:
 
         setattr(owner, method.__name__, run)
 
+    create_case = cast(Callable[..., None], TestCase.__init__)
+    guarded = False
+
+    @wraps(create_case)
+    def create(case: TestCase, /, *args: object, **kwargs: object) -> None:
+        # A script can call a test method or a fixture without a test runner.
+        # Only the first case can start the guard. A later case or subtest can have a private environment.
+        nonlocal guarded
+        if not guarded:
+            guarded = True
+            if "DEVTOOLS_TEST_MESSAGE_GUARD" not in os.environ:
+                _guard_live_files()
+        create_case(case, *args, **kwargs)
+
+    setattr(TestCase, "__init__", create)
+
     for owner, methods in (
         (BaseTestSuite, (BaseTestSuite.run, BaseTestSuite.debug)),
         (TestSuite, (TestSuite.run, TestSuite.debug)),
@@ -666,9 +684,12 @@ def _message_guard() -> _MessageGuard:
         sys.dont_write_bytecode = previous
 
 
-def _name_live_sessions() -> None:
-    """Give the write guard the session root of the configuration, before a test selects a private root."""
-    if _LIVE_SESSIONS_ENV in os.environ:
+def _name_live_folders() -> None:
+    """Give the write guard the configured session root and account notes, before a test selects private folders."""
+    wanted = [(name, file, key) for name, file, key in (
+        (_LIVE_SESSIONS_ENV, "build_folders.conf", "roots.session"),
+        (_LIVE_NOTES_ENV, "accounts.conf", "notes_directory")) if not os.environ.get(name)]
+    if not wanted:
         return
     try:
         from scripts.lib import conf
@@ -680,25 +701,30 @@ def _name_live_sessions() -> None:
     from pwd import getpwuid
 
     recorder = sys.modules.get("scripts.lib.conf_reads")
-    settings = Path(__file__).resolve().parents[3] / "config/build_folders.conf"
-    if not settings.is_file():
-        return
-    try:
-        with getattr(recorder, "without_recording", nullcontext)():
-            root = conf.read(settings).text("roots.session")
-    except (OSError, conf.Unusable, ValueError) as error:
-        print(f"test write guard: {error}", file=sys.stderr, flush=True)
-        raise SystemExit(1) from None
-    if root.startswith("~/"):
-        root = os.path.join(getpwuid(os.getuid()).pw_dir, root[2:])
-    os.environ[_LIVE_SESSIONS_ENV] = os.path.realpath(root)
+    for name, file, key in wanted:
+        settings = Path(__file__).resolve().parents[3] / "config" / file
+        if not settings.is_file():
+            continue
+        try:
+            with getattr(recorder, "without_recording", nullcontext)():
+                root = conf.read(settings).text(key)
+        except (OSError, conf.Unusable, ValueError) as error:
+            print(f"test write guard: {error}", file=sys.stderr, flush=True)
+            raise SystemExit(1) from None
+        if root.startswith("~/"):
+            root = os.path.join(getpwuid(os.getuid()).pw_dir, root[2:])
+        os.environ[name] = os.path.realpath(root)
 
 
-def _prepare_test_process() -> None:
-    _name_live_sessions()
+def _guard_live_files() -> None:
+    _name_live_folders()
     _message_guard().install()
     os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
     os.environ["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
+
+
+def _prepare_test_process() -> None:
+    _guard_live_files()
     # Clear the inherited registry pin so tests can select their own configuration.
     _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True
