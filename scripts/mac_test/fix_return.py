@@ -780,6 +780,9 @@ class KeptLintCopy:
     reason: str
 
 
+LINT_COPY_NAMES = frozenset((OWNER_NAME, SENT_NAME, TREE_NAME, ALLOCATION_NAME, repository.LINT_COPY_REPOSITORY_KEY_FILE))
+
+
 def copy_owner(folder: Path) -> int:
     """Read a positive PID. Only a missing owner file means that the copy has no owner."""
     descriptor = os.open(folder / OWNER_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -881,8 +884,7 @@ def unsaved_files(root: Path, tree: Path, sent: dict[str, FileStat]) -> list[str
         name = str(path.relative_to(tree))
         deleted.discard(name)
         before = sent.get(name)
-        if (before and before[:2] == (status.st_size, status.st_mtime_ns)
-                and stat.S_IFMT(before[3]) == stat.S_IFMT(status.st_mode)):
+        if before and (before[0], before[1], before[3]) == (status.st_size, status.st_mtime_ns, status.st_mode):
             continue
         mode = checkout_mode(root, name)
         if stat.S_ISREG(status.st_mode):
@@ -911,15 +913,14 @@ def judge_lint_copy(root: Path, folder: Path) -> SavedLintCopy | KeptLintCopy:
             pid = 0
         if pid and process_alive(pid):
             return KeptLintCopy(f"the lint copy {folder} is in use: its process {pid} runs")
-        tree = folder / TREE_NAME
-        try:
-            sent = read_sent(folder)
-        except FileNotFoundError:
-            # make_copy writes the list before it starts the fix.
-            if pid:
-                return SavedLintCopy(folder, directory)
-            sent = {}
-        missing = unsaved_files(root, tree, sent)
+        if (folder / TREE_NAME).is_symlink():
+            raise ValueError("the lint copy has no real source tree")
+        missing = sorted(set(os.listdir(folder)) - LINT_COPY_NAMES)
+        # make_copy writes the list before it starts the fix, and a removal deletes the list first.
+        if os.path.lexists(folder / SENT_NAME):
+            missing += unsaved_files(root, folder / TREE_NAME, read_sent(folder))
+        elif not pid:
+            missing += unsaved_files(root, folder / TREE_NAME, {})
         if missing:
             names = ", ".join(missing[:10])
             if len(missing) > 10:
@@ -946,6 +947,8 @@ def remove_saved_copies(copies: Sequence[SavedLintCopy]) -> str:
             try:
                 if not os.path.samestat(copy.directory, copy.folder.lstat()):
                     raise ValueError("the folder changed")
+                # Without its list, a copy that a stopped removal leaves behind can still go.
+                (copy.folder / SENT_NAME).unlink(missing_ok=True)
                 shutil.rmtree(copy.folder)
                 try:
                     _ = copy.folder.lstat()

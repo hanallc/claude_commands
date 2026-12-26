@@ -97,8 +97,9 @@ Before it removes the checkout, it checks these conditions.
 - the build output locks are free;
 - no lint copy is in the checkout. For the sweep and for `--discard`, no lint copy is in the build output.
   Only a person who runs `finish` without `--discard` while the checkout exists can remove lint copies from the output.
-  Each copy must have a real `tree` folder. A live owner or a read error keeps all copies and the checkout.
-  With `sent.json`, the command checks new files and changes in size, modification time or file type.
+  A live owner or a read error keeps all copies and the checkout. A file beside the parts that the lint run makes does the same.
+  The output must belong to the checkout. If the record names the output of another worktree, a lint copy in it keeps the checkout.
+  With `sent.json`, the command checks new files and changes in size, modification time or mode.
   With only an owner record, no fix could start. Without either record, the command checks every file.
   The checkout or its HEAD history must contain the same file content at the same path.
   A link must match the checkout link. Other special files keep the copy.

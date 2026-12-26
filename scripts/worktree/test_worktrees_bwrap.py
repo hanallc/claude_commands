@@ -224,6 +224,16 @@ copy = outputs / "trial/package/verify-lint-copy"
 (copy / "tree/code.txt").write_text("partial copy")
 (copy / "owner").write_text("2147483647")
 assert command("finish", trial) == 0
+
+# This record names the build folder of another worktree.
+record = worktree_records.record_file(make("wrong"))
+fields = json.loads(record.read_text())
+fields.update(short_name="other", output=str(outputs / "other"))
+record.write_text(json.dumps(fields))
+(neighbor / "code.txt").unlink()
+assert command("finish", trees / "wrong") == 1
+assert neighbor.is_dir()
+(neighbor / "code.txt").write_text("neighbor fix")
 """
 
 

@@ -498,6 +498,9 @@ def finish_lint_copies(path: Path, output: Path | None, *, remove: bool) -> str:
         return reason
     if output is None:
         return ""
+    if unit_name_approval(path, output) is not finished_output.UnitNameApproval.WORKTREE_RECORD:
+        # The record names the output of another worktree, so this checkout cannot prove its copies.
+        return finished_output.lint_copy_keep(output)
     try:
         folders = finished_output.lint_copy_folders(output)
     except OSError as error:

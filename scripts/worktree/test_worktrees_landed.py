@@ -616,7 +616,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         tree, branch, output = self.landed_with_output()
         current = (tree / "code.txt").read_text()
         package = output / "package"
-        cases = ("unchanged", "current", "history", "untouched", "partial", "deleted")
+        cases = ("unchanged", "current", "history", "untouched", "partial", "removal", "deleted")
         for case in cases:
             with self.subTest(case=case):
                 folder = package / f"verify-lint-copy-{case}"
@@ -629,6 +629,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 elif case == "partial":
                     (folder / "sent.json").unlink()
                     _ = file.write_text("unfinished copy")
+                elif case == "removal":
+                    # An earlier removal stopped after it deleted the list and the source tree.
+                    (folder / "sent.json").unlink()
+                    shutil.rmtree(folder / "tree")
                 elif case == "deleted":
                     file.unlink()
 
@@ -649,7 +653,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         before = self.repository_state()
         unsaved = "holds changes that are in no other place: "
         unreadable = "cannot be read: "
-        for case in ("changed", "deleted", "live", "unreadable", "damaged", "legacy", "late", "git"):
+        for case in ("changed", "deleted", "live", "unreadable", "damaged", "legacy", "beside", "late", "git"):
             with self.subTest(case=case), ExitStack() as stack:
                 folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=package, prefix="verify-lint-copy-")))
                 file = self.lint_file(folder, "original")
@@ -674,6 +678,9 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 elif case == "legacy":
                     sent.unlink()
                     owner.unlink()
+                elif case == "beside":
+                    _ = (folder / "fix.patch").write_text("unique fix")
+                    reason = unsaved + "fix.patch"
                 elif case == "late":
                     def release(*_arguments: object, **_options: object) -> list[str]:
                         _ = file.write_text("late fix")
