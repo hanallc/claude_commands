@@ -30,7 +30,7 @@ from scripts.production import (
     list_records, list_settings, owner_mapping, owner_transfer, owner_work, plan_document, plan_state, queue_order, staff,
     the_list, unit_queue, unit_queue_map,
 )
-from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, PlanApproved
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, NoListReport, PlanApproved, ReportKind
 from scripts.production.owner_mapping import Action, AddOnKeep, Answer, Drop, Keep, NateApproval, Review, Source
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 from scripts.production.unit_queue_map import MadeItem, NamedItem, NotMoved, QueueRow
@@ -310,17 +310,33 @@ class OwnerTransferTests(unittest.TestCase):
         return self.move()
 
     def test_owner_move_turns_a_working_feature_into_a_plan(self) -> None:
-        self.check_working_plan(ItemType.FEATURE)
+        self.check_working_plan(ItemType.FEATURE, "Question: Mail")
 
     def test_owner_move_turns_a_working_task_into_a_plan(self) -> None:
-        self.check_working_plan(ItemType.TASK)
+        self.check_working_plan(ItemType.TASK, "Mail project")
 
-    def check_working_plan(self, kind: ItemType) -> None:
-        item = the_list.add(self.keeper, "Mail", owner=self.parent.id, source="nate",
-                            changes={"item_type": kind, "state": ItemState.WORKING,
-                                     "eta": list_records.EtaStatus.NO_ETA_YET})
-        _ = the_list.update(self.keeper, item.id, {"title": "Mail project"}, source="nate")
+    def test_owner_move_turns_a_reported_feature_into_a_plan(self) -> None:
+        self.check_working_plan(ItemType.FEATURE, "Mail project", report=ReportKind.FEATURE)
+
+    def test_owner_move_turns_a_reported_task_into_a_plan(self) -> None:
+        self.check_working_plan(ItemType.TASK, "Mail project", report=ReportKind.TASK)
+
+    def check_working_plan(self, kind: ItemType, title: str, *,
+                           report: ReportKind | NoListReport = NoListReport.ABSENT) -> None:
+        if isinstance(report, ReportKind):
+            filing = list_records.ListReport(report, "sdlc/C1", "Send a message.")
+            destination = the_list.file_report(self.keeper, filing, "Mail", owner=self.parent.id, producer=self.keeper,
+                                               unit="", source="nate", state=ItemState.WORKING)
+            item = self.item(destination.number)
+        else:
+            item = the_list.add(self.keeper, "Mail", owner=self.parent.id, source="nate",
+                                changes={"item_type": kind, "state": ItemState.WORKING,
+                                         "eta": list_records.EtaStatus.NO_ETA_YET})
+        _ = the_list.update(self.keeper, item.id, {"title": title}, source="nate")
         before = self.item(item.number)
+        self.assertIs(before.item_type, list_records.NoItemType.ABSENT if isinstance(report, ReportKind) else kind)
+        self.assertIs(list_records.item_type(before), kind)
+        self.assertEqual(before.title, title)
         self.assertIs(before.state, ItemState.WORKING)
         self.assertNotIn(ItemType.PLAN, the_list.turn_targets(before))
         with self.assertRaises(the_list.ActionChanged):

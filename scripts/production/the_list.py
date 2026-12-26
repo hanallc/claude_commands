@@ -11364,8 +11364,9 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
                 raise ActionChanged("Start the Scheduled item before you change its type.")
             eligibility = item
             if (source == list_records.OWNER_MOVE_SOURCE and item_type is ItemType.PLAN
-                    and item.item_type in (ItemType.FEATURE, ItemType.TASK)):
+                    and list_records.item_type(item) in (ItemType.FEATURE, ItemType.TASK)):
                 eligibility = replace(item, item_type=ItemType.ENHANCEMENT)
+                title = item.title
             if item_type not in turn_targets(eligibility):
                 raise ActionChanged(f"You cannot turn {identity} into a {item_type.value}.")
             if item_type is not ItemType.TASK:
