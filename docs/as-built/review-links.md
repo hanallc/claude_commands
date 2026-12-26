@@ -2627,7 +2627,9 @@ A page load does not wait for a render that only brings news from the files.
     A Studio load that needs a new page starts the Studio render at once.
   - The refresh of an open tab waits with the first Studio render, because the tab shows the page before the restart.
   - A stop of the server ends each wait, and the job does not run.
-  - Without a start page from the server before the restart, no job waits. The recovery of open sends never waits.
+  - Without a start page from the server before the restart, for example after a crash, a page load waits for the first render.
+    The first Review build and the first Studio render then start at once. The other jobs wait for them, with the same limits.
+  - The recovery of open sends never waits.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
@@ -6003,7 +6005,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index; after a code restart it is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. The live server then prints one `review-links start:` line with the total seconds and the seconds of each start step in order (`start_steps.py`). After a code restart, the total starts at the exec. A background worker then repairs the List index. It is one of the start jobs (`start_order.py`). The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -6023,6 +6025,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
     This version is not the version of the List index. A new index version keeps the rows, so the first List item after the restart does not wait for the new index.
+    Until the repair of the index, a page shows a List row from an older version, and the version of its links names this. An open card thus shows its detail again after the repair.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
   - `<unit history>/delivery_records.json` holds the text of each readable file in the `merge_records` folder beside it.
@@ -6726,7 +6729,8 @@ An undo needs the console host and origin, as other POST requests do.
 
 `sweep_snapshots(root: Path, now: float, *, stopping) -> int` deletes expired snapshot folders and returns the number deleted.
 `ReviewLinksServer.start_snapshot_sweep` runs it in the `Snapshot sweep` thread, so the page answers during a sweep.
-The first sweep starts after the port is open. After a code restart it is the start job after the check of the List index (`start_order.py`).
+The first sweep starts after the port is open. On natedev, it is the start job after the check of the List index (`start_order.py`).
+The Mac checks no List index, so its first sweep does not wait.
 It waits at most 15 seconds for its turn. A server close during this wait runs no sweep.
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.

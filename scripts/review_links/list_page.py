@@ -4528,6 +4528,13 @@ def answer_failures(root: Path, ids: Iterable[str], members: staff.StaffSnapshot
     return messages
 
 
+def prose_links_version(targets: tuple[object, ...], inline: tuple[object, ...], facts: the_list.StudioRowFacts) -> str:
+    """Name the links in the texts of a card. An open card shows its new detail when this name changes.
+    A row that waits for the index repair can miss a link, so the repair changes the name."""
+    links = (targets, inline, "waits for repair") if facts.get("waits_for_repair") else (targets, inline)
+    return hashlib.sha256(repr(links).encode()).hexdigest()[:24] if any(links) else ""
+
+
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, model: list_settings.Model, pictures: PictureLinkStore,
               step: list_records.WorkStep | list_records.NoStep,
@@ -4701,8 +4708,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                               else tuple(reviews[key] for key in detail_keys if key in reviews))
     prose_targets = (*item_links.named_targets(answer_links, facts["prose_numbers"], facts["prose_tags"]),
                      *review_answer_targets(entry, reviews, answer_links, change_keys))
-    prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
-                     if prose_targets or inline_targets else '')
+    prose_version = prose_links_version(prose_targets, inline_targets, facts)
     sequence = links.sequence_version(item, today, model=model)
     # The Late mark turns on when the producer order is sent, so the card version carries it.
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
@@ -7831,7 +7837,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
              title + row_tags(row.tags), state, "—")
     targets = item_links.named_targets(AnswerLinks(item.keeper, links, item.number),
                                        display["prose_numbers"], display["prose_tags"])
-    prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""
+    prose_version = prose_links_version(targets, (), row.studio.facts)
     sequence = links.sequence_version(item, today, model=model)
     version_data = (display["revision"], sequence, picture_versions(pictures, item.keeper, item.id, display["picture_urls"]), prose_version)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
