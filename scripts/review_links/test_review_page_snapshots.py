@@ -614,6 +614,7 @@ class ReviewPageTests(ReviewPageFixture):
                 view = new_view
 
         for change, expected in (
+            ("during the first Review build", ["old actions", "Studio", "Review"]),
             ("during Review", ["old actions", "Studio", "Review"]),
             ("before Review", ["Studio", "Review"]),
             ("during Studio", ["Studio", "Studio", "Review"]),
@@ -621,22 +622,56 @@ class ReviewPageTests(ReviewPageFixture):
             with self.subTest(change=change):
                 view = record_store.ListView()
                 published = threading.Event()
+                first = change == "during the first Review build"
                 cache = review_page.ReviewSnapshotCache(
                     self.root, start_worker=False, interval=0.01, on_review_publication=published.set,
-                    before_new_view=read_studio)
-                _ = cache.get()
+                    initialize_on_start=first, before_new_view=read_studio)
+                if not first:
+                    _ = cache.get()
+                    if change == "during Review":
+                        _ = self.question()
+                    else:
+                        view = stopped if change == "during Studio" else new_view
+                        cache.invalidate()
                 steps.clear()
                 published.clear()
-                if change == "during Review":
-                    _ = self.question()
-                else:
-                    view = stopped if change == "during Studio" else new_view
-                    cache.invalidate()
                 with patch.object(review_page, "end_build_step", change_view), closing(cache):
                     cache.start()
                     self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
                 self.assertEqual(steps, expected)
                 self.assertEqual(cache.retained().list_view, new_view)
+
+    def test_close_stops_review_before_a_retry_or_publication(self) -> None:
+        view = record_store.ListView()
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        end_step = review_page.end_build_step
+        steps: list[str] = []
+        closing_now = threading.Event()
+
+        class ClosingCache(review_page.ReviewSnapshotCache):
+            def await_close(self) -> None:
+                closing_now.set()
+                _ = self._stop.wait(TEST_HANG_GUARD_SECS)
+
+        def finish_step(name: str) -> None:
+            nonlocal view
+            if name == "actions":
+                steps.append("Review")
+                if not closing_now.is_set():
+                    view = record_store.ListView(released=Path('/stop'))
+                    cache.await_close()
+            end_step(name)
+
+        cache = ClosingCache(self.root, start_worker=False, before_new_view=lambda: steps.append("Studio"),
+                             on_review_publication=lambda: steps.append("published"))
+        _ = cache.get()
+        steps.clear()
+        cache.invalidate()
+        with self.assertNoLogs(review_page.__name__, level="WARNING"), patch.object(
+                review_page, "end_build_step", finish_step), closing(cache):
+            cache.start()
+            self.assertTrue(closing_now.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(steps, ["Review"])
 
     def test_all_snapshot_waits_of_one_save_share_one_limit(self) -> None:
         view, now = record_store.ListView(), 0.0

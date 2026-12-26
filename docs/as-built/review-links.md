@@ -2780,12 +2780,13 @@ A page load does not wait for a render that only brings news from the files.
 - The first load after a stop or a crash has no kept page, so it waits for the render. The same applies when the restart passed on no page.
 - A List stop and its release each change the List view, so no kept page is valid (List 6415).
   If the view changes during a Review build, the worker stops that build at the end of the current step.
-  Before each new attempt, the worker checks the List view of the last Review snapshot.
+  The cache records the List view at the start of each read attempt.
+  The worker compares the current view with the previous attempt’s view, even during the first Review build.
   If the view changed and Studio has a start page, the worker renders that page before it builds the new snapshot.
   This order also applies when a reader waits for the Review snapshot.
   A page load shares the render or gets the page that Studio kept.
   If the view changes during the render, the worker checks the view again before it reads the Review stores.
-  With no reader, the worker sees the new view at the next visit.
+  With no reader, the worker checks the view at the next idle check or visit, whichever comes first.
 - A link to one item gets the old page only if that page shows the item.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.
@@ -2819,7 +2820,7 @@ The worker retries a failed start render at the clock age.
 The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, query, seconds, CPU seconds and cause.
-The cause gives `read`, `start`, `change`, `clock` or `no reader` with the configured period.
+The cause is `read`, `start`, `change`, `new List view`, `clock` or `no reader` with the configured period.
 Each process keeps the List items it decodes with `list_records.load`, by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.

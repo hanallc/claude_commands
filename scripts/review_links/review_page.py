@@ -2122,6 +2122,10 @@ class PublishedSubmission:
         return self.item.key
 
 
+class ReviewWorkerStopped(BaseException):
+    """Bypass the Exception handler in stable_list_read so a view change cannot restart the worker."""
+
+
 @dataclass
 class ReviewSnapshotCache:
     """Publish complete snapshots from one background worker and retain the last good snapshot."""
@@ -2138,6 +2142,7 @@ class ReviewSnapshotCache:
     before_new_view: Callable[[], None] = field(default=lambda: None, kw_only=True)
     question_queue: review_items.QuestionQueueCache = field(default_factory=review_items.QuestionQueueCache, init=False)
     _builds: int = field(default=0, init=False)
+    _last_read_attempt_view: record_store.ListView | None = field(default=None, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
     _condition: threading.Condition = field(default_factory=threading.Condition,init=False)
     _save_lock: threading.Lock = field(default_factory=threading.Lock,init=False)
@@ -2759,13 +2764,19 @@ class ReviewSnapshotCache:
         return record_store.stable_list_read(self._read_stores)
 
     def _read_stores(self) -> ReviewSnapshot:
-        if threading.current_thread() is self._thread:
-            with self._condition:
-                snapshot = self._snapshot
+        worker = threading.current_thread() is self._thread
+        view = record_store.list_view()
+        with self._condition:
+            if worker and self._stop.is_set():
+                raise ReviewWorkerStopped
+            previous = self._last_read_attempt_view
+            self._last_read_attempt_view = view
+        if worker and previous is not None and previous != view:
             # Studio reads the published snapshot. Release the lock before the render.
-            if isinstance(snapshot, ReviewSnapshot) and snapshot.list_view != record_store.list_view():
-                self.before_new_view()
-                end_build_step("Studio")
+            self.before_new_view()
+            if self._stop.is_set():
+                raise ReviewWorkerStopped
+            end_build_step("Studio")
         prepared = record_store.read_again_after_change(
             lambda: prepare_review_questions(self.root, question_queue=self.question_queue))
         return build_snapshot(self.root, prepared=prepared)
@@ -2842,6 +2853,8 @@ class ReviewSnapshotCache:
                     if (moved and not retry_build and moved.keys().isdisjoint(snapshot.list_detail_sources)
                             and snapshot.source_checks.same_read(moved)):
                         with self._condition:
+                            if self._stop.is_set():
+                                return
                             if (self._snapshot is snapshot and self._generation == generation
                                     and not self._wake.is_set()):
                                 self._snapshot = replace(snapshot, source_stamps={**snapshot.source_stamps, **moved})
@@ -2850,7 +2863,8 @@ class ReviewSnapshotCache:
                 with self._condition:
                     if self._stop.is_set():
                         return
-                    full_build_requested = full_build_requested or self._wake.is_set()
+                    if self._wake.is_set():
+                        full_build_requested = True
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
                     if isinstance(snapshot, ReviewSnapshot) and not (moved or full_build_requested or retry_build):
@@ -2866,6 +2880,8 @@ class ReviewSnapshotCache:
                 with self.staff_scope():
                     fresh = self._rebuild(snapshot, moved, requested=full_build_requested)
                 with self._save_lock, self._condition:
+                    if self._stop.is_set():
+                        return
                     if (self._snapshot is not snapshot or self._generation != generation
                             or fresh.list_view != record_store.current_list_view()):
                         self._request_check()
@@ -2877,6 +2893,8 @@ class ReviewSnapshotCache:
                     # The Review version excludes linked detail copies. Studio checks its own reads.
                     self._finish_check(checking_saves, resumed, published=True)
                 last_failure = None
+            except ReviewWorkerStopped:
+                return
             except Exception as error:
                 if retry_build and self._idle_build:
                     # The next deadline must run the full scan that reports unreadable records.
