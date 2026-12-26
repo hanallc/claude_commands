@@ -983,7 +983,8 @@ A refresh that fails keeps the files of the last good reading. While no page is 
 The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
 A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
-On recovery of a local run, the worker saves an incomplete copy and keeps the original live trace.
+After a reload, the worker continues the same live trace for each matching local reservation.
+It saves an incomplete copy of an abandoned trace and keeps the live file.
 For AWS runs after a service restart, the worker saves an incomplete copy, removes the original live trace and starts a new one.
 The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
 The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.

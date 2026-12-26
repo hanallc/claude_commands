@@ -3344,7 +3344,11 @@ The thread matches each live file by reservation ID and compile reserve.
 For a scope, it also checks the publication time against the saved start.
 It reads the complete records and replaces a partial last line on the next write.
 It keeps the original header, sample counts, byte count, test start and first test reserve.
-It reads the Hana log again for progress and completion.
+If the trace lacks a test reserve, the next admission pass that reports one supplies it.
+At recovery, the thread reads up to the last 65,536 bytes of the Hana log or terminal capture for compile details.
+It ignores test markers in that prefix. The test phase record can supply the test start.
+The thread reads a log that appears after recovery from the start.
+A Hana trace without a new completion marker cannot supply a peak run.
 The chart shows a gap when samples span more than twice the original sample interval.
 A gap excludes the trace from peak runs. A shorter pause keeps the usual whole-run checks.
 The thread saves an incomplete copy with reason `RESTART` for an abandoned trace.

@@ -858,14 +858,14 @@ class TraceStore:
         if path.stem != trace.header.reservation_id:
             _report("reservation ID differs from the file name", action=f"recover {path}")
             return
+        state = trace.last_complete_state
+        if not isinstance(state, TraceEnd) and resume(TraceWriter(path, self._finished_folder(trace.header), trace, self.policy)):
+            return
         invalid_paths: set[Path] = set()
         for file in self._finished_for(trace.header, raise_io_errors=True):
             if self._read_finished(file, trace.header.shape_key, raise_unchecked=True) is not None:
                 return
             invalid_paths.add(file.path)
-        state = trace.last_complete_state
-        if not isinstance(state, TraceEnd) and resume(TraceWriter(path, self._finished_folder(trace.header), trace, self.policy)):
-            return
         observations: list[TraceRecord] = [trace.header, *trace.compile_samples]
         elapsed = trace.compile_samples[-1].elapsed_ms if trace.compile_samples else 0
         if isinstance(trace.test_start, TestStarted):
@@ -1208,7 +1208,12 @@ class TraceCapture:
         reservation = _TraceReservation(grant, self.clock.monotonic())
         scope = None
         if isinstance(grant.trace_sampling, ScopeTraceSampling):
-            binding = self._open_scope(reservation)
+            try:
+                binding = self._open_scope(reservation)
+            except OSError as error:
+                if not isinstance(error, FileNotFoundError) and error.errno != errno.ENODEV:
+                    raise
+                binding = None
             if binding is None:
                 self._scope_lost(reservation)
             else:
@@ -1225,9 +1230,6 @@ class TraceCapture:
                 os.close(scope.descriptor)
             raise
         self._reservations[identifier] = reservation
-        charge = grant.row.get("test_phase_charge_use")
-        if charge is not None and charge["reservation_id"] == identifier:
-            self.record_reserves({identifier: charge["bytes"]})
         return True
 
     def start(self, grant: TraceGrant | RemoteTraceGrant) -> None:
@@ -1323,12 +1325,19 @@ class TraceCapture:
 
     def _bound(self, reservation: _TraceReservation, scope: _ScopeGeneration | None,
                started: float, started_monotonic: float, writer: TraceWriter) -> _BoundTrace:
-        log = (progress.CaptureReader(self.capture_root, track_trace=True, scope_started_at=started)
+        resuming = isinstance(reservation.grant, RestoredLocalTrace)
+        log = (progress.CaptureReader(self.capture_root, track_trace=True, scope_started_at=started, resuming=resuming)
                if writer.header.general is None else None)
         log_path = progress.progress_path(reservation.sidecar, "log")
+        capture = _BoundTrace(scope, started_monotonic, started, writer, log, log_path)
         if log is not None:
-            log.bind_trace_log(log_path)
-        return _BoundTrace(scope, started_monotonic, started, writer, log, log_path)
+            # Only logs present at recovery have a prefix. A later log starts at byte zero.
+            if resuming and scope is not None:
+                _ = self._read_log(capture)
+            else:
+                log.bind_trace_log(log_path)
+            log.resuming = False
+        return capture
 
     def sample_due(self, release_time: Callable[[str], float],
                    claim_expiry: Callable[[TraceRelease], TraceRelease | None]) -> None:
