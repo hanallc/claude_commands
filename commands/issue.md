@@ -131,9 +131,9 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
 
     Run it with `run_in_background: true` and a `timeout` of 60000. Report `backlog_rank` (and `backlog_score`) to the user, so they see where the new issue landed in the global ordering.
 
-    **Concurrent edits abort the apply.** If the user (or Obsidian) saves any issue file while the apply is in flight, `renumber.py` raises `file changed after discovery`, rolls the whole batch back, and `last-status` goes to `pending ... result=rerun detail=concurrent-change-during-apply`. That is self-healing — the daemon coalesces and retries within a few seconds, and the wait loop above rides through it. Only report a problem if `last-status` is still not `ok ... result=updated` after the timeout; then check `~/.local/state/hanadocs-prioritize/events.log` for the failure and whether `run_watcher.sh --daemon` is alive.
+    **Concurrent edits abort the apply.** If the user (or Obsidian) saves any issue file while the apply is in flight, `renumber.py` raises `file changed after discovery`, rolls the whole batch back, and `last-status` goes to `pending ... result=rerun detail=concurrent-change-during-apply`. The watcher runs again within a few seconds, and the wait loop above includes that time. Only report a problem if `last-status` is still not `ok ... result=updated` after the timeout; then check `~/.local/state/hanadocs-prioritize/events.log` for the failure. On natedev, run `systemctl --user status hanadocs-prioritize.path hanadocs-prioritize.service`. On the Mac, run `~/.claude/scripts/prioritize/status_watcher.sh`.
 
-    If a re-rank ever takes tens of seconds again, check `ProcessType` in `~/.claude/scripts/prioritize/com.natemccoy.hanadocs-prioritize.plist`. `Background` puts the daemon in the DARWIN_BG band, which adds a per-write I/O throttle delay — that alone turned a 0.5s 338-file apply into 38-47s. It must stay `Standard`.
+    If a re-rank takes tens of seconds on the Mac, check `ProcessType` in `~/nixos/modules/darwin/hanadocs-prioritize.nix`. It must stay `Standard`. `Background` delays each write, so a run of 0.5 s takes 38 to 47 s.
 
 ## Important
 - Every issue's `return` carries **two** entries: the project base `[[issues - <short>.base]]` first, then `[[issues.base]]`. The template already does this — do not drop either one.
