@@ -1942,6 +1942,15 @@ At zero, the browser removes the entry and removes the card if no entries remain
 
 Accounts and `?view=move-form` show the same Role profiles table.
 Select **Move** beside a member to change its account, model or effort.
+**Move** opens the current member or role settings with **Now**.
+A failure or pending message opens the window only when the message is a button.
+**Save** closes an unchanged member or live role window without a request.
+If the current account of a running Codex worker has no capacity, **Save** needs a selection.
+On a test role row, **Move** shows the saved **Next** setting when it uses the program of that role.
+The message beside **Next** of the workers opens the **Next** window.
+If you select the target of an open member move, the browser reuses its request ID and preview ID.
+**Retry removal** repeats the removal. **Next** keeps its queued target.
+If a failed save opens the same window again, the window keeps your changes.
 A live member moves immediately. The move does not wait for the running step.
 **Model** lists the Claude and Codex models for each producer, showrunner, unit and worker.
 A model of the other program starts the [program change](shutdown-and-restart.md#program-change).
