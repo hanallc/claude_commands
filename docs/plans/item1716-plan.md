@@ -311,7 +311,7 @@ Phase 6 supplies the six switch proofs, `switch-1.md` to `switch-6.md`, and the 
 
 **Acceptance gate:** All six proofs pass and the cleanup is complete. Report rollout eligibility to nate before wider use. Verify the as-built document with `git diff --check`.
 
-### Phase 8 — Remove the old role configuration  · status: todo
+### Phase 8 — Remove the old role configuration  · status: done
 
 **Depends on:** Phase 7
 **Waits for:** wednesday phase 5 on `familyplan-worktree`.
@@ -323,7 +323,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 | Spec | State |
 | --- | --- |
 | 1 | Done: migration `2aafce623a`. natedev and the Mac have the same `config/models.conf` as main. Spec 7 holds the refusal of stale writes. |
-| 2 | Partly done: `bacab69be0`, `e462b9f5b8`. `[service_tiers]` replaced `[role_service_tiers]`. Not on main: List 6249 (`b6eb990902`) removes the migration receipt code (`scripts/lib/models_registry.py:2443-2530`) and its two commands (`:3013`). List 2400 removes the check of the removed section `production.codex` (`scripts/agents/models_config.sh:282`). |
+| 2 | Done: `bacab69be0`, `e462b9f5b8`. `[service_tiers]` replaced `[role_service_tiers]`. List 6249 (`b6eb990902`, merged as `2d411516cb`) removed the migration receipt code and its two commands. List 2400 removed the check of the removed section `production.codex`. |
 | 3 | Done: `bacab69be0`. Pass records use the internal task names in `docs/as-built/agent-registry.md`. These replaced the worker key. |
 | 4 | Done: `bacab69be0`. The internal name `direct.impl` replaced `worker.implement` in the verification fixtures. |
 | 5 | Done: `bfd286025f`. The refusal is at `scripts/lib/registry_rows.py:132`. |
