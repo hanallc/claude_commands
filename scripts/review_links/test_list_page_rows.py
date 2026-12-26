@@ -1016,6 +1016,14 @@ const savedStudioTop=""", 1)
    if(buttons[0].value==='tell'){
     const preset=buttons[0].form.querySelector('[data-later-preset]');
     check(preset.disabled && getComputedStyle(preset).borderTopWidth==='0px','A disabled Park preset must stay borderless.');
+    const save=preset.form.querySelector('.later-save button');
+    const sample=document.createElement('span');
+    sample.style.cssText='color:var(--bg);background:var(--accent)';
+    document.body.append(sample);
+    const style=getComputedStyle(save),expected=getComputedStyle(sample);
+    check(save.disabled && style.color===expected.color && style.backgroundColor===expected.backgroundColor &&
+     opacity(save)===0.4,'Disabled Park Save must keep its High contrast colors and opacity.');
+    sample.remove();
    }
    for(const button of buttons){
     for(const animation of button.getAnimations()) if(animation instanceof CSSTransition) animation.finish();
