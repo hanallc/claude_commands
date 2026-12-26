@@ -647,6 +647,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.unknown_directory: Path = Path()
         self.state_directory: Path = Path()
         self.claim_file: Path = Path()
+        self.interrupted_claims: set[claim_state.ClaimIdentity] = set()
         self.build_root: Path = Path()
         self.stub_directory: Path = Path()
         self.bin_directory: Path = Path()
@@ -823,6 +824,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                            runner_options: tuple[str, ...], *, environment: dict[str, str] | None = None,
                            source: offload.MacSource = WORKING_TREE_SOURCE) -> list[str]:
         """Give command fixtures one real queue assignment before the adapter starts."""
+        self.clear_interrupted_claims()
         if "--assignment-file" in runner_options:
             return []
         reply = self.fixture_placement(repository, verb, settings, runner_options, environment=environment, source=source)
@@ -921,12 +923,23 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                         execution_identity.ExecutionEvidenceUnavailable(reason, server.clock.now()),
                         placement.AttemptCancelled(reason), placement.DispatchPathSettled()))
 
+        # Keep the claim visible until the test asks for another command or assignment.
+        self.interrupted_claims = self.fixture_claim_identities() - prior_claims
+
+    def fixture_claim_identities(self) -> set[claim_state.ClaimIdentity]:
         paths = claim_state.StatePaths(self.state_directory)
-        with claim_state.locked(paths.lock):
+        with self.protect_wait("the fixture claim lock"), claim_state.locked(paths.lock):
+            return {claim_state.claim_identity(claim.record) for claim in claim_state.read_claims(paths)}
+
+    def clear_interrupted_claims(self) -> None:
+        if not self.interrupted_claims:
+            return
+        paths = claim_state.StatePaths(self.state_directory)
+        with self.protect_wait("the fixture claim lock"), claim_state.locked(paths.lock):
             for claim in claim_state.read_claims(paths):
                 record = claim.record
                 identity = claim_state.claim_identity(record)
-                if identity in prior_claims:
+                if identity not in self.interrupted_claims:
                     continue
                 scope = claim_state.claim_fence_scope_key(claim.path, record)
                 folder = offload.fixed_folder_record(identity, paths.target, scope)
@@ -934,6 +947,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                 offload_folder_record.clear_fixed_folder_record(saved_folder)
                 claim_state.claim_pending_start(paths, claim.path, record).unlink(missing_ok=True)
                 claim.path.unlink()
+        self.interrupted_claims.clear()
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
@@ -987,6 +1001,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         direct_placement: bool = False,
         assigned_adapter: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        self.clear_interrupted_claims()
         if direct_placement and "--assignment-file" not in runner_options:
             # The command asks the service for its own grant.
             self.end_fixture_placements()
@@ -1022,9 +1037,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         server = admission.server
         with admission.loop_turn():
             before = {key: server.assignments[key].permission for key in server.current_assignments.values()}
-        paths = claim_state.StatePaths(self.state_directory)
-        with claim_state.locked(paths.lock):
-            prior_claims = {claim_state.claim_identity(claim.record) for claim in claim_state.read_claims(paths)}
+        prior_claims = self.fixture_claim_identities()
 
         output = ""
         try:
@@ -1037,7 +1050,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                 with self.protect_wait("the offload command"), reap_interrupted_commands():
                     result = invoke_cli(offload, main, arguments[2:], self.environment, self.root,
                                         combined_output=not separate_stderr, environment_lock=admission.loop_access)
-            output = result.stdout + result.stderr
+            output = f"Command exit status {result.returncode}\n{result.stdout}{result.stderr}"
             return result
         finally:
             steps: list[tuple[str, Callable[[], object]]] = []
