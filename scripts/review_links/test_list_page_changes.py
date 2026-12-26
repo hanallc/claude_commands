@@ -1445,6 +1445,21 @@ class ListPageTests(ListPageFixture):
         card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', 'sdlc/C1')
         self.assertRegex(card, r'<span>works\s+<small>— (<span[^>]*>)?nate<')
 
+    def test_linked_change_badge_shows_done_for_backfill_and_open_for_fault(self) -> None:
+        item, page, status = self.linked_change_records()
+        earlier = merge_records.EARLIER_VERDICT
+        with patch.object(change_review, '_commit'):
+            for row, verdict in (('C1', earlier), ('C2', 'not works: The filter resets.')):
+                result = change_review.record_verdict(page.review_list, row, verdict, NOW.date(), page.production)
+                self.assertIsInstance(result, change_review.VerdictRecorded)
+            change_review.record_review_log(page.review_list, 'C1', f'closed: {earlier}', page.production,
+                                            who=change_review.BACKFILL_CLOSER)
+
+        for row, classes, label in (('C1', 'list-state', 'Done'), ('C2', 'list-state change-open', 'Open')):
+            with self.subTest(row=row):
+                card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', f'sdlc/{row}')
+                self.assertEqual(re.findall(r'class="(list-state[^"]*)">([^<]+)', card), [(classes, label)])
+
     def test_item_keeps_a_logged_fault_open_in_both_backfill_orders(self) -> None:
         item, page, status = self.linked_change_records()
         earlier = merge_records.EARLIER_VERDICT
