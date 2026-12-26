@@ -890,6 +890,11 @@ cat "$ANSWER"
         asked: list[str] = []
 
         def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            with closing(sqlite3.connect(ledger.database, timeout=0)) as other:
+                try:
+                    _ = other.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as error:
+                    self.fail(f"proposal request blocked a second writer: {error}")
             asked.append(arguments[0])
             use_moved_route(keeper)
             try:
@@ -909,7 +914,16 @@ cat "$ANSWER"
             list_settings.write_routes(list_records.folder(keeper), source)
             key = style_proposals.DecisionKey(finding.rule, "alpha", finding.rule_blob)
             absent = path.with_name("absent.md")
+            ledger.file_held(self.hold(ledger, line=2).finding_id, absent)
             with mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "owner_read", new=natedev):
+                decisions: dict[Path, style_units.DecisionFamily | style_units.DecisionFileMissing] = {}
+                _ = style_units.read_snapshot(ledger.database, datetime.now(), path.parent, decisions)
+                self.assertEqual(asked, ["records"])
+                family = decisions[path]
+                assert isinstance(family, style_units.DecisionFamily)
+                self.assertTrue(family.approved)
+                self.assertIsInstance(decisions[absent], style_units.DecisionFileMissing)
+                asked.clear()
                 self.assertEqual(live_proposals.read_proposal(path).value("status"), "open")
                 reader = live_proposals.ProposalReader((path, item, absent))
                 self.assertEqual([reader.exists(issue) for issue in (path, item, absent)], [True, True, False])
