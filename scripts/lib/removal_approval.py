@@ -148,6 +148,26 @@ def yes_path(kind: RemovalKind) -> Path:
     return Path.home() / YES_DIRECTORY / f"{kind.value}.json"
 
 
+def told_path(kind: RemovalKind) -> Path:
+    return yes_path(kind).with_suffix(".told")
+
+
+def _absent(path: Path) -> bool:
+    """Whether the path is absent. A path that cannot be read is not absent, so the report names the fault."""
+    try:
+        _ = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def needs_yes_report() -> bool:
+    """Check for yes records and notices that can remain after removal of a record."""
+    return any(not _absent(yes_path(kind)) or not _absent(told_path(kind)) for kind in RemovalKind)
+
+
 def stop_path(kind: RemovalKind) -> Path:
     return Path.home() / YES_DIRECTORY / f"{kind.value}.stop"
 

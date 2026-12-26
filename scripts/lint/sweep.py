@@ -7406,7 +7406,6 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     A sweep does not start in a build hold. A hold that starts after the first folder read does not stop it.
     """
     from scripts.lint import tmp_sweep
-    from scripts.production import removal_yes
 
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
@@ -7441,7 +7440,10 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
                 status = assess_unused_folders(dry_run, now, scope, notices, judge_all=judge_all)
                 if not dry_run:
                     notices.publish()
-                    removal_yes.report_broken()
+                    if removal_approval.needs_yes_report():
+                        from scripts.production import removal_yes
+
+                        removal_yes.report_broken()
             return status
         finally:
             SWEEP_NOTICES.reset(token)
