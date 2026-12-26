@@ -4717,13 +4717,16 @@ def recover_pending(status: DeliveryStatus, *,
                         continue
                     verdict = row.get('Verdict', '')
                     if isinstance(intent := decoded.verdict, DeliveryIntent) and intent.attempt.startswith('list-'):
-                        verdict = change_review.linked_verdict_for_attempt(
-                            answer_row(ReviewPage(listing, listing, (row['#'],), ''), row['#']), intent.attempt,
-                        )
+                        linked_row = answer_row(ReviewPage(listing, listing, (row['#'],), ''), row['#'])
+                        verdict = change_review.linked_verdict_for_attempt(linked_row, intent.attempt)
                         if not verdict:
                             page = ReviewPage(listing, listing, (row['#'],), '')
                             status.clear_locked(page, row['#'], decoded, 'verdict')
                             decoded = decoded.updated('verdict', NoDelivery())
+                        elif not change_review.lands(verdict):
+                            holder, = list_records.scan_list_records(only_items=frozenset({linked_row[change_review.ITEM]}))
+                            target = LinkedChange(holder.keeper, holder.item.id, intent.recipients[0], holder.item.producer)
+                            decoded = decoded.updated('verdict', replace(intent, recipients=target.fault_recipients))
                     elif isinstance(decoded.verdict, DeliveryIntent) and not verdict:
                         row_id = row["#"]
                         current = change_review.review_snapshot(listing)

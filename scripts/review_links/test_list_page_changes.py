@@ -1422,6 +1422,29 @@ class ListPageTests(ListPageFixture):
         change_page.apply_saved_linked_verdict(recovered, status)
         self.assertEqual(list_records.load(MORTY.id, item.id), saved)
 
+    def test_interrupted_linked_fault_uses_the_current_producer(self) -> None:
+        item, page, status = self.linked_change_records()
+        self.move_linked_changes(item, page)
+        cases = ((False, MORTY.id, DWIGHT.id, DWIGHT.id),
+                 (True, DWIGHT.id, MORTY.id, DWIGHT.id),
+                 (False, MORTY.id, MORTY.id, MORTY.id))
+        for number, (delivered, original, producer, expected) in enumerate(cases, 1):
+            with (self.subTest(delivered=delivered, producer=producer),
+                  patch.object(change_review, "_commit"), patch.object(change_review, "end_row_scratch", return_value=[]),
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send):
+                delivery = self.press_change(item, status, number, "not works", "The filter resets.").delivery
+                assert isinstance(delivery, change_page.MessageDelivery)
+                self.assertEqual(delivery.recipients, (OTHER.id, original))
+                ready = change_page.finish_verdict_cleanup(delivery, status)
+                if delivered:
+                    change_page.deliver(ready, status)
+                if producer != original:
+                    _ = the_list.update(MORTY.id, item.id, {"producer": producer}, source="fixture")
+                status = change_page.DeliveryStatus(status.root)
+                change_page.recover_pending(status)
+                change_page.recover_pending(change_page.DeliveryStatus(status.root))
+                self.assertEqual([call.args[0] for call in send.call_args_list], [OTHER.id, expected])
+
     def test_interrupted_table_verdict_keeps_a_later_close(self) -> None:
         item, _, status = self.linked_change_records()
         self.assertFalse(item_changes.moved())
