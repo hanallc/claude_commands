@@ -47,6 +47,7 @@ from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urgency
 from scripts.message import review_hold, roster, send, send_result, session_send, sessions
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
@@ -2897,6 +2898,22 @@ class ChangePageTests(unittest.TestCase):
             outcome, _ = change_page.console_words_outcome("session:fixture", "fixture", "Words", "review:test", "person")
         self.assertIsInstance(outcome, change_page.UnprovedDelivery)
 
+    def test_an_accepted_message_without_proof_is_unconfirmed_and_gets_no_second_send(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        status = change_page.DeliveryStatus(self.root)
+        for accepted in (SAVED, SUBMITTED):
+            result = subprocess.CompletedProcess([], accepted.exit_code, accepted.text, "")
+            with (self.subTest(text=accepted.text), patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                  patch.object(subprocess, "run", return_value=result) as run):
+                attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
+                delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt, (runner.id,))
+                self.assertEqual(change_page.deliver_with_outcome(delivery, status),
+                                 change_page.DeliveryUnconfirmed(held=True, kept=True))
+                run.assert_called_once()
+                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
+            self.assert_record_cleared()
+
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         from scripts.review_links import delivery_stops
 
@@ -5295,7 +5312,7 @@ class ChangePageTests(unittest.TestCase):
             for render in renderers:
                 with self.subTest(height=height, render=render), patch.object(conf, "read", wraps=conf.read) as read:
                     content = render().decode()
-                    self.assertRegex(content, rf'<textarea (?:data-[a-z-]+ )*id="feedback-C1" name="feedback" rows="{height}">\n</textarea>')
+                    self.assertRegex(content, rf'<textarea (?:data-[a-z-]+(?:="[^"]*")? )*id="feedback-C1" name="feedback" rows="{height}">\n</textarea>')
                     self.assertIn('label,textarea{display:block}', content)
                     self.assertIn('resize:vertical', content)
                     self.assertEqual(sum(call.args == ("review_links",) for call in read.call_args_list), 1)

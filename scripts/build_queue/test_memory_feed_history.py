@@ -332,6 +332,50 @@ class MemoryFeedTests(MemoryFeedFixture):
         report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
         self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
+    def test_the_code_change_exit_saves_the_history_only_with_no_pending_refresh(self) -> None:
+        saved_history = self.output / scheduled_runs.SAVED_HISTORY_NAME
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
+        for ended in (False, True):
+            refresh: Future[scheduled_runs.Timeline] = Future()
+            versions = iter((memory_feed.LOADED_FEED_CODE_VERSION, "changed"))
+
+            def version(_root: Path, versions: Iterator[str] = versions) -> str:
+                return next(versions)
+
+            def end_refresh(_seconds: float, ended: bool = ended,
+                            refresh: Future[scheduled_runs.Timeline] = refresh) -> None:
+                if ended:
+                    refresh.set_result(timeline)
+
+            with (self.subTest(ended=ended),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                    return_value=fixture_published_view(captured_reading())),
+                  mock.patch.object(memory_feed, "installed_feed_code_version", new=version),
+                  mock.patch.object(scheduled_runs, "start_refresh", return_value=refresh) as start,
+                  mock.patch.object(scheduled_runs.ScheduledRuns, "save") as save,
+                  mock.patch.object(time, "sleep", side_effect=end_refresh),
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(memory_feed.main([]), 1)
+                self.assertEqual(cast(Path, start.call_args.args[2]), saved_history)
+                self.assertEqual(save.call_args_list, [mock.call(saved_history)] if ended else [])
+
+    def test_one_reading_does_not_use_or_write_the_saved_history(self) -> None:
+        _ = write_config_fixture(self.root / "machines.conf")
+        fixture = TimerFixture((SYNC,))
+        self.output.mkdir()
+        saved_history = self.output / scheduled_runs.SAVED_HISTORY_NAME
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "refresh", new=SCHEDULE_REFRESH),
+              mock.patch.object(scheduled_runs.ScheduledRuns, "load") as load,
+              mock.patch.object(scheduled_runs, "journal_lines", side_effect=fixture.lines),
+              mock.patch.object(scheduled_runs, "subprocess", mock.Mock(wraps=subprocess, run=fixture.run))):
+            self.assertEqual(memory_feed.main(["--once"]), 0)
+        load.assert_not_called()
+        self.assertFalse(saved_history.exists())
+        report = cast(dict[str, dict[str, object]], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
+        self.assertNotIn("error", report["scheduled_runs"])
+
     def test_mac_readings_follow_the_configured_refresh_window(self) -> None:
         for interval, expected in ((30, [710001, 710001, 710002]), (60, [710001, 710001, 710001])):
             with self.subTest(interval=interval):

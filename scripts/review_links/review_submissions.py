@@ -65,6 +65,8 @@ DRAFT_ID = re.compile(r"r2-[0-9a-f]{32}")
 BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
 LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
+# A words box with pictures and no words saves this line.
+PICTURE_MARKER = re.compile(r"\s*Image:\s*")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
 
 
@@ -81,6 +83,7 @@ def title_for_kind(kind: SubmissionKind, words: str) -> str:
 def submission_title(words: str, *, limit: int = 120) -> str:
     """Use the first nonempty line. Include the ellipsis in the limit."""
     line = next(line.strip() for line in words.splitlines() if line.strip())
+    line = re.sub(rf"(^|: ){PICTURE_MARKER.pattern}$", r"\1Picture", line)
     if len(line) <= limit:
         return line
     end = limit - 1
@@ -398,13 +401,17 @@ def _decode_images(images: tuple[PastedImage, ...], limits: NewItemLimits) -> tu
     return tuple(uploads)
 
 
+# ImageMagick refuses a longer side, and an area at or above the area limit. The crop tool of the page makes its picture fit.
+PICTURE_SIDE_PIXELS = 8192
+PICTURE_AREA_PIXELS = 32_000_000
+
+
 def _identify_image(extension: str, path: Path) -> subprocess.CompletedProcess[bytes]:
-    area_megapixels = 32
     # Q16-HDRI uses 4 bytes per channel. PNG can hold the RGB and RGBA caches at the same time.
-    cache_bytes = str(area_megapixels * 1_000_000 * (3 + 4) * 4)
+    cache_bytes = str(PICTURE_AREA_PIXELS * (3 + 4) * 4)
     return subprocess.run(
-        ["magick", "identify", "-regard-warnings", "-limit", "width", "8192",
-         "-limit", "height", "8192", "-limit", "area", f"{area_megapixels}MP",
+        ["magick", "identify", "-regard-warnings", "-limit", "width", str(PICTURE_SIDE_PIXELS),
+         "-limit", "height", str(PICTURE_SIDE_PIXELS), "-limit", "area", str(PICTURE_AREA_PIXELS),
          "-limit", "list-length", "32", "-limit", "memory", cache_bytes,
          "-limit", "map", cache_bytes, "-limit", "disk", "0",
          "-format", "%m\n", f"{extension}:{path}"],

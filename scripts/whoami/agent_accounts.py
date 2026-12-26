@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     # The live readers import these when they run; a disk read starts faster without them.
     import asyncio
     import http.client
+    from urllib.error import HTTPError
 
 
 @dataclass(frozen=True)
@@ -415,6 +416,13 @@ class UsageReadStore(Protocol):
 
     def claim_read(self, login: str, now: datetime) -> UsageReadClaim | UsageReadHeld: ...
     def finish_read(self, login: str, claim: UsageReadClaim, report: Report) -> None: ...
+
+
+class UsageRefusalLog(Protocol):
+    """The usage readings log keeps each refusal of the usage service."""
+
+    def save_usage_refusal(self, login: str, http_status: int, retry_after_seconds: int | None,
+                           at: datetime) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -1114,6 +1122,34 @@ def _claude_usage_headers(token: str) -> dict[str, str]:
     }
 
 
+def _retry_after_seconds(header: str | None, now: datetime) -> int | None:
+    """Read a wait time in seconds or as an HTTP date. None: the answer gave no usable time."""
+    from email.utils import parsedate_to_datetime
+
+    text = (header or "").strip()
+    try:
+        if text.isascii() and text.isdecimal():
+            return int(text)
+        until = parsedate_to_datetime(text)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil((until - now).total_seconds()))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _save_usage_refusal(login: str, refusal: HTTPError) -> None:
+    """Keep the refusal in the usage readings log. A failure prints one line and never stops the read."""
+    now = datetime.now(timezone.utc)
+    try:
+        log = cast(UsageRefusalLog, cast(object, import_module("scripts.whoami.agent_notes")))
+        retry_after = _retry_after_seconds(refusal.headers.get("Retry-After"), now)
+        log.save_usage_refusal(login, refusal.code, retry_after, now)
+    except Exception as error:
+        reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+        print(f"usage readings: could not save the refusal; {reason}", file=sys.stderr)
+
+
 def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_identity: bool = False) -> Report:
     """Read usage. Check a supplied numbered account before claiming a read."""
     import urllib.error
@@ -1163,6 +1199,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.quota_problem = "Weekly quota: unavailable for this authentication method"
         return report
     claim: UsageReadClaim | UsageReadHeld = UsageReadHeld()
+    refusal: HTTPError | None = None
     try:
         token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") if config_dir is None else None
         if not token:
@@ -1224,6 +1261,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.usage_read_outcome = (UsageReadOutcome.REFUSED_401 if error.code == 401 else
                                      UsageReadOutcome.RATE_LIMITED_429 if error.code == 429 else UsageReadOutcome.ERROR)
         report.quota_problem = f"Weekly quota: unavailable (HTTP {error.code}; try Claude /usage)"
+        refusal = error
     except (OSError, OverflowError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         report.quota_problem = "Weekly quota: unavailable (could not read live usage; try Claude /usage)"
     finally:
@@ -1233,6 +1271,9 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
             except (OSError, ValueError) as error:
                 report.store_warnings += (UsageSaveFailed(str(error)),)
                 print(usage_store_warning_line(report.store_warnings[-1]), file=sys.stderr)
+    if refusal is not None:
+        # The log write waits until the read claim is finished.
+        _save_usage_refusal(report.email or "", refusal)
     return report
 
 

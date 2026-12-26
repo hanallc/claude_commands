@@ -120,7 +120,7 @@ class StartOrderTests(unittest.TestCase):
                 turns = self.start_jobs(order)
                 with self.assertRaises(queue.Empty):
                     _ = turns.ended.get(timeout=0.2)
-            read_ended = time.monotonic()
+                read_ended = time.monotonic()
             self.assertEqual([turns.next() for _ in StartJob], [(job, True) for job in StartJob])
             self.assertGreaterEqual(time.monotonic(), read_ended + 0.05)
 

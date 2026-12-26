@@ -1037,7 +1037,7 @@ window.showNotice=answerNotice;
 window.readWords=checkGoWords;window.keepWords=keepGoWords;window.pendingRows=pendingStudioRows;
 window.loadWords=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
 window.openDialogCard=item=>{activeDialogCard=item && {kind:'list',item};};
-window.placeNotice=placeAnswerNotice;
+window.placeNotice=placeAnswerNotice;window.goAddress=goPath;
 })();"""
         with patch.object(list_page, "SCRIPT", script):
             self.browser_action_sequence(r"""
@@ -1099,6 +1099,22 @@ window.placeNotice=placeAnswerNotice;
  detail.replaceChildren(...body);
  await read();
  check(unsent()===1 && field().value==='Closed words.' && !kept(),'The item is open again, so its words return to the field.');
+ clear();
+ // The page closes a card before its row goes away. An open card keeps the words out of the notice.
+ await toggle();
+ check(!recordIsOpen(second),'The card is closed before its row goes away.');
+
+ second.replaceWith(place);
+ const press={path:new URL(goAddress,location.href).pathname,
+  body:new URLSearchParams({keeper,id,ask:'A1',token:'signed',page:'',words:'Sent words.'}).toString()};
+ saveOutbox.active.set('press',press);
+ await start('Sent words.');
+ check(!page().includes('Sent words.'),'The outbox still sends the Go, so no notice shows.');
+ press.confirmed=true;
+ await read();
+ check(page().includes('You wrote: “Sent words.”'),'A confirmed press that waits for its pictures does not hide the notice.');
+ saveOutbox.active.delete('press');
+ returnRow();
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")
@@ -1216,6 +1232,11 @@ window.reloadRetries=async row=>{
  release({complete:true,words_retries:[restored]});await late;
  check(!field.value && !retryDraft(row.dataset.key),'Clear the original Tell restored during delivery.');
  check(!field.form.querySelector('[data-words-retry]'),'Ignore a late list after confirmation.');
+ const pictured='Saved words\\nImage: /old/pasted/00000000000000000000.png';
+ readback=()=>({complete:false,words_retries:[{...restored,preview:{...restored.preview,words:pictured,failed:['Sam']}}]});
+ await reloadRetries(row);
+ const retryWords=field.form.querySelector('[data-words-retry-text]')?.textContent;
+ check(retryWords==='Saved words\\nPicture','Retry words: '+retryWords);
  readback=()=>({complete:false,words_retries:[{...restored,preview:{...restored.preview,failed:['Sam']}}]});
  await reloadRetries(row);
  check(field.form.querySelector('[data-words-retry]')?.innerText.includes('Saved words'),'Show the readable Tell.');
@@ -1737,6 +1758,58 @@ window.reloadRetries=async row=>{
                     self.studio_wait(f"posts>={sent} && !document.sendActive() && !document.querySelector('[data-send-undo],[data-feedback-form][data-sending]')")
             self.assertEqual([asked.words for asked in list_records.load(MORTY.id, item.id).questions], questions)
             self.assertEqual(self.studio_evaluate("posts"), len(questions))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_go_changes_the_count_at_the_press_in_all(self) -> None:
+        _ = self.add("Report 1", number=1)
+        _ = self.request(1)
+        _ = self.request(1)
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const buttons=()=>[...row.querySelectorAll('[data-go-form] button[type=submit]')].filter(button=>button.isConnected);
+ const asks=()=>[...new Set(buttons().map(button=>button.form.elements.ask.value))];
+ const press=ask=>{
+  buttons().find(button=>button.form.elements.ask.value===ask).click();
+  return finishPost;
+ };
+ show('all');
+ const [first,second]=asks(),one=press(first);
+ check(!row.hidden && count()==='1','The item stays in Needs me for its second request.');
+ const two=press(second);
+ check(!row.hidden && count()==='0','The last Go changes the count at the press.');
+ one({needs_me:'true',open_ask:'true'});await flush();
+ check(count()==='0','The reply of the first Go does not return the count.');
+ two({reason:'Disk full.'});
+ await waitForAction(()=>asks().length===1);
+ check(count()==='1' && row.innerText.includes('Disk full.'),'A refused Go returns the count with the reason.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_go_in_the_item_window_keeps_the_new_count(self) -> None:
+        source = self.add("Open the related item", number=1)
+        report = self.add("Report 2", number=2)
+        _ = self.request(2)
+        _ = the_list.update(MORTY.id, report.id, {"marks": frozenset({list_records.ItemMark.PAUSED,
+                                                                     list_records.ItemMark.NEEDS_ME})}, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ show('all');
+ await waitForAction(()=>recordDetails(row).querySelector('[data-list-linked-card]'));
+ recordDetails(row).querySelector('[data-list-linked-card]').click();
+ await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+ const box=overlay.querySelector('[data-feedback-form]');
+ box.requestSubmit(box.querySelector('[value="unpause"]'));
+ finishPost({item_state:'Working',item_marks:'["Needs me"]',needs_me:'true',open_ask:'true',unread:'false'});
+ await waitForAction(()=>!box.dataset.sending);
+ check(count()==='1','The item waits for the Go.');
+ overlay.querySelector('[data-go-form] button[type=submit]').click();
+ check(requests.length===2 && count()==='0','The Go in the window changes the count at the press: '+count());
+ finishPost({needs_me:'false',open_ask:'false'});
+ await flush();
+ check(count()==='0','The saved Go keeps the count.');
+""", add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks simultaneous approvals.")
     def test_approval_forms_share_pending_and_saved_answers(self) -> None:

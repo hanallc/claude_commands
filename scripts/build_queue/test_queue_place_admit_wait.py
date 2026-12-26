@@ -116,7 +116,7 @@ class ResumeTests(unittest.TestCase):
             request, _ = local_grant(fixture)
             _ = queue.placement_wait_command(files, request, "the step left", "finish")
             # The client prints the reason of the service, and the service has no request to cancel.
-            refusal = client.ReplacementRefused("--replace 11:22 names no waiting run of unit queue")
+            refusal = client.ReplacementRefused("--replace 20261225T082204-11-96dd names no waiting run of unit queue")
             with (mock.patch.object(client, "acquire_placement", side_effect=refusal),
                   mock.patch.object(client, "cancel_placement", side_effect=AssertionError("no placement to cancel"))):
                 self.assertEqual(queue.place_once(files, "the step left"), queue.PLACE_ONCE_REFUSED)

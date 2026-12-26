@@ -170,6 +170,9 @@ The job reads the current settings on each pass.
 ## waits.conf
 
 Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
+Do not add a wait limit to another config file. `scripts/lib/test_new_waits.py` fails if you do.
+`scripts/lib/old_time_keys.txt` names the older settings that this test permits. Add no line to it.
+When an old wait limit moves to `waits.conf`, remove its line from the list.
 Choose a kind or a size from the file.
 Use a key in the `# own` group only when its comment explains the separate limit.
 `wait_memory_limit_kb` is the most memory of one wait process, Pss plus swap.
@@ -200,6 +203,7 @@ Each `store.<name>` row selects a file or folder at the same path in the box.
 `shared_copy.max_age_minutes` limits the age of a base when a run selects it.
 The run records, Git data and pictures can be older than the List by up to this limit.
 Use `--new-base` only for the last sealed proof before a live stop.
+`cutover_start_seconds` limits how long the cutover waits for the page server and both pages after each restart.
 A store with no row is missing in the box. Add the row in the change that adds the store.
 `leave_out.<name>` lists the patterns that the copy of a store leaves out.
 Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
@@ -313,6 +317,7 @@ The alert names the missing duty.
 | Duty | Alerts |
 | --- | --- |
 | `account-launch-warnings` | Accounts page launch warnings. |
+| `move-faults` | Account moves that cannot run, do not start or do not finish, and sessions that do not start after a move. |
 | `build-folder-sweep-alerts` | Build folders that need manual removal and failures in the nightly sweep. |
 | `gate-alerts` | Gate memory stops. |
 | `template-fix-notices` | Push templates that need a fix after failed review. |
@@ -402,19 +407,12 @@ call `lint_config_enabled <op>` (plus `lint_config_skip_notice <op> <what>` for
 the SKIPPED line), or run it as the `/lint_config` CLI.
 
 
-The folder audit and build sweep also read these settings through `scripts/lib/conf.py`.
-The `folder_*` keys control the folder audit. The `sweep_*` keys control the build sweep.
+The build sweep and the temporary sweep also read these settings through `scripts/lib/conf.py`.
+The `sweep_*` keys control the build sweep.
 
 | Key | Meaning |
 | --- | --- |
-| `folder_min_age_seconds` | Minimum idle time before the audit names a loose folder. |
-| `folder_remove_after_seconds` | Shared idle time for loose folders and ordinary temporary folders. |
-| `folder_idle_depth` | Maximum folder depth for the idle scan. |
-| `folder_idle_entry_limit` | Maximum entries in one idle scan. |
-| `folder_rg_files_per_call` | Maximum transcript files in one search. |
-| `folder_start_lines` | Maximum transcript lines for the session start time. |
-| `folder_start_bytes` | Maximum bytes in one transcript start line. |
-| `folder_state_dir` | State folder for the daily folder audit. |
+| `folder_remove_after_seconds` | Idle time before the temporary sweep lists these entries: an empty folder directly in `/tmp`, a copy whose task starts with `landed:`, and an entry of a temporary or run root with no end record. |
 | `sweep_doc_index_mib` | Maximum size of the rustdoc merge index in MiB. |
 | `sweep_proc_locks_reads` | Number of process lock reads before a lock is absent. |
 | `sweep_dep_info_head_bytes` | Maximum bytes read from a dependency file header. |
@@ -457,7 +455,6 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `test_max_hours` | Maximum age of a labelled test Hana. |
 | `unlabelled_max_minutes` | Maximum age of a test Hana without labels. |
 | `stop_grace_seconds` | Time between TERM and KILL. |
-| `clone_max_hours` | Maximum idle age of a test clone. |
 
 
 ## scratch.conf
@@ -471,7 +468,7 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `default_life_seconds` | Lifetime of a scratch folder without an explicit task. |
 | `repo_depth` | Limits `repos()` scans, including searches for Cargo output and recovery state. Removal checks read every folder level. |
 | `suffix_length` | Number of random characters in a scratch folder name. |
-| `repo_skip` | Folder names excluded from repository scans and folder audit scans. |
+| `repo_skip` | Folder names excluded from repository scans. |
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
 
 
@@ -1024,6 +1021,12 @@ file named.
 The zone reader ignores a production document's old `User zone` line.
 A time stored without an offset keeps its original zone.
 
+## watcher_logs.conf
+
+`events_log_max_mib` sets the maximum size of the `events.log` files of `hanadocs-prioritize` and `claude-to-codex-sync`.
+`scripts/lib/trim_log.py` reads the key at the start of each locked run.
+It keeps the newest whole lines of a larger file, at most half of the limit.
+
 ## statusline.conf
 
 Colors for each role and account in the status line, plus usage-level colors
@@ -1211,3 +1214,9 @@ It runs the affected modules in that copy.
 `build_steps.conf` defines `names.gate`, `names.test-affected`, and `prose.gate`.
 `build_admission.conf` defines `program_first_peak_gib.gate` and `program_first_peak_gib.test-affected`.
 It also defines `peak_hold_seconds.gate` and `peak_hold_seconds.test-affected`.
+
+## AWS Python gates
+
+`style_reader.cargo_style_commit` names the full cargo-liner commit for cargo-style and its ticket extension.
+The style unit changes the key in the same commit as its Python part.
+Commit a change of the key before you start a test run directly. `copies.py run` makes that commit itself.

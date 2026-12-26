@@ -52,6 +52,7 @@ from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, Re
 from scripts.review_links.review_items import source_stamp as source_stamp
 
 PAGE_PATH = REVIEW_PATH
+SNAPSHOT_WAIT_SECONDS = 15
 DELIVERY_RESULT_HEADER = send_hold.REVIEW_DELIVERY_RESULT_HEADER
 STUDIO_ANSWER_RECEIPT = 'studio-answer'
 SAVE_FAILURE_PATH = '/console/review-save-failure'
@@ -1291,10 +1292,11 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
         entry['handoff'] = (requested.isoformat(), requested.strftime('%b %d %H:%M %Z'))
-    if (item.state == ReviewState.WAITING and item.waiting_why and (
+    # The row has no space for a picture. The opened card shows it.
+    if (item.state == ReviewState.WAITING and (waiting_why := pasted_image.without_images(item.waiting_why)) and (
             isinstance(item.source, review_items.ChangeSource)
             or isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission))):
-        entry['waitingWhy'] = item.waiting_why
+        entry['waitingWhy'] = waiting_why
     validate_text(entry['title'])
     for value in entry.values():
         if isinstance(value, str):
@@ -1974,6 +1976,11 @@ class ReviewStarting(ValueError):
     """The worker still builds the first Review snapshot."""
 
 
+def snapshot_deadline() -> float:
+    """Give one save or read its total time to wait for the Review snapshot."""
+    return time.monotonic() + SNAPSHOT_WAIT_SECONDS
+
+
 class SnapshotNotReady(ValueError):
     """The first build for this List has not ended. No save has started."""
 
@@ -2224,24 +2231,37 @@ class ReviewSnapshotCache:
             self.on_review_publication()
 
     def retained(self) -> ReviewSnapshot:
-        """Read without marking a reader. Only the first publication can delay this read."""
-        view = record_store.list_view()
+        """Read without marking a reader. Only the first publication for a List view can delay this read."""
+        return self._wait_for_snapshot(snapshot_deadline())
 
-        def ready() -> bool:
-            return isinstance(self._snapshot, ReviewSnapshot) and self._snapshot.list_view == view
-
+    def _wait_for_snapshot(self, deadline: float) -> ReviewSnapshot:
+        """Wait for a snapshot of the present List view. If the view changes, wait again until the same deadline."""
         with self._condition:
-            if not ready() and self._thread.is_alive():
+            while isinstance(current := self.published(), SnapshotUnavailable):
+                view = record_store.list_view()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not self._thread.is_alive():
+                    raise SnapshotNotReady('The Review snapshot is not available.')
                 self.readers.start_order.need(StartJob.REVIEW)
                 if isinstance(self._snapshot, ReviewSnapshot) or (not self._busy and not self.initialize_on_start):
                     self._initialization_requested = True
                     self._request_check()
-                _ = self._condition.wait_for(
-                    lambda: ready() or (not self._busy and not self._wake.is_set()), timeout=15)
-            current = self._snapshot
-        if isinstance(current, SnapshotUnavailable) or current.list_view != view:
-            raise SnapshotNotReady('The Review snapshot is not available.')
-        return current
+                ready = self._condition.wait_for(
+                    lambda: isinstance(self.published(), ReviewSnapshot) or (not self._busy and not self._wake.is_set()),
+                    timeout=remaining)
+                if ready and isinstance(self.published(), SnapshotUnavailable) and record_store.list_view() == view:
+                    raise SnapshotNotReady('The Review snapshot is not available.')
+            return current
+
+    @contextmanager
+    def _saving(self, deadline: float) -> Generator[ReviewSnapshot]:
+        """Hold the save lock with the present snapshot. Wait only without the lock, because the worker publishes under it."""
+        while True:
+            _ = self._wait_for_snapshot(deadline)
+            with self._save_lock:
+                if isinstance(current := self.published(), ReviewSnapshot):
+                    yield current
+                    return
 
     def published(self) -> ReviewSnapshot | SnapshotUnavailable:
         """Return the present snapshot at once. Use this under the save lock, because the worker publishes under it."""
@@ -2269,8 +2289,7 @@ class ReviewSnapshotCache:
         except LookupError as unavailable:
             if refusal is None:
                 raise
-            with self._save_lock, self.staff_scope():
-                current = self.retained()
+            with self._saving(snapshot_deadline()) as current, self.staff_scope():
                 members = staff.snapshot()
                 sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                 try:
@@ -2300,9 +2319,10 @@ class ReviewSnapshotCache:
     def save(self, body: str, status: change_page.DeliveryStatus, *, request: str = "",
              reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED) -> ReviewSave:
         """Serialize Review writes and publish the saved record before returning."""
+        deadline = snapshot_deadline()
         _ = self.retained()
         fields = review_fields(body)
-        saved, file_answer, selected = self._save_record(fields, status, request, reserve_response_delivery)
+        saved, file_answer, selected = self._save_record(fields, status, request, reserve_response_delivery, deadline)
         if file_answer is _file_nothing:
             return saved
         published = False
@@ -2311,18 +2331,18 @@ class ReviewSnapshotCache:
             filed = file_answer()
             if isinstance(filed, ReviewRecordNotPublished):
                 return saved
-            with self._save_lock:
-                try:
+            try:
+                with self._saving(deadline) as current:
                     members = staff.snapshot()
                     sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                     item = review_items.read_current(self.root, filed, members, sources=sources)
-                    version = self.publish_item(self.retained(), fields['row'][0], item, members, stamps=sources.before_read,
+                    version = self.publish_item(current, fields['row'][0], item, members, stamps=sources.before_read,
                                                 selected=selected).version
                     published = True
                     return replace(saved, version=version, item=item)
-                except Exception as error:
-                    logging.getLogger(__name__).warning('Review filed %s. Publication will retry: %s', filed.key, error)
-                    return saved
+            except Exception as error:
+                logging.getLogger(__name__).warning('Review filed %s. Publication will retry: %s', filed.key, error)
+                return saved
         finally:
             # A filing that fails can also change the page.
             if published:
@@ -2331,12 +2351,11 @@ class ReviewSnapshotCache:
                 self.invalidate()
 
     def _save_record(self, fields: dict[str, list[str]], status: change_page.DeliveryStatus, request: str,
-                     reserve_response_delivery: ReserveResponseDelivery
+                     reserve_response_delivery: ReserveResponseDelivery, deadline: float
                      ) -> tuple[ReviewSave, Callable[[], ReviewItem | ReviewRecordNotPublished], ReviewItem | None]:
         """Save and publish the record, and ask for a page build. Return the List filing for the caller."""
         key = fields['row'][0]
-        with self._save_lock:
-            current = self.retained()
+        with self._saving(deadline) as current:
             selected: ReviewItem | None = None
             try:
                 with suppress(review_items.ReviewRecordChanged):
@@ -2464,9 +2483,7 @@ class ReviewSnapshotCache:
         = review_submissions.NO_INITIAL_DELIVERY,
     ) -> PublishedSubmission:
         """File the new record and publish it from its exact native path."""
-        _ = self.retained()
-        with self._save_lock:
-            current = self.retained()
+        with self._saving(snapshot_deadline()) as current:
             remote_staff = not staff.is_owner()
             members = staff.snapshot()
             with (staff.supplied_snapshot(members) if remote_staff else nullcontext(), ExitStack() as filing):
@@ -2969,7 +2986,7 @@ def assign_menu(item: ReviewItem, names: staff_names.StaffNames) -> str:
 def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type your words. They go with the button that you press.') -> str:
     field = html.escape(identity, quote=True)
     return (f'<label class="review-words-label" for="{field}">Your words</label>'
-            + f'<textarea id="{field}" name="{name}" rows="{rows}" {pasted_image.ATTRIBUTE} '
+            + f'<textarea id="{field}" name="{name}" rows="{rows}" {pasted_image.ATTRIBUTE}="{field}" '
             + f'placeholder="{html.escape(placeholder, quote=True)}"></textarea>')
 
 
@@ -3105,7 +3122,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                   if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
     if linked is not None:
         heading = (names or staff_names.StaffNames(staff.StaffSnapshot(()))).role_label(showrunner, showrunner)
-        groups = '<div class="review-actions">'
+        groups = '<div class="review-actions change-actions">'
         if closes:
             groups += '<div class="review-action-group"><span>Your verdict</span><div>' + ''.join(closes) + '</div></div>'
         if returns:
@@ -3113,7 +3130,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                        + ''.join(returns) + '</div></div>')
         groups += '</div>'
     elif inline:
-        groups = '<div class="review-actions">'+''.join((*closes, *returns))+later+'</div>'
+        groups = '<div class="review-actions inline-actions">'+''.join((*closes, *returns))+later+'</div>'
     elif item.type == ReviewType.RESPONSE:
         receiver = receivers.get('question')
         label = receiver.name if isinstance(receiver, page_frame.SendTo) else owner
@@ -3219,7 +3236,7 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
                  else inputs.names.html(entry.who, actor_label))
         rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
                        +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                       +html.escape(words)+(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
+                       +pasted_image.render_joined_words(words, html.escape)+(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
     if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         return ''.join(reversed(rows.values()))
     asks = change_page.native_asks(item.log)
@@ -3329,11 +3346,11 @@ def studio_question_receivers(target: review_actions.StudioQuestionTarget,
     return dict.fromkeys(('answer', 'question', 'later'), receiver)
 
 
-@item_changes.session
 def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
                         sources: ReviewSourceStamps | None = None) -> Mapping[str, ReviewItem]:
-    return {item.key: item for item in read_linked_change_candidates(
-        root, frozenset(keys), members, zone=zone, sources=sources)}
+    with item_changes.named(keys):
+        return {item.key: item for item in read_linked_change_candidates(
+            root, frozenset(keys), members, zone=zone, sources=sources)}
 
 
 @item_changes.session
@@ -3380,17 +3397,10 @@ class NoMatchingVerdictAction(Enum):
 def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatchingVerdictAction:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if item_changes.moved():
-        kind = change_review.current_verdict(source.row).kind
-        if kind is change_review.ChangeVerdictKind.WORKS:
-            return page_frame.VerdictAction.WORKS
-        if kind is change_review.ChangeVerdictKind.NOT_WORKS:
-            return page_frame.VerdictAction.NOT_FIXED
-        return NoMatchingVerdictAction.ABSENT
-    words = change_review.linked_verdict_words(source.row)
-    if change_review.lands(words):
+    verdict = change_review.current_verdict(source.row)
+    if verdict.kind is change_review.ChangeVerdictKind.WORKS:
         return page_frame.VerdictAction.WORKS
-    if re.match(r'^not works(?:\s|:|$)', words, re.IGNORECASE):
+    if verdict.fault_pressed:
         return page_frame.VerdictAction.NOT_FIXED
     return NoMatchingVerdictAction.ABSENT
 
@@ -3398,7 +3408,7 @@ def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatc
 def linked_change_state(item: ReviewItem) -> ReviewState:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if change_review.linked_reviewed_fault(source.row):
+    if change_review.linked_reviewed_without_works(source.row):
         return review_items.change_state(source.row | {'Verdict': ''}, source.slots)
     return item.state
 
@@ -3419,10 +3429,10 @@ def read_change_answers(source: review_items.ChangeSource) -> frozenset[tuple[st
     The time separates a later answer with equal words.
     """
     key = item_changes.row_key(source.path, source.row['#'])
-    index = item_changes.index()
-    if key not in index.holders:
+    holder = item_changes.holder(key)
+    if holder is item_changes.NoChangeHolder.ABSENT:
         return frozenset()
-    return frozenset((pair.answer.text, pair.answer.time) for pair in index.items[index.holders[key]].item.filed_exchanges
+    return frozenset((pair.answer.text, pair.answer.time) for pair in holder.item.filed_exchanges
                      if pair.source_key == key and isinstance(pair.answer, list_exchange.ExchangeAnswer)
                      and pair.answer.read is list_exchange.AnswerRead.READ and isinstance(pair.answer.time, datetime))
 
@@ -3433,11 +3443,10 @@ def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
 
 def change_feedback_ids(source: review_items.ChangeSource) -> set[str]:
     key = item_changes.row_key(source.path, source.row['#'])
-    index = item_changes.index()
-    if key not in index.holders:
+    holder = item_changes.holder(key)
+    if holder is item_changes.NoChangeHolder.ABSENT:
         return set()
-    saved = index.items[index.holders[key]].item
-    return set(cast(list[str], saved.record_details[key].get('feedback_ids', [])))
+    return set(cast(list[str], holder.item.record_details[key].get('feedback_ids', [])))
 
 
 def linked_change_answers(source: review_items.ChangeSource,
@@ -3473,10 +3482,16 @@ def linked_change_answers(source: review_items.ChangeSource,
     return answers
 
 
+def withdrawn_change(item: ReviewItem) -> bool:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    return source.row.get('Verdict') == change_review.WITHDRAWN
+
+
 def linked_change_actions(item: ReviewItem) -> tuple[str, ...]:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if not isinstance(source.assignment.production, Path) or source.row.get('Verdict') == change_review.WITHDRAWN:
+    if not isinstance(source.assignment.production, Path) or withdrawn_change(item):
         return ()
     state = linked_change_state(item)
     if state in (ReviewState.DONE, ReviewState.WAITING):
@@ -3501,10 +3516,19 @@ def linked_change_receivers(item: ReviewItem, members: staff.StaffSnapshot,
 def linked_change_fields(item: ReviewItem, target: change_page.LinkedChange,
                          browser: change_page.ReviewBrowser) -> dict[str, str]:
     return {'row': item.key, 'token': change_browser.row_token(browser, item.key),
-            'revision': linked_change_revision(item, target), 'studio_item': f'{target.keeper}/{target.item}'}
+            'revision': linked_change_revision(item, target), 'studio_item': f'{target.keeper}/{target.item}',
+            'fault_recipients': fault_recipients_field(target)}
 
 
-def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange) -> str:
+def fault_recipients_field(target: change_page.LinkedChange) -> str:
+    """Name the recipients of "Not works" by ID. A page can have no name for a recipient."""
+    return ' '.join(target.fault_recipients)
+
+
+def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange, *, with_recipients: bool = False) -> str:
+    """Identify the facts of a change on its item. A form from before List 6410 has the owner and the producer too."""
+    if not with_recipients:
+        target = replace(target, owner=staff.StaffId(''), producer=staff.StaffId(''))
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     slots = source.slots
@@ -3608,7 +3632,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
             body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
     if (target := inputs.linked_change) is not None:
         authors = dict(target.answerers)
-        for saved in target.questions:
+        for saved in target.shown_questions:
             body.append('<h3>Question from nate</h3>' + time(datetime.fromisoformat(saved.asked_at))
                         + change_browser.answer_html(saved.words))
             if saved.answer is not None:
@@ -3831,7 +3855,7 @@ def render(root: Path, *, show: str = 'open') -> bytes:
 def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *, waiting_why: str,
                 surface: CardSurface = CardSurface.REVIEW) -> bytes:
     """Serve one expanded card with its document styles."""
-    if entry['state'] == ReviewState.WAITING and waiting_why:
+    if entry['state'] == ReviewState.WAITING and (waiting_why := pasted_image.without_images(waiting_why)):
         entry = {**entry, 'waitingWhy': waiting_why}
     settings = json.dumps({'entry': entry, 'titleText': change_page.CODE_SPAN.sub(r"\1", entry['title']),
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
@@ -3893,7 +3917,7 @@ def review_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {'row', 'token', 'outcome', 'feedback'}
     optional = {'button', 'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
-                'failure_attempt', 'feedback_retry', 'list_copy', 'list_item'}
+                'failure_attempt', 'feedback_retry', 'list_copy', 'list_item', 'fault_recipients'}
     if (not required <= fields.keys() <= required | optional
             or any(len(values) != 1 for values in fields.values())):
         raise question_record.AnswerRefused('use the answer form on this page')
@@ -4065,12 +4089,18 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         item = review_items.read_current(root, retained, current_members, include_filed=True)
         with opened_change(root, item, revision, current_members) as shown:
             current_target = review_actions.read_linked_change_target(address, shown)
-            if not change_revision_matches(shown, revision, lambda form: linked_change_revision(form, current_target)):
+            signed_recipients = change_revision_matches(
+                shown, revision, lambda form: linked_change_revision(form, current_target, with_recipients=True))
+            if not signed_recipients and not change_revision_matches(
+                    shown, revision, lambda form: linked_change_revision(form, current_target)):
                 raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
             if outcome not in linked_change_actions(shown):
                 raise question_record.AnswerRefused('Choose an action on this change.')
             if outcome == 'not works':
                 review_actions.require_linked_fault_target(current_target)
+                # "Not works" goes to the owner and the producer of the item. The page must show the same recipients.
+                if not signed_recipients and fields.get('fault_recipients') != [fault_recipients_field(current_target)]:
+                    raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
             if 'receiver' in fields:
                 receivers = linked_change_receivers(shown, current_members, current_target)
                 receiver = change_browser.action_receiver(receivers, outcome, words)
@@ -4444,7 +4474,7 @@ WAITING_REASON_STYLE = '.review-waiting-why{display:block;color:var(--ink-3);fon
 
 
 def waiting_reason_html(reason: str) -> str:
-    return WAITING_REASON_START + html.escape(reason) + WAITING_REASON_END if reason else ''
+    return WAITING_REASON_START + pasted_image.render_joined_words(reason, html.escape) + WAITING_REASON_END if reason else ''
 
 
 STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + item_links.NUMBER_STYLE + WAITING_REASON_STYLE + '''
@@ -4722,9 +4752,11 @@ function installReviewBody(row,body){
 
 REVIEW_FORM_SCRIPT = REVIEW_SAVE_REPORTS_SCRIPT + r'''
 const reviewDrafts=window.frameElement?.linkedReviewDrafts ?? new Map();
-const reviewFormScope=form=>form.closest('[data-studio-question-card],[data-studio-change]') ?? recordDetails(recordFromDetail(form));
+const reviewFormScope=form=>form.closest('[data-studio-question-card],[data-studio-change]') ?? recordDetails(recordFromDetail(form)) ?? form;
+// A form that left its row still takes the path of a picture, so it keeps the key of its draft.
+const reviewFormKeys=new WeakMap();
 const reviewFormKey=form=>form.elements.studio_item?.value ? form.elements.row.value :
- form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form).dataset.key;
+ form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form)?.dataset.key ?? reviewFormKeys.get(form);
 const reviewFormEdits=new WeakMap();
 let presentReviewDraftCopy=update=>update(),reviewDraftsChanged=()=>{};
 let presentReviewSaveOutcome=()=>{};
@@ -4753,6 +4785,7 @@ function bindReviewForm(form,{zone,settings,send}){
  const remember=event=>rememberReviewDraft(form,event?.detail?.edited!==false);
  const words=form.elements.feedback,later=form.elements.later,assignee=form.elements.assignee;
  const row=recordFromDetail(form);
+ reviewFormKeys.set(form,reviewFormKey(form));
  const stored=reviewDrafts.get(reviewFormKey(form));
  const showFeedbackRetry=data=>{
   let button=form.querySelector('[data-review-feedback-retry]');
@@ -4796,6 +4829,8 @@ function bindReviewForm(form,{zone,settings,send}){
  [words,later,assignee].filter(Boolean).forEach(field=>{
   field.addEventListener('input',update);field.addEventListener('change',update);
  });
+ // A refusal can return words to the draft while the form is not on the page.
+ words.addEventListener('read-draft',()=>showWords(words,reviewDraftWords(reviewFormKey(form))));
  form.addEventListener('submit',event=>{
   event.preventDefault();
   const button=event.submitter;
@@ -4834,7 +4869,8 @@ function rememberReviewDraft(form,edited=false){
  draft.choice=draft.choice || previous?.draft.choice || '';
  if(!edited && previous && Object.keys(draft).every(field=>draft[field]===previous.draft[field])) return previous;
  if(!previous && !draft.feedback && !draft.later && !draft.choice && !draft.assignee) return;
- const edit={draft,itemKey:window.frameElement?.studioItemKey ?? row?.dataset.key};
+ // A form that left its row still saves the path of a picture, so the draft keeps its item.
+ const edit={draft,itemKey:window.frameElement?.studioItemKey ?? row?.dataset.key ?? reviewFormEdits.get(form)?.itemKey};
  const record=stored ?? {cardId:cardId || key,title:row?.querySelector('.review-title')?.title,message:'',notice:null};
  if(previous?.draft.feedback!==draft.feedback){
   record.message='';
@@ -4978,8 +5014,7 @@ function reviewRequestSeconds(){
  return cardSettings ? JSON.parse(cardSettings.textContent).requestTimeoutSeconds :
   Number(page?.dataset.requestTimeoutSeconds) || 10;
 }
-const appendWords=(current,returned)=>[current,returned].filter(Boolean).join('\n\n');
-''' + page_frame.SENT_WORDS_SCRIPT + r'''
+''' + pasted_image.WORDS_SCRIPT + page_frame.SENT_WORDS_SCRIPT + r'''
 function returnReviewWords(map,key,sent,message){
  const record=map.get(key) ?? {};
  const draft=record.edit?.draft;
@@ -5140,7 +5175,7 @@ async function saveReviewAction(data,{
    else await failed(error.message);
   }
  }finally{
-  await finished(conflict);
+  await finished(conflict,result);
  }
 }
 '''
@@ -5358,13 +5393,15 @@ function bindCard(row,zone,settings){
   let saved=false;
   const hold=holdCard(row,undefined,{undoPressed(){
    if(!boxFrame) return;
+   answer?.undo();
    boxFrame.dispatchEvent(new Event('review-card-undo'));
-   return hideForSend;
+   return ()=>{answer?.repeat();hideForSend();};
   }});
   const hideForSend=()=>{
    if(boxFrame) boxFrame.dispatchEvent(new Event('review-card-sending'));
    else hold.hide();
   };
+  const answer=boxFrame?.startAnswerRead?.(data);
   const finishSave=(message='')=>{
    if(reviewDraftWords(key)){
     hold.restore();
@@ -5386,8 +5423,15 @@ function bindCard(row,zone,settings){
    saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
    receiver:sendActionReceiver(form,data,button),button,
    sending:stored=>{if(stored) hideForSend();},
-   confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
-   kept:result=>{if(result.words_saved) finishSave();},
+   confirmedSave:result=>{
+    // The Studio can remove this window at the end of the save.
+    answer?.finish(result,true);
+    confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form);
+   },
+   kept:result=>{
+    answer?.finish(result,result.words_saved===true);
+    if(result.words_saved) finishSave();
+   },
    saved:result=>{
     if(result.studio_url && !frame){saved=true;hold.restore();return;}
     finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
@@ -5403,7 +5447,10 @@ function bindCard(row,zone,settings){
    },
    displayFailed:()=>finishSave('Saved; the item could not refresh.'),
    recover,
-   finished:()=>{if(!saved) busy(false);}
+   finished:(_conflict,result)=>{
+    answer?.finish(result,false);
+    if(!saved) busy(false);
+   }
   });
  };
  bindReviewForm(form,{zone:()=>zone,settings:()=>settings,send});

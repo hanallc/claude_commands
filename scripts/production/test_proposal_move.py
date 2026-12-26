@@ -32,7 +32,7 @@ from scripts.review_links import review_actions, review_items, review_link, revi
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
-from scripts.style import style_config, style_proposals
+from scripts.style import style_proposals
 
 FAMILY = Family.PROPOSALS
 UNIT = staff.StaffId("df641d78-71ed-410e-9647-a66393b405dd")
@@ -457,7 +457,8 @@ class ProposalMoveTests(ListPageFixture):
             with self.subTest(value=value):
                 facts = new_records.ProposalDetails(fields={"proposed_by": [OWNER.id], "style_rules": [value],
                                                           "style_answer_words": [value]}, waiting_why=value)
-                issue = proposal_issue.NewProposal(OWNER.id, f"Names {index}", "Body", facts).file()
+                issue = proposal_issue.NewProposal(OWNER.id, f"Names {index}", "Body", facts,
+                                                   list_records.ItemType.ENHANCEMENT).file()
                 _ = proposal_issue.edit(issue.path, {"project": "changed"}, TODAY)
                 item = list_records.load(MORTY.id, issue.path.stem)
                 expected = {**facts, "fields": {**facts["fields"], "project": ["changed"]}}
@@ -478,8 +479,10 @@ class ProposalMoveTests(ListPageFixture):
         self.assertCountEqual([row.value("proposal_id") for row in proposals_folder.open_proposals(document)],
                               [first.id, closing.id])
         _ = proposal_issue.edit(removed, {"status": "closed"}, TODAY)
-        added = proposal_issue.NewProposal(OWNER.id, "Added", "New body", {"fields": {"proposed_by": [OWNER.id]}}).file()
-        _ = proposal_issue.NewProposal(OTHER.id, "Other", "Other body", {"fields": {"proposed_by": [OTHER.id]}}).file()
+        added = proposal_issue.NewProposal(OWNER.id, "Added", "New body", {"fields": {"proposed_by": [OWNER.id]}},
+                                           list_records.ItemType.PROPOSAL).file()
+        _ = proposal_issue.NewProposal(OTHER.id, "Other", "Other body", {"fields": {"proposed_by": [OTHER.id]}},
+                                       list_records.ItemType.PROPOSAL).file()
         ranking = "goal 1 - Ship Hana · alignment ⭐⭐ · impact ⭐⭐⭐ · urgency ⭐ · effort ⭐"
         self.assertTrue(proposal_issue.fill_ranking(path, ranking))
         sources.clear()
@@ -515,7 +518,8 @@ class ProposalMoveTests(ListPageFixture):
         _ = self.move_records()
         family_move.write_plan(family_move.Plan(Family.INVESTIGATIONS, MORTY.id, ()))
         list_settings.write_routes(list_records.folder(MORTY.id), {Family.INVESTIGATIONS: Route.MOVED})
-        added = proposal_issue.NewProposal(OWNER.id, "Added", "New body", {"fields": {"proposed_by": [OWNER.id]}}).file()
+        added = proposal_issue.NewProposal(OWNER.id, "Added", "New body", {"fields": {"proposed_by": [OWNER.id]}},
+                                           list_records.ItemType.PROPOSAL).file()
         report = investigation.write_record(OWNER.id, "Check the build", "Why did the check fail?",
                                             waiting_why="The owner checks the result.")
         scan = list_records.scan_list_records
@@ -606,8 +610,7 @@ class ProposalMoveTests(ListPageFixture):
             sources[name] = path, item
 
         def decisions() -> list[tuple[str, str]]:
-            with (patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON),
-                  patch.object(style_proposals, "owned_decision_rules", return_value=frozenset(sources))):
+            with patch.object(style_proposals, "owned_decision_rules", return_value=frozenset(sources)):
                 return [(issue.path.stem, issue.value("date_created"))
                         for issue in style_proposals.approved_decisions(self.folder, "names")]
 

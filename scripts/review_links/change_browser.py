@@ -350,7 +350,8 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
-        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
+        form = form.replace(
+            '<textarea ', f'<textarea {pasted_image.ATTRIBUTE}="change-{html.escape(change.key)}" ', 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -449,14 +450,15 @@ def choice_list(choices: list[str]) -> str:
 
 def followup_sections(item: update_registration.OutstandingItem) -> str:
     """Show each follow-up the user sent and the asker's reply."""
-    return "".join('<h2>Follow-up</h2>' + change_page.review_text_html(each["followup"], inline=True)
+    return "".join('<h2>Follow-up</h2>' + pasted_image.render_joined_words(
+                       each["followup"], lambda words: change_page.review_text_html(words, inline=True))
                    + '<h2>Reply</h2>' + answer_html(each["reply"])
                    for each in item.get("followups", []))
 
 
 def answer_html(text: str) -> str:
     """Show a showrunner reply or answer with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    return question_paragraphs(text)
 
 
 def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
@@ -481,8 +483,8 @@ def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
 
 
 def question_paragraphs(text: str) -> str:
-    """Show question paragraphs with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    """Show question paragraphs with pasted pictures and copy buttons for code blocks."""
+    return pasted_image.render_words(text, lambda words: page_frame.render_code_blocks(words, paragraph_text_html))
 
 
 def paragraph_text_html(text: str) -> str:
@@ -1016,7 +1018,7 @@ def save_question_record(production: update_registration.QuestionScope, question
             assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
             item['followup'] = update_registration.PendingFollowup(
-                text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
+                text=words.strip(), sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
             item['waiting_why'] = reason
         else:
             raise change_page.AnswerRefused('choose an action on this card')
@@ -1438,8 +1440,9 @@ function detailKey(detail){
 function holdsText(){
  return [...content.querySelectorAll('textarea,input[type=text]')].some(field=>field.value!=='' && !field.closest('form')?.hidden);
 }
+// The end of a save can apply a waiting page without the pause of the refresh.
 function applyHeldPage(){
- if(!heldPage || activeSaves || holdsText()) return;
+ if(!heldPage || activeSaves || document.feedbackPane || holdsText()) return;
  const fresh=heldPage;heldPage=null;
  if(fresh.outerHTML===shownPage) return;
  const opened=new Set([...content.querySelectorAll('details[open]')].map(detailKey));

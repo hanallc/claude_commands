@@ -2,6 +2,7 @@
 from __future__ import annotations
 from scripts.production import list_records, list_settings, change_review, change_routing, record_store, staff, the_list
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_stop import admission as list_admission
 import contextlib
 import errno
 import fcntl
@@ -41,7 +42,7 @@ from xml.etree import ElementTree
 from scripts.disks import disks_page, report_health
 from scripts.lib import session_folder
 from scripts.aws_target import aws_page, quota_amounts
-from scripts.accounts import login_sittings, moves
+from scripts.accounts import login_sittings, move_faults, moves
 from scripts.alerts import aws_reads
 from scripts.agents import remote
 from scripts.build_queue import kill_action, scheduled_runs
@@ -280,6 +281,69 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertTrue(self.server.send_holds.has_hold(request))
             self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{request}/undo")[0], 200)
             clear.assert_called_once()
+
+    def test_mac_keeps_the_requests_of_a_press_whose_first_write_runs(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        holds = mac.send_holds
+        write = holds._write  # pyright: ignore[reportPrivateUsage]
+        writing, finish = threading.Event(), threading.Event()
+
+        def slow(hold_id: str, saved: send_hold.HoldFile) -> None:
+            if saved["state"] == "pending" and not writing.is_set():
+                writing.set()
+                self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
+            write(hold_id, saved)
+
+        key = send_hold.new_hold_id()
+        endpoint = f"{send_hold.HOLD_PATH}/{key}"
+        reply = (200, [("Content-Type", "application/json")], b"{}")
+        with (patch.object(holds, "_write", slow), patch.object(mac.forward, "send", return_value=reply) as send,
+              ThreadPoolExecutor(1) as threads):
+            press = threads.submit(holds.hold, for_you_page.CLEAR_PATH, {}, b"card=action", 600, request_id=key)
+            try:
+                self.assertTrue(writing.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(self.held_http("GET", endpoint, headers={send_hold.REQUEST_HEADER: key})[:2], (202, "pending"))
+                send.assert_not_called()
+            finally:
+                finish.set()
+            self.assertEqual(press.result(TEST_HANG_GUARD_SECS)["hold"], key)
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
+            send.assert_called_once()
+
+    def test_a_result_read_ends_while_a_later_write_of_the_same_hold_waits(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        holds = self.server.send_holds
+        write = holds._write  # pyright: ignore[reportPrivateUsage]
+        join = holds._join  # pyright: ignore[reportPrivateUsage]
+        applied, joined = send_hold.new_hold_id(), send_hold.new_hold_id()
+        write(applied, {"state": "released", "status": 200, "content_type": "application/json",
+                        "body": base64.b64encode(b"{}").decode(), "released_at": time.time()})
+        # The confirmation keeps the result readable. Before the join is on the disk, its request has no result.
+        for key, change, during in ((applied, lambda: holds.confirm(applied), (200, "")),
+                                    (joined, lambda: join(joined, applied), (202, "pending"))):
+            with self.subTest(during=during):
+                writing, finish = threading.Event(), threading.Event()
+
+                def slow(hold_id: str, saved: send_hold.HoldFile, writing: threading.Event = writing,
+                         finish: threading.Event = finish) -> None:
+                    with holds._turn(hold_id):  # pyright: ignore[reportPrivateUsage]
+                        writing.set()
+                        self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
+                        write(hold_id, saved)
+
+                with (patch.object(holds, "_write", slow), patch.object(send_hold, "result_wait", return_value=0),
+                      ThreadPoolExecutor(1) as threads):
+                    later = threads.submit(change)
+                    try:
+                        self.assertTrue(writing.wait(TEST_HANG_GUARD_SECS))
+                        status, marker, _ = self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")
+                        self.assertEqual((status, marker or ""), during)
+                        self.assertFalse(later.done())
+                    finally:
+                        finish.set()
+                    _ = later.result(TEST_HANG_GUARD_SECS)
 
     def test_mac_stored_press_failures(self) -> None:
         refused = (409, [("Content-Type", "application/json")], b'{"reason":"Item changed."}')
@@ -561,6 +625,39 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         item = list_records.load(staff.StaffId(first["keeper"]), first["id"])
         self.assertIn(words, str(item))
         self.assertTrue(image_store.is_removed(picture))
+
+    def test_mac_passes_on_the_older_presses_of_a_press(self) -> None:
+        keeper = self.configure_list_keeper()
+        mac = self.mac_server(self.root.parent / "mac")
+        _ = self.enterContext(patch.object(review_link, "review_root", return_value=self.root))
+        _ = self.enterContext(patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+
+        def press(item: list_records.ListItem, action: str) -> bytes:
+            request = uuid4().hex
+            return urlencode(dict(keeper=keeper.id, id=item.id, request=request, action=action, words="",
+                                  until="2099-12-02" if action == "park" else "",
+                                  token=list_page.request_token(mac.root, keeper.id, item.id, request))).encode()
+
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                item = the_list.add(keeper.id, "Fix the view", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+                late, newer = send_hold.new_hold_id(), send_hold.new_hold_id()
+                body = press(item, "park")
+                form = {"Content-Type": "application/x-www-form-urlencoded"}
+                headers = {**form, "Origin": f"http://127.0.0.1:{self.port}", "X-Save-Older": late}
+                if stored:
+                    _ = mac.send_holds.hold(studio_page.PAGE_PATH, headers, press(item, "unpark"), 60, request_id=newer)
+                    self.assertTrue(mac.send_holds.send_now(newer))
+                    status, _, reply = self.held_result(f"{send_hold.HOLD_PATH}/{newer}")
+                else:
+                    status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, press(item, "unpark"),
+                                                      headers={**headers, send_hold.REQUEST_HEADER: newer})
+                self.assertEqual((status, reply.get("applied", True)), (200, True), reply)
+                status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body,
+                                                  headers={**form, send_hold.REQUEST_HEADER: late})
+                self.assertEqual((status, reply.get("applied")), (200, False), reply)
+                self.assertIs(list_records.load(keeper.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
 
     def test_mac_stored_not_fixed_press_ends(self) -> None:
         """natedev answers this press with a hold, also when the hold has its result. The Mac reads that result."""
@@ -1958,6 +2055,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(len(shells), len({tuple(command[-3:-1]) for command in shells}))
                 self.assertGreater(len(shells), 0)
 
+    def test_accounts_lists_each_effort_from_least_to_most(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.lib.test_models_registry import write_registry
+
+        self.accounts_form_config(Path(os.environ["CONF_DIR"]))
+        registry = write_registry(self.root / "models.conf", {"codex.agents": {
+            "gpt-order": "ultra,high,later,low,persistent,max,medium,xhigh"}}, base_text=MODEL_CONFIG_FIXTURE)
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
+                                      "MODELS_CONFIG_TIER_ONLY": "1"}),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            profiles = cast(list[str], console.accounts_move_data()["profiles"])
+        self.assertEqual([value.rpartition(":")[2] for value in profiles if value.startswith("codex:gpt-order:")],
+                         ["low", "medium", "high", "xhigh", "max", "ultra", "persistent", "later"])
+
     def test_accounts_capacity_preselects_the_picker_fallback(self) -> None:
         from scripts.accounts import accounts
         from scripts.lib.test_models_registry import write_registry
@@ -2181,7 +2292,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.accounts_move_post(next_job), (200, saved_job))
             self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before[1])
             with redirect_stdout(StringIO()) as output:
-                code = shutdown.main(["set-model", "astra-reviewer", "fable", "high", "--member", job_name, "--dry-run"])
+                code = shutdown.main(["set-model", "reviewer", "fable", "high", "--member", job_name, "--dry-run"])
             self.assertEqual(code, 0)
             cli = cast(moves.ModelPreview, json.loads(output.getvalue()))
             self.assertEqual((cli["key"], cli["actual_profile"]),
@@ -2653,7 +2764,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   patch.object(stop_resume, "_read_move_source", return_value=source),
                   patch.object(member_account, "repair_home"),
                   patch.object(stop_resume, "_stop") as stop,
-                  patch.object(stop_resume, "_send_move_push")):
+                  patch.object(stop_resume, "_send_move_push"),
+                  patch.object(move_faults, "send", return_value=True)):
                 for _attempt in range(2):
                     with patch.dict(os.environ, {"ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value}):
                         self.assertEqual(stop_resume.main(["batch", "--log", str(self.root / "retry.log"), *arguments[1:]]), 0)
@@ -4616,31 +4728,23 @@ class SnapshotSweepTests(unittest.TestCase):
         _ = write_config_fixture(settings, "snapshot_retention_seconds=604800\nsnapshot_sweep_seconds=3600\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
-    def test_change_image_sweep_keeps_named_and_recent_images(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
-        now = 1_800_000_000.0
-        listing = self.root / "lists"
+    def test_sweep_keeps_all_change_images_and_expires_a_snapshot(self) -> None:
+        pictures = self.root / image_store.CHANGE_FOLDER
+        old = self.old_change_image("111111111111")
+        recent = self.old_change_image("222222222222")
+        os.utime(recent)
+        os.utime(pictures, (1, 1))
+        expired = self.snapshot("", "abc123", 1)
+        listing, state = self.root / "lists", Path(self.enterContext(tempfile.TemporaryDirectory()))
         listing.mkdir()
-        _ = (listing / (change_review.PREFIX + "test.md")).write_text(
-            f"## To review\n\n| # | {change_review.IMAGE} |\n| --- | --- |\n| C1 | 111111111111 |\n")
-        for identity, age in (("000000000000", 20), ("111111111111", 20), ("222222222222", 2)):
-            folder = self.root / "change-images" / identity
-            folder.mkdir(parents=True)
-            _ = (folder / "image.png").write_bytes(b"fixture image")
-            modified = now - age * 86400
-            os.utime(folder, (modified, modified))
-        state = self.root.with_name(self.root.name + "-list-state")
-        with (patch("scripts.production.change_review.lists_directory", return_value=listing),
-              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root)})):
-            # An absent List can hide the name of a picture, so the sweep keeps each one.
-            self.assertEqual(serve.sweep_snapshots(self.root, now), 0)
-            self.assertTrue((self.root / "change-images" / "000000000000").is_dir())
-            state.mkdir()
-            self.addCleanup(state.rmdir)
-            self.assertEqual(serve.sweep_snapshots(self.root, now), 1)
-        self.assertFalse((self.root / "change-images" / "000000000000").exists())
-        self.assertTrue((self.root / "change-images" / "111111111111").is_dir())
-        self.assertTrue((self.root / "change-images" / "222222222222").is_dir())
+        _ = (listing / (change_review.PREFIX + "test.md")).write_text(change_review.BODY)
+        # The List and the review list are readable, and neither names the picture.
+        with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root),
+                                     "CHANGE_REVIEW_DIR": str(listing)}):
+            self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
+        self.assertFalse(expired.exists())
+        for folder in (old, recent):
+            self.assertEqual((folder / "image.png").read_bytes(), b"fixture image")
 
     def snapshot(self, session: str, name: str, modified: float) -> Path:
         directory = self.root / session / name
@@ -4899,46 +5003,6 @@ class SnapshotSweepTests(unittest.TestCase):
         os.utime(folder, (1, 1))
         return folder
 
-    def test_sweep_keeps_an_old_picture_that_a_save_links_during_the_read(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
-        linked, unused = self.old_change_image("111111111111"), self.old_change_image("222222222222")
-        listing = self.root / "lists"
-        listing.mkdir()
-        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        lock = self.root / ".change-image-references.lock"
-        read_claimed = serve.claimed_change_images
-        locks: list[file_lock.LockAvailability] = []
-
-        def read(stopping: Callable[[], bool]) -> set[str]:
-            locks.append(file_lock.probe_existing_exclusive(lock))
-            claimed = read_claimed(stopping)
-            if len(locks) == 1:
-                self.assertEqual(claimed, set())
-                _ = (listing / (change_review.PREFIX + "test.md")).write_text(
-                    f"## To review\n\n| # | {change_review.IMAGE} |\n| --- | --- |\n| C1 | {linked.name} |\n")
-            return claimed
-
-        with (patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root),
-                                      "CHANGE_REVIEW_DIR": str(listing)}),
-              patch.object(serve, "claimed_change_images", side_effect=read)):
-            self.assertEqual(serve.sweep_change_images(self.root, time.time()), 1)
-        self.assertTrue(linked.is_dir())
-        self.assertFalse(unused.exists())
-        # A save waits only for the second read and the removal.
-        self.assertEqual(locks, [file_lock.LockAvailability.AVAILABLE, file_lock.LockAvailability.HELD])
-
-    def test_an_unreadable_list_keeps_the_pictures_and_snapshots_still_expire(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
-        picture = self.old_change_image("111111111111")
-        expired = self.snapshot("", "abc123", 1)
-        unreadable = list_records.ListError("first line\nsecond line")
-        with (redirect_stderr(StringIO()) as errors,
-              patch.object(serve, "claimed_change_images", side_effect=unreadable)):
-            self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
-        self.assertTrue(picture.is_dir())
-        self.assertFalse(expired.exists())
-        self.assertEqual(errors.getvalue().splitlines(), ["review-links sweep: first line second line"])
-
     def test_a_stop_ends_the_sweep_before_the_next_folder_of_a_session(self) -> None:
         folders = [self.snapshot("session", name, 1) for name in ("first", "second", "third")]
         removed = serve.sweep_snapshots(self.root, time.time(),
@@ -4962,14 +5026,15 @@ class SnapshotSweepTests(unittest.TestCase):
         picture = self.old_change_image("111111111111")
         entered, pause = threading.Event(), threading.Event()
 
-        def read_until_stop(stopping: Callable[[], bool]) -> set[str]:
+        def sweep_until_stop(root: Path, now: float, *, stopping: Callable[[], bool]) -> int:
             entered.set()
             while not stopping():
                 _ = pause.wait(0.01)
-            return set()
+            return serve_sweep(root, now, stopping=stopping)
 
+        serve_sweep = serve.sweep_snapshots
         with (redirect_stderr(StringIO()) as errors,
-              patch.object(serve, "claimed_change_images", side_effect=read_until_stop)):
+              patch.object(serve, "sweep_snapshots", side_effect=sweep_until_stop)):
             with self.serving() as server:
                 self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
             ended = server.snapshot_sweep
@@ -5478,10 +5543,55 @@ class ServerStartupTests(unittest.TestCase):
         self.assertIn("warning:", errors.getvalue())
         self.assertIn("new content visible; durability unconfirmed", errors.getvalue())
 
-    def assert_list_fixture_hold_waits_for_a_studio_read(
-        self, action: Literal["replay", "undo", "send"], *, expire_hold: bool = False,
-        undo_error: Literal["none", "write", "sync"] = "none",
-    ) -> None:
+    def test_list_fixture_send_without_a_hold_waits_for_the_store_before_the_admission(self) -> None:
+        server, keeper, item = self.list_fixture_server()
+        waits = threading.Event()
+        store_access = server.list_store_access
+
+        @contextmanager
+        def observe_access(*, wait: bool = False) -> Generator[None]:
+            if wait:
+                waits.set()
+            with store_access(wait=wait):
+                yield
+
+        @contextmanager
+        def stopped(*, wait: bool) -> Generator[list_admission.Admission]:
+            del wait
+            yield list_admission.Admission.STOPPED
+
+        request_id = uuid4().hex
+        remove = urlencode({"keeper": keeper, "id": item.id, "request": request_id, "action": "remove", "words": "",
+                            "until": "", "token": list_page.request_token(server.root, keeper, item.id, request_id)})
+
+        def post() -> int:
+            origin = f"127.0.0.1:{server.server_port}"
+            with contextlib.closing(HTTPConnection(origin, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                connection.request("POST", studio_page.PAGE_PATH, remove, {
+                    "Origin": f"http://{origin}", "Content-Type": "application/x-www-form-urlencoded"})
+                return connection.getresponse().status
+
+        with (patch.object(list_admission, "operation", stopped), patch.object(send_hold, "result_wait", return_value=0),
+              ThreadPoolExecutor(2) as workers):
+            serving = workers.submit(server.serve_forever)
+            try:
+                with store_access(wait=True):
+                    server.list_store_access = observe_access
+                    sending = workers.submit(post)
+                    sending.add_done_callback(lambda _: waits.set())
+                    self.assertTrue(waits.wait(TEST_HANG_GUARD_SECS))
+                    # A held send has the store here and needs the admission.
+                    self.assertTrue(server.send_holds.admission_lock.acquire(blocking=False))
+                    server.send_holds.admission_lock.release()
+                self.assertEqual(sending.result(TEST_HANG_GUARD_SECS), 202)
+                self.assertEqual(len(server.send_holds.open_saves()), 1)
+            finally:
+                self.assertTrue(server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                server.shutdown()
+                serving.result(timeout=TEST_HANG_GUARD_SECS)
+
+    def list_fixture_server(self) -> tuple[ReviewLinksTestServer, staff.StaffId, list_records.ListItem]:
+        """Return a List fixture server that does not serve yet, with one item in its private store."""
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-list-replay-"))).resolve()
         store = temporary / "fixture"
         store.mkdir()
@@ -5502,6 +5612,14 @@ class ServerStartupTests(unittest.TestCase):
         self.enterContext(contextlib.chdir(store))
         server = self.enterContext(ReviewLinksTestServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
         server.verified_tailscale_address = "127.0.0.1"
+        return server, keeper, item
+
+    def assert_list_fixture_hold_waits_for_a_studio_read(
+        self, action: Literal["replay", "undo", "send"], *, expire_hold: bool = False,
+        undo_error: Literal["none", "write", "sync"] = "none",
+    ) -> None:
+        server, keeper, item = self.list_fixture_server()
+        store = server.root
         port = server.server_port
         studio_started = threading.Event()
         replay_started = threading.Event()

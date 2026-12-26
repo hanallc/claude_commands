@@ -36,10 +36,14 @@ run_lifetimes: list[AbstractContextManager[Path]] = []
 _prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT
 
 
-def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
-    """Prepare the selected checkout's parent for private test folders."""
-    placement = (build_folders.TestRunPlacement.GATE if _copy_command_holds(checkout)
-                 else build_folders.TestRunPlacement.DIRECT)
+def prepare_test_runs_parent(checkout: Path, *, inside_copy: bool = True) -> PreparedTestRunsParent:
+    """Prepare the selected checkout's parent for private test folders.
+
+    A caller that cannot see if a copy run holds its copy sets `inside_copy` to False.
+    """
+    outside = _copy_command_holds(checkout) or (
+        not inside_copy and isinstance(build_folders.parse_form(checkout), build_folders.BuildCopy))
+    placement = build_folders.TestRunPlacement.GATE if outside else build_folders.TestRunPlacement.DIRECT
     parent = build_folders.test_runs_parent(checkout, placement=placement)
     build_folders.make_test_runs_parent(parent)
     with build_folders.test_run_publications(parent, build_folders.active_test_run_folder()):

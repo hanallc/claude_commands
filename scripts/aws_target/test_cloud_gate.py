@@ -47,9 +47,10 @@ from weakref import ReferenceType, ref
 
 from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_availability, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
-from scripts.aws_target.cloud_gate_test_support import FakeGateAws, FixtureArtifacts, fixture_deployment, fixture_request, fixture_result
+from scripts.aws_target.cloud_gate_test_support import (FakeGateAws, FixtureArtifacts, fixture_deployment, fixture_pack,
+                                                        fixture_request, fixture_result)
 from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, gate_spot_policy, read_settings
-from scripts.aws_target import gate_wait, launch_watch, machines
+from scripts.aws_target import gate_wait, launch_watch, machines, style_tools
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
@@ -990,6 +991,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         now = int(self.now)
         folder = self.root / 'compact'
         self.book.stage_gate_start(folder, self.settings, now)
+        _ = fixture_pack(folder)
         book = ledger.CostLedger(folder)
         assigned, _ = self.write_scaler_binding(aws_gate_assignment().assignment)
         for token in ('', 'prepared-token'):
@@ -1476,6 +1478,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.folder = self.root / 'attempt'
         self.folder.mkdir()
         _ = (self.folder / 'source.bundle').write_bytes(b'private bundle')
+        _ = fixture_pack(self.state)
         self.request = fixture_request(self.now)
         cloud_gate.save(self.folder / 'request.json', self.request)
         self.deployment = fixture_deployment()
@@ -1938,6 +1941,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     self.fake.commands.clear()
                     staging = self.root / ('staged-' + name)
                     self.book.stage_gate_start(staging, self.settings, int(self.now))
+                    _ = fixture_pack(staging)
                     book = ledger.CostLedger(staging)
                     request.update(placement_claim=name)
                     if name == 'named-upload':
@@ -2478,6 +2482,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 cloud_gate.save(folder / 'deployment.json', self.deployment)
                 directory = self.root / (event + '-ledger')
                 self.book.stage_gate_start(directory, self.settings, int(started))
+                _ = fixture_pack(directory)
                 book = ledger.CostLedger(directory)
                 controller = process_stop.GateController.register(cloud_gate_run.gate_unit(folder), 10, folder)
                 self.fake.log = 'starting'
@@ -2608,6 +2613,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             state.gate_reservations.extend(replace(booking, attempt=peer, at=now - 120) for peer in peers)
         folder = self.root / 'compact'
         self.book.stage_gate_start(folder, self.settings, now)
+        _ = fixture_pack(folder)
         worker.book = ledger.CostLedger(folder)
         journal_lock = folder / ledger.LAUNCH_JOURNAL_LOCK
         timeout = WATCHDOG_RESULT_TIMEOUT_SECS
@@ -2870,6 +2876,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         worker, _ = self.live_price_fixture()
         staging = self.root / 'staged'
         self.book.stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         worker.book = ledger.CostLedger(staging)
         expires = ledger.instant(self.request, 'expires')
 
@@ -2900,6 +2907,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     'No gate variant has a live Spot offer within the cap and available capacity')
                 staging = self.root / f'staged-{pin_off}'
                 self.book.stage_gate_start(staging, self.settings, int(self.now))
+                _ = fixture_pack(staging)
                 worker.book = ledger.CostLedger(staging)
                 close = worker.book.resolve_gate
                 calls = 0
@@ -3610,7 +3618,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 return self.fake(arguments, **options)
             key = arguments[arguments.index('--key') + 1]
             timeouts[key] = options['timeout']
-            if key.startswith('source/'):
+            if key.startswith('source/') and key.endswith('.pack'):
                 with file_lock.exclusive(lock_path, wait=False) as access:
                     self.assertIs(access, LockResult.BUSY)
                 timeout = cast(float, options['timeout'])
@@ -3703,6 +3711,111 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                  {'status': 'fallback', 'reason': 'The fixture stops after the upload'})
         self.assertEqual(order, ['first starts', 'first ends', 'second starts', 'second ends'])
 
+    def test_style_failure_wins_over_source_expiry(self) -> None:
+        self.current_files_fixture()
+        worker = self.pack_worker()
+        style_failed = threading.Event()
+        remaining_s = 60
+
+        def upload(_bucket: str, item: cloud_gate.Upload, _remaining_s: float) -> None:
+            if item.kind == 'cargo-style':
+                style_failed.set()
+                raise AwsUnavailable('style upload refused')
+
+        @contextmanager
+        def expire_in_lock_wait(_path: Path, _seconds: float) -> Generator[LockResult]:
+            nonlocal remaining_s
+            self.assertTrue(style_failed.wait(TEST_HANG_GUARD_SECS))
+            remaining_s = 0
+            yield LockResult.BUSY
+
+        with (mock.patch.object(worker, 'upload', side_effect=upload),
+              mock.patch.object(cloud_gate, 'exclusive_within', side_effect=expire_in_lock_wait),
+              self.assertRaisesRegex(AwsUnavailable, 'style upload refused')):
+            _ = worker.upload_current_files(self.folder, self.request, self.deployment, lambda: remaining_s)
+
+    def test_style_upload_does_not_start_without_launch_time(self) -> None:
+        self.current_files_fixture()
+        with self.assertRaisesRegex(AwsUnavailable, 'No launch time remains for the cargo-style upload'):
+            _ = self.pack_worker().upload_current_files(self.folder, self.request, self.deployment, lambda: 0)
+        self.assertFalse(any('source/attempt.style.tar.gz' in command for command in self.fake.commands))
+
+    def style_upload_outcomes(self, transport: Callable[..., subprocess.CompletedProcess[str]], *, estimate_s: int = 0
+                              ) -> dict[str, dict[str, object]]:
+        """Run one attempt for each launch form that uploads the cargo-style pack. The request ends after 1200 s."""
+        self.configure_gate('result_margin_s=60')
+        budget = gate_record.GateTimeLimit(2 * estimate_s, 2.0) if estimate_s else gate_record.NoGateTimeLimit('fixture')
+        outcomes: dict[str, dict[str, object]] = {}
+        for attempt, region in (('bundle', 'fixture-region'), ('assigned-bundle', 'fixture-region'), ('pack', 'us-east-2')):
+            if estimate_s and attempt == 'bundle':
+                # Without an assignment, the upload limit is the request expiry and does not use the estimate.
+                continue
+            if attempt == 'pack':
+                self.current_files_fixture()
+                folder, request = self.copy_source_upload_attempt(attempt)
+            else:
+                folder = self.root / attempt
+                folder.mkdir()
+                _ = (folder / 'source.bundle').write_bytes(b'private bundle')
+                request = {**self.request, 'attempt': attempt}
+                if attempt == 'assigned-bundle':
+                    request['placement_claim'] = attempt
+            request['expires'] = int(self.now) + 1200
+            cloud_gate.save(folder / 'request.json', request)
+            worker = cloud_gate.GateWorker(AwsCli('fixture', region, 30, execute=transport), self.book,
+                self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+            with (mock.patch.object(gate_record, 'read_time_limit', return_value=budget),
+                  mock.patch.object(cloud_gate, 'slow_module_seconds', return_value={})):
+                outcomes[attempt] = worker.execute(folder, request, self.deployment)
+        self.assertEqual(self.fake.launches, [])
+        return outcomes
+
+    def test_style_upload_gets_the_remaining_launch_time(self) -> None:
+        timeouts: dict[str, float] = {}
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments:
+                timeouts[arguments[arguments.index('--key') + 1]] = cast(float, options['timeout'])
+                return subprocess.CompletedProcess(arguments, 1, '', 'The fixture stops after the upload')
+            return self.fake(arguments, **options)
+
+        for attempt in self.style_upload_outcomes(transport):
+            with self.subTest(attempt=attempt):
+                self.assertAlmostEqual(timeouts[f'source/{attempt}.style.tar.gz'], 1200, places=3)
+                self.assertEqual(timeouts[f'requests/{attempt}.json'], 30)
+                self.assertEqual(timeouts[f'requests/{attempt}.guest.py'], 30)
+
+    def test_failed_style_upload_allows_fallback(self) -> None:
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments and arguments[arguments.index('--key') + 1].endswith('.style.tar.gz'):
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (SlowDown) when calling the PutObject operation: fixture')
+            return self.fake(arguments, **options)
+
+        for attempt, outcome in self.style_upload_outcomes(transport).items():
+            with self.subTest(attempt=attempt):
+                self.assertEqual(outcome['status'], 'fallback')
+                reason = ledger.text(outcome, 'reason')
+                self.assertIn('cargo-style', reason)
+                self.assertEqual(cloud_gate.launch_error_code(reason), 'SlowDown')
+
+    def test_late_style_upload_allows_fallback(self) -> None:
+        upload_s = 20
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments and arguments[arguments.index('--key') + 1].endswith('.style.tar.gz'):
+                timeout = cast(float, options['timeout'])
+                self.advance(min(upload_s, timeout))
+                if timeout < upload_s:
+                    raise subprocess.TimeoutExpired('fixture upload', timeout)
+            return self.fake(arguments, **options)
+
+        # The estimate and the reserve of 90 s leave 10 s for the upload.
+        for attempt, outcome in self.style_upload_outcomes(transport, estimate_s=1100).items():
+            with self.subTest(attempt=attempt):
+                self.assertEqual(outcome['status'], 'fallback')
+                self.assertRegex(ledger.text(outcome, 'reason'), 'timed out after .* seconds .*cargo-style')
+
     def test_small_inputs_upload_in_parallel_while_the_source_pack_lock_is_held(self) -> None:
         self.current_files_fixture()
         lock_path = self.root / 'build-targets' / cloud_gate.GATE_SOURCE_UPLOAD_LOCK
@@ -3720,8 +3833,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 request.update(expires=start + lifetime, retry_launch={'variant': 0, 'variants': [
                     dict(region='us-east-2', instance_type='m7a.8xlarge', subnet_id='fixture-a', zone='a')]})
                 cloud_gate.save(folder / 'request.json', request)
-                inputs_ready = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
-                inputs_released = threading.Barrier(3, timeout=TEST_HANG_GUARD_SECS)
+                inputs_ready = threading.Barrier(3, timeout=TEST_HANG_GUARD_SECS)
+                inputs_released = threading.Barrier(4, timeout=TEST_HANG_GUARD_SECS)
                 input_threads: set[int] = set()
                 keys: list[str] = []
                 waits: list[float] = []
@@ -3737,7 +3850,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     if 'put-object' in arguments:
                         key = arguments[arguments.index('--key') + 1]
                         keys.append(key)
-                        if key.startswith('requests/'):
+                        if key.startswith('requests/') or key == f'source/{attempt}.style.tar.gz':
                             input_threads.add(threading.get_ident())
                             _ = inputs_ready.wait()
                     return self.fake(arguments, **options)
@@ -3769,7 +3882,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 wait_for_lock.assert_called_once_with(lock_path, elapsed)
                 self.assertEqual(len(waits), 1)
                 self.assertEqual(self.now, start + elapsed)
-                self.assertCountEqual(keys, [f'requests/{attempt}.json', f'requests/{attempt}.guest.py'])
+                self.assertCountEqual(keys, [f'requests/{attempt}.json', f'requests/{attempt}.guest.py',
+                                             f'source/{attempt}.style.tar.gz'])
                 if lifetime == elapsed:
                     self.assertEqual(outcome, {'status': 'fallback',
                         'reason': 'The gate request expired before the source pack upload'})
@@ -4068,6 +4182,60 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         read, = (i for i, call in enumerate(self.fake.commands) if 'describe-spot-price-history' in call)
         self.assertLess(pack, read)
 
+    def check_style_upload(self, region: str) -> None:
+        commit = 'b' * 40
+        self.request['style_commits'] = {'style': commit}
+        pack = style_tools.path(self.state, commit)
+        _ = pack.write_bytes(b'fixture style pack')
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 30, execute=self.fake), self.book,
+            self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
+        key = 'source/attempt.style.tar.gz'
+        self.assertTrue(any('put-object' in args and key in args for args in self.fake.commands))
+        boot = unpack_boot_script(ledger.text(self.fake.launches[0], 'UserData'))[1]
+        self.assertIn(key, boot)
+        self.assertIn(sha256(pack.read_bytes()).hexdigest(), boot)
+        self.assertIn('nix-store --import', boot)
+        self.assertNotIn('PATH="$box_dir/style:', boot)
+
+    def test_clone_style_upload(self) -> None:
+        self.check_style_upload('fixture-region')
+
+    def test_pack_style_upload(self) -> None:
+        self.current_files_fixture()
+        self.check_style_upload('us-east-2')
+
+    def test_missing_style_pack_stops_launch(self) -> None:
+        style_tools.path(self.state, 'b' * 40).unlink()
+        with mock.patch.object(style_tools, 'pack', side_effect=AssertionError('build after admission')):
+            outcome = self.pack_worker().execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['status'], gate_dispatch.RUN_WORD_REFUSED)
+        self.assertIn('Missing cargo-style pack', str(outcome))
+        self.assertFalse(self.fake.launches)
+
+    def test_missing_style_pin_stops_launch(self) -> None:
+        del self.request['style_commits']
+        outcome = self.execute()
+        self.assertEqual(outcome['status'], gate_dispatch.RUN_WORD_REFUSED)
+        self.assertIn('style_commits', str(outcome))
+        self.assertFalse(self.fake.launches)
+
+    def test_style_boot_failures_end_the_run(self) -> None:
+        for cause in ('download', 'sha256', 'unpack', 'setup', 'import'):
+            with self.subTest(cause=cause):
+                folder = self.root / cause
+                folder.mkdir()
+                request = {**self.request, 'attempt': cause, 'source_key': ''}
+                cloud_gate.save(folder / 'request.json', request)
+                fake = FakeGateAws()
+                fake.has_result = False
+                reason = f'The box failed at stage cargo-style {cause} failed (exit 1)'
+                fake.boot_error = reason
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=fake), self.book,
+                    self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+                self.assertEqual(worker.execute(folder, request, self.deployment),
+                                 {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+
     def test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region(self) -> None:
         self.fake.spot_history['us-west-2'] = [
             dict(InstanceType=size, AvailabilityZone=zone, SpotPrice='.3',
@@ -4097,7 +4265,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         self.assertEqual(worker.box_region, 'us-west-2')
         key = 'source/attempt.pack'
-        self.assertEqual(uploads, {key: contents, 'requests/attempt.json': (self.folder / 'request.json').read_bytes(),
+        self.assertEqual(uploads, {key: contents, 'source/attempt.style.tar.gz': b'fixture style pack',
+                                   'requests/attempt.json': (self.folder / 'request.json').read_bytes(),
                                    'requests/attempt.guest.py': gate_box.GUEST.encode()})
         expected = s3_presign.presign('GET', 'fixture-bucket.s3.us-east-2.amazonaws.com', key, 'us-east-2',
             s3_presign.SigningKey('fixture-access', 'fixture-secret', 'fixture-token'),
@@ -4146,6 +4315,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     self.assertEqual(row['exit_code'], 100 if attempt == 'failed-log' else 0)
                 self.assertTrue(fake.terminated)
                 self.assertTrue(any(gate_source.cargo_key(task) in args for args in fake.commands))
+                self.assertNotIn('.style.tar.gz', unpack_boot_script(ledger.text(fake.launches[0], 'UserData'))[1])
                 self.assertIn(gate_source.cargo_key(task), unpack_boot_script(ledger.text(fake.launches[0], 'UserData'))[1])
                 self.assertIsInstance(next(row.state for row in self.book.read_snapshot().gate_reservations
                                            if row.attempt == attempt), ledger.GateTerminated)
@@ -5021,7 +5191,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         _ = path.write_text(json.dumps(dict(claim_id=claim, episode='episode', attempt=claim,
                             submitting_session='', pid=os.getpid(), proc_start='other', what='Cargo test',
                             worktree=str(self.root), since='2026-12-21T00:00:00+00:00', repo_name='cargo-liner',
-                            repo_key='cargo-liner', slot=1, remote_host='cargo-aws', instance_generation='source',
+                            repo_key='cargo-liner', remote_host='cargo-aws', instance_generation='source',
                             gpu_region='', gpu_region_pin='', cleanup_pending=True)))
                         with claim_state.locked(paths.lock):
                             self.assertEqual(gpu_trial_records.live_gpu_claims(paths), ())
@@ -5389,6 +5559,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.record_running_gate('cleanup', 'm7a.8xlarge', region)
         staging = self.root / 'staged-cleanup'
         self.book.stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         book = ledger.CostLedger(staging)
         worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake),
             book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
@@ -5521,6 +5692,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         cloud_gate.save(self.folder / 'request.json', self.request)
         staging = self.root / 'compact-cleanup'
         self.book.stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         book = ledger.CostLedger(staging)
         api = AwsCli('fixture', region, 1, execute=self.fake)
         sidecar = self.folder / 'sidecar'
@@ -5577,6 +5749,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.record_running_gate('other', 'm7a.8xlarge', region)
         staging = self.root / 'compact-cleanup'
         self.book.stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         book = ledger.CostLedger(staging)
         api = AwsCli('fixture', region, 1, execute=self.fake)
         sidecar = self.folder / 'sidecar'
@@ -6638,6 +6811,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.costs({'daily_limit_usd': '0.50'})
         staging = self.root / ('final' if final_check else 'initial')
         ledger.CostLedger(self.state).stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         self.book = ledger.CostLedger(staging)
         attempt = ledger.text(self.request, 'attempt')
         self.request['placement_claim'] = attempt
@@ -6716,6 +6890,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_upload_decline_releases_stack_lock_during_compact_settlement_retries(self) -> None:
         staging = self.root / 'staged'
         self.book.stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         self.book = ledger.CostLedger(staging)
         cloud_gate.save(staging / 'gate-deployment.json', self.deployment)
         self.request['source_form'] = gate_source.SOURCE_FORM
@@ -6827,7 +7002,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(call.ended_at - call.started_at == .125 for call in recorded))
         operations = [call.operation for call in recorded]
         selected = [name for name in operations if name in ('put-object', 'export-credentials', 'run-instances')]
-        self.assertEqual(selected, ['put-object', 'put-object', 'put-object', 'export-credentials',
+        self.assertEqual(selected, ['put-object', 'put-object', 'put-object', 'put-object', 'export-credentials',
                                     'run-instances', 'run-instances'])
         normal_rows = self.book.launches()
         self.assertEqual([row['result'] for row in normal_rows], ['refused', 'launched', 'finished'])
@@ -6855,6 +7030,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         if assigned:
             staging = self.root / 'staged'
             self.book.stage_gate_start(staging, self.settings, int(self.now))
+            _ = fixture_pack(staging)
             book = ledger.CostLedger(staging)
             folder = staging / self.folder.name
             folder.mkdir()
@@ -6863,7 +7039,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             _ = (folder / 'source.bundle').write_bytes(b'private bundle')
         self.fake = FakeGateAws()
         self.fake.result = self.result()
-        barrier = threading.Barrier(3, timeout=TEST_HANG_GUARD_SECS)
+        barrier = threading.Barrier(4, timeout=TEST_HANG_GUARD_SECS)
         writers: set[int] = set()
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -6877,10 +7053,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
         self.assertEqual(worker.execute(folder, request, self.deployment)['status'], 'complete')
         self.assertNotIn('uploads_pending', cloud_gate.read(folder / 'launch.json'))
-        self.assertEqual(len(writers), 3)
+        self.assertEqual(len(writers), 4)
         keys = [command[command.index('--key') + 1] for command in self.fake.commands if 'put-object' in command]
         attempt = ledger.text(self.request, 'attempt')
-        self.assertCountEqual(keys, [ledger.text(self.request, 'source_key'), f'requests/{attempt}.json',
+        self.assertCountEqual(keys, [ledger.text(self.request, 'source_key'), f'source/{attempt}.style.tar.gz', f'requests/{attempt}.json',
                                      f'requests/{attempt}.guest.py'])
 
     def test_launch_rows_record_the_attempt_start_before_the_first_aws_call(self) -> None:
@@ -6988,7 +7164,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         # The worker checks the booking before and after upload. Each check takes one lock.
-        self.assertEqual(at_upload, [2, 2, 2])
+        self.assertEqual(at_upload, [2, 2, 2, 2])
         self.assertEqual(at_launch, [(3, 2, 1)])
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
@@ -7039,6 +7215,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_uncertain_launch_keeps_reservation_before_local_fallback(self) -> None:
         staging = self.root / 'staged'
         self.book.stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         self.book = ledger.CostLedger(staging)
         self.fake.launch_timeouts = 1
         self.assertEqual(self.execute()['status'], 'fallback')
@@ -7167,6 +7344,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.fake.refusals = ['An error occurred (UnauthorizedOperation) when calling the RunInstances operation: fixture']
         staging = self.root / 'staged'
         self.book.stage_gate_start(staging, self.settings, int(self.now))
+        _ = fixture_pack(staging)
         self.book = ledger.CostLedger(staging)
 
         self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
@@ -9400,6 +9578,7 @@ print('200', end='')
         override_fixture_settings(self.root / 'cloud_gate.conf',
             'credential_file=~/.config/aws-build/credentials\n')
         self.repo = self.root / 'repo'
+        _ = fixture_pack(self.state, repo=self.repo)
         folder = self.repo / 'scripts/fixture'
         folder.mkdir(parents=True)
         for name in ('test_one.py', 'test_two.py'):
@@ -10687,6 +10866,12 @@ print('200', end='')
         self.assertFalse((pending / 'request.json').exists())
         self.assertFalse((pending / 'launch.json').exists())
 
+    def test_missing_style_pin_refuses_the_request(self) -> None:
+        (self.repo / 'config/style_reader.conf').unlink()
+        _ = commit_repository(self.repo, 'Remove the pin')
+        with self.assertRaisesRegex(cloud_gate_run.GateRequestRefused, style_tools.KEY):
+            _ = cloud_gate_run.prepare_request(self.repo, self.root / 'attempt', gate.SuiteMode.GATE, 1800)
+
     def test_main_commit_needs_no_bundle(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf',
             'clone_url=https://example.invalid/fixture-source.git\n')
@@ -11613,6 +11798,7 @@ print('200', end='')
                 folder = self.root / case
                 directory = self.root / ('cost-' + case)
                 directory.mkdir()
+                _ = fixture_pack(directory)
                 book = ledger.CostLedger(directory)
                 now = int(time.time())
                 book.record_inventory(ledger.ResourceInventory(now, (), 'fixture', builder_removed=True))
@@ -12863,9 +13049,11 @@ print('200', end='')
         checkout_account = self.settings.read_text()
         numeric_settings(self.settings, {'daily_limit_usd': '.01'})
         checkout = self.repo / 'config'
-        checkout.mkdir()
+        checkout.mkdir(exist_ok=True)
         for source in self.root.glob('*.conf'):
             _ = (checkout / source.name).write_bytes(source.read_bytes())
+        # The checkout now selects the copied pin instead of the original fixture pin.
+        _ = fixture_pack(self.state, conf.read(checkout / 'style_reader.conf').text(style_tools.KEY))
         for missing_minimum in (True, False):
             with self.subTest(missing_minimum=missing_minimum):
                 contents = checkout_account

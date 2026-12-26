@@ -106,6 +106,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and schema.__name__ == "MachinePermission" and record.get("pinned") == {"kind": "NoRun"}):
         # A permission that pinned no waiting run keeps the state format from before the pinned field.
         del record["pinned"]
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire"
+            and schema.__name__ == "MachinePermission" and record.get("without_place") == []):
+        # A permission that applies to each run keeps the state format from before List 6427.
+        del record["without_place"]
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if writing and record.get("aws_only") == NO_PIN_RECORD:
@@ -219,6 +223,8 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
                 identity = ended_step_facts(record.get("identity", {"kind": "HoldPredatesStepFacts"}))
                 record = {**record, "identity": identity, "lifetime": lifetime}
         elif schema.__name__ == "RunningStep":
+            if writing and record.get("trace_id") == "":
+                del record["trace_id"]
             if writing and isinstance(guest := record.get("confirmed_guest"), dict):
                 # Keep the confirmation and count fields for older readers.
                 fields = cast(dict[str, object], guest)

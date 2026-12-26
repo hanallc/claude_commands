@@ -18,7 +18,7 @@ Use `/showrunner:units` for unit status and `/showrunner:style_report` for style
   - Revealed by: Phase 26 (showrunner disposition next, 2026-10-20)
 
 - [ ] **A trait method finding inside a test module that reads its parent with `use super::*` follows its method instead of waiting for a person**
-  - Target: scripts/style/style_ledger.py (trait import reader, `_trait_import_path`)
+  - Target: `crates/cargo-style` in cargo-liner (the trait identity proof of the `follow` operation)
   - Why needed: three cargo-liner rows (`impl Subscriber for GitStatusTrace` inside checkout.rs `mod tests`, which has `use super::*`) stay "trait identity uncertain" after phase 34, because a block glob can bind the trait name. Resolving the glob from the parent module's proved items and imports would let them follow.
   - Completion condition: a dry-run follow on a copy of cargo-liner's ledger shows those three rows in place; a glob whose parent cannot be fully read still keeps the row.
   - Revealed by: Phase 34 (showrunner disposition next, 2026-10-20)

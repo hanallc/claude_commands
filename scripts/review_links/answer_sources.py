@@ -29,7 +29,7 @@ from scripts.production.list_exchange import (
     QuestionRecord, QuestionSlot, ReplyOrigin, TaggedReply, UnboundExchange, ReplyWithoutEvent,
 )
 from scripts.review_links import (
-    image_store, new_item_dialog, question_path, question_record,
+    image_store, new_item_dialog, pasted_image, question_path, question_record,
     review_events, review_items, review_submissions,
 )
 from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
@@ -1966,6 +1966,7 @@ class NoExchangeFiling(StrEnum):
     UNRESOLVED_QUESTION = "The question has no verified List destination."
 
 
+@the_list.start_notices_after_locks()
 def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges, *,
                 question_filing: the_list.QuestionFiling = the_list.QuestionFiling.LIVE,
                 submission_question: list_records.NativeQuestionItem | list_records.NoQuestionItem = list_records.NoQuestionItem.ORDINARY
@@ -2013,7 +2014,8 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             owner = staff.StaffId(actor) if not isinstance(actor, RecordedAnswerer) else staff.StaffId("")
         if not first.question.strip():
             raise list_records.ListError("The source question has no text.")
-        title = first.source_title or review_submissions.submission_title(first.question)
+        title = first.source_title or review_submissions.submission_title(
+            pasted_image.without_images(first.question).strip() or "Question about a picture")
         if submission_question is list_records.NoQuestionItem.ORDINARY:
             submission_question = first.question_origin
         try:

@@ -24,6 +24,8 @@ GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_clea
 Kind = Literal[BaseKind, TestKind]
 STAFF_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session", *TEST_KINDS)
 UnitType = Literal["direct", "merge", "style"]
+
+type NativeFamily = Literal["claude", "codex"]
 UNIT_TYPES: tuple[UnitType, ...] = ("direct", "merge", "style")
 _STAFF_ID = re.compile(r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|s[a-z0-9]{11})")
 _staff_reads: ContextVar[dict[Path, str] | None] = ContextVar("retained_staff_reads", default=None)

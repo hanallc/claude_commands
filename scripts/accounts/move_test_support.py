@@ -16,7 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Self, cast, override
 from unittest.mock import patch
-from scripts.accounts import moves, refusal_watch
+from scripts.accounts import move_faults, moves, refusal_watch
 from scripts.agents import restart, stop_resume
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.herdr import herdr, pane_reader, worker_panes
@@ -216,6 +216,8 @@ class MoveWorld(ExitStack):
         _ = self.enter_context(patch.object(stop_resume, "_signal_process", side_effect=self.signal))
         _ = self.enter_context(patch.object(stop_resume, "_resume_move", side_effect=self._resume))
         _ = self.enter_context(patch.object(stop_resume, "_send_move_push"))
+        _ = self.enter_context(patch.object(move_faults, "send", return_value=True))
+        _ = self.enter_context(patch.object(move_faults, "receiver", return_value=""))
         _ = self.enter_context(patch.object(pane_record, "read_strict", return_value={}))
         _ = self.enter_context(patch.object(staff, "local_snapshot", side_effect=self._staff))
         _ = self.enter_context(patch.object(staff, "snapshot", side_effect=self._staff))
@@ -284,6 +286,17 @@ class MoveWorld(ExitStack):
                 stamp = int(WorldTime.at.timestamp() * 1000)
                 record.update(updatedAt=stamp, statusUpdatedAt=stamp)
                 _ = path.write_text(json.dumps(record))
+
+    def read_processes(self, target: str) -> None:
+        """Take the processes from the registry records, after another process moved sessions to this account."""
+        live = {cast(str, record["sessionId"]): cast(int, record["pid"]) for record in (
+            cast(dict[str, object], json.loads(path.read_text())) for path in (self.home / "sessions").glob("*.json"))}
+        for session in self.sessions.values():
+            pid = live.get(session.session_id, 0)
+            if pid and pid != session.pid:
+                session.account, session.launched = target, WorldTime.at
+                self._next_pid = max(self._next_pid, pid)
+            session.pid = pid
 
     def advance(self, seconds: float) -> None:
         WorldTime.at += timedelta(seconds=seconds)

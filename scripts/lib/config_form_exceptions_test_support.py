@@ -110,11 +110,11 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     *(
         ReaderException(path, (file.rsplit("/", 1)[-1],), f"Read {file} as data.", ExceptionLifetime.PERMANENT)
         for path, file in (
+            ("scripts/disks/cleanup_old_folders.py", "config/rust_roots.txt"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
             ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
             ("scripts/lib/names.py", "config/names.toml"),
-            ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
             ("scripts/orphans/orphans.py", "config/orphans_expected.json"),
         )
@@ -341,10 +341,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/production/merge_group_record.py", "_DONE_LIMIT",
         "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
-    ),
-    InternalLiteral(
-        "scripts/review_links/capture_profile.py", "MEMORY_FREE_BYTES",
-        "Leave memory for the 12 MB Firefox profiles of the pictures that run at the same time.",
     ),
     InternalLiteral(
         "scripts/review_links/form_nonce.py", "NONCE_BYTES",

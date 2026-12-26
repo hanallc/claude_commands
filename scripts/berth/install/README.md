@@ -52,7 +52,7 @@ A plain, a kept (`--keep-work`) and an abandoned release all count.
 The hook records the content of a released path, so a `touch` or a `chmod` that Git does not record makes no claim.
 The first check of a Codex session has no recorded content, so there the change time decides.
 For each overlap, the hook records no claim and no order, and it does not stop the worker. It names the paths and the holders, and the next command checks these paths again.
-`berth.foreign_held_files` names the changed files that another unit protects now. The hook checks each of them again until one check is clear, also after an earlier command checked it.
+`berth.foreign_held_files` names the changed files that other work protects now. The hook checks each of them again until one check is clear, also after an earlier command checked it.
 A file that leaves the list and comes back gets a new check.
 The hook ends its steps after 25 seconds, before Codex ends it. It clears its record of the checked paths, so the next command checks each path again.
 This clear has a limit of 2 seconds. When this clear does not end or fails, the hook does not start it again. Its text says that the next command can skip a file. A failed write of the record after the check gives the same text.
@@ -86,7 +86,7 @@ The command builds `cargo-berth`, installs it in
 publication fails.
 
 As its last step, the command runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` (5 tests), from the checkout root.
-The check gets its own test folder in `/tmp`, so the command also works in a detached run and in an agent session.
+The check gets its own test folder in `/tmp/claude` and removes it at the end, so the command also works in a detached run and in an agent session.
 The output shows each failed test.
 A failed check makes the command exit 1. The new engine stays installed.
 ## Registration

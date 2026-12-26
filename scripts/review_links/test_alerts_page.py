@@ -94,6 +94,21 @@ class AlertsPageTests(unittest.TestCase):
         self.assertEqual(body.count('class="chip"'), 2)
         self.assertEqual(body.count("<table class=\"alerts\">"), len(registry.SECTIONS))
 
+    def test_the_index_and_the_details_show_groups_and_alerts_from_a_to_z(self) -> None:
+        alert = next(iter(registry.alerts()))
+        titles = ("Other", "zone 10", "disk", "Zone 2", "AWS")
+        names = ("queue 10", "Queue 9", "alarm", "Zeta")
+        groups = tuple(registry.Section(title, tuple(replace(alert, number=100 * place + part, name=name)
+                                                     for part, name in enumerate(names)))
+                       for place, title in enumerate(titles))
+        with patch.object(registry, "SECTIONS", groups):
+            body = alerts_page.render(5_000.0).decode()
+        shown = ["AWS", "disk", "Other", "Zone 2", "zone 10"]
+        self.assertEqual(re.findall(r'data-section-link>([^<]+)</a>', body), shown)
+        self.assertEqual(re.findall(r'<span class="title">([^<]+)</span>', body), shown)
+        self.assertEqual(re.findall(r'<i class="pad"></i>([^<]+)</span>', body),
+                         ["alarm", "Queue 9", "queue 10", "Zeta"] * len(shown))
+
     def test_an_ended_record_shows_the_row_as_working(self) -> None:
         active.record(21, SPEND)
         body = alerts_page.render(10_000.0).decode()
@@ -207,6 +222,9 @@ class AlertsPageTests(unittest.TestCase):
             self.assertIn('data-receiver-name>sdlc</span>', self.row(body, 42))
             self.assertIn('data-no-holder>No duty holder</span>', self.row(body, 42))
             self.assertIn('data-duty="unrouted-alerts"', self.row(body, 42))
+            self.assertIn('data-duty="missing-agent-questions"', self.row(body, 42),
+                          "Alert 42 does not name the missing-agent-questions holder.")
+            self.assertIn('<div class="receiver-line">No session: <button', self.row(body, 42))
             self.assertNotIn("data-receiver=", self.row(body, 22))
             self.assertEqual(re.findall(r'data-recipient="([^"]+)"', body), ["builds", "sdlc", "bob", "archive"])
             _ = write_config_fixture(self.root / "config" / "aws_target.conf", "notification_recipient=aws-cost-changes\n")
@@ -243,10 +261,12 @@ class AlertsPageTests(unittest.TestCase):
             ((staff.Duty.BUILD_FOLDER_SWEEP_ALERTS,), (63,)), ((staff.Duty.AWS_GATE_FAULTS,), (68,)),
             ((staff.Duty.AWS_NOTICES,), (21, 69, 70, 73, 74, 77)), ((staff.Duty.AWS_COST_CHANGES,), (24, 25, 26)),
             ((staff.Duty.QUOTA_NOTICES,), (33,)), ((staff.Duty.SHOWRUNNER_FAULTS,), (36,)),
-            ((staff.Duty.ACCOUNT_FAULTS,), (75,)), ((staff.Duty.UNROUTED_ALERTS,), (42, 71)),
+            ((staff.Duty.ACCOUNT_FAULTS,), (75,)), ((staff.Duty.UNROUTED_ALERTS,), (71,)),
+            ((staff.Duty.UNROUTED_ALERTS, staff.Duty.MISSING_AGENT_QUESTIONS), (42,)),
             ((staff.Duty.BACKUP_ALERTS,), (43,)), ((staff.Duty.PROMPT_LEDGER_ALERTS,), (44,)),
             ((staff.Duty.SETTINGS_KEY_NOTICES,), (45,)), ((staff.Duty.CHANGE_RECORD_ALERTS,), (72,)),
             ((staff.Duty.VAULT_SAVE_ALERTS,), (78,)), ((staff.Duty.SAVE_FAULTS,), (79,)),
+            ((staff.Duty.MOVE_FAULTS,), (82,)),
         ) for number in numbers}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
@@ -411,9 +431,8 @@ class AlertsPageTests(unittest.TestCase):
   q('[data-filter="red"]').click();
   check(shownRows().length===all('tr[data-state]').length && !q('#alerts-disk').open && q('#alerts-aws').open,
    'restore the rows and the open sections');
-  q('#alerts-aws th[data-sort="name"] .sort').click();
   const names=all('#alerts-aws tr[data-state]').map(row=>row.dataset.sortName);
-  check(JSON.stringify(names)===JSON.stringify([...names].sort((a,b)=>a.localeCompare(b))),'sort by name');
+  check(JSON.stringify(names)===JSON.stringify([...names].sort()),'sort by name from the start');
   check(all('th[data-sort="name"]').every(head=>head.getAttribute('aria-sort')==='ascending'),'mark the sorted head');
   q('#alerts-aws th[data-sort="name"] .sort').click();
   check(q('#alerts-aws th[data-sort="name"]').getAttribute('aria-sort')==='descending','reverse the sort');

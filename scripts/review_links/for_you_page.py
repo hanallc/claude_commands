@@ -17,7 +17,7 @@ from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
-from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, review_items, staff_names, unapplied_saves
+from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, pasted_image, review_items, staff_names, unapplied_saves
 from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
@@ -130,16 +130,19 @@ def _refusal_body(text: str) -> LegacyRefusal:
     def prose(part: str) -> str:
         return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
 
+    def question(part: str) -> str:
+        return pasted_image.render_words(part, lambda words: page_frame.render_code_blocks(words, prose))
+
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     content: list[str] = []
     detail = ""
     if (refused := update_registration.refused_command_text(text, refusal=True)) is not None:
         if refused.before.strip():
-            content.append(page_frame.render_code_blocks(refused.before, prose))
+            content.append(question(refused.before))
         detail = page_frame.refused_command_detail(refused.command, tool=refused.tool)
         text = refused.after
     if text.strip():
-        content.append(page_frame.render_code_blocks(text, prose))
+        content.append(question(text))
     return LegacyRefusal('<div class="for-you-question">' + "".join(content) + '</div>', detail)
 
 
@@ -614,10 +617,16 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
-// The server answers after the save and before the send. Report only a send that fails.
-async function followGoDelivery(path,data,check,notice,itemName,buttonName){
+// A request for the result of a send reads no answers.
+function goStatusBody(data){
  const body=new URLSearchParams(data);
  body.set('delivery-mode','status');
+ body.delete('answer_read');
+ return body;
+}
+// The server answers after the save and before the send. Report only a send that fails.
+async function followGoDelivery(path,data,check,notice,itemName,buttonName){
+ const body=goStatusBody(data);
  body.set('delivery',check);
  try{
   let result;
@@ -654,7 +663,7 @@ async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,on
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,enabled=true}){
+function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,seconds,changed,savedGo,readShown,enabled=true}){
  if(!enabled) return {section,count:()=>0,show:()=>0,ask(){},askEnded(){},placeSaved(){}};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
@@ -703,7 +712,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
  function drawSaved(rows){
   const kept=new Set();
   rows.forEach(([card,press],index)=>{
-   const key=card.dataset.action,version=card.dataset.cardRevision+' '+press.action;
+   const key=card.dataset.action,version=card.dataset.cardRevision+' '+savedAnswerText(press);
    let saved=savedCopies.get(key);
    if(saved?.version!==version){
     saved?.copy.remove();
@@ -961,6 +970,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    target.textContent=message+' ('+data.get('id')+')';
    target.hidden=false;
   };
+  const endRead=card.dataset.listKey ? readShown(data,card.dataset.listKey) : undefined;
   const result=await sendGoAnswer(form.action,data,()=>{
    card.querySelector('[data-go-failure]')?.remove();
    pending.add(key);
@@ -975,9 +985,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
   },(message,failed)=>{
    report(notice,failed ? message+' The server sends it again until it arrives.' : message);
    // An answer that did not apply has no delivery.
-   const body=new URLSearchParams(data);
-   body.set('delivery-mode','status');
-   undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body};
+   undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body:goStatusBody(data)};
    drawCards();
   },card.querySelector('h2').textContent,form.querySelector('button').textContent);
   pending.delete(key);
@@ -985,6 +993,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
    cleared.add(key);
    if(card.dataset.listKey) savedGo(card.dataset.listKey,result);
   }
+  endRead?.(result,Boolean(result) && result.applied!==false);
   drawCards();
   if(result) void refresh();
  }

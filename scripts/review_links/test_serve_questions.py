@@ -1529,6 +1529,25 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(reopened.sequence_unlinks(), {})
         self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
 
+    def test_sequence_unlink_during_the_undo_write_of_the_same_unlink_still_applies(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds.remove=60\n")
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        after = list_records.ItemDependency(target.number, the_list.AFTER_CONDITION)
+        _ = the_list.update(keeper.id, source.id, {"blocked_by": (after,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, state), (202, "held"), first)
+            status, state, second = self.press_during_undo_write(
+                str(first["hold"]), partial(self.post_sequence_hold, keeper.id, target, target.number))
+            self.assertEqual((status, state), (202, "held"), second)
+            endpoint = f"{send_hold.HOLD_PATH}/{second['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, result = self.held_result(endpoint)
+            self.assertEqual(status, 200, result)
+        self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), ())
+
     def test_sequence_unlink_joins_when_a_card_shows_an_extra_related_link(self) -> None:
         keeper, before = self.list_keeper_item("Complete the first item")
         _, after = self.list_keeper_item("Open the second item")
@@ -1603,7 +1622,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 endpoint = f"{send_hold.HOLD_PATH}/{reply['hold']}"
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
-                self.assertIn(f'data-sequence-number="{target.number}" hidden="hidden"'.encode(), detail(source))
+                held_card = f'data-sequence-number="{target.number}" data-state="{target.state.value}" hidden="hidden"'
+                self.assertIn(held_card.encode(), detail(source))
                 self.assertNotIn(str(unrelated["hold"]).encode(), detail(source))
             finally:
                 finish.set()

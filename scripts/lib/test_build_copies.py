@@ -1005,6 +1005,7 @@ class BuildCopiesTests(unittest.TestCase):
                 self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
+        _ = self.git(self.source, "update-ref", "refs/remotes/origin/main", self.base)
         with self.take_queue_copy() as copy:
             path = copy.path
         for sibling in ("other", "resources"):
@@ -1175,9 +1176,9 @@ class BuildCopiesTests(unittest.TestCase):
         present = self.leftover(build / "hana/queue/present", lease={"unit": "", "pid": os.getpid()}, folder=True)
         other = self.leftover(build / "hana/other/runfix", lease=None)
         named = self.leftover(build / "hana/queue/named", lease={"unit": "spare", "pid": os.getpid()})
-        for path, reason in ((held, "kept: .*lock is held"),
-                             (live, "kept: .*does not prove that the test run process has ended"),
-                             (present, "kept: .*the folder exists"),
+        for path, reason in ((held, "kept .*lock is held"),
+                             (live, "kept .*does not prove that the test run process has ended"),
+                             (present, "kept .*the folder exists"),
                              (other, "belongs to unit 'other'"),
                              (named, "the lease names unit 'spare', but the path names 'queue'"),
                              (self.root / "elsewhere/queue/runfix", "expected a numbered copy, a named folder pair")):
@@ -1812,7 +1813,7 @@ with folders.temporary_build_folder(request) as path:
             _ = self.git(self.source, "clone", "--", str(self.source), str(source))
         with mock.patch.object(session_folder, "caller_folder", return_value=None):
             clone = copies.clone(source, task="gate:borrowed")
-        self.assertEqual(clone.parent, copy_record.build_root())
+        self.assertEqual(clone.parent.name, copies.UNOWNED_CLONE_UNIT)
         self.assertIn(str(clone), scratch.holds())
         with self.assertRaisesRegex(build_copies.BuildFolderInUse, "still uses its git objects"), (
                 build_copies.claim_unused_build_folder(copy.path)):

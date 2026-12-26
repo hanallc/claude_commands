@@ -9,6 +9,7 @@ from scripts.production.staff_test_support import (
     fixture_runtime_id, isolated_staff_file, unit_membership, recorded_showrunner,
 )
 from scripts.production import staff
+import io
 import json
 import os
 import shlex
@@ -19,6 +20,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
+from contextlib import redirect_stdout
 from dataclasses import replace
 from unittest import mock
 from pathlib import Path
@@ -27,10 +29,10 @@ from zoneinfo import ZoneInfo
 from scripts.build_queue import admission_client, admission_protocol, admission_records, ci_cargo_front, placement
 from scripts.copies import copies
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
-from scripts.production import delivery_store, merge_bisect, merge_checkpoint
+from scripts.production import delivery_store, land_queue, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
-from scripts.worktree import finished_worktrees, worktrees
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 from scripts.lib import build_folders_test_support, finished_output, removal_guard
@@ -455,13 +457,14 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         _ = self.git("commit", "--allow-empty", "-m", "Publish the tested checkpoint",
                      "-m", "Change-Review: none — fixture publication", cwd=self.promote)
         tip = self.git("rev-parse", "HEAD", cwd=self.promote)
+        old_main = self.git("rev-parse", "main", cwd=self.origin)
         production = production_doc.ProductionDocument(
             self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
         with (mock.patch.dict(os.environ, self.env, clear=True),
-              mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
+              mock.patch.object(output_sweep_request, "submit_merged_worktree_sweep") as submit):
             self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
-        submit.assert_called_once_with(self.promote)
+        submit.assert_called_once_with(self.promote, output_sweep_request.MergedCommits(old_main, tip))
 
     def test_a_queued_row_must_name_its_list_item_before_the_claim(self) -> None:
         fixture_list_items(self.env, 2467)
@@ -1027,6 +1030,62 @@ class MergeCheckpointTests(CheckpointMergeFixture):
             line, "test", "example", "")._replace(items=("L6",))
         return request, merge_checkpoint.merge(request, save_delivery=False)
 
+    def _joined_row_request(self, *options: str) -> merge_checkpoint.MergeRequest:
+        """Put a joined row (L5) and a row that carries it (L6) in the line. Return the request of the second row."""
+        fixture_list_items(self.env, 5, 6)
+        commits: list[str] = []
+        for name, item in (("joined", "L5"), ("own", "L6")):
+            self.write(self.unit, f"src/{name}.txt", f"{name} work\n")
+            _ = self.git("add", f"src/{name}.txt", cwd=self.unit)
+            _ = self.git("commit", "-m", f"{name} work\n\nChange-Review-Item: {item}", cwd=self.unit, fixture_trailer=False)
+            commits.append(self.git("rev-parse", "HEAD", cwd=self.unit))
+        joined, commit = commits
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+        _ = self.git("fetch", "-q", "origin", "alpha-branch")
+        line = shlex.join(("alpha", "2", commit, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers the work.", "--list-item", "L6", *options))
+        request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+            line, "test", "example", "")._replace(items=("L5", "L6"))
+        production = request.production
+        land_queue.line_path().parent.mkdir(parents=True, exist_ok=True)
+        _ = land_queue.line_path().write_text(json.dumps([
+            {"label": label, "batch": "", "commits": [row], "added": STARTED,
+             "destination": production.name, "branch": production.merge_branch}
+            for label, row in (("joined row", joined), ("own row", commit))]))
+        return request
+
+    def test_the_merge_and_its_records_leave_out_the_items_of_a_joined_row(self) -> None:
+        """A joined commit with its own row in the line gives its items to that row, also after the row leaves the line."""
+        with mock.patch.dict(os.environ, {**self.env, "GATE_STATE_DIR": str(self.root / "line")}, clear=True):
+            request = self._joined_row_request()
+            head = merge_checkpoint.merge(request, save_delivery=False)
+            _ = land_queue.line_path().write_text("[]")
+            merge_checkpoint.record_resumed_merge(request, head)
+            records = delivery_store.records_for_merge(head)
+        message = self.git("show", "-s", "--format=%B", head)
+        self.assertIn("Change-Review-Item: L6", message)
+        self.assertNotIn("Change-Review-Item: L5", message)
+        self.assertEqual([record.item for record in records], ["L6"])
+
+    def test_a_merge_that_names_no_item_records_only_the_items_of_its_own_work(self) -> None:
+        """A search merges with a message that names no item."""
+        with mock.patch.dict(os.environ, {**self.env, "GATE_STATE_DIR": str(self.root / "line")}, clear=True):
+            request = self._joined_row_request()
+            _ = self.git("merge", "-q", "--no-ff", "-m", "Search merge", request.commit, cwd=request.production.checkout)
+            head = self.git("rev-parse", "HEAD", cwd=request.production.checkout)
+            merge_checkpoint.record_resumed_merge(request, head)
+            records = delivery_store.records_for_merge(head)
+        self.assertEqual([record.item for record in records], ["L6"])
+
+    def test_an_item_that_a_trailer_of_the_request_names_stays(self) -> None:
+        """The own work names only L6. The request also names L5, the item of the joined row."""
+        with mock.patch.dict(os.environ, {**self.env, "GATE_STATE_DIR": str(self.root / "line")}, clear=True):
+            request = self._joined_row_request("--trailer", "Change-Review-Item: L5", "--trailer", "Change-Review-Item: L6")
+            saved = merge_checkpoint.request_items(request, "HEAD")
+            items = merge_checkpoint.own_request_items(request, "HEAD", saved)
+        self.assertEqual(saved, ("L5", "L6"))
+        self.assertEqual(items, ("L5", "L6"))
+
     def test_the_publication_records_the_items_that_its_group_saved(self) -> None:
         with mock.patch.dict(os.environ, self.env, clear=True):
             request, head = self._saved_item_merge()
@@ -1257,7 +1316,14 @@ class MergeCheckpointTests(CheckpointMergeFixture):
             self.assertNotEqual(child.checkout, production.checkout)
 
             gate = merge_checkpoint.open_gate_checkout(production)
-            child_gate = merge_checkpoint.open_gate_checkout(child)
+            path = worktree_records.record_file(gate.checkout)
+            saved = path.read_bytes()
+            record = worktree_records.read_record(path)
+            self.assertEqual((record.repo, record.owner), (str(self.checkout), merge_unit.name))
+            with redirect_stdout(io.StringIO()) as printed:
+                child_gate = merge_checkpoint.open_gate_checkout(child)
+            self.assertNotIn("does not match", printed.getvalue())
+            self.assertEqual(path.read_bytes(), saved)
 
             expected = self.root / "workspaces" / build_folders.repo_word(self.checkout) / merge_unit.name / "gate"
             self.assertEqual(gate.checkout, expected)
@@ -1311,6 +1377,78 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         create.assert_not_called()
         self.assertEqual(reopened.checkout, gate.checkout)
         self.assertEqual((reopened.checkout / "gate-note.txt").read_text(), "Retained gate\n")
+
+    def test_the_gate_checkout_gets_a_worktree_record_that_a_later_open_keeps(self) -> None:
+        for root in ("", self.env["MERGE_CHECKPOINT_GATE_ROOT"]):
+            with self.subTest(root=root), mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": root}):
+                production = production_doc.read_production("example")
+                gate = merge_checkpoint.open_gate_checkout(production)
+                path = worktree_records.record_file(gate.checkout)
+                self.assertTrue(path.is_relative_to(self.root), path)
+                record = worktree_records.read_record(path)
+                self.assertEqual(record, worktree_records.WorktreeRecord(
+                    1, str(gate.checkout), "", str(self.checkout), gate.start_tip, "", "example", record.made_at,
+                    worktree_records.RecordedWorktreeOutput("example", "gate", gate.output)))
+                self.assertEqual(worktree_records.checked_assignment(gate.checkout), gate.output)
+
+                _ = self.git("commit", "--allow-empty", "-m", "later")
+                saved = path.read_bytes()
+                _ = merge_checkpoint.open_gate_checkout(production)
+                self.assertEqual(path.read_bytes(), saved)
+
+                path.unlink()
+                _ = merge_checkpoint.open_gate_checkout(production)
+                self.assertEqual(replace(worktree_records.read_record(path), base=record.base, made_at=record.made_at), record)
+
+    def test_the_cleanup_keeps_the_gate_checkout_with_its_record(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": ""}):
+            gate = merge_checkpoint.open_gate_checkout(production_doc.read_production("example"))
+            merge_checkpoint.start_gate_checkout(gate, gate.start_tip)
+            record = worktree_records.record_file(gate.checkout).read_bytes()
+
+            self.assertEqual(finished_worktrees.gate_or_lock_keep(gate.checkout),
+                             finished_worktrees.WorktreeKeepReason.MERGE_GATE)
+            self.assertEqual(finished_worktrees.finished_unit_worktrees(
+                self.checkout, gate.checkout.parent, "example", staff.snapshot(), paths=(gate.checkout,)), ())
+            self.assertEqual(worktrees.end_landed(self.checkout, "production"), [])
+            for discard in (False, True):
+                kept = finished_worktrees.finish(gate.checkout, accept_equal_changes=True, discard=discard)
+                self.assertIsInstance(kept, worktrees.Kept)
+            self.assertTrue(gate.checkout.is_dir())
+            self.assertTrue(gate.output.is_dir())
+            self.assertEqual(worktree_records.record_file(gate.checkout).read_bytes(), record)
+
+    def test_a_failed_write_of_the_gate_record_does_not_stop_the_open_step(self) -> None:
+        production = production_doc.read_production("example")
+        with (mock.patch.object(worktrees, "write_record", side_effect=OSError("disk full")) as write,
+              redirect_stdout(io.StringIO()) as printed):
+            gate = merge_checkpoint.open_gate_checkout(production)
+        write.assert_called_once()
+        self.assertEqual(printed.getvalue().count("kept"), 1, printed.getvalue())
+        self.assertIn("worktree record: disk full", printed.getvalue())
+        self.assertTrue(gate.checkout.is_dir())
+        self.assertFalse(worktree_records.record_file(gate.checkout).exists())
+
+    def test_a_gate_record_with_other_values_stays_and_an_unreadable_one_is_written_again(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": ""}):
+            production = production_doc.read_production("example")
+            gate = merge_checkpoint.open_gate_checkout(production)
+            path = worktree_records.record_file(gate.checkout)
+            record = worktree_records.read_record(path)
+
+            other = replace(record, branch="other", owner="other")
+            worktrees.write_record(other)
+            with redirect_stdout(io.StringIO()) as printed:
+                _ = merge_checkpoint.open_gate_checkout(production)
+            self.assertEqual(printed.getvalue().count("\n"), 1, printed.getvalue())
+            self.assertIn(f"{path} does not match {gate.checkout}; the gate does not change it", printed.getvalue())
+            self.assertEqual(worktree_records.read_record(path), other)
+
+            _ = path.write_text("{")
+            with redirect_stdout(io.StringIO()) as printed:
+                merge_checkpoint.start_gate_checkout(merge_checkpoint.open_gate_checkout(production), gate.start_tip)
+            self.assertIn("the gate writes it again", printed.getvalue())
+            self.assertEqual(replace(worktree_records.read_record(path), made_at=record.made_at), record)
 
     def test_checkpoint_refuses_an_unowned_registered_gate_and_keeps_its_edits(self) -> None:
         checkpoint = self.checkpoint()
@@ -1441,7 +1579,7 @@ done
                         guard = removal_guard.read(build_top=build, names=names, mount_reader=lambda: (Path("/"), build))
                         with (mock.patch.object(removal_guard, "read", return_value=guard),
                               mock.patch.object(finished_output, "form_folder_use", return_value="")):
-                            finished = finished_worktrees.finish(absent)
+                            finished = finished_worktrees.finish(absent, accept_equal_changes=False)
                     self.assertEqual(finished, worktrees.Ended(absent, "absent-work"), finished)
                     self.assertFalse(output.exists())
                 on_main = checkpoint in self.git("rev-list", "main", cwd=self.origin).splitlines()
@@ -1462,8 +1600,9 @@ done
                     trees["absent-work"] = absent
                 remaining = [cast(dict[str, object], json.loads(path.read_text()))
                              for path in (records / "made").glob("*.json")]
+                gate = Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / "example"
                 self.assertEqual({(row["path"], row["branch"]) for row in remaining},
-                                 {(str(tree), branch) for branch, tree in trees.items()})
+                                 {(str(gate), ""), *((str(tree), branch) for branch, tree in trees.items())})
                 self.assertEqual((trees["dirty-work"] / "src/alpha.txt").read_text(), "uncommitted work\n")
 
     def test_merge_uses_the_staff_name_with_a_different_document_name(self) -> None:

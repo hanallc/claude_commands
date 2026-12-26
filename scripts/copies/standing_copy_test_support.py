@@ -165,10 +165,7 @@ command_timeout_seconds=600
 trusted_home_folders=rust worktrees
 trusted_home_prefix=.claude
 """)
-        _ = write_config_fixture(configuration / "lint.conf", f"""\
-folder_state_dir={home / '.local/state/folder-sweep'}
-sweep_max_tree_depth=3
-""")
+        _ = write_config_fixture(configuration / "lint.conf", "sweep_max_tree_depth=3\n")
         _ = write_config_fixture(configuration / "build_steps.conf", "names.integrate=integrate\n")
         _ = write_config_fixture(configuration / "build_targets.conf",
             "lanes.claude-aws.claude_commands=16\nlanes.natedev.hana.gpu_tests=2\n")
@@ -258,6 +255,11 @@ source_check_seconds=1
     def git(self, path: Path, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(path), *arguments], capture_output=True,
                               text=True, check=True, timeout=10).stdout.strip()
+
+    def publish_head(self, *checkouts: Path) -> None:
+        """Put HEAD of each checkout, or of the source, on its origin/main. A hand removal keeps a copy of other commits."""
+        for checkout in checkouts or (self.source,):
+            _ = self.git(checkout, "update-ref", "refs/remotes/origin/main", "HEAD")
 
     def _check_vanished_registration(self, stage: str) -> None:
         linked = self.base / stage.replace(" ", "-")

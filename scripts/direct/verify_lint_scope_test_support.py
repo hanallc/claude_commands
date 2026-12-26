@@ -391,6 +391,8 @@ if __name__ == "__main__":
             "BUILD_HOLD_DIR": str(self.root / "build-hold"),
             "BUILD_TARGETS_SCRIPT": str(targets),
             "LINT_CONFIG_READER": str(SCRIPTS / "lint" / "lint_config.sh"),
+            # The background sweep can outlive a test. It then makes cache/ while the next test copies the fixture.
+            "LINT_SKIP_SWEEP": "1",
             **config_environment(self.root),
         })
 
@@ -471,7 +473,7 @@ raise SystemExit(128 + signal if signal else result.returncode)
         return subprocess.run(
             ["bash", "-c", 'set -euo pipefail\nrun() { "$@"; }\n' + formatter
              + 'workspace_taplo "$@"', "taplo-fixture", *arguments],
-            cwd=cwd, env={**self.environment, "WORKSPACE_ROOT": str(self.root)},
+            cwd=cwd, env={**self.environment, "WORKSPACE_ROOT": str(self.root), "HOLD_WAIT_DIR": str(self.root)},
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
         )
 

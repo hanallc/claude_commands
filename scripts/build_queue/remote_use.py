@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import cast
 
+from scripts.build_queue import progress_profile as progress
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, snapshot_value
 from scripts.lib.atomic_file import atomic_sample
 
@@ -114,3 +115,12 @@ def read(sidecar: Path) -> RemoteUse | NoRemoteUse:
         return NoRemoteUse("the remote run has not reported its use")
     except (OSError, ValueError, TypeError):
         return NoRemoteUse("the remote use record is unreadable")
+
+
+def current_counter(sidecar: Path, consumed_at: float) -> progress.ProgressCounter | progress.NoCounter:
+    """Read the counter only if this launch wrote it."""
+    try:
+        written = progress.progress_path(sidecar, "json").stat()
+    except OSError:
+        return progress.NoCounter()
+    return progress.read_counter(sidecar) if progress.written_since(written, consumed_at) else progress.NoCounter()

@@ -503,7 +503,9 @@ VERSION_RE = re.compile(
     r"^(?:Unreleased|\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$"
 )
 # A bare row is a row of the feature log's own list; a row of another showrunner's list names it: <list>/C3.
-REVIEW_ROW_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9_-]*/)?[AC]\d+$")
+# A change that the List made names its owner, its item and its merge or request: change/<staff id>/L12/e3db9d51-2.
+REVIEW_ROW_RE = re.compile(r"^(?:(?:[A-Za-z0-9][A-Za-z0-9_-]*/)?[ACD]\d+"
+                           + r"|change/[A-Za-z0-9][A-Za-z0-9_-]*/L\d+/[A-Za-z0-9][A-Za-z0-9_-]*)$")
 BODY_SECTION_HEADINGS = frozenset({"## See it", "## Evidence"})
 UNSAFE_BARE_SCALAR_PREFIXES = frozenset("-?:,[]{}#&*!|>'\"%@`")
 
@@ -1482,7 +1484,8 @@ def _run_supersede(arguments: argparse.Namespace, policy: ReplacementPolicy) -> 
 
 def _review_row(value: str) -> str:
     if not REVIEW_ROW_RE.fullmatch(value):
-        raise FeatureLogError("review row must match A<number>, C<number> or <list>/C<number>")
+        raise FeatureLogError("review row must match A<number>, C<number>, D<number>, <list>/C<number> "
+                              + "or change/<staff id>/L<number>/<id>")
     return value
 
 

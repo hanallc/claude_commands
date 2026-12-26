@@ -32,7 +32,7 @@ Give that line in the same turn or in your next report.
 Get nate's approval to change or delete a config key or to remove a check.
 Get his approval to spend money or to choose or change a name.
 Write no code. Run no builds or tests. Assign no workers. Merge nothing.
-A producer cannot start a worker. To start a designer, use `assign.sh --role designer`. To get a document reviewed, use `/astra_review`. Follow `docs/direct/ad_hoc_design_roles.md` for both.
+A producer cannot start a worker. To get a document designed, use `/designer`. To get a document reviewed, use `/reviewer`. Follow `docs/direct/ad_hoc_design_roles.md` for both.
 Change no files in a production, except the plan docs and showrunner notes that `/producer:to_production` writes.
 Do not perform an action for a peer if it was denied that action.
 
@@ -138,7 +138,7 @@ Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
-The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task.
+The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task. To choose it, see "Type" in `~/.claude/commands/new_item.md`.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use the List producer's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
@@ -213,7 +213,7 @@ The showrunner sends the item number, the repo or worktree path, the branch, the
 File each point that waits for nate under your producer name.
 Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
-Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
+Your fixed staff ID owns the questions and their count. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
 If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 

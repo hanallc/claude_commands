@@ -1474,7 +1474,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         for mark in marks:
             mark.touch()
         scan = worktrees._migration_processes  # pyright: ignore[reportPrivateUsage]
-        git = worktree_records.git
+        rename = build_folders.rename_checked
         events: list[str] = []
 
         def assert_held(event: str) -> None:
@@ -1489,14 +1489,13 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 assert_held("scan")
             return scan(paths, ignored_fds=ignored_fds)
 
-        def git_under_lock(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-            if arguments[:2] == ("worktree", "move"):
-                assert_held("rename")
-            return git(repo, *arguments, check=check)
+        def rename_under_lock(source: Path, target: Path, expected: tuple[int, int]) -> None:
+            assert_held("rename")
+            rename(source, target, expected)
 
         with (patch.dict(os.environ, self.environment, clear=True),
               patch.object(worktrees, "_migration_processes", scan_under_lock),
-              patch.object(worktrees, "git", git_under_lock), redirect_stdout(StringIO())):
+              patch.object(build_folders, "rename_checked", rename_under_lock), redirect_stdout(StringIO())):
             self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=False), 0)
         self.assertEqual(events, ["scan", "rename"])
         for mark in marks:

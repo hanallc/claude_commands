@@ -7,6 +7,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -27,7 +28,8 @@ from typing import Literal, cast, overload, override
 from urllib.parse import parse_qs
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_records
+from scripts.agents.remote import local_machine
+from scripts.production import change_review, item_refs, list_records
 from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
@@ -177,6 +179,19 @@ def _with_questions(record: image_store.ImageRecord, questions: tuple[question_r
                                     *(question_record.stored(question) for question in questions)]}
 
 
+def question_picture_lines(source_key: str, question_id: str) -> tuple[str, ...]:
+    """Give the lines of the pictures that arrived after the words of a filed Mockups question."""
+    kind, _, identity = source_key.partition("/")
+    if kind != "image":
+        return ()
+    try:
+        record = image_store.read_record(images_root(review_link.review_root().resolve()) / identity)
+    except (OSError, ValueError, KeyError, TypeError):
+        # A deleted picture record has no lines.
+        return ()
+    return tuple(record.get("question_pictures", {}).get(question_id, {}).values())
+
+
 def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRecord,
                  listings: ImageListRecords | None = None) -> ImageReview:
     item = ((listings or ImageListRecords()).read(record, record["list_item"])
@@ -184,7 +199,7 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
     questions = _picture_questions(record, item)
     pending: dict[str, change_page.SavedQuestionDelivery] = {}
     if isinstance(item, ListItem):
-        keeper = _linked_image_keeper(record, item.id)
+        keeper = linked_image_keeper(record, item.id)
         for question in questions:
             if question.answer is None:
                 target = list_question_delivery.list_question_target(keeper, item, question.recipient_id(keeper))
@@ -198,7 +213,7 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
     if pictures := record.get("question_pictures"):
         # The receipt matches the original words. Add the lines only to the question on the page.
         shown = {**shown, "questions": [
-            {**row, "words": "\n".join((row["words"], *pictures.get(row["question_id"], {}).values()))}
+            {**row, "words": question_record.shown_words(row["words"], pictures.get(row["question_id"], {}).values())}
             for row in shown.get("questions", [])]}
     if not pending:
         return ImageReview(shown)
@@ -594,7 +609,7 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
             + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
-            + f'{pasted_image.ATTRIBUTE}></textarea>'
+            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>'
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
@@ -677,7 +692,7 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
             + details + actions + removed_attempts + '</article>')
 
 
-def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
+def linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
     return staff.StaffId(record["list_keeper"]) if "list_keeper" in record else the_list.image_list_folder_keeper(identity)
 
 
@@ -890,7 +905,7 @@ def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_res
 def _saved_attempt_html(identity: str, answer: image_store.MockupsFeedbackAttempt, members: staff.StaffSnapshot) -> str:
     if "display" not in answer:
         raise ValueError(f"{identity}: missing Mockups answer words")
-    words = html.escape(answer["display"].read())
+    words = pasted_image.render_words(answer["display"].read(), html.escape)
     waits = _wait_text(members, answer.get("waits", {}).items())
     status = html.escape("\n".join(filter(None, (waits, ANSWER_PENDING))))
     return (f'<section data-saved-image-answer><p class="image-answer-words">{words}</p>'
@@ -1166,7 +1181,7 @@ def ask_question(root: Path, identity: str, words: str, status: change_page.Deli
         item = record["list_item"]
         # TEMPORARY: removed in List 2973 phase 4
         reserved = tuple(question["question_id"] for question in record.get("questions", []))
-        return list_question_delivery.ask_work(_linked_image_keeper(record, item), item, f"image/{identity}",
+        return list_question_delivery.ask_work(linked_image_keeper(record, item), item, f"image/{identity}",
                                                staff.StaffId(record["owner"]), words, status,
                                                attempt=attempt, reserved_questions=reserved)
     target = change_page.image_question_target(folder / image_store.RECORD, record)
@@ -1385,7 +1400,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                             # Empty recipients keep the attempt available for a retry with the original draft.
                             return key, saved
                         attempt["words"] = _answer_words(identity, draft.action, draft.words)
-                    keeper = _linked_image_keeper(saved, list_item)
+                    keeper = linked_image_keeper(saved, list_item)
                     approved = attempt["message"].partition("\n")[0] == ANSWER_PREFIX + ANSWERS["approved"]
                     producer = the_list.save_image_answer(
                         keeper, list_item, key.partition("/")[0], attempt["words"],
@@ -1624,7 +1639,7 @@ def saved_question_id(root: Path, identity: str, words: str) -> str:
     """Recover the question when a restart supplies only the words receipt."""
     record = image_store.read_record(images_root(root) / identity)
     if "list_item" in record:
-        item = list_records.load(_linked_image_keeper(record, record["list_item"]), record["list_item"])
+        item = list_records.load(linked_image_keeper(record, record["list_item"]), record["list_item"])
         record = _with_questions(record, _picture_questions(record, item))
     for row in reversed(record.get("questions", [])):
         if row["words"] == words:
@@ -1632,7 +1647,7 @@ def saved_question_id(root: Path, identity: str, words: str) -> str:
     raise ValueError("The image has no matching question.")
 
 
-def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> staff.StaffId:
+def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> image_store.ImageRecord:
     directory = images_root(root)
     with file_lock.exclusive(directory / LOCK):
         record = image_store.read_record(directory / identity)
@@ -1640,7 +1655,7 @@ def attach_question_picture(root: Path, identity: str, question: str, key: str, 
         if key not in lines:
             lines[key] = line
             image_store.write_record(directory / identity, record)
-        return staff.StaffId(record["owner"])
+        return record
 
 
 def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> tuple[staff.StaffId, ...]:
@@ -1944,7 +1959,7 @@ background:none;cursor:pointer;opacity:.6}
 
 SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
           + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
-          + page_frame.SENT_WORDS_SCRIPT) + r"""(() => {
+          + pasted_image.WORDS_SCRIPT + page_frame.SENT_WORDS_SCRIPT) + r"""(() => {
 const answerPending = """ + json.dumps(ANSWER_PENDING) + r""";
 const waitWords = """ + json.dumps(dict(WAIT_WORDS)) + r""";
 const empty = document.querySelector('[data-empty]');
@@ -2237,7 +2252,7 @@ function clearDraft(state, form) {
 function returnDraft(image, sent, message) {
   const state = pictureState(image), latest = state.draft?.words ? state.draft : null;
   const {words, token, round, title, ownerReference, questionRequest} = sent;
-  state.draft = latest ? {...latest, words: latest.words + '\n\n' + words, questionRequest: undefined}
+  state.draft = latest ? {...latest, words: appendWords(latest.words, words), questionRequest: undefined}
     : {words, token, round, title, ownerReference, questionRequest};
   state.draftError = message;
   state.revision++;
@@ -2479,12 +2494,12 @@ function replaceImages(fresh) {
   }
   list.remove();
 }
-function bind(root, previous) {
+function bind(root) {
   for (const player of root.querySelectorAll('.mockup-video')) {
     if (!player.ontoggle) bindVideo(player);
   }
   showSequences(root);
-  document.restorePastedImagePreviews?.(root, previous);
+  document.restorePastedImagePreviews?.(root);
   for (const form of forms(root)) {
     const state = pictureState(imageId(form));
     syncAnswerRoutes(form, state.draft);
@@ -2663,7 +2678,8 @@ async function submit(event) {
   }
 }
 const sending = () => [...pictureStates.values()].some(state => state.active);
-async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
+// The read after a send does not go through pageRefresh, so it waits for the feedback pane by itself.
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=pageTypingPause(0)) {
   const own = ++refreshRequest;
   const linked = linkedRequest();
   const isCurrent = () => own === refreshRequest && current() && linked === linkedRequest();
@@ -2713,10 +2729,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const previousTarget = linkedScrollTarget()?.id;
     const restoreFocus = restoreFocusAfterRefresh();
     motion.finish();
-    const replaced = list;
     replaceImages(fresh);
     list = fresh;
-    bind(list, replaced);
+    bind(list);
     apply();
     restoreFocus();
     if (previousRate !== refreshSeconds()) pageRefresh.restart();
@@ -2785,7 +2800,128 @@ VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
-@admitted
+@dataclass(frozen=True)
+class UnclaimedChangeImages:
+    days: float
+    total: int
+    folders: tuple[Path, ...]
+
+
+def _unmerged_images() -> Iterable[str]:
+    from scripts.worktree import worktree_records
+
+    words = (*worktree_records.built_repository_words(), *worktree_records.main_checkout_words())
+    seen: set[Path] = set()
+    for word in dict.fromkeys(words):
+        try:
+            repo = worktree_records.main_checkout_for_word(word)
+            if repo in seen:
+                continue
+            seen.add(repo)
+            log = change_review.git_step("-C", str(repo), "log", "--all", "--not", "refs/remotes/origin/main",
+                                         "--grep=^Change-Review:", "-z", "--format=%B")
+            if log.returncode:
+                raise ValueError(f"{repo}: {log.stderr.strip() or 'git log failed'}")
+        except (OSError, ValueError, worktree_records.Refused, change_review.ChangeReviewError) as error:
+            raise ValueError(f"{word}: {error}") from error
+        for message in log.stdout.split("\0"):
+            for entry in item_refs.entries(message):
+                if isinstance(entry, item_refs.Visible) and entry.image:
+                    yield entry.image
+
+
+def unclaimed_change_images(root: Path, now: float, *, folder_names: tuple[str, ...] = ()) -> UnclaimedChangeImages:
+    """List old pictures that no source names. An empty selection checks all folders."""
+    directory = root.absolute() / image_store.CHANGE_FOLDER
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError(f"{directory} must be a folder and cannot be a symlink.")
+    days = conf.read("review_links").number("change_image_unclaimed_days")
+    total = 0
+    candidates: set[str] = set()
+    for folder in directory.iterdir():
+        if folder_names and folder.name not in folder_names:
+            continue
+        if not image_store.IDENTITY.fullmatch(folder.name):
+            continue
+        try:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            if info.st_mtime < now - days * 86400:
+                _ = os.listdir(folder)
+                candidates.add(folder.name)
+            total += 1
+        except FileNotFoundError:
+            continue
+
+    # A row can move from a commit or plan to an item during the scan, never back.
+    candidates.difference_update(_unmerged_images())
+    # Picture names can overlap in a longer string of hexadecimal digits.
+    names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
+    try:
+        plans = list((root / ".change-publication").iterdir())
+    except FileNotFoundError:
+        plans = []
+    for plan in plans:
+        try:
+            candidates.difference_update(names.findall(plan.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+        except UnicodeError as error:
+            raise ValueError(f"{plan}: {error}") from error
+
+    # The scanner checks for a stop at each item file before it filters by name.
+    has_items = False
+
+    def note_item_file() -> bool:
+        nonlocal has_items
+        has_items = True
+        return False
+
+    items = list_records.scan_list_records(require_root=True, naming=folder_names, stopping=note_item_file)
+    if not has_items:
+        raise ValueError("The List has no items.")
+    for record in items:
+        path = list_records.item_store(record.keeper).path(record.item.id)
+        candidates.difference_update(names.findall(path.read_text(encoding="utf-8")))
+
+    # The saved text of each item covers the changes on items. Read only the tables here.
+    reviews = change_review.lists_directory()
+    lists = {change_review.review_list_source(path) for path in reviews.iterdir()
+             if path.match(change_review.PREFIX + "*.md")}
+    if not lists:
+        raise ValueError(f"{reviews} has no review lists.")
+    here = local_machine()
+    for member in staff.snapshot().find(kind="showrunner"):
+        doc = member.doc
+        if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) or not staff.same_worktree_host(doc.machine, here):
+            continue
+        try:
+            named = change_review.named_review_list(doc.path)
+        except UnicodeError as error:
+            raise ValueError(f"{doc.path}: {error}") from error
+        if isinstance(named, change_review.NoPublicationList):
+            continue
+        path = change_review.review_list_source(named)
+        # A document can name a list that has no row yet. Its folder must be there.
+        if path.exists() or not path.parent.is_dir():
+            lists.add(path)
+    for path in sorted(lists):
+        snapshot = change_review.source_snapshot(path)
+        # A missing source gives an empty template to callers that create review lists.
+        _ = path.stat()
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            candidates.discard(row.get(change_review.IMAGE, ""))
+    return UnclaimedChangeImages(days, total, tuple(directory / name for name in sorted(candidates)))
+
+
+UNCLAIMED_HELP = (
+    "This command only reads. A save can name a picture after the first read. "
+    "Before removal, read the names a second time under change_review.image_reference_lock. "
+    "Keep the lock and remove only pictures that still have no name."
+)
+
+
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Register an image for the console's Mockups page, or delete one.")
     actions = parser.add_subparsers(dest="action", required=True)
@@ -2809,6 +2945,7 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--design-run", help="the run that made the design for --list-item")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")
     _ = remove.add_argument("--id", required=True, help="the image id")
+    _ = actions.add_parser("unclaimed", help=UNCLAIMED_HELP, description=UNCLAIMED_HELP)
     clean = actions.add_parser("clean-links", help="find links to deleted pictures in the List")
     _ = clean.add_argument("--write", action="store_true", help="update the links")
     reply = actions.add_parser('answer', help='answer a question and return the image to the user')
@@ -2817,6 +2954,21 @@ def main(arguments: list[str]) -> int:
     _ = reply.add_argument('--text', required=True, help='the answer for the user')
     _ = reply.add_argument(new_item_answer.NEW_ITEM_OPTION, default='', help=new_item_answer.NEW_ITEM_HELP)
     args = parser.parse_args(arguments)
+    if cast(str, args.action) == "unclaimed":
+        try:
+            report = unclaimed_change_images(review_link.review_root().resolve(), time.time())
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            print(f"images: {' '.join(str(error).splitlines())}", file=sys.stderr)
+            return 1
+        print(f"{len(report.folders)} of {report.total} picture folders have no name and are older than {report.days:g} days")
+        for folder in report.folders:
+            print(folder)
+        return 0
+    return _run_admitted(args, parser)
+
+
+@admitted
+def _run_admitted(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         if cast(str, args.action) == "register":
             design_run = cast(str | None, args.design_run)
@@ -2850,7 +3002,7 @@ def main(arguments: list[str]) -> int:
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
             print(f"Image link: {picture_links.console_link(origin, record['id'])}")
             if design_run is not None and item_id:
-                keeper = _linked_image_keeper(record, item_id)
+                keeper = linked_image_keeper(record, item_id)
                 try:
                     replace_copies = the_list.finish_design(keeper, item_id, design_run)
                 except (*review_link.SNAPSHOT_ERRORS, staff.StaffRefused) as error:

@@ -25,13 +25,13 @@ from collections.abc import Callable, Generator
 import contextlib
 import fcntl
 import json
+import math
 from dataclasses import dataclass
 import os
 import selectors
 import signal
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import threading
 import time
@@ -40,7 +40,8 @@ import uuid
 
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
-from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import admission_wire as wire, placement as queue_placement
+from scripts.buildlog import store
 from scripts.lib import build_folders, conf, process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import claim_state, eligibility, mac_test
@@ -138,6 +139,8 @@ def run_callback(script: str, phase: str, argv_file: Path, arguments: list[str],
             stop_command(process)
 
 
+WAIT_SCRIPT = Path(__file__).resolve().parents[1] / "lib/wait.sh"
+PLACE_STEP_SCRIPT = Path(__file__).resolve().parents[1] / "build_queue/queue_place_step.sh"
 MAC_BUSY_STATUS = 78
 MAC_RUN_REFUSED_STATUS = 9
 # mac_run.sh status 4: setup or cleanup failed.
@@ -153,6 +156,18 @@ class SavedRun(TypedDict):
     host: str
 
 
+def remove_run(directory: Path, made: os.stat_result) -> None:
+    """Remove the run folder with this identity. An error keeps the folder and never stops the queue."""
+    try:
+        with build_folders.authorized_removal_parent(directory, root=directory.parent) as parent:
+            # The next run finds a partial removal by its lock file.
+            build_folders.CheckedRemovalTree(directory, parent, made).remove(repair_access=True, metadata_last=("lock",))
+    except FileNotFoundError:
+        pass
+    except Exception as error:
+        print(f"mac queue: kept {directory}: {error}", file=sys.stderr)
+
+
 @contextlib.contextmanager
 def run_directory(episode: str, *receipts: Path) -> Generator[Path]:
     """Hold this run's state folder. Its lock ends with the process, so a later run finds a run that a signal ended."""
@@ -162,6 +177,7 @@ def run_directory(episode: str, *receipts: Path) -> Generator[Path]:
     with build_folders.hold_path_changes((starting, directory, *receipts)):
         runs.mkdir(parents=True, exist_ok=True, mode=0o700)
         starting.mkdir(mode=0o700)
+        made = starting.lstat()
         descriptor = os.open(starting / "lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -170,7 +186,7 @@ def run_directory(episode: str, *receipts: Path) -> Generator[Path]:
                 yield directory
             finally:
                 if not (directory / "run.json").exists():
-                    shutil.rmtree(directory, ignore_errors=True)
+                    remove_run(directory, made)
         finally:
             os.close(descriptor)
 
@@ -185,7 +201,10 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
         with contextlib.ExitStack() as held:
             try:
                 _ = held.enter_context(build_folders.hold_path_changes((directory, receipt)))
-                descriptor = os.open(directory / "lock", os.O_RDWR)
+                folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                _ = held.callback(os.close, folder)
+                made = os.fstat(folder)
+                descriptor = os.open("lock", os.O_RDWR, dir_fd=folder)
             except OSError:
                 continue
             _ = held.callback(os.close, descriptor)
@@ -193,9 +212,12 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue
-            record = directory / "run.json"
-            if record.exists():
-                saved = cast(SavedRun, json.loads(record.read_text()))
+            try:
+                with os.fdopen(os.open("run.json", os.O_RDONLY, dir_fd=folder), encoding="utf-8") as record:
+                    saved = cast(SavedRun, json.load(record))
+            except FileNotFoundError:
+                pass
+            else:
                 try:
                     script = ended_run_callback(saved["lifecycle_script"])
                     argv_file = directory / "argv.json"
@@ -209,7 +231,7 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
                     print(f"mac queue: cleanup of an ended run failed ({status}); kept {directory}", file=sys.stderr)
                     continue
             receipt.unlink(missing_ok=True)
-            shutil.rmtree(directory, ignore_errors=True)
+            remove_run(directory, made)
 
 
 def ended_run_callback(saved_script: str) -> Path:
@@ -317,6 +339,47 @@ def blocking_run(
 
 def wait_to_retry() -> None:
     time.sleep(conf.read("build_admission").number("waiting_pass_seconds"))
+
+
+def longest_wait() -> int:
+    """Half of the refresh time keeps this client known to the queue service, as in queue_place.py."""
+    return conf.read("build_admission").whole("estimate_refresh_seconds") // 2
+
+
+def wait_for_change(step: str, *descriptors: int) -> None:
+    """Wait in one shell until step sees a change. Between two checks, only shell builtins run (List 6283)."""
+    process = subprocess.Popen(["bash", str(WAIT_SCRIPT), "--interval", conf.read("build_admission").text("waiting_pass_seconds"),
+                                "--pid", str(os.getpid()), "--step", step], pass_fds=descriptors)
+    try:
+        _ = process.wait()
+    finally:
+        stop_command(process)
+
+
+def wait_to_ask(episode: str) -> None:
+    """Wait until a new ask to the queue can help. The first check reads the line that the last ask left."""
+    line = shlex.quote(str(store.root() / "admission/episodes" / episode))
+    seconds = longest_wait()
+    wait_for_change(f'if [[ -n "${{place_ask_at:-}}" ]]; then source {shlex.quote(str(PLACE_STEP_SCRIPT))} {line} "" {seconds} false; '
+                    + f'else {{ IFS= read -r place_asked_line < {line}; }} 2>/dev/null; place_ask_at=$((SECONDS + {seconds})); fi')
+
+
+def wait_for_block(args: Arguments, owner: OwningSession | NoOwningSession,
+                   block: claim_state.PendingMacBlock | claim_state.ActiveMacBlock) -> None:
+    """Wait until the block record changes or the block expires. Each record is a new file."""
+    record = claim_state.state_paths().block
+    try:
+        descriptor = os.open(record, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        # The block can change between its check and the open.
+        if blocking_run(args, owner) == block:
+            left = math.ceil((block.expires - mac_test.utc_now()).total_seconds())
+            wait_for_change(f'(( ! stopped && SECONDS < {max(1, min(left, longest_wait()))} )) '
+                            + f'&& [[ {shlex.quote(str(record))} -ef /dev/fd/{descriptor} ]]', descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def shell_session() -> OwningSession | NoOwningSession:
@@ -430,6 +493,8 @@ def run(args: Arguments) -> int:
     placement_owner = block_owner if args.kind == "run" else shell_session()
     announced = False
     reported = ""
+    # The call keeps one episode, so a block after the placement does not take its place in the queue.
+    episode = uuid.uuid4().hex
     try:
         while True:
             block = blocking_run(args, block_owner)
@@ -437,7 +502,7 @@ def run(args: Arguments) -> int:
                 if not announced:
                     print(f"Mac queue: {args.what}", file=sys.stderr)
                     announced = True
-                result = run_attempt(args, since, placement_owner, block_owner)
+                result = run_attempt(args, episode, since, placement_owner, block_owner)
                 if isinstance(result, int):
                     return result
                 block = result
@@ -451,25 +516,27 @@ def run(args: Arguments) -> int:
                 block = mac_test.lift_expired_claim_block(claim_state.state_paths(), block_owner, block)
                 if isinstance(block, claim_state.NoMacBlock):
                     continue
-                holder = mac_test.holder_name(block.holder)
-                reason = " ".join(block.reason.splitlines())
-                message = ("Mac blocked" if args.no_wait else "Waiting for the Mac block") + f" held by {holder}: {reason}"
+                message = (f"Mac blocked held by {mac_test.holder_name(block.holder)}: {' '.join(block.reason.splitlines())}"
+                           if args.no_wait else f"waiting for mac: {queue_placement.machine_wait_text('mac', 'blocked')}")
             if message != reported:
                 print(message, flush=True)
                 reported = message
             if args.no_wait:
                 return MAC_BUSY_STATUS
-            wait_to_retry()
+            if isinstance(block, UnreadableMacBlock):
+                wait_to_retry()
+            else:
+                wait_for_block(args, block_owner, block)
     except (OSError, ValueError) as error:
         print(f"mac queue: {error}", file=sys.stderr)
         return 2
 
 
 def run_attempt(
-    args: Arguments, since: float, placement_owner: OwningSession | NoOwningSession,
+    args: Arguments, episode: str, since: float, placement_owner: OwningSession | NoOwningSession,
     block_owner: OwningSession | NoOwningSession,
 ) -> int | MacRunBlock:
-    episode, pid = uuid.uuid4().hex, os.getpid()
+    pid = os.getpid()
     source = subprocess.run(["git", "-C", str(args.worktree), "rev-parse", "HEAD"],
                             capture_output=True, text=True)
     source_key = source.stdout.strip() if source.returncode == 0 else ""
@@ -498,6 +565,7 @@ def run_attempt(
         upload_failed = False
         smoke_retained = False
         cleaned = False
+        reported = ""
         try:
             while True:
                 code, output, errors = capture_command(admission_command() + placement_arguments(episode, since, pid,
@@ -513,11 +581,14 @@ def run_attempt(
                 if (code != MAC_BUSY_STATUS or args.no_wait or isinstance(refusal, MacPlacementRefusal)
                         or not isinstance(block, claim_state.NoMacBlock)):
                     break
-                if not mac_run:
+                if not mac_run and output != reported:
                     print(output, end="", flush=True)
-                wait_to_retry()
+                    reported = output
+                wait_to_ask(episode)
             if not isinstance(block, claim_state.NoMacBlock):
                 status = 0
+                if code == 0:
+                    placement = parse_placement(output)
             elif isinstance(refusal, MacPlacementRefusal):
                 if not errors or not refusal.has_provider_diagnostic:
                     print(f"Mac is {refusal.reason}", file=sys.stderr, flush=True)
@@ -660,11 +731,16 @@ def run_attempt(
             # A Mac placement has no local grant, so the run returns it with a cancel that names the result.
             reason = (f"the Mac run ended with status {status}" if remote.state != RemoteState.NOT_STARTED
                       else "the Mac run did not start")
-            if safe:
+            # A run that waits for a block returns only its placement and stays in the queue.
+            waits = (status == 0 and not args.no_wait
+                     and not isinstance(block, (claim_state.NoMacBlock, mac_test.ClaimDenied)))
+            if waits and not placement.host:
+                released = True
+            elif safe:
+                give_back = (["claim-failed", "--assignment-file", str(assignment_file), "--reason", "blocked"] if waits
+                             else ["cancel-placement", "--episode", episode, "--pid", str(pid), "--reason", reason])
                 try:
-                    result = subprocess.run(admission_command() + ["cancel-placement", "--episode", episode,
-                        "--pid", str(pid), "--reason", reason], stdout=subprocess.DEVNULL)
-                    released = result.returncode == 0
+                    released = subprocess.run(admission_command() + give_back, stdout=subprocess.DEVNULL).returncode == 0
                 except OSError:
                     released = False
             else:

@@ -44,6 +44,17 @@ addEventListener('console-save-failed',event=>{
 """
 
 
+# Mark the page when the clock of OUTAGE passes 120 seconds.
+MARK_END = """
+const wait=window.setTimeout;
+window.setTimeout=(...args)=>{
+ const timer=wait(...args);
+ if(elapsed>120000) document.body.dataset.ended='1';
+ return timer;
+};
+"""
+
+
 @final
 class SaveOutboxTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
@@ -75,7 +86,9 @@ class SaveOutboxTests(unittest.TestCase):
         self.hanging = threading.Event()
         self.without_storage = False
         self.pending_reads = 0
+        self.failed_reads = 0
         self.refuse_pictures = False
+        self.keep_seconds = send_hold.result_keep_seconds()
         self.refusals = threading.Semaphore(0)
         self.page_copies: list[dict[str, object]] = []
         self.copy_sent = threading.Event()
@@ -115,12 +128,14 @@ class SaveOutboxTests(unittest.TestCase):
                         case.reading.set()
                         _ = case.release.wait(30)
                         return
-                    if case.reads <= case.pending_reads:
+                    if case.reads <= case.failed_reads:
+                        self.reply('{"pending":true,"save_failed":true}', 202, "pending")
+                    elif case.reads <= case.pending_reads:
                         self.reply('{"pending":true}', 202, "pending")
                     elif request in case.completed:
                         self.reply("{}", 404, outcome="confirmed")
                     elif request not in case.replies:
-                        self.reply(json.dumps({"keep_seconds": send_hold.result_keep_seconds()}), 404, outcome="missing")
+                        self.reply(json.dumps({"keep_seconds": case.keep_seconds}), 404, outcome="missing")
                     elif case.pending and case.reads == 1:
                         self.reply("{}", 403)
                     elif case.pending and case.reads == 2:
@@ -141,7 +156,7 @@ class SaveOutboxTests(unittest.TestCase):
                     fields = cast(dict[str, object], json.loads(body))
                     if "page_capture" in fields:
                         case.page_copies.append(fields)
-                        self.reply("{}", 503 if len(case.page_copies) == 1 else 202)
+                        self.reply("{}", 503 if case.refuse_pictures or len(case.page_copies) == 1 else 202)
                         case.copy_sent.set()
                         return
                     if not fields.get("request_id"):
@@ -196,7 +211,7 @@ class SaveOutboxTests(unittest.TestCase):
                     attempts = case.uploads.setdefault(name, [])
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if case.refuse_pictures and len(case.posts) < 2:
-                        self.reply('{"result":"refused"}', 403)
+                        self.reply('{"result":"refused"}', (403, 414, 503)[(len(attempts) - 1) % 3])
                         case.refusals.release()
                         return
                     if name == "screen & view.png" and not case.without_storage and not case.refuse_pictures:
@@ -222,7 +237,8 @@ class SaveOutboxTests(unittest.TestCase):
                         return
                     if case.lose_confirm and len(case.confirmations) == 1:
                         return
-                    self.reply("{}", 404 if case.faults else 200, outcome="missing" if case.faults else "")
+                    self.reply(json.dumps({"keep_seconds": case.keep_seconds}), 404 if case.faults else 200,
+                               outcome="missing" if case.faults else "")
                     case.confirmed.set()
                 elif self.path.endswith("/undo"):
                     self.reply('{"outcome":"undone"}')
@@ -270,6 +286,12 @@ check();
                 if "Document was unloaded" not in str(error) or time.monotonic() > deadline:
                     raise
         self.assertTrue(cast(dict[str, object], result)["value"], condition)
+
+    def navigate(self, path: str) -> None:
+        """Open the path. Return when Firefox shows the new page, because Navigate returns before that."""
+        previous = cast(float, self.browser.script("return performance.timeOrigin;", []))
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + path})
+        self.until(f"performance.timeOrigin!=={previous!r}")
 
     def check_result(self) -> None:
         self.assertTrue(self.confirmed.wait(20))
@@ -328,7 +350,7 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
         self.block_first = True
         self.open_sender(framed=True)
         pressed = self.browser.script("return JSON.parse(localStorage.getItem(localStorage.key(0))).pressedAt;", [])
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.check_result()
         self.assertEqual(self.confirmations[0][1], pressed)
 
@@ -336,7 +358,7 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
         self.block_first = True
         self.faults = 1
         self.open_sender(framed=True, send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.assertTrue(self.confirmed.wait(20))
         self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
         self.assertEqual(self.browser.script("""
@@ -359,7 +381,7 @@ return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStor
                 self.pages["/console"] = setup + "<script>" + save_outbox.SCRIPT + "</script>"
                 if denied:
                     self.pages["/frame"] = self.pages["/console"] + '<iframe src="/send"></iframe>'
-                    _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/frame"})
+                    self.navigate("/frame")
                     self.assertTrue(self.first.wait(10))
                 else:
                     self.open_sender("""
@@ -388,7 +410,7 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         second = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
         try:
             _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": second})
-            _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+            self.navigate("/console")
             self.assertTrue(self.second.wait(10))
             self.check_result()
             self.release.set()
@@ -399,6 +421,24 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         self.until("!document.querySelector('textarea').value")
         self.assertEqual(len(self.applications), 1)
         self.assertEqual(len(self.confirmations), 1)
+
+    def test_a_visible_window_continues_when_the_sending_window_closes(self) -> None:
+        self.pages["/idle"] = self.pages["/console"]
+        with self.browser.page(self.origin + "/idle", 1000, 760):
+            idle = cast(dict[str, str], self.browser.command("WebDriver:GetWindowHandle"))["value"]
+            sending = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "window"}))["handle"]
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": sending})
+            self.block_first = True
+            self.pages["/send"] = "<textarea></textarea><script>" + page_frame.HELD_SEND_SCRIPT + SEND + "</script>"
+            self.navigate("/send")
+            self.assertTrue(self.first.wait(10))
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": idle})
+            self.assertFalse(self.browser.script("return document.hidden || saveOutbox.active.size>0;", []))
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": sending})
+            _ = self.browser.command("WebDriver:CloseWindow")
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": idle})
+            self.assertTrue(self.second.wait(10))
+            self.check_result()
 
     def test_undo_keeps_the_words_in_the_field(self) -> None:
         self.undo = True
@@ -449,7 +489,7 @@ saveOutbox.stage(id,saveOutbox.describe(pictures,5),pictures);
         self.assertTrue(self.confirmed.is_set())
         self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
         self.until("JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===1")
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.check_pictures(5)
 
     def test_unavailable_storage_keeps_the_field_until_confirmation(self) -> None:
@@ -489,6 +529,32 @@ window.fetch=(url,options)=>{
         for gap, least in zip(gaps, (250, 500, 1000, 1000), strict=True):
             self.assertGreaterEqual(gap, least - 5, gaps)
 
+    def test_the_entry_says_why_its_words_are_not_saved(self) -> None:
+        self.outages, self.failed_reads, self.pending_reads = 1, 2, 3
+        self.open_sender("""
+window.unsaved=[];
+addEventListener('console-save-changed',()=>{
+ const entry=localStorage.length ? JSON.parse(localStorage.getItem(localStorage.key(0))) : {};
+ if(unsaved.at(-1)!==(entry.unsavedReason ?? '')) unsaved.push(entry.unsavedReason ?? '');
+});
+""")
+        self.check_result()
+        self.assertEqual(self.browser.script("return unsaved;", []), ["", "server_error", "", "save_failed", ""])
+
+    def test_a_reload_during_a_request_does_not_mark_the_entry(self) -> None:
+        self.block_result = True
+        self.open_sender("""
+const store=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+ if(this===localStorage && JSON.parse(value).unsavedReason) store.call(sessionStorage,'marked',value);
+ return store.call(this,key,value);
+};
+""")
+        self.assertTrue(self.reading.wait(10))
+        self.navigate("/console")
+        self.check_result()
+        self.assertIsNone(self.browser.script("return sessionStorage.getItem('marked');", []))
+
     def test_a_refused_picture_stays_while_a_later_save_goes_out(self) -> None:
         self.refuse_pictures = True
         self.open_picture_sender()
@@ -507,7 +573,7 @@ void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'
 
     def test_a_picture_that_the_server_always_refuses_stays_until_it_is_stored(self) -> None:
         self.refuse_pictures = True
-        # Shorten each wait between two tries. The tries have no limit.
+        # Shorten each wait between two tries. The time limit is not near.
         self.open_picture_sender("""
 const later=window.setTimeout;
 window.setTimeout=(callback,ms,...args)=>later(callback,Math.min(ms,20),...args);
@@ -520,13 +586,135 @@ addEventListener('console-save-failed',()=>failures++);
         kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
         self.until("!document.querySelector('textarea').value && " + kept)
         self.assertEqual(self.browser.script("return failures;", []), 0)
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
-        self.until("!document.querySelector('textarea') && " + kept)
+        self.navigate("/console")
+        self.until("!document.querySelector('textarea') && window.saveOutbox && " + kept)
         self.refuse_pictures = False
         self.until("!saveOutbox.active.size && !localStorage.length")
         self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
         self.check_result()
         self.assertEqual(len(self.posts), 1)
+
+    def check_kept_picture(self) -> None:
+        """Wait until the browser database has the file of the first picture."""
+        _ = self.browser.script("""
+const script=document.createElement('script');
+script.textContent=`{
+ const row=JSON.parse(localStorage.getItem(localStorage.key(0))).pictures[0];
+ const look=async()=>{
+  // A failed read must not stop the check.
+  const saved=await saveOutbox.draftTransaction('readonly',store=>store.get(row.id)).catch(()=>null);
+  if(saved?.file) document.title='kept';
+  else requestAnimationFrame(look);
+ };
+ void look();
+}`;
+document.documentElement.append(script);
+""", [])
+        self.until("document.title==='kept'")
+
+    def seed_entry(self, *rows: dict[str, object], file: str = "", age: int = 0, **fields: object) -> str:
+        """Store a confirmed press from an earlier page, with its picture rows. Return its hold ID."""
+        hold = "c" * 24
+        pictures = [{"id": f"picture-{number}", "number": number, "type": "image/png", "tooLarge": False, **row}
+                    for number, row in enumerate(rows, 1)]
+        entry = {"key": "console-save:" + hold, "id": hold, "hold": hold, "path": "/answer?item=7", "body": "words=Keep",
+                 "headers": [], "stored": True, "timeout": 3000, "order": 0, "delay": 0, "confirmed": True,
+                 "pictures": pictures, **fields}
+        self.pages["/seed"] = "<script>" + save_outbox.SCRIPT + """</script><script>
+addEventListener('pageshow',()=>setTimeout(async()=>{
+ const entry=ENTRY,file=FILE;
+ if(file) for(const row of entry.pictures)
+  await saveOutbox.draftTransaction('readwrite',store=>store.put({file:new Blob([file])},row.id));
+ localStorage.setItem(entry.key,JSON.stringify({...entry,pressedAt:Date.now()-AGE}));
+ document.title='seeded';
+},0));
+</script>""".replace("ENTRY", json.dumps(entry)).replace("FILE", json.dumps(file)).replace("AGE", str(age))
+        _ = self.enterContext(self.browser.page(self.origin + "/seed", 1000, 760))
+        self.until("document.title==='seeded'")
+        return hold
+
+    def test_an_entry_of_an_older_page_gets_the_limit_and_sends_its_picture(self) -> None:
+        self.refuse_pictures = True
+        hold = self.seed_entry({"name": "old.png"}, file="image")
+        self.navigate("/console")
+        self.assertTrue(self.refusals.acquire(timeout=10))
+        self.assertEqual(self.browser.script("""
+const entry=JSON.parse(localStorage.getItem(localStorage.key(0)));
+return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())];
+""", []), [self.keep_seconds, 1, False])
+        self.refuse_pictures = False
+        self.until("!saveOutbox.active.size && !localStorage.length")
+        self.assertEqual([row[0] for row in self.confirmations], [f"/send-hold/{hold}/confirm"])
+        self.assertEqual(set(self.uploads["old.png"]), {(hold, "1", b"image", "")})
+        self.assertEqual(self.posts, [])
+
+    def test_a_picture_without_a_file_goes_out_empty_once(self) -> None:
+        capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
+        hold = self.seed_entry({"name": "absent.png"}, {"name": "copy.png", "capture": capture},
+                               age=31000, keepSeconds=self.keep_seconds)
+        self.navigate("/console")
+        self.until("window.saveOutbox && !saveOutbox.active.size && !localStorage.length")
+        self.assertEqual(self.uploads, {"absent.png": [(hold, "1", b"", "")], "copy.png": [(hold, "2", b"", "")]})
+        self.assertEqual(self.page_copies, [])
+
+    def test_the_tries_for_a_page_image_stop_after_the_limit(self) -> None:
+        self.refuse_pictures = True
+        capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
+        _ = self.seed_entry({"name": "copy.png", "capture": capture}, file="{}", keepSeconds=120)
+        self.pages["/console"] = "<script>" + OUTAGE + MARK_END + "</script>" + self.pages["/console"]
+        self.navigate("/console")
+        self.until("document.body?.dataset.ended")
+        copies = len(self.page_copies)
+        self.assertGreater(copies, 3)
+        _ = self.browser.script("document.body.dataset.end=performance.now()+300;", [])
+        self.until("performance.now()>Number(document.body.dataset.end)")
+        self.assertEqual(len(self.page_copies), copies)
+        self.assertEqual(self.uploads, {})
+        self.check_kept_picture()
+
+    def test_the_tries_stop_after_the_limit_and_the_picture_stays(self) -> None:
+        self.refuse_pictures = True
+        self.keep_seconds = 120
+        self.open_picture_sender(OUTAGE + MARK_END)
+        kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
+        self.until(f"!document.querySelector('textarea').value && {kept} && document.body.dataset.ended")
+        self.check_kept_picture()
+        sent = self.uploads["screen & view.png"]
+        tries = len(sent)
+        # The tries go on after 403, 414 and 503.
+        self.assertGreater(tries, 3)
+        self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
+        # A page that loads after the limit starts no try.
+        self.pages["/console"] = "<script>const now=Date.now;Date.now=()=>now()+121000;</script>" + self.pages["/console"]
+        self.refuse_pictures = False
+        self.navigate("/console")
+        self.until(f"!document.querySelector('textarea') && window.saveOutbox && {kept} && performance.now()>500")
+        self.check_kept_picture()
+        self.assertEqual(len(sent), tries)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_refused_press_keeps_its_picture_after_a_reload(self) -> None:
+        self.block_first = True
+        self.faults = 1
+        self.open_picture_sender()
+        self.check_kept_picture()
+        kept = """!document.querySelector('textarea') && window.saveOutbox && (()=>{
+ const entry=JSON.parse(localStorage.getItem(localStorage.key(0)));
+ return entry?.refused && entry.pictures.length===3;
+})()"""
+        for _ in range(2):
+            self.navigate("/console")
+            self.until(kept + " && performance.now()>500")
+            self.check_kept_picture()
+            # The second page load sends no request.
+            self.assertEqual((len(self.posts), len(self.confirmations)), (2, 1))
+        self.assertEqual(self.uploads, {})
+
+    def test_a_refused_press_in_its_open_page_leaves_no_entry(self) -> None:
+        self.faults = 1
+        self.open_picture_sender()
+        self.check_result()
+        self.assertEqual(self.uploads, {})
 
     def test_second_choice_survives_reload(self) -> None:
         self.block_first = True
@@ -540,7 +728,7 @@ const choose=pageLatestSave({saved:'Blue',show:value=>document.title=value,faile
 choose('Dark');choose('Blue');choose('Light');
 """)
         self.assertEqual(self.browser.script("return [document.title,localStorage.length];", []), ["Light", 2])
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.until("!localStorage.length")
         self.assertEqual(list(self.applications.values()), [[b"words=Dark"], [b"words=Light"]])
 
@@ -660,5 +848,5 @@ document.body.append(script);
         self.assertTrue(self.confirmed.wait(10))
         self.until("!document.querySelector('textarea').value && !saveOutbox.active.size")
         self.assertEqual(self.browser.script("return localStorage.length;", []), 1)
-        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.navigate("/console")
         self.check_result()

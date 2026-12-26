@@ -107,6 +107,17 @@ def acquired(reservation: str = RESERVATION) -> dict[str, str]:
     return {"kind": "appended", "reservation_id": reservation, "coordination_run_id": RUN, "phase_start_head": HEAD}
 
 
+UNREAD_ALERT: dict[str, object] = {"kind": "holder_unread", "data": {
+    "worktree": "/worktrees/hana/unit-b", "reservations": [RESERVATION], "failure": "Permission denied"}}
+UNREAD_TEXT = ("cargo-berth cannot read the worktree /worktrees/hana/unit-b: Permission denied. The files that this worktree "
+               + "changed but did not reserve have no protection. Send this alert to your showrunner.")
+
+
+def with_alerts(answer: dict[str, object], *alerts: object) -> dict[str, object]:
+    cast(dict[str, object], answer["payload"])["alerts"] = alerts
+    return answer
+
+
 def incursion(path: str) -> str:
     """The complete line of cargo-berth for a write into the paths of product-1."""
     return (f"INCURSION: reservation own-1 entered {path}, held by product-1; incident 7. STOP. Resolve with "
@@ -1226,7 +1237,7 @@ class BerthHookTests(unittest.TestCase):
         with self.subTest("the record after an overlap"):
             self.quiet_answer(new)
             assert_told("systemMessage", f"{new}: held by /tmp/worker")
-        with self.subTest("the end of the protection by another unit"):
+        with self.subTest("the end of the protection by other work"):
             _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
             self.assertEqual(self.shell_hook().stdout, "")
             self.quiet_answer()
@@ -1293,7 +1304,7 @@ class BerthHookTests(unittest.TestCase):
         del self.environment["FAKE_BERTH_BLOCKED"]
         self.answer(envelope("clear", "", acquired(), "product-1"))
         # The check has two files, and the holder has only one of them.
-        self.assert_overlap_notice(f"Another unit also holds these files. {new}: held by /tmp/worker (branch "
+        self.assert_overlap_notice(f"Other work also holds these files. {new}: held by /tmp/worker (branch "
                                    + f"product-worker, reservation product-1). {self.DEFAULT_ORDER} Continue your work. "
                                    + "Tell your unit director.")
         self.assertEqual(self.checks(), [["src/lib.rs", new]])
@@ -1308,7 +1319,7 @@ class BerthHookTests(unittest.TestCase):
         self.answer(envelope("clear", "", acquired(), "other-1"))
         # The board does not have other-1, so the notice has its id.
         self.assert_overlap_notice(f"src/lib.rs: held by reservation other-1. {self.DEFAULT_ORDER} Continue your work. Tell "
-                                   + "your unit director. Another unit holds files that this worktree changed. "
+                                   + "your unit director. Other work holds files that this worktree changed. "
                                    + f"{new}: held by reservation product-1. Continue your work.")
         self.assertEqual(self.checks(), [["src/lib.rs", new], ["src/lib.rs"]])
 
@@ -1325,10 +1336,57 @@ class BerthHookTests(unittest.TestCase):
         self.answer(envelope("clear", "", acquired(), "product-1"))
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        notice = ("Another unit also holds these files. src/lib.rs: held by reservation product-1. "
+        notice = ("Other work also holds these files. src/lib.rs: held by reservation product-1. "
                   + f"{self.DEFAULT_ORDER} Continue your work. Tell your unit director.")
         self.assertEqual(json.loads(result.stdout), {
             "systemMessage": notice, "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": notice}})
+
+    def test_the_edit_hook_shows_each_alert_and_allows_the_edit(self) -> None:
+        # List 6465: cargo-berth gives this alert one time in 24 hours.
+        known: dict[str, object] = {"kind": "merge_extent_unavailable", "data": {"reservation_id": "r9", "failure": "busy"}}
+        later: dict[str, object] = {"kind": "later_kind", "data": {"path": "a\nb"}}
+        unknown = 'cargo-berth gave an alert that this tool does not know: {"kind": "later_kind", "data": {"path": "a\\nb"}}'
+        order = ("Other work also holds these files. src/lib.rs: held by reservation product-1. "
+                 + f"{self.DEFAULT_ORDER} Continue your work. Tell your unit director.")
+        for answered, alerts, notice in (
+                ((), (known,), ""), ((), (UNREAD_ALERT, known, UNREAD_ALERT), UNREAD_TEXT), ((), (later,), unknown),
+                (("product-1",), (UNREAD_ALERT,), f"{order} {UNREAD_TEXT}")):
+            with self.subTest(notice=notice):
+                self.answer(with_alerts(envelope("clear", "", acquired(), *answered), *alerts))
+                result = self.hook(patch_text("*** Update File: src/lib.rs"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout or "{}"), {"systemMessage": notice, "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "additionalContext": notice}} if notice else {})
+
+    def test_a_refusal_after_an_alert_keeps_the_alert(self) -> None:
+        self.answer(with_alerts(envelope("clear", "", acquired()), UNREAD_ALERT))
+        for stopped, reason in ((ValueError("the record is not readable"), "the record is not readable"),
+                                (hook_limit.OutOfTime(), "did not finish in"), (RuntimeError("a fault"), "a fault")):
+            with (self.subTest(reason=reason),
+                  mock.patch.object(phase_reservation, "_record_own_acquisition_locked", side_effect=stopped)):
+                refusal = self.edit_hook_here(berth_bound.BERTH_HOOK_SECONDS)
+                self.assertIn(reason, refusal)
+                self.assertTrue(refusal.endswith(UNREAD_TEXT), refusal)
+
+    def test_an_unread_worktree_refuses_the_edit_and_names_its_reservations(self) -> None:
+        message = "cargo-berth cannot read the worktree /worktrees/hana/unit-b, which reserved src/lib.rs: Permission denied."
+        self.answer({**envelope("holder_unread", message), "exit_code": 6, "blocked_by": [RESERVATION, EARLIER]})
+        self.assertIn(f"holder_unread: {message} Open reservations of that worktree: {RESERVATION}, {EARLIER}.",
+                      self.edit_hook_here(berth_bound.BERTH_HOOK_SECONDS))
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_the_shell_hook_shows_an_alert_beside_each_answer(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        self.hook_reply({"continue": True})
+        self.answer(with_alerts(envelope("clear", "", acquired()), UNREAD_ALERT))
+        self.assertEqual(self.shell_hook_here(), {"systemMessage": UNREAD_TEXT, "hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": UNREAD_TEXT}})
+        self.forget_checked_files()
+        self.answer(with_alerts(envelope("holder_unread", "The worktree moved."), UNREAD_ALERT))
+        stopped = self.shell_hook_here()
+        self.assertEqual(stopped["continue"], False)
+        self.assertIn("holder_unread: The worktree moved.", str(stopped["stopReason"]))
+        self.assertTrue(str(stopped["stopReason"]).endswith(UNREAD_TEXT))
 
     def test_the_first_edit_of_a_phase_names_the_order_that_its_claim_recorded_one_time(self) -> None:
         directory = phase_reservation.phase_directory(self.session_dir, "15")
@@ -1339,7 +1397,7 @@ class BerthHookTests(unittest.TestCase):
         overlap = (phase_reservation.CheckAnswer("answered", "", None), {"blockers": [EARLIER]})
         held = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(RESERVATION, RUN, HEAD))
         refused = phase_reservation.CheckAnswer("ordering_cycle", "A cycle", None)
-        notice = (f"Another unit also holds these files. src/lib.rs: held by reservation {EARLIER}. The claim recorded that this "
+        notice = (f"Other work also holds these files. src/lib.rs: held by reservation {EARLIER}. The claim recorded that this "
                   + "work merges after these holders. Continue your work. Tell your unit director.")
 
         def edit() -> str:
@@ -1369,9 +1427,9 @@ class BerthHookTests(unittest.TestCase):
             orders = holders.default_orders(self.repo, ["a", "b", "c", "d"], answered=("h1", "h2", "gone"), after=("h3",))
         first, second, third = (f"/tmp/{name} (branch {name}, reservation {name})" for name in ("h1", "h2", "h3"))
         self.assertEqual(holders.default_order_notice(orders, ""), (
-            f"Another unit also holds these files. a: held by {first}. b: held by {first} and {second}. c: held by {second}. "
+            f"Other work also holds these files. a: held by {first}. b: held by {first} and {second}. c: held by {second}. "
             + f"a, b, c, d: held by reservation gone. {self.DEFAULT_ORDER} "
-            + f"Another unit also holds these files. c: held by {third}. The claim recorded that this work merges after these holders."))
+            + f"Other work also holds these files. c: held by {third}. The claim recorded that this work merges after these holders."))
         # The short form does not count a holder that the board does not show for the file.
         config = self.root / "notice-config"
         config.mkdir()
@@ -1428,7 +1486,7 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         notice = str(cast(dict[str, object], json.loads(result.stdout))["systemMessage"])
         command = holders.show_holders([self.repo])
-        self.assertEqual(notice, f"Another unit also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
+        self.assertEqual(notice, f"Other work also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
                          + f"Continue your work. Tell your unit director. {command}")
         self.assertLessEqual(len(notice), holders.notice_limit())
         code, output, errors = self.holders_command(notice.split("`")[1])
@@ -1450,7 +1508,7 @@ class BerthHookTests(unittest.TestCase):
         output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
         self.assertEqual(output["permissionDecision"], "deny")
         added = output["permissionDecisionReason"].partition("reservation product-1. ")[2].partition(" Do not retry")[0]
-        self.assertEqual(added, f"Another unit also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
+        self.assertEqual(added, f"Other work also holds these files: {self.MANY_HELD}. {self.DEFAULT_ORDER} "
                          + holders.show_holders([self.repo]))
         self.assertLessEqual(len(added), holders.notice_limit())
 
@@ -1465,14 +1523,24 @@ class BerthHookTests(unittest.TestCase):
         answer = cast(dict[str, object], json.loads(self.shell_hook().stdout))
         notice = str(answer["systemMessage"])
         self.assertLessEqual(len(notice), holders.notice_limit())
-        for text in ("Another unit holds files that this worktree changed: ", "crates/hana/src/tool/geometry.rs (20 holders)",
+        for text in ("Other work holds files that this worktree changed: ", "crates/hana/src/tool/geometry.rs (20 holders)",
                      "The check of src/lib.rs was not clear: reservation_limit_reached: The limit is 192. The limit",
                      "... Continue your work. Both changes stay in the files. No claim and no order was recorded for these "
-                     + "files. Send your unit director these file names and the name of the other unit. The director decides "
+                     + "files. Send your unit director these file names and the name of the holder. The director decides "
                      + "the order. The next shell command checks these files again. "
                      + holders.show_holders([self.repo])):
             self.assertIn(text, notice)
         self.assertNotIn(f"{blocked} (", notice)
+
+    def test_a_short_shell_notice_keeps_all_of_the_refusal_of_an_unread_worktree(self) -> None:
+        _ = self.blocked_and_free_file()
+        own = cast(object, json.loads(json.dumps(board_snapshot("own-1")).replace("/tmp/worker", str(self.repo))))
+        self.board_of(own, board_snapshot("product-1"))
+        message = "cargo-berth cannot read a worktree. " * 30 + "Repair the worktree and try again."
+        self.answer({**envelope("holder_unread", message), "exit_code": 6, "blocked_by": [RESERVATION]})
+        notice = str(cast(dict[str, object], json.loads(self.shell_hook().stdout))["systemMessage"])
+        self.assertIn(holders.show_holders([self.repo]), notice)
+        self.assertIn(f"holder_unread: {message} Open reservations of that worktree: {RESERVATION}.", notice)
 
     def board_targets(self, board: dict[str, object]) -> list[object]:
         payload = cast(dict[str, object], board["payload"])
@@ -1493,9 +1561,9 @@ class BerthHookTests(unittest.TestCase):
         self.assertIn(f"these files. {'a' * room}: held by unit other-unit", complete)
         short = holders.default_order_notice(self.order(first, ("a" * (room + 1), 1)))
         self.assertLessEqual(len(short), limit)
-        self.assertIn("Another unit also holds these files: ", short)
+        self.assertIn("Other work also holds these files: ", short)
         prefixed = holders.default_order_notice(self.order(first, ("a" * room, 1)), prefix="phase reservation:")
-        self.assertTrue(prefixed.startswith("phase reservation: Another unit also holds these files: "))
+        self.assertTrue(prefixed.startswith("phase reservation: Other work also holds these files: "))
         self.assertLessEqual(len(prefixed), limit)
 
     def test_a_short_notice_counts_the_files_that_do_not_fit(self) -> None:
@@ -1513,7 +1581,7 @@ class BerthHookTests(unittest.TestCase):
                 (self.order(first, (long, 1), ("b", 1)), "these files: b (1 holder) and 1 more file. "),
                 # Each order names its own files and its own count.
                 ([*many, *self.order(after, *((path, 1) for path in paths))],
-                 f"{self.DEFAULT_ORDER} Another unit also holds these files: {paths[0]} (1 holder), ")):
+                 f"{self.DEFAULT_ORDER} Other work also holds these files: {paths[0]} (1 holder), ")):
             with self.subTest(expected=expected):
                 text = holders.default_order_notice(orders, prefix="phase reservation:")
                 self.assertIn(expected, text)
@@ -1550,7 +1618,7 @@ class BerthHookTests(unittest.TestCase):
                 (" new/b", held("new/b/x.rs (1 holder)", "h6")),
                 (" src/b/deep.rs", held("src/b/deep.rs (1 holder)", "h2")),
                 (f" {shlex.quote(str(self.repo / 'docs'))}", held("docs/c.md (1 holder)", "h3")),
-                (" free.rs", "No other unit holds these files.\n")):
+                (" free.rs", "No other work holds these files.\n")):
             with self.subTest(files=files):
                 self.assertEqual(self.holders_command(command + files), (0, expected, ""))
         self.assertEqual({str(call["argv"]) for call in self.berth_calls()}, {"['board', '--json']"})
@@ -1570,7 +1638,7 @@ class BerthHookTests(unittest.TestCase):
         result = self.hook(patch_text("*** Update File: src/lib.rs", "*** Add File: src/panels/a.rs"))
         output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
         self.assertEqual(output["permissionDecision"], "deny")
-        self.assertIn("blocked_by_overlap: held by reservation product-1. Another unit also holds these files. "
+        self.assertIn("blocked_by_overlap: held by reservation product-1. Other work also holds these files. "
                       + f"src/lib.rs: held by reservation product-1. {self.DEFAULT_ORDER} Do not retry",
                       output["permissionDecisionReason"])
 
@@ -1701,7 +1769,7 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual([call["argv"] for call in self.berth_calls()][calls:], [["hook", "post-tool-use"]])
 
     def quiet_answer(self, *held: str) -> None:
-        """The real answer without its message: a newer cargo-berth has nothing new to report. Another unit protects `held`."""
+        """The real answer without its message: a newer cargo-berth has nothing new to report. Other work protects `held`."""
         answer = cast(dict[str, object], json.loads(ENGINE_ANSWER.read_text()))
         del answer["systemMessage"]
         detail = cast(dict[str, object], answer["hookSpecificOutput"])
@@ -2380,7 +2448,7 @@ class BerthHookTests(unittest.TestCase):
         code, output = self.backstop()
         self.assertEqual(code, 0)
         self.assertEqual(output.splitlines(), [
-            "phase reservation: Another unit also holds these files. src/lib.rs: held by reservation product-1. "
+            "phase reservation: Other work also holds these files. src/lib.rs: held by reservation product-1. "
             + f"{self.DEFAULT_ORDER} Continue your work. Decide the order if this is wrong. "
             + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.",
             f"phase reservation: Active, reservation {RESERVATION}"])

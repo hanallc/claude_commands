@@ -1670,7 +1670,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                          (self.repo.name, REPOSITORY_KEY, f"{stem}.json"))
         self.assertEqual(saved.fence_directory, stem)
         self.assertTrue(saved.fence_generation)
-        self.assertEqual(saved.history_key.key, str(self.repo))
+        self.assertEqual(saved.history_key.key, REPOSITORY_KEY)
         self.assertEqual(controller.attempt_evidence.repository_key, saved.history_key.key)
         self.assertEqual(origin_reads, [str(self.repo)])
 
@@ -1768,7 +1768,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     queue_repository, _ = step_estimator.git_identity(["cargo", "check"], str(checkout))
                     assert isinstance(queue_repository, RepositoryIdentity)
                     if local_origin:
-                        self.assertEqual(queue_repository.key, str(self.repo))
+                        self.assertEqual(queue_repository.key, REPOSITORY_KEY)
                     else:
                         self.assertTrue(queue_repository.key.startswith("git-root:"))
                     waiting = self.native_claim(checkout)

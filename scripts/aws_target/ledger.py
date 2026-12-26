@@ -414,6 +414,12 @@ def outside_daily_limit_sources(reservations: Sequence[GateReservation]) -> froz
                      if isinstance(row.daily_limit, OutsideDailyLimit))
 
 
+def finished_gate_sources(reservations: Sequence[GateReservation], now: int) -> frozenset[str]:
+    """Name the gate runs that finished by the page time."""
+    return frozenset(gate_charge_source(row.attempt) for row in reservations
+                     if isinstance(row.state, GateTerminated) and row.state.at <= now)
+
+
 def gate_is_open(reservation: GateReservation) -> bool:
     """Keep pending and running reservations open until AWS confirms closure."""
     return isinstance(reservation.state, (GateLaunchPending, GateRunning))

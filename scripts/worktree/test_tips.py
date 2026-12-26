@@ -25,7 +25,8 @@ from scripts.build_queue.queue_fixture import head_reading, queue_read_fixture
 from scripts.lib import build_copies, build_folders
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
-from scripts.production import land_queue, land_runs, merge_checkpoint, staff
+from scripts.message import send_budget, session_send
+from scripts.production import duty_alert, land_queue, land_runs, merge_checkpoint, producer_map, retired_units, staff
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.worktree import tips, worktree_records, worktrees
 
@@ -661,6 +662,150 @@ os.execv(sys.executable, [sys.executable, *program[1:]])
         self.assertEqual((status, error), (0, ""))
         self.assertEqual(self.branches(), {"main": self.second})
         self.assertEqual({row["state"] for row in self.rows().values()}, {"deleted"})
+
+    def write_run(self, name: str, *, finished_at: str = "") -> Path:
+        path = self.root / "detached_runs" / f"{name}.json"
+        path.parent.mkdir(exist_ok=True)
+        record: dict[str, object] = {
+            "run_id": name, "status": "finished" if finished_at else "running", "session_dir": "", "worker": "",
+            "staff_id": "", "label": name, "command": ["true"], "log": "", "started_at": 1.0, "pid": 1,
+            "director_dir": "", "done_message_file": ""}
+        if finished_at:
+            record["finished_at"] = finished_at
+        _ = path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def report_fixture(self) -> tuple[mock.Mock, mock.Mock]:
+        """Replace the send with a command that prints a sent result. Give the send and recipient mocks."""
+        sent = [sys.executable, "-c", "print('SENT: fixture')"]
+        send = self.enterContext(mock.patch.object(session_send, "send_argv", return_value=sent))
+        _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=15))
+        recipient = self.enterContext(mock.patch.object(
+            producer_map, "kept_branch_recipient",
+            return_value=duty_alert.Recipient(staff.StaffId("01876a32-0000-7000-8000-000000000009"))))
+        return send, recipient
+
+    @staticmethod
+    def sent_texts(send: mock.Mock) -> list[str]:
+        calls = [cast(tuple[str, ...], call.args) for call in send.call_args_list]
+        return [call[call.index("--text") + 1] for call in calls]
+
+    def test_landed_reports_the_branches_of_ended_runs_in_one_message_one_time(self) -> None:
+        send, recipient = self.report_fixture()
+        third = commit_repository(self.checkout, "third", allow_empty=True)
+        fourth = commit_repository(self.checkout, "fourth", allow_empty=True)
+        _ = self.push("disk", third, "--run", str(self.write_run("one", finished_at="2026-12-13T03:08:00+00:00")))
+        _ = self.push("audit", fourth, "--run", str(self.write_run("two", finished_at="2026-12-13T04:00:00+00:00")))
+
+        self.assertEqual(self.command("landed"), (0, "", ""))
+        self.assertEqual(self.command("landed"), (0, "", ""))
+
+        text, = self.sent_texts(send)
+        self.assertEqual(text, "\n".join((
+            "The runs of 2 branches ended, and some of their commits are not on main. The branches stay.",
+            "- example-disk-r1: unit example, item disk, run ended Dec 13 03:08 UTC, 1 commit not on main",
+            "- example-audit-r1: unit example, item audit, run ended Dec 13 04:00 UTC, 2 commits not on main",
+            "Decide with the showrunner of each unit: bring the commits to main, or give up the branch. "
+            + "The tool deletes a branch when each of its commits is on main.")))
+        self.assertEqual({call.args[0] for call in recipient.call_args_list}, {tips.caller_unit().id})
+        self.assertEqual(self.branches(), {"example-disk-r1": third, "example-audit-r1": fourth, "main": self.second})
+        self.assertEqual({row["state"] for row in self.rows().values()}, {"pushed"})
+        self.assertEqual(self.git(self.checkout, "for-each-ref", "--format=%(refname)"),
+                         "refs/heads/main\nrefs/remotes/origin/main")
+
+    def test_landed_does_not_report_a_live_run_an_absent_record_or_a_branch_on_main(self) -> None:
+        send, _ = self.report_fixture()
+        third = commit_repository(self.checkout, "third", allow_empty=True)
+        _ = self.push("live", third, "--run", str(self.write_run("live")))
+        _ = self.push("absent", third, "--run", str(self.root / "detached_runs" / "absent.json"))
+        _ = self.push("bare", third, "--run", "bare")
+        _ = self.push("moved", third, "--run", str(self.write_run("moved", finished_at="2026-12-13T03:08:00+00:00")))
+        _ = self.git(self.origin, "update-ref", "refs/heads/example-moved-r1", self.first)
+        _ = self.push("done", self.first, "--run", str(self.write_run("done", finished_at="2026-12-13T03:08:00+00:00")))
+
+        status, output, error = self.command("landed")
+
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("branch: deleted — origin/example-done-r1", output)
+        send.assert_not_called()
+
+    def test_landed_reports_to_the_producer_of_each_unit(self) -> None:
+        send, recipient = self.report_fixture()
+
+        def receiver(member: staff.StaffId, _members: staff.StaffSnapshot) -> duty_alert.Recipient:
+            return duty_alert.Recipient(member)
+
+        recipient.side_effect = receiver
+        third = commit_repository(self.checkout, "third", allow_empty=True)
+        _ = self.write_run("live-unit", finished_at="2026-12-13T03:08:00+00:00")
+        _ = self.push("disk", third, "--run", "live-unit")
+        _ = self.push("audit", third, "--run", str(self.write_run("gone-unit", finished_at="2026-12-13T03:08:00+00:00")))
+        live = tips.caller_unit()
+        gone, parent, stranger = (staff.StaffId(f"01876a32-0000-7000-8000-00000000000{digit}") for digit in (4, 5, 6))
+        ledger = self.ledger_path()
+        _ = ledger.write_text("".join(
+            json.dumps(row | {"staff_id": gone} if branch == "example-audit-r1" else row) + "\n"
+            for branch, row in self.rows().items()), encoding="utf-8")
+        _ = cast(object, self.enterContext(
+            mock.patch.dict(os.environ, SHUTDOWN_STATE_DIR=str(self.root / "shutdown"))))
+        folder = retired_units.record_folder()
+        folder.mkdir(parents=True)
+        for identity, retired, owner in ((gone, 1, parent), (stranger, 2, stranger)):
+            _ = (folder / f"{identity}.json").write_text(json.dumps(
+                {"staff_id": identity, "name": "example", "former_names": [], "retired_ns": retired, "parent": owner}))
+        members = staff.StaffSnapshot((replace(live, run=staff.OpenRun(self.root)),))
+        with mock.patch.object(staff, "authority_snapshot", return_value=members):
+            self.assertEqual(self.command("landed"), (0, "", ""))
+
+        sent = {call.args[1]: text for call, text in zip(send.call_args_list, self.sent_texts(send), strict=True)}
+        self.assertEqual(set(sent), {duty_alert.Recipient(live.id).address, duty_alert.Recipient(parent).address})
+        self.assertIn("example-disk-r1", sent[duty_alert.Recipient(live.id).address])
+        self.assertIn("example-audit-r1", sent[duty_alert.Recipient(parent).address])
+
+    def test_landed_reports_a_queued_branch_one_time_and_passes_a_bad_tip(self) -> None:
+        send, _ = self.report_fixture()
+        send.return_value = [sys.executable, "-c", "print('QUEUED: fixture'); raise SystemExit(1)"]
+        third = commit_repository(self.checkout, "third", allow_empty=True)
+        _ = self.push("bad", third, "--run", str(self.write_run("bad", finished_at="2026-12-13T03:08:00+00:00")))
+        _ = self.push("disk", third, "--run", str(self.write_run("one", finished_at="2026-12-13T03:08:00+00:00")))
+        read = tips.ended_run
+
+        def fail_one(repository: Path, origin: tips.Origin, tip: tips.Tip, main_tip: str,
+                     members: staff.StaffSnapshot) -> tips.EndedRun | None:
+            if tip.item == "bad":
+                raise tips.Refused("no such commit")
+            return read(repository, origin, tip, main_tip, members)
+
+        with mock.patch.object(tips, "ended_run", side_effect=fail_one):
+            for _attempt in range(2):
+                self.assertEqual(self.command("landed"), (1, "", "tips: example-bad-r1: no such commit\n"))
+        self.assertEqual(self.command("landed"), (0, "", ""))
+
+        first, second = self.sent_texts(send)
+        self.assertIn("example-disk-r1", first)
+        self.assertNotIn("example-disk-r1", second)
+        self.assertIn("example-bad-r1", second)
+
+    def test_landed_sends_a_failed_report_again(self) -> None:
+        send, _ = self.report_fixture()
+        good = cast(list[str], send.return_value)
+        send.return_value = [sys.executable, "-c", "raise SystemExit(3)"]
+        third = commit_repository(self.checkout, "third", allow_empty=True)
+        _ = self.push("disk", third, "--run", str(self.write_run("one", finished_at="2026-12-13T03:08:00+00:00")))
+
+        status, _, error = self.command("landed")
+        self.assertEqual(status, 1)
+        self.assertIn("the report about 1 branch was not sent", error)
+        send.return_value = good
+        self.assertEqual(self.command("landed"), (0, "", ""))
+        self.assertEqual(self.command("landed"), (0, "", ""))
+
+        first, second = self.sent_texts(send)
+        self.assertEqual(first, second)
+        self.assertEqual(first, "The run of branch example-disk-r1 (unit example, item disk) ended Dec 13 03:08 UTC. "
+                         + "1 of its commits is not on main. The branch stays. Decide with the showrunner of example: "
+                         + "bring the commits to main, or give up the branch. "
+                         + "The tool deletes the branch when each commit is on main.")
 
     def test_live_checkpoint_and_unknown_queue_commit_keep_tips(self) -> None:
         _ = self.push("disk", self.first)

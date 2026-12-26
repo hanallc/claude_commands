@@ -196,7 +196,11 @@ def parse_basedpyright_output(output_json: str) -> CheckResult | NotChecked:
     return CheckResult(error_count, warning_count, tuple(error_lines), tuple(warning_lines))
 
 def check_file(target: Path) -> CheckResult | NotChecked:
-    """Run basedpyright for one file, but not during a build hold."""
+    """Run basedpyright for one file, but not during a build hold.
+
+    basedpyright starts a node program. The two run in one process group, which stops
+    at the time limit and also when a signal ends this hook.
+    """
     if build_hold_in_force():
         return NotChecked("build hold")
 
@@ -216,14 +220,13 @@ def check_file(target: Path) -> CheckResult | NotChecked:
         command.extend(['--pythonversion', f'{sys.version_info.major}.{sys.version_info.minor}', target.name])
     command.append('--outputjson')
 
+    # Most calls of this hook start no check, so only a check pays for these imports.
+    from scripts.lib.cancellation import deferred_stops, exit_on_signal
+    from scripts.lib.process_group import run_process_group
+
     try:
-        process = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=CHECK_TIME_LIMIT_SECONDS,
-            cwd=str(cwd)
-        )
+        with exit_on_signal(), deferred_stops():
+            process = run_process_group(command, timeout=CHECK_TIME_LIMIT_SECONDS, cwd=str(cwd))
     except subprocess.TimeoutExpired:
         return NotChecked(f"basedpyright did not end in {CHECK_TIME_LIMIT_SECONDS} seconds")
     except OSError as error:

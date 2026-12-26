@@ -42,12 +42,13 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send_result
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.notify import review
 from scripts.production import delivery_state, goal, list_exchange, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, review_items, review_submissions, send_hold, settings_page
+from scripts.review_links import pasted_image, question_record, review_items, review_submissions, send_hold, settings_page
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -810,8 +811,10 @@ class ImagesTests(ImagesFixture):
                     return
                 if self.path.endswith("/confirm") or probe_complete.is_set():
                     # The shared Firefox closes the tab after the checks; the page then sends its held feedback.
-                    self.send_response(204)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
                     self.end_headers()
+                    _ = self.wfile.write(b"{}")
                     return
                 fields = parse_qs(payload, keep_blank_values=True)
                 if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
@@ -1256,7 +1259,7 @@ class ImagesTests(ImagesFixture):
             + f'<input type="hidden" name="token" value="{token}">'
             + f'<input type="hidden" name="feedback_round" value="{images.feedback_round(set())}">'
             + f'<label for="feedback-{record['id']}">Feedback</label>'
-            + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off" data-paste-image></textarea>'
+            + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off" data-paste-image="feedback-{record['id']}"></textarea>'
             + '<div class="review-actions"><div class="review-action-group"><span>Closes the item</span><div>'
             + '<button data-send-receiver="shot-owner" aria-label="Approved, shot-owner"'
             + ' type="submit" name="action" value="approved">Approved</button>'
@@ -2401,6 +2404,30 @@ class ImageQuestionTests(ImagesFixture):
         self.submit(urlencode({'image': record['id'],
             'token': images.request_token(images.console_token(self.root), record['id']),
             'action': 'question', 'feedback': words}))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
+    def test_a_saved_question_shows_its_pasted_picture_and_not_the_path(self) -> None:
+        saved = review_submissions.pasted_image_folder() / ('ab12' * 5 + '.png')
+        saved.parent.mkdir(parents=True)
+        _ = saved.write_bytes(PNG)
+        record = self.register('Question with a picture')
+        self.ask(record, f'Image: {saved}\n\nThis whole area is shaded.\n\nWhy is that?')
+        images.answer_question(self.root, record['id'], 'Q1', 'The shade marks the changed part.')
+        probe = r'''<script>(async () => {
+ const failures = [], check = (ok, message) => {if (!ok) failures.push(message);};
+ try {
+  const question = document.querySelector('[data-image] .page-question');
+  const text = question.innerText;
+  check(text.includes('This whole area is shaded.') && text.includes('Why is that?'), 'The question keeps its words.');
+  check(!text.includes('Image:') && !text.includes('/pasted/'), 'The question must not show the path of its picture.');
+  const picture = question.querySelector('a[data-image-zoom] img');
+  check(picture?.getAttribute('src') === '/console/pasted-image?name=PICTURE' && picture.checkVisibility()
+    && picture.getBoundingClientRect().height > 50, 'The question must show its picture.');
+ } catch (error) { failures.push(String(error)); }
+ await fetch('/results', {method: 'POST', body: JSON.stringify(failures)});
+})();</script></body>'''.replace('PICTURE', saved.name)
+        page = pasted_image.with_assets(images.render(self.status)).replace(b'</body>', probe.encode())
+        self.assertEqual(firefox_probe_results(page, window_size=(1440, 1000), dark=True), [[]])
 
     def test_image_reply_review_runs_before_the_write_lock(self) -> None:
         record = self.register()
@@ -4109,7 +4136,7 @@ VIDEO_PROBE = """
 """.replace("HANG_GUARD_MS", str(TEST_HANG_GUARD_SECS * 1000))
 
 
-class ImagesServerTests(ImagesFixture):
+class ImagesServerFixture(ImagesFixture):
     port: int = 0
     holds: send_hold.Holds | None = None
     review_server: serve.ReviewLinksServer | None = None
@@ -4148,6 +4175,24 @@ class ImagesServerTests(ImagesFixture):
         finally:
             connection.close()
 
+    def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
+        finished = {identity: threading.Event() for identity in identities}
+        deliver_saved = images.deliver_saved_answer
+
+        def deliver(saved: images.SavedImageAnswer) -> None:
+            try:
+                deliver_saved(saved)
+            finally:
+                finished.setdefault(saved.identity, threading.Event()).set()
+
+        def wait_for_delivery(identity: str) -> None:
+            self.assertTrue(finished.setdefault(identity, threading.Event()).wait(TEST_HANG_GUARD_SECS), f"Image {identity} delivery did not finish.")
+
+        _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
+        return wait_for_delivery
+
+
+class ImagesServerTests(ImagesServerFixture):
     def check_saved_hold(self, path: str) -> None:
         """Accept the saved result, or its confirmation. The page can confirm the result before this read."""
         status, _, reply = self.http("GET", path)
@@ -4168,22 +4213,6 @@ class ImagesServerTests(ImagesFixture):
         with (patch.object(images, "submit", side_effect=submit_legacy),
               patch.object(serve.ReviewLinksHandler, "store_direct", apply_at_once)):
             return self.http("POST", images.PAGE_PATH, body)
-
-    def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
-        finished = {identity: threading.Event() for identity in identities}
-        deliver_saved = images.deliver_saved_answer
-
-        def deliver(saved: images.SavedImageAnswer) -> None:
-            try:
-                deliver_saved(saved)
-            finally:
-                finished.setdefault(saved.identity, threading.Event()).set()
-
-        def wait_for_delivery(identity: str) -> None:
-            self.assertTrue(finished.setdefault(identity, threading.Event()).wait(TEST_HANG_GUARD_SECS), f"Image {identity} delivery did not finish.")
-
-        _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
-        return wait_for_delivery
 
     def video_script(self, browser: Chrome, expression: str) -> object:
         result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
@@ -4930,8 +4959,7 @@ class ImagesServerTests(ImagesFixture):
  field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
  await whenImage(()=>document.querySelector('[data-upload=failed]')?.getClientRects().length &&
   document.querySelector('[data-upload=pending] img')?.getClientRects().length);
- window.localPreview=document.querySelector('[data-upload=pending] img').src;
- return field.value;
+  return field.value;
 })()""".replace("PNG", json.dumps(base64.b64encode(PNG).decode()))
         draft = evaluate(edit)
         body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
@@ -4953,7 +4981,7 @@ class ImagesServerTests(ImagesFixture):
  root.append(field);
  field.value=source.value;
  previous.replaceWith(root);
- document.restorePastedImagePreviews(root,previous);
+ document.restorePastedImagePreviews(root);
 })()"""
         self.assertEqual(evaluate("""[document.querySelector('[data-images] textarea').readOnly,
             document.querySelectorAll('[data-images] [data-upload=failed]').length,
@@ -4965,12 +4993,10 @@ class ImagesServerTests(ImagesFixture):
  return {words:field.value,readonly:field.readOnly,pictures:root.querySelectorAll('[data-image],form').length,
          uploadErrors:root.querySelectorAll('[data-upload=failed]').length,
          buttons:root.querySelectorAll('button').length,
-         holdsReload:document.hasUnresolvedImagePaste() || pageHoldsInput()};
+         holdsInput:pageHoldsInput()};
 })()"""
         expected = {"words": draft, "readonly": True, "pictures": 0, "uploadErrors": 0, "buttons": 0,
-                    "holdsReload": False}
-        self.assertEqual(evaluate(inspect), expected)
-        self.assertIs(evaluate("fetch(window.localPreview).then(()=>false,()=>true)"), True)
+                    "holdsInput": False}
         self.assertEqual(evaluate(inspect), expected)
         browser.navigate(url)
         _ = evaluate(readonly)
@@ -5064,8 +5090,8 @@ async function pasteImage(id, png, scenario) {
   if (errors().length !== 1 || !errors()[0].textContent.includes('second.png'))
    throw new Error('Delete image must remove only the selected picture.');
   errors()[0].querySelector('button').click();
-  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent)
-   throw new Error('The card still shows a picture error.');
+  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent !== 'The picture is not saved. Send tries again.')
+   throw new Error('The card must show only the state of the picture that stays.');
  }
  await preview().decode();
  const card = imageCard(id), box = card.querySelector('textarea'), words = box.value;
@@ -5461,7 +5487,7 @@ async function pasteImage(id, png, scenario) {
               ReviewLinksTestServer(('127.0.0.1', 0), self.root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
-            self.port = server.server_port
+            self.port: int = server.server_port
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 code, _, content = self.http('GET', images.PAGE_PATH)
@@ -6058,7 +6084,8 @@ async function pasteImage(id, png, scenario) {
         for code, header in (
                 (5, "PENDING: The sender has not attempted delivery."),
                 (6, "RETRY: The delivery is in progress."),
-                (0, "SKIPPED: The key is already held for shot-owner.")):
+                (0, "SKIPPED: The key is already held for shot-owner."),
+                (SAVED.exit_code, SAVED.text), (SUBMITTED.exit_code, SUBMITTED.text)):
             with self.subTest(header=header):
                 identity = self.register()["id"]
                 directory = images.images_root(self.root)
