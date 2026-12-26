@@ -19,7 +19,7 @@ from scripts.lib.atomic_file import write_bytes_atomic
 
 DAY_MS = 86_400_000
 NOW_MS = 10 * DAY_MS
-POLICY = traces.MemoryTracePolicy(2, 120, 8192, 2, 3, 1024, final_replay_bytes=100000,
+POLICY = traces.MemoryTracePolicy(2, 120, 8192, 2, 3, final_replay_bytes=100000,
                                   scope_loss_grace_seconds=9, seal_retry_count=4,
                                   shutdown_timeout_seconds=3)
 POLICY_SETTINGS = (
@@ -28,7 +28,6 @@ POLICY_SETTINGS = (
     "sample.max_bytes_per_run=8192\n"
     "feed.past_run_max_age_days=2\n"
     "feed.points_per_phase=3\n"
-    "feed.bytes_per_refresh=1024\n"
     "seal.replay_bytes=100000\n"
     "seal.scope_loss_grace_seconds=9\n"
     "seal.retry_count=4\n"
@@ -72,6 +71,11 @@ class MemoryTraceTests(unittest.TestCase):
         _ = writer.append(traces.TestStarted(test_ms, 8))
         _ = writer.append(traces.TestSample(test_ms, 3))
         return writer.seal(traces.TraceEnd(ended_at_ms, elapsed_ms, status, coverage))
+
+    def whole_runs(self, store: traces.TraceStore | None = None) -> list[traces.MemoryTrace]:
+        store = store or self.store
+        files = sorted(store.finished_files(KEY, ended_since_ms=0), reverse=True)
+        return [trace for file in files if (trace := store.read_whole_run(file, KEY)) is not None]
 
     def test_peak_lookup_stops_when_it_finds_the_requested_reservations(self) -> None:
         _ = self.finished("first")
@@ -191,7 +195,7 @@ class MemoryTraceTests(unittest.TestCase):
         path = self.root / "finished" / KEY / f"{NOW_MS}-tail.jsonl"
         with path.open("ab") as stream:
             _ = stream.write(b'["')
-        self.assertIsInstance(self.store.newest_whole_run(KEY), traces.NoMatchingWholeRun)
+        self.assertEqual(self.whole_runs(), [])
 
     def test_append_keeps_the_limit_when_it_completes_a_partial_end(self) -> None:
         writer = self.store.start(self.header("partial-end"))
@@ -224,6 +228,19 @@ class MemoryTraceTests(unittest.TestCase):
         assert isinstance(live, traces.MemoryTrace)
         self.assertEqual(live.test_start, traces.TestStarted(2000, 5))
 
+    def test_only_a_general_nextest_trace_accepts_a_test_start(self) -> None:
+        records = (compile_sample(2000, 5), traces.TestStarted(3000, UNKNOWN_RESERVE), traces.TestSample(4000, 7))
+        end = traces.TraceEnd(NOW_MS, 6000, 0, WHOLE_RUN)
+        for step, rows, readable in (("nextest", (*records, end), True), ("nextest", (*records[1:], end), True),
+                                     ("nextest", (records[0], end), True), ("clippy", (records[0], end), True),
+                                     ("clippy", records, False)):
+            with self.subTest(step=step, rows=rows):
+                shape = traces.GeneralTraceShape("machine", "repo", step, ("cargo", step))
+                header = traces.TraceHeader("general", traces.shape_key(shape), 0, POLICY.sample_interval_ms, 10, shape)
+                path = self.root / "general.jsonl"
+                _ = path.write_bytes(b"".join(map(traces.encode_record, (header, *rows))))
+                self.assertEqual(isinstance(traces.read_trace(path, POLICY), traces.MemoryTrace), readable)
+
     def test_writer_marks_the_count_limit_and_preserves_the_end(self) -> None:
         policy = replace(POLICY, max_samples_per_run=1)
         store = traces.TraceStore(self.root, policy)
@@ -244,7 +261,7 @@ class MemoryTraceTests(unittest.TestCase):
         assert isinstance(sealed, traces.MemoryTrace)
         self.assertEqual(sealed.state, end)
         self.assertEqual(sealed.compile_samples, (sample,))
-        self.assertIsInstance(store.newest_whole_run(KEY), traces.NoMatchingWholeRun)
+        self.assertEqual(self.whole_runs(store), [])
 
     def test_writer_reserves_space_for_the_end_and_reader_enforces_both_limits(self) -> None:
         policy = replace(POLICY, max_bytes_per_run=300)
@@ -278,15 +295,15 @@ class MemoryTraceTests(unittest.TestCase):
         end = traces.TraceEnd(NOW_MS, 5000, 0, traces.WholeRun())
         with self.assertRaises(OSError):
             _ = writer.seal(end)
-        self.assertIsInstance(self.store.newest_whole_run(KEY), traces.NoMatchingWholeRun)
+        with self.assertRaises(NotADirectoryError):
+            _ = self.whole_runs()
         with self.assertRaises(FileExistsError):
             _ = self.store.start(writer.header)
         finished.unlink()
         self.assertEqual(writer.seal(replace(end, ended_at_ms=NOW_MS + 1)), end)
         self.assertEqual(writer.seal(end), end)
         self.assertFalse(writer.path.exists())
-        past = self.store.newest_whole_run(KEY)
-        assert isinstance(past, traces.MemoryTrace)
+        past, = self.whole_runs()
         self.assertEqual(past.state, end)
         with self.assertRaises(FileExistsError):
             _ = self.store.start(writer.header)
@@ -350,14 +367,14 @@ class MemoryTraceTests(unittest.TestCase):
             with self.subTest(gap=identifier):
                 end = self.finished(identifier, compile_ms=compile_ms, test_ms=test_ms, elapsed_ms=elapsed_ms)
                 self.assertEqual(end.coverage, traces.IncompleteRun(traces.IncompleteReason.SAMPLE_GAP))
-        self.assertIsInstance(self.store.newest_whole_run(KEY), traces.NoMatchingWholeRun)
+        self.assertEqual(self.whole_runs(), [])
         writer = self.store.start(self.header("short-test"))
         _ = writer.append(compile_sample(2000, 5))
         _ = writer.append(traces.TestStarted(2200, UNKNOWN_RESERVE))
         end = writer.seal(traces.TraceEnd(NOW_MS, 2250, 0, traces.WholeRun()))
         self.assertEqual(end.coverage, traces.IncompleteRun(traces.IncompleteReason.MISSING_TEST))
 
-    def test_newest_whole_run_accepts_test_failure_and_ignores_other_shapes_and_incomplete_runs(self) -> None:
+    def test_whole_runs_include_test_failures_and_leave_out_other_shapes_and_incomplete_runs(self) -> None:
         _ = self.finished("first", ended_at_ms=NOW_MS - 1)
         _ = self.finished("a")
         self.assertIsInstance(self.finished("b", status=100).coverage, traces.WholeRun)
@@ -366,15 +383,17 @@ class MemoryTraceTests(unittest.TestCase):
         _ = self.finished("no-summary", ended_at_ms=NOW_MS + 3,
                           coverage=traces.IncompleteRun(traces.IncompleteReason.NO_NEXTTEST_COMPLETION))
         _ = self.store.start(self.header("restarted"))
+        # The service stopped after the seal and before it saved the close.
+        _ = self.finished("sealed-before-restart")
+        _ = self.store.resume_remote(self.header("sealed-before-restart"))
+        self.assertEqual(self.store.peaks_for({"sealed-before-restart"}), {})
         malformed = self.root / "finished" / KEY / f"{NOW_MS + 4}-malformed.jsonl"
         _ = malformed.write_bytes(b"bad\n")
-        past = self.store.newest_whole_run(KEY)
-        assert isinstance(past, traces.MemoryTrace)
-        self.assertEqual(past.header.reservation_id, "b")
-        self.assertEqual(past.state, traces.TraceEnd(NOW_MS, 8000, 100, traces.WholeRun()))
-        earlier = self.store.newest_whole_run(KEY, exclude_reservations={"b"})
-        assert isinstance(earlier, traces.MemoryTrace)
-        self.assertEqual(earlier.header.reservation_id, "a")
+        runs = self.whole_runs()
+        self.assertEqual([run.header.reservation_id for run in runs], ["b", "a", "first"])
+        self.assertEqual(runs[0].state, traces.TraceEnd(NOW_MS, 8000, 100, traces.WholeRun()))
+        recent = self.store.finished_files(KEY, ended_since_ms=NOW_MS)
+        self.assertNotIn("first", {file.reservation_id for file in recent})
 
     def test_recovery_continues_after_one_file_cannot_publish(self) -> None:
         blocked = self.store.start(self.header("blocked"))
@@ -512,7 +531,7 @@ class MemoryTraceTests(unittest.TestCase):
         writer = self.store.start(header)
         self.assertEqual(writer.path.read_bytes(), traces.encode_record(header))
 
-    def test_chart_keeps_endpoints_peak_and_gaps_and_totals_use_all_samples(self) -> None:
+    def test_chart_keeps_endpoints_peak_and_gaps(self) -> None:
         writer = self.store.start(self.header("gaps"))
         progress = traces.CargoProgress(835, 836)
         for elapsed_ms, used in ((0, 4), (2000, 6), (4000, 12), (6000, 5), (12000, 8), (14000, 3)):
@@ -525,10 +544,10 @@ class MemoryTraceTests(unittest.TestCase):
         charts = traces.project_trace(live, POLICY)
         self.assertEqual(charts.compile, traces.PhaseChart(
             16000, ((traces.ChartPoint(0, 4), traces.ChartPoint(4000, 12)), (traces.ChartPoint(14000, 3),)),
-            traces.ChartPoint(4000, 12), 10, 6000,
+            traces.ChartPoint(4000, 12),
         ))
         self.assertEqual(charts.test, traces.PhaseChart(
-            2000, ((traces.ChartPoint(0, 5), traces.ChartPoint(2000, 2)),), traces.ChartPoint(0, 5), 8, 2000,
+            2000, ((traces.ChartPoint(0, 5), traces.ChartPoint(2000, 2)),), traces.ChartPoint(0, 5),
         ))
         self.assertEqual(charts.hana_crate_bands, (traces.HanaCrateBand(0, 6000), traces.HanaCrateBand(12000, 14000)))
 
@@ -549,5 +568,3 @@ class MemoryTraceTests(unittest.TestCase):
         charts = traces.project_trace(live, POLICY)
         self.assertEqual(charts.hana_crate_bands, (traces.HanaCrateBand(139812, 341814),))
         self.assertEqual(charts.hana_compile_ms, 202002)
-        assert isinstance(charts.test, traces.PhaseChart)
-        self.assertEqual(charts.test.above_half_reserve_ms, UNKNOWN_RESERVE)

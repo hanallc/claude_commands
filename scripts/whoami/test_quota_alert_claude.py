@@ -549,15 +549,131 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
 
-    def test_self_targeting_entry_does_not_silence_the_two_percent_claude_reminder(self) -> None:
+    def test_a_due_move_that_falls_back_to_the_present_account_sends_one_move_fault(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        self.configure_reminder_models()
         _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
+        self.save_reminder_target("claude2", 2, self.now)
+        self.save_reminder_target("claude6", 80, self.now)
+        for group in ("units", "showrunners"):
+            _ = accounts.set_group_account(group, "claude2", why="fixture", now=self.now)
+        entry = next_moves.add_next_move("units", 2, "claude6", fallback_targets=("claude2",))
+        note = self.note("claude2.md", "active", "2", login="claude2@example.invalid")
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
+        note = note_file.read_note(note.path)
+        assert isinstance(note, note_file.Note)
+
+        # A move that can run sends nothing.
+        _ = self.alert([note], self.now)
+        self.assertEqual(self.move_fault_sends(), [])
+
+        self.save_reminder_target("claude6", 0, self.now)
+        for minute in (2, 4):
+            _ = self.alert([note], self.now + timedelta(minutes=minute))
+        self.assertEqual([push.title for push in self.noted], ["claude2 (showrunners) has 2% left with no move"])
+        (fault, key), = self.move_fault_sends()
+        self.assertEqual((fault.group, fault.accounts_to_leave, fault.next_account), ("units", ("claude2",), "claude6, claude2"))
+        self.assertIn("units → claude6: 0% left", fault.cause)
+        self.assertNotIn("waits", fault.cause)
+        self.assertTrue(key.startswith(f"move-fault:{entry.id}:"), key)
+        _ = refusal_watch.run_auto_moves(self.now + timedelta(minutes=4))
+        self.assertEqual(next_moves.read_next_moves(), ())
+
+    def test_a_queued_self_targeting_move_is_in_the_status_and_not_on_the_phone(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
+        create_claude_account("claude2", "someone@example.com")
+        _ = accounts.set_group_account("units", "claude2", why="fixture", now=self.now)
         entry = next_moves.add_next_move("units", 1, "claude2")
         note = self.note("claude2.md", "active", "2")
         for minute in (0, 2, 32):
-            _ = self.alert([note], self.now + timedelta(minutes=minute))
-        self.assertEqual([push.values["account"] for push in self.noted], ["claude2"])
-        self.assertEqual((self.sent, self.pushed), ([], []))
+            self.assertIn("quota status claude2: units → claude2", "\n".join(self.alert([note], self.now + timedelta(minutes=minute))))
+        self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
         self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertEqual(self.move_fault_sends(), [])
+
+        # The watch removes the entry. The phone then names the group.
+        _ = refusal_watch.run_auto_moves(self.now + timedelta(minutes=34))
+        self.assertEqual(next_moves.read_next_moves(), ())
+        _ = self.alert([note], self.now + timedelta(minutes=34))
+        self.assertEqual([push.title for push in self.noted], ["claude2 (units) has 2% left with no move"])
+        self.assertEqual(self.move_fault_sends(), [])
+
+    def test_a_readable_move_history_ends_the_fault_of_an_account_that_is_no_longer_low(self) -> None:
+        _ = next_moves.add_next_move("units", 1, "claude3")
+        journal = role_map.groups_file().with_name("roles.jsonl")
+        for minute, (text, left) in enumerate((("unreadable\n", "1"), ("", "80"), ("unreadable\n", "1"))):
+            _ = journal.write_text(text)
+            _ = self.alert([self.note("claude2.md", "active", left)], self.now + timedelta(minutes=minute))
+        self.assertEqual(len(self.move_fault_sends()), 2)
+
+    def test_an_unreadable_move_history_of_a_low_account_goes_to_the_duty_holder_and_not_to_the_phone(self) -> None:
+        entry = next_moves.add_next_move("units", 1, "claude3")
+        journal = role_map.groups_file().with_name("roles.jsonl")
+        note = self.note("claude2.md", "active", "1")
+        self.move_fault.side_effect = (False, True, True)
+        _ = journal.write_text("unreadable\n")
+        for minute in (0, 2, 4):
+            _ = self.alert([note], self.now + timedelta(minutes=minute))
+        self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
+        failed, sent = self.move_fault_sends()
+        self.assertEqual(failed, sent)
+        fault, _key = sent
+        self.assertEqual((fault.group, fault.accounts_to_leave), ("units", ("claude2",)))
+        self.assertIn("the move history is unavailable", fault.cause)
+        self.assertIn("claude2 has 1% left", fault.cause)
+
+        # A readable history ends the fault. It shows that the entry is used, so the phone names the group.
+        _ = journal.write_text(json.dumps({"cause": "auto", "group": "units", "why": f"auto: {entry.id}"}) + "\n")
+        _ = self.alert([note], self.now + timedelta(minutes=6))
+        self.assertEqual([push.id for push in self.noted], ["quota.claude_next_move"])
+        _ = journal.write_text("unreadable\n")
+        _ = self.alert([note], self.now + timedelta(minutes=8))
+        self.assertEqual(len(self.move_fault_sends()), 3)
+
+    def test_an_unreadable_move_history_keeps_the_low_push_for_a_group_with_no_entry(self) -> None:
+        _ = next_moves.add_next_move("units", 1, "claude3")
+        _ = role_map.groups_file().with_name("roles.jsonl").write_text("unreadable\n")
+        note = self.note("claude2.md", "active", "1")
+        _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: [units, showrunners]"))
+        note = note_file.read_note(note.path)
+        assert isinstance(note, note_file.Note)
+        for minute in (0, 2):
+            _ = self.alert([note], self.now + timedelta(minutes=minute))
+        self.assertEqual([push.title for push in self.noted], ["claude2 (showrunners) has 1% left with no move"])
+        (fault, _key), = self.move_fault_sends()
+        self.assertEqual(fault.group, "units")
+
+        # A new entry makes one more group unknown.
+        _ = next_moves.add_next_move("showrunners", 1, "claude3")
+        _ = self.alert([note], self.now + timedelta(minutes=4))
+        _first, (fault, _key) = self.move_fault_sends()
+        self.assertEqual(set(fault.group.split(", ")), {"units", "showrunners"})
+
+    def test_a_move_that_waits_for_a_reset_sends_one_move_fault_when_the_present_account_becomes_low(self) -> None:
+        self.configure_reminder_models()
+        reset = self.now + timedelta(days=2)
+        self.save_reminder_target("claude3", 0, self.now, reset=reset, login_ends_at=self.now + timedelta(days=30))
+        entry = next_moves.set_first_next_move("units", 0, "claude3", at_reset=next_moves.TargetReset(reset))
+        assert isinstance(entry, next_moves.ClaudeGroupMove)
+        note = self.note("claude2.md", "active", "1")
+        self.move_fault.side_effect = (False, True)
+        members = {"units": [accounts.LiveGroupMember("one", "unit-one", "units", accounts.account_dir("claude2")),
+                             accounts.LiveGroupMember("two", "elsewhere", "units", accounts.account_dir("claude3"))]}
+        with mock.patch.object(accounts, "live_group_members", return_value=members):
+            for minute in (0, 2, 4, 6):
+                _ = self.alert([note], self.now + timedelta(minutes=minute))
+        self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
+        failed, sent = self.move_fault_sends()
+        self.assertEqual(failed, sent)
+        fault, key = sent
+        self.assertEqual((fault.group, fault.accounts_to_leave, fault.next_account, fault.sessions),
+                         ("units", ("claude2",), "claude3", ("unit-one",)))
+        self.assertIn("units → claude3: 0% left", fault.cause)
+        self.assertIn(next_moves.format_next_move_trigger(entry), fault.cause)
+        self.assertTrue(key.startswith(f"move-fault:{entry.id}:"), key)
 
     def test_claude_account_used_only_by_ungrouped_sessions_sends_no_phone_reminder(self) -> None:
         note = self.note("claude2.md", "inactive", "1")
@@ -571,16 +687,14 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             _ = self.alert([note], self.now + timedelta(minutes=minute))
         self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
 
-    def test_self_targeting_claude_head_with_a_later_move_still_sends_the_reminder(self) -> None:
+    def test_a_queued_self_targeting_move_with_a_later_move_sends_no_phone_reminder(self) -> None:
         head = next_moves.add_next_move("units", 1, "claude2")
         later = next_moves.add_next_move("units", 1, "claude3")
         note = self.note("claude2.md", "active", "1")
         for minute in (0, 2, 32):
             _ = self.alert([note], self.now + timedelta(minutes=minute))
-        self.assertEqual([push.id for push in self.noted], ["quota.claude_next_move"])
-        self.assertEqual(self.noted[0].values["account"], "claude2")
         self.assertEqual(next_moves.read_next_moves(), (head, later))
-        self.assertEqual((self.sent, self.pushed), ([], []))
+        self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
 
     def test_claude_reminder_is_suppressed_only_when_every_group_on_the_account_has_an_entry(self) -> None:
         self.configure_reminder_models()
@@ -600,6 +714,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         next_moves.remove_next_move("showrunners", next_moves.GroupPosition(1))
         _ = self.alert([note], self.now + timedelta(minutes=32))
         self.assertEqual(len(self.noted), 1)
+        self.assertEqual(self.noted[0].values["roles"], "showrunners")
         _ = self.alert([note], self.now + timedelta(minutes=64))
         self.assertEqual(len(self.noted), 1)
         self.assertEqual(self.sent, [])

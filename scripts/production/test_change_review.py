@@ -4733,6 +4733,19 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run("clear-item", "--list", str(self.path), "--item", work.id, "--row", first)[0], 0)
         self.assertEqual(change_review.unbound_rows([self.path], merge), [first])
 
+    def test_add_prints_the_key_that_edit_accepts(self) -> None:
+        work = self.moved_work()
+        selection = ("--production", DOC, "--list", str(self.path))
+        code, output, error = run_with_image("add", *selection, "--change", "Show the panel", "--check", "Open the page",
+                                             "--see", "The panel", "--item", work.id)
+        self.assertEqual(code, 0, error)
+        key = output.strip()
+        self.assertEqual(list_records.load(KEEPER_ID, work.id).reviews, (key,))
+        code, _, error = run_with_image("edit", *selection, "--row", key, "--change", "Show the blue panel",
+                                        "--check", "Open the page", "--see", "The blue panel")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(item_changes.cells(list_records.load(KEEPER_ID, work.id), key)["Change"], "Show the blue panel")
+
     def test_commit_entry_number(self) -> None:
         work = self.moved_work()
         image = fixture_image()

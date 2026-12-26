@@ -117,7 +117,8 @@ shows each unit's phase" --check "In a showrunner session on natedev, type
 check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`.
-The `add` receipt gives the agent a row ID for commands such as `edit --row C12`.
+The `add` receipt gives the agent the row ID for commands such as `edit --row <row ID>`.
+The row ID of a new change is its full key, `change/<staff id>/L<n>/<merge>`. An old change keeps its `C<n>` number.
 Show the user the List number and title, or only the title if the change has no List item.
 Keep row IDs out of user messages (List 2304).
 
@@ -210,7 +211,36 @@ Change images use `change-images/` and never appear on the Mockups page.
 `| image <id>` accepts a change image id or a Mockups page id.
 An Mockups page id copies its file into `change-images/` and uses the new id in the row.
 For a pair, it copies the after image. The source stays on the Mockups page.
-The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
+The hourly sweep deletes no change picture.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list unclaimed pictures older than `change_image_unclaimed_days`.
+The default is 14 days.
+
+The command checks these sources in order, even when no picture qualifies.
+
+1. It reads each `Change-Review:` line in local commits outside `refs/remotes/origin/main`, including commits in linked worktrees.
+2. It reads the text of each file in `.change-publication/` under the review root.
+3. It reads the saved text of each open or closed List item, including its changes.
+4. It reads pending and reviewed rows with or without an Item.
+   It checks each list in the review folder and each list that a showrunner's production document on this machine names.
+
+The command reads each local checkout from `build_targets.repositories` and the `main_checkout.` keys in `build_folders`.
+It makes no fetch. It cannot see a commit that exists only on another machine.
+A missing plan folder means no saved plans. The command skips a plan that disappears before the read.
+It skips a named list without a file if the list folder exists.
+
+The command returns 1 with one line on stderr and nothing on stdout for these errors.
+
+- The picture folder is missing or is a symlink. The command cannot read it or a candidate folder.
+- A checkout or its `refs/remotes/origin/main` is missing. Git fails or exceeds its time limit.
+- The command cannot read the plan folder or a saved plan.
+- The List root or review folder is missing or has no items or lists.
+- The command cannot read an item, review list, staff record or production document.
+- A local live or wrapped production document is missing or is not a file.
+- A review list is not a regular file or its folder is missing.
+
+The command only reads and takes no lock. A save can name a picture after the scan.
+Before removal, read all sources again under `change_review.image_reference_lock`.
+Keep the lock and remove only pictures that still have no name.
 
 ## list-ready and live
 
@@ -496,7 +526,8 @@ Use the reply argument from `/next`, such as `--row <list>/C434`.
 
 ## A folder for the user to try
 
-When the user needs a folder to try a change in (a repro or a copy), make a worktree after `add` prints the row's number.
+When the user needs a folder to try a change in (a repro or a copy), make a worktree.
+These steps are for an old change with a `C<n>` number. A new change has no try folder name yet.
 The try folder needs a repository checkout. Never make the folder by hand.
 The team that made the row runs this from its own worktree:
 
@@ -511,7 +542,7 @@ Name that path in the row's How to check cell (`edit`).
 The row's verdict or withdraw sends the try folder to `worktrees.py remove` and keeps its branch.
 That removal lists the checkout and its build output for manual removal.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.
-Use `worktrees.py finish` for that removal: it proves that the branch is on main. With `--discard` and its approvals, it saves the commits first.
+Use `worktrees.py finish` for that removal: it proves that the branch, or each of its changes, is on main. With `--discard` and its approvals, it saves the commits first.
 The hold in `docs/as-built/removal-by-hand.md` keeps script removal off.
 A verdict checks only the worktree records on the machine that runs it.
 A try folder on another machine stays, and its team removes it there.
@@ -519,7 +550,7 @@ A try folder with uncommitted changes, or with commits that are on no remote, st
 The verdict or withdraw then prints one line with the path, the reason and the command the team runs after it saves the work.
 A Git, file or removal error prints `<path> not removed: <first line of the error>`.
 Any other error prints `try folder not checked: <first line of the error>`, and the row's verdict stays.
-A verdict from the review page keeps its retry record after a `try folder not checked:` line.
+A verdict from the Studio keeps its retry record after a `try folder not checked:` line.
 Cargo stores final binaries in `target_directory` and intermediates in `build_directory`.
 Check both output filesystems with `df -h` before a large build.
 
@@ -531,7 +562,7 @@ other start returns it to its unit. In a Hana or `~/.claude` production, the sho
 feature-log step of `/showrunner:produce` → `<CloseChangeReview/>`; a failure
 there leaves the row open.
 Different review rows can land feature-log notes on one merge link without `--separate-result`.
-The review page sends one failure alert per list, row, and error text.
+The Studio sends one feature-log failure alert per list, row, and error text.
 Then:
 
 ```sh

@@ -1,6 +1,7 @@
 """The clients of a replaced run show one line, and the Builds page shows held places and taken places."""
 from __future__ import annotations
 
+import argparse
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -20,13 +21,17 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON, NotReplaced
 from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
-from scripts.build_queue.test_place_take import mac_step, unit_place, unit_request, wait_in_line
+from scripts.build_queue.test_place_take import (
+    first_step as first_grant, mac_step, place_rules, run_number, show_number, unit_place, unit_request, wait_in_line,
+)
 from scripts.lib import build_folders
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.run_number import RunNumber
 from scripts.message.session_send_test_support import forbid_real_sender
 
 UNIT_LINE = "Replaced: a newer run of queue took the place of this run."
 WITHDRAWN_LINE = "Withdrawn: queue removed this waiting run with queue_place.py withdraw."
+NUMBER = RunNumber("20261225T082204-11-96dd")
 NO_UNIT_LINE = "Replaced: a newer run of this unit took the place of this run."
 OTHER_REASON = "fixture refusal"
 NAMED_REASON = NAMED_MACHINES_RULE + " This run asks for natedev, and the caller is the unit verify."
@@ -70,6 +75,31 @@ class ReplacedClientTests(unittest.TestCase):
                 self.assertIn("BUILDLOG_MEM_OUTCOME=Refused", shell_state.read_text())
                 # The gate records this line as the reason the step did not run.
                 self.assertIn(f"BUILDLOG_MEM_REPLACED={gate_reason}\n", shell_state.read_text())
+
+    def test_a_withdrawn_cargo_step_ends_with_one_line_and_no_second_request(self) -> None:
+        for shell in (False, True):
+            with self.subTest(shell=shell), AdmissionFixture() as fixture, redirect_stderr(io.StringIO()) as errors:
+                answer_with(fixture, Exchange(reply_bytes(wire.Refused(WITHDRAWN_REASON))))
+                request = queue_request(fixture)
+                if shell:
+                    template = placement_request(fixture)
+                    placed = replace(template, identity=request.identity, run=wire.NO_RUN,
+                                     constraints=replace(template.constraints, candidates=(local_candidate(fixture),)),
+                                     local=replace(queue_place.local_context(request), admit_only=True))
+                    files = queue_place.admit_wait_files(fixture.root)
+                    _ = queue_place.placement_wait_command(files, placed, "the step left", "finish")
+                    status = queue_place.place_once(files, "the step left")
+                    self.assertEqual(status, 2)
+                    with self.assertRaises(wire.AdmissionUnavailable) as ended:
+                        _ = queue_place.read_placement_end(files, f"step {status}")
+                    status = queue_place.refused_status(ended.exception)
+                else:
+                    with self.assertRaises(queue_place.QueuePlaceRefused) as refused:
+                        with queue_place.held_reservation(queue_place.RefreshedRequest(lambda: request)):
+                            self.fail("the withdrawn step started")
+                    status = queue_place.refused_status(refused.exception)
+                self.assertEqual(status, 2)
+                self.assertEqual(errors.getvalue(), WITHDRAWN_LINE + "\n")
 
     def test_gate_copy_client_refuses_with_the_replaced_line_and_makes_no_copy(self) -> None:
         for reason, shown, printed in ((REPLACED_REASON, UNIT_LINE, ""), (OTHER_REASON, OTHER_REASON, OTHER_REASON + "\n")):
@@ -119,7 +149,7 @@ class ReplacedClientTests(unittest.TestCase):
             self.assertEqual(output.getvalue(), output_text)
 
     def test_replace_refusal_prints_once_with_or_without_a_pin(self) -> None:
-        reason = "--replace 11:22 names no waiting run of unit queue in fixture; this run did not enter the line"
+        reason = f"--replace {NUMBER.text} names no waiting run of unit queue in fixture; this run did not enter the line"
         # A step that needs macos gets no mark for this refusal, so a held lint cannot hide it.
         for flags in ([], ["--needs", "macos"], ["--pinned-refusals"]):
             pinned = "--pinned-refusals" in flags
@@ -183,7 +213,7 @@ class ReplacedClientTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             request = queue_request(fixture)
             configuration = replace(records.read_memory_config(), program_first_peaks={"gate": GIB})
-            replaced = (wire.RunIdentity(4242, "99"),)
+            replaced = (NUMBER,)
             with mock.patch.object(client, "step_request", return_value=request), \
                  mock.patch.object(records, "read_memory_config", return_value=configuration):
                 program = first_step._program_request(  # pyright: ignore[reportPrivateUsage]
@@ -192,9 +222,9 @@ class ReplacedClientTests(unittest.TestCase):
                     wire.RunIdentity(request.owner.pid, request.owner.start_time), replaces=replaced)
                 self.assertEqual(program.refresh().identity.replaces, replaced)
 
-    def test_a_grant_ends_the_pending_ids_and_a_wait_or_a_refusal_keeps_them(self) -> None:
-        run, replaced = wire.RunIdentity(4242, "99"), (wire.RunIdentity(11, "22"),)
-        refusal = "--replace 11:22 names no waiting run of unit queue in fixture; this run did not enter the line"
+    def test_a_grant_ends_the_pending_numbers_and_a_wait_or_a_refusal_keeps_them(self) -> None:
+        run, replaced = wire.RunIdentity(4242, "99"), (NUMBER,)
+        refusal = f"--replace {NUMBER.text} names no waiting run of unit queue in fixture; this run did not enter the line"
         for kind in ("refusal", "wait", "grant"):
             with self.subTest(kind), AdmissionFixture() as fixture:
                 request = placement_request(fixture)
@@ -209,7 +239,7 @@ class ReplacedClientTests(unittest.TestCase):
                 environment = pending_replacement.save(fixture.root / "pending.json",
                                                        pending_replacement.PendingReplacement(run, replaced))
                 with mock.patch.dict(os.environ, environment), redirect_stderr(io.StringIO()):
-                    # A program that starts its own run in the same process tree does not get the ids.
+                    # A program that starts its own run in the same process tree does not get the numbers.
                     self.assertEqual(pending_replacement.runs_to_replace(wire.RunIdentity(4243, "99")), ())
                     self.assertEqual(pending_replacement.runs_to_replace(run), replaced)
                     if kind == "refusal":
@@ -220,7 +250,7 @@ class ReplacedClientTests(unittest.TestCase):
                     self.assertEqual(pending_replacement.runs_to_replace(run), () if kind == "grant" else replaced)
                     self.assertEqual(pending_replacement.is_pending(os.environ), kind != "grant")
 
-    def test_a_wait_before_the_queue_knows_the_run_keeps_the_ids_for_the_next_request(self) -> None:
+    def test_a_wait_before_the_queue_knows_the_run_keeps_the_numbers_for_the_next_request(self) -> None:
         with PlacementFixture() as fixture:
             old_run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, old_run))
@@ -233,7 +263,7 @@ class ReplacedClientTests(unittest.TestCase):
             fixture.server.system_reader = FixedSystemReader(reading)
             new_run = fixture.run_owner()
             environment = pending_replacement.save(fixture.root / "pending.json",
-                                                   pending_replacement.PendingReplacement(new_run, (old_run,)))
+                                                   pending_replacement.PendingReplacement(new_run, (run_number(old_run),)))
 
             def next_request() -> wire.PlacementRequest:
                 request = mac_step(fixture, new_run)
@@ -246,7 +276,7 @@ class ReplacedClientTests(unittest.TestCase):
                 self.assertIsInstance(unit_place(fixture, old_run).replaced_by, NotReplaced)
                 fixture.server.system_reader = reader
                 second = next_request()
-                self.assertEqual(second.identity.replaces, (old_run,))
+                self.assertEqual(second.identity.replaces, (run_number(old_run),))
                 self.assertIsInstance(client.request_placement(second), wire.PlacementWait)
             self.assertEqual(unit_place(fixture, old_run).replaced_by, new_run)
 
@@ -255,8 +285,6 @@ class TeamRunsTests(unittest.TestCase):
     """List 590: the first wait names the other waiting runs of the unit, and a unit withdraws its own run."""
 
     def test_the_first_wait_names_the_other_waiting_runs_of_the_unit_once(self) -> None:
-        from scripts.build_queue.test_place_take import place_rules, unit_request
-
         with AdmissionFixture() as fixture:
             place_rules(fixture)
             fixture.free(0)
@@ -271,11 +299,11 @@ class TeamRunsTests(unittest.TestCase):
             assert isinstance(reply, wire.Wait)
             viewed, = fixture.server.handle_request(wire.ViewRequest())
             assert isinstance(viewed, wire.ViewReply)
-            name = f"{old_run.pid}:{old_run.start_time}"
+            name = run_number(old_run).text
             expected = ("queue has 1 other waiting run; the line holds 3 waiting steps.\n"
                         f"  Run {name}: test-affected, place 1. Submit with --replace {name} to keep place 1.\n"
-                        "Remove a waiting run with: queue_place.py withdraw <run id>.\n")
-            output = client.WaitOutput(team_hint=client.TeamRunsHint(new_run))
+                        "Remove a waiting run with: queue_place.py withdraw <run number>.\n")
+            output = client.WaitOutput(team_hint=client.TeamRunsHint(new_run, fixture.proc.path))
             with mock.patch.object(client, "CLOCK", fixture.clock), \
                  mock.patch.object(client, "view", return_value=viewed.reading), \
                  redirect_stderr(io.StringIO()) as errors:
@@ -283,11 +311,20 @@ class TeamRunsTests(unittest.TestCase):
                 fixture.clock.advance(120)
                 output(reply)
             self.assertEqual(errors.getvalue().count(expected), 1)
-            self.assertEqual(client.team_runs_lines(viewed.reading.view.waiting, old_run)[1:2],
-                             [f"  Run {new_run.pid}:{new_run.start_time}: test-affected, place 3. " +
-                              f"Submit with --replace {new_run.pid}:{new_run.start_time} to keep place 1."])
-            self.assertEqual(client.team_runs_lines(viewed.reading.view.waiting,
-                                                    wire.RunIdentity(old_run.pid + 1000, "1")), [])
+            new_name = run_number(new_run).text
+            self.assertEqual(client.team_runs_lines(viewed.reading.view, old_run, fixture.proc.path)[1:2],
+                             [f"  Run {new_name}: test-affected, place 3. " +
+                              f"Submit with --replace {new_name} to keep place 1."])
+            # The service refuses a number that two waiting runs have, so the hint does not offer it.
+            show_number(fixture, new_run, run_number(old_run))
+            self.assertEqual(client.team_runs_lines(viewed.reading.view, old_run, fixture.proc.path)[1:2],
+                             [f"  Run {name}: test-affected, place 3."])
+            # A run in an open shell has no start message.
+            _ = (fixture.proc.path / str(new_run.pid) / "cgroup").write_text("0::/user.slice/terminal.scope\n")
+            self.assertEqual(client.team_runs_lines(viewed.reading.view, old_run, fixture.proc.path)[1:2],
+                             ["  Run with no number: test-affected, place 3."])
+            self.assertEqual(client.team_runs_lines(viewed.reading.view, wire.RunIdentity(old_run.pid + 1000, "1"),
+                                                    fixture.proc.path), [])
 
     def test_a_wait_with_no_hint_or_no_service_prints_no_team_lines(self) -> None:
         reply = wait_reply(records.NeedsMemory())
@@ -298,25 +335,89 @@ class TeamRunsTests(unittest.TestCase):
                 client.WaitOutput(team_hint=hint)(reply)
             self.assertNotIn("Submit with --replace", errors.getvalue())
 
+    def test_a_waiting_run_with_no_start_message_shows_no_name_and_no_command_reaches_a_run(self) -> None:
+        with AdmissionFixture() as fixture:
+            place_rules(fixture)
+            shell_run, numbered_run, new_run = fixture.run_owner(), fixture.run_owner(), fixture.run_owner()
+            shell_step = unit_request(fixture, shell_run)
+            _ = (fixture.proc.path / str(shell_run.pid) / "cgroup").write_text("0::/user.slice/terminal.scope\n")
+            wait_in_line(fixture, shell_step)
+            wait_in_line(fixture, unit_request(fixture, numbered_run))
+            viewed, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(viewed, wire.ViewReply)
+            lines = client.team_runs_lines(viewed.reading.view, numbered_run, fixture.proc.path)
+            self.assertEqual(lines[1:], ["  Run with no number: test-affected, place 1."])
+            self.assertNotIn(str(shell_run.pid), "\n".join(lines))
+
+            places, pids = fixture.server.run_places, fixture.queue_pids()
+            before = dict(places)
+            identity = wire.Identity("session", "queue", "withdraw", "/tree", "queue")
+
+            def withdraw(run: RunNumber, unit: str) -> wire.Reply:
+                reply, = fixture.server.handle_request(wire.RunWithdrawRequest("withdraw", run, unit))
+                return reply
+
+            def typed_withdraw(name: str) -> str:
+                with mock.patch.object(client, "step_identity", return_value=identity), \
+                     mock.patch.object(client, "withdraw_run", side_effect=withdraw), \
+                     redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(queue_place.main(["withdraw", name]), 2)
+                return errors.getvalue()
+
+            for name in (f"{shell_run.pid}:{shell_run.start_time}", str(shell_run.pid), "with no number"):
+                with self.subTest(name=name):
+                    refusal = f"{name} is not a run number. .* A run with no start message has no number"
+                    self.assertRegex(typed_withdraw(name), refusal)
+                    with self.assertRaisesRegex(argparse.ArgumentTypeError, "--replace " + refusal):
+                        _ = client.replacement_run(name)
+            # A number in the right form that holds the pid of the run names no run.
+            made = run_number(shell_run)
+            self.assertEqual(typed_withdraw(made.text), f"Refused: run {made.text} is not a run of unit queue in the line.\n")
+            new = unit_request(fixture, new_run)
+            new = replace(new, identity=replace(new.identity, replaces=(client.replacement_run(made.text),)))
+            self.assertEqual(fixture.server.handle_request(new), [wire.Refused(
+                f"--replace {made.text} names no waiting run of unit queue in fixture; this run did not enter the line")])
+            self.assertEqual((fixture.server.run_places, fixture.queue_pids()), (before, pids))
+
+    def test_a_run_that_waits_for_a_later_step_can_leave_but_gives_no_place(self) -> None:
+        with AdmissionFixture() as fixture:
+            place_rules(fixture)
+            run, new_run = fixture.run_owner(), fixture.run_owner()
+            _ = first_grant(fixture, unit_request(fixture, run, step="gate", episode="first"), 0)
+            fixture.restart()
+            wait_in_line(fixture, unit_request(fixture, run, step="gate", episode="second"))
+            number, pids = run_number(run), fixture.queue_pids()
+            new = unit_request(fixture, new_run)
+            new = replace(new, identity=replace(new.identity, replaces=(number,)))
+            self.assertEqual(fixture.server.handle_request(new), [wire.Refused(
+                f"--replace {number.text} names a command that has a grant; this run did not enter the line")])
+            self.assertEqual(fixture.queue_pids(), pids)
+            self.assertEqual(fixture.server.handle_request(wire.RunWithdrawRequest("later", number, "queue")), [wire.Ok()])
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.queue_pids(), [])
+
     def test_withdraw_sends_the_unit_and_prints_its_answer(self) -> None:
-        run = wire.RunIdentity(4242, "99")
         identity = wire.Identity("session", "queue", "withdraw", "/tree", "queue")
-        cases = ((wire.Ok(), 0, "Withdrawn: run 4242:99 of queue left the line.\n", ""),
+        cases = ((wire.Ok(), 0, f"Withdrawn: run {NUMBER.text} of queue left the line.\n", ""),
                  (wire.Refused("fixture refusal"), 2, "", "Refused: fixture refusal.\n"))
         for answer, status, shown, refused in cases:
             with self.subTest(answer=answer), \
                  mock.patch.object(client, "step_identity", return_value=identity), \
                  mock.patch.object(client, "withdraw_run", return_value=answer) as sent, \
                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(queue_place.main(["withdraw", "4242:99"]), status)
-            sent.assert_called_once_with(run, "queue")
+                self.assertEqual(queue_place.main(["withdraw", NUMBER.text]), status)
+            sent.assert_called_once_with(NUMBER, "queue")
             self.assertEqual((output.getvalue(), errors.getvalue()), (shown, refused))
-        for arguments in (["withdraw"], ["withdraw", "4242"], ["withdraw", "4242:99", "extra"]):
+        usage = queue_place.WITHDRAW_USAGE + "\n"
+        wrong_form = ("Refused: 4242:99 is not a run number. Use the number in the start message of the run, "
+                      "for example 20261225T082204-1464073-96dd. A run with no start message has no number.\n")
+        for arguments, message in ((["withdraw"], usage), (["withdraw", NUMBER.text, "extra"], usage),
+                                   (["withdraw", "4242:99"], wrong_form)):
             with self.subTest(arguments=arguments), mock.patch.object(client, "withdraw_run") as sent, \
                  redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(queue_place.main(arguments), 2)
             sent.assert_not_called()
-            self.assertEqual(errors.getvalue(), queue_place.WITHDRAW_USAGE + "\n")
+            self.assertEqual(errors.getvalue(), message)
 
 
 def clock_time(hour: int, minute: int) -> float:

@@ -1,11 +1,12 @@
 """Keep a change and its check on the List item that the change serves."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Generator, Iterator
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
+from enum import Enum
 from functools import cached_property, wraps
 from hashlib import sha256
 from importlib import import_module
@@ -26,6 +27,7 @@ _NO_OWNER = staff.StaffId("")
 class _List(Protocol):
     def change_holder(self, rows: Collection[ScannedListRow], key: str) -> ScannedListRow: ...
     def change_item_records(self) -> dict[str, ScannedListRow]: ...
+    def change_items_holding(self, keys: frozenset[str]) -> dict[str, ScannedListRow]: ...
     def save_item(self, store: record_store.NumberedRecords, item: ListItem) -> None: ...
     def change_backfill_item_text(self, item: ListItem) -> str: ...
     def moved_log_lines(self, entries: Collection[list_records.ItemChange]) -> str: ...
@@ -216,20 +218,21 @@ def _item_changes(item: ListItem) -> _ItemChanges:
     return kept
 
 
-class Index:
-    """Read the List once. Include each write in the remaining work of the same command."""
+class NoChangeHolder(Enum):
+    ABSENT = "no List item holds this change"
 
-    def __init__(self) -> None:
-        self.items: dict[str, ScannedListRow] = list_records.read_kept_items(_api().change_item_records)
+
+class _ChangeRows:
+    """The changes of the given items. Only an Index promises the full List."""
+
+    def __init__(self, items: dict[str, ScannedListRow]) -> None:
+        self.items: dict[str, ScannedListRow] = items
         self.entries: dict[str, dict[str, dict[str, str]]] = {}
         self.requests: dict[str, str] = {}
         self.holders: dict[str, str] = {}
         self.proving: dict[str, dict[str, str]] = {}
-        self.preview: int = 1
         for saved in self.items.values():
             self.update(saved)
-        for identity in set(_kept_changes) - self.items.keys():
-            _ = _kept_changes.pop(identity, None)
 
     def update(self, saved: ScannedListRow) -> None:
         item = saved.item
@@ -253,6 +256,16 @@ class Index:
                     self.requests[request] = key
 
 
+class Index(_ChangeRows):
+    """Read the List once. Include each write in the remaining work of the same command."""
+
+    def __init__(self) -> None:
+        super().__init__(list_records.read_kept_items(_api().change_item_records))
+        self.preview: int = 1
+        for identity in set(_kept_changes) - self.items.keys():
+            _ = _kept_changes.pop(identity, None)
+
+
 @dataclass
 class _Request:
     """The facts of one command. A press of the page server also reads the List again after a write of its process."""
@@ -266,6 +279,16 @@ class _Request:
     @cached_property
     def entries(self) -> Index:
         return Index()
+
+
+@dataclass
+class _NamedRequest(_Request):
+    """A page read of the changes with these keys. A read of a different change reads the full List."""
+    keys: frozenset[str] = frozenset()
+
+    @cached_property
+    def named(self) -> _ChangeRows:
+        return _ChangeRows(_api().change_items_holding(self.keys))
 
 
 _current = ContextVar[_Request | None]("change_request", default=None)
@@ -295,6 +318,19 @@ def _with_request[**P, R](function: Callable[P, R], request: Callable[[], _Reque
 
 
 @contextmanager
+def named(keys: Iterable[str]) -> Generator[None]:
+    """Read only the items that hold these changes. A request that is already open keeps its own read."""
+    if _current.get() is not None:
+        yield
+        return
+    token = _current.set(_NamedRequest(keys=frozenset(keys)))
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
 def stored_rows() -> Generator[None]:
     """Read the change tables as they were at the move."""
     request = _Request()
@@ -318,6 +354,20 @@ def index() -> Index:
     return request.entries
 
 
+def _rows_of(keys: Collection[str]) -> _ChangeRows:
+    """Give rows that show if an item holds each of these changes."""
+    request = _current.get()
+    if isinstance(request, _NamedRequest) and "entries" not in vars(request) and request.keys.issuperset(keys):
+        return request.named
+    return index()
+
+
+def holder(key: str) -> ScannedListRow | NoChangeHolder:
+    """Give the item that holds this change."""
+    changes = _rows_of((key,))
+    return changes.items[changes.holders[key]] if key in changes.holders else NoChangeHolder.ABSENT
+
+
 type ShownChanges = tuple[dict[str, str], dict[str, tuple[object, ...]]]
 
 
@@ -337,8 +387,9 @@ def shown_changes() -> ShownChanges:
 def drop_index() -> None:
     """Discard the facts that the command read before it took the write lock."""
     request = _current.get()
-    if request is not None and "entries" in vars(request):
-        del vars(request)["entries"]
+    if request is not None:
+        for name in vars(request).keys() & {"entries", "named"}:
+            del vars(request)[name]
 
 
 def last_key(identity: str) -> str:
@@ -356,12 +407,18 @@ def paths(folder: Path) -> list[Path]:
 
 def path_for(folder: Path, key: str) -> Path | None:
     if moved():
-        return next((folder / name for name, entries in index().entries.items() if key in entries), None)
+        return next((folder / name for name, entries in _rows_of((key,)).entries.items() if key in entries), None)
     return None
 
 
 def rows(path: Path) -> list[dict[str, str]]:
     return [dict(row) for row in index().entries.get(path.name, {}).values()] if moved() else []
+
+
+def selected_rows(path: Path, numbers: Collection[str]) -> list[dict[str, str]]:
+    """Give the rows with these numbers, in the order of rows()."""
+    entries = _rows_of([row_key(path, number) for number in numbers]).entries.get(path.name, {})
+    return [row.copy() for row in entries.values() if row["#"] in numbers]
 
 
 def row_key(path: Path, row: str) -> str:
@@ -494,6 +551,11 @@ def _with_events(item: ListItem, key: str, events: tuple[review_events.ReviewLog
             if previous[i] != event and not isinstance(log[positions[i]].what, list_records.ChangeVerdict):
                 log[positions[i]] = change_move.event(key, event)
     return replace(item, log=tuple(log))
+
+
+def with_event(item: ListItem, key: str, event: review_events.ReviewLog) -> ListItem:
+    """Add one event to the log of a change, for a caller that saves the item."""
+    return _with_events(item, key, review_events.append(tuple(_events(item).get(key, {}).values()), event))
 
 
 def changed_cells(item: ListItem, key: str, row: dict[str, str]) -> ListItem:

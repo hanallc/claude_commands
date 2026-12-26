@@ -3168,6 +3168,9 @@ gpu_size_trial_lifetime_minutes=60
                 self.assertEqual(booking.region, region)
                 self.assertIsInstance(booking.state, ledger.GateLaunchPending)
                 self.assertEqual(round(booking.allowance_usd, 9), Decimal('0.047607407'))
+                self.assert_saved_download(aws_config.gpu_trial_root() / ledger.text(self.fake.manifest, 'trial'), booking,
+                                           ('closure.export', 'payload.tar', 'source.tar', 'cargo-home.tar'),
+                                           stored_bytes=archive.archive_bytes)
                 self.assertFalse(any(key.endswith('hana-tests.tar.zst') for key in self.fake.put_keys))
                 user_data = ledger.text(launch, 'UserData')
                 command = next(line for line in user_data.splitlines() if line.endswith('> "$root/links.json"'))
@@ -5967,6 +5970,8 @@ print('\n200', end='')
                                      ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
                 else:
                     self.assertEqual(booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
+                self.assert_saved_download(aws_config.gpu_trial_root() / trial_id, booking,
+                                           ('closure.export', 'payload.tar', 'source.tar', 'cargo-home.tar'))
 
         for failure in ('create refused', 'part interrupted', 'worker stopped after copy', 'home seed'):
             with self.subTest(copy=failure):
@@ -7944,6 +7949,17 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
         self.execute()
         self.assertEqual([row[:2] for row in self.fake.launch_requests], [(remote, first), (home, second)])
 
+    def assert_saved_download(self, folder: Path, booking: ledger.GateReservation, names: Sequence[str],
+                              *, stored_bytes: int = 0) -> None:
+        """The attempt request gives the Builds page the size of the inputs and the price of the booking."""
+        sizes = ledger.mapping(gpu_trial_records.read_json(folder / 'online.json')['bundle_sizes'])
+        box = gpu_trial_records.gpu_box(folder, folder.name, booking.instance_type, booking.attempt)
+        transfer = booking.gpu_bundle_transfer
+        price = transfer.usd if isinstance(transfer, ledger.GpuBundleTransfer) else Decimal(0)
+        download = ledger.mapping(gpu_trial_records.read_json(box / 'request.json')['download'])
+        self.assertEqual(download['size_bytes'], stored_bytes + sum(ledger.nonnegative_integer(sizes, name) for name in names))
+        self.assertEqual(Decimal(ledger.text(download, 'usd')), price)
+
     def test_comparison_counts_the_archive_transfer_for_remote_bookings(self) -> None:
         home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
         first, second = self.fake.types
@@ -7962,6 +7978,8 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
         self.assertEqual(remote_booking.gpu_bundle_transfer,
                          ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
         self.assertEqual(home_booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
+        for booking in (remote_booking, home_booking):
+            self.assert_saved_download(self.folder, booking, (*names, 'hana-tests.tar.zst'))
 
     def test_resumed_comparison_reads_the_missing_archive_size_from_s3(self) -> None:
         home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
@@ -7978,9 +7996,14 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
         total_bytes = sum(ledger.nonnegative_integer(sizes, name) for name in sizes) + archive_bytes
         trial.write_json(path, online)
         self.execute()
-        remote_booking, _ = self.book.read_snapshot().gate_reservations
+        remote_booking, home_booking = self.book.read_snapshot().gate_reservations
         assert isinstance(remote_booking.gpu_bundle_transfer, ledger.GpuBundleTransfer)
         self.assertEqual(remote_booking.gpu_bundle_transfer.size_bytes, total_bytes)
+        remote_request, home_request = (gpu_trial_records.read_json(gpu_trial_records.gpu_box(
+            self.folder, self.folder.name, booking.instance_type, booking.attempt) / 'request.json')
+            for booking in (remote_booking, home_booking))
+        self.assertEqual(ledger.mapping(remote_request['download'])['size_bytes'], total_bytes)
+        self.assertNotIn('download', home_request)
 
     def test_comparison_skips_failed_quota_reads_and_never_reads_undeployed_regions(self) -> None:
         home, broken, undeployed = conf.read('cloud_gate').words('spot_candidate_regions')

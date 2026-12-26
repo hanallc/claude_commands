@@ -31,6 +31,6 @@ description: Control Hana views and screenshots.
 8. A hidden window on macOS gives a black image. Before the first shot, the script sets the window level to `AlwaysOnTop` and runs `caffeinate -u`. Cleanup restores the window level and ends the keep-awake. Ctrl-C during the restore call can stop the restore. The next macOS run repairs a stale `AlwaysOnTop` level to `Normal`. Keep the display awake. macOS ignores `XDG_CONFIG_HOME`, so a launched Hana reads your real config there.
 
    On a locked Mac, `shot` and `views check` wait for unlock and send one phone text.
-9. To take a shot of Hana on the Mac, add `--remote natemccoy@mac` to `shot` or `views check`. Set `--port` to the local end of the SSH tunnel to its BRP port. The script uses `scp` to copy each shot. The macOS cleanup rules in item 8 also apply to a remote host. Use `--launch` and `--shutdown` only for local runs.
+9. To take a shot of Hana on the Mac, add `--remote natemccoy@mac` to `shot` or `views check`. Set `--port` to the local end of the SSH tunnel to its BRP port. The script uses `scp` to copy each shot. The remote shots are in one folder below `/tmp/claude/scratch`, and the end of the run removes it, also after a stop. The macOS cleanup rules in item 8 also apply to a remote host. Use `--launch` and `--shutdown` only for local runs.
 New timing lines include `invocation_kind`: `shot` or `views_check`. A line without it has unknown kind. `views_check` stays outside screenshot episodes.
 Failure records include `view`, `target` and `mode` when the request parsed to a shot.

@@ -27,6 +27,7 @@ The repair loop reads `clippy_fix_pass_limit` from `config/lint.conf` at use.
 Valid integers are 1–9999; missing or invalid values use 3.
 Fix and fmt passes stop when the tree stops changing or the limit is reached.
 A final judgment supplies the result.
+With no change in a tracked file at the start, lint fails if it changes one. The last lines name each changed file.
 Every clippy run in this path uses `--keep-going`.
 `invoke_clippy_fix` removes `CARGO_MAKEFLAGS`, `MAKEFLAGS` and `MFLAGS` from cargo's environment on Linux and macOS.
 It sets `--jobs` from `clippy_fix_jobs` in `config/lint.conf`.
@@ -71,7 +72,7 @@ The contract reviewer retains the style assignment.
 - Workers start `test` as soon as the code is ready. Lint and test can run in either order, and both must pass before the phase is done. A test counts only if no later lint changed a file; when `git diff --stat` shows that a later lint changed a file, the worker runs test once more. Neither runs again on an unchanged tree. `<VerificationContract/>` defines these rules.
 - PhaseChecks findings pass the ledger's severity gate like any other finding: round 1 gates blockers and minors, later rounds gate blockers only, nits never gate.
 - A `dispatch` verdict sends `<FixDispatch/>` repair rounds to the phase's workers. A repair prompt's Verification includes `lint` after the worker's last edit, when the phase has a lint run.
-- `lint` never reruns on an unchanged tree: in a run session `verify.sh` caches a pass or failure keyed on the tree and replays it.
+- The same `lint` call never reruns on an unchanged tree: in a run session `verify.sh` caches a pass or failure keyed on the tree and replays it. A workspace pass and a failure of mend, Taplo or Clippy also answer each other package. A pass of one package does not answer another package or the workspace.
 
 **Switches.** `config/lint.conf` has keys for `mend`, `style_review`, `clippy`, `doc` and `fmt` (plus `sweep`, which is not a phase check).
 

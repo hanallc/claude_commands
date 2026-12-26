@@ -2511,6 +2511,7 @@ class FolderRenameTests(FolderRenameFixture):
         moved = self.source.with_name("staging-port")
         destination = moved.with_name("staging-x")
         real_git, publish, rename = unit_move.git, staff.set_worktree, staff.rename
+        real_relocate = unit_move.relocate_linked_checkout
         with saved_fixture(self.root) as restore:
             for point in ("complete", "folder move", "folder publication", "staff rename", "rename move", "rename branch", "rename publication"):
                 with self.subTest(point=point):
@@ -2528,10 +2529,13 @@ class FolderRenameTests(FolderRenameFixture):
 
                     def git(folder: Path, *arguments: str) -> str:
                         result = real_git(folder, *arguments)
-                        if arguments[:2] == ("worktree", "move"):
-                            stop_after("folder move" if folder == self.source else "rename move")
-                        elif arguments[:2] == ("branch", "-m"):
+                        if arguments[:2] == ("branch", "-m"):
                             stop_after("rename branch")
+                        return result
+
+                    def relocate(checkout: Path, target: Path, identity: worktrees.FolderIdentity) -> Path:
+                        result = real_relocate(checkout, target, identity)
+                        stop_after("folder move" if checkout == self.source else "rename move")
                         return result
 
                     def publish_worktree(identity: staff.StaffId,
@@ -2549,6 +2553,7 @@ class FolderRenameTests(FolderRenameFixture):
 
                     with FolderSessionFixture(self.owner, live=False).installed(), displays.installed():
                         with (mock.patch.object(unit_move, "git", side_effect=git),
+                              mock.patch.object(unit_move, "relocate_linked_checkout", side_effect=relocate),
                               mock.patch.object(staff, "set_worktree", side_effect=publish_worktree),
                               mock.patch.object(staff, "rename", side_effect=rename_row)):
                             try:
@@ -2625,6 +2630,7 @@ class FolderRenameTests(FolderRenameFixture):
         displays = RenameDisplays(self.owner)
         events: list[str] = []
         real_git = unit_move.git
+        real_relocate = unit_move.relocate_linked_checkout
 
         def display(*arguments: str, **options: object) -> str:
             result = displays.run(*arguments, **options)
@@ -2632,15 +2638,18 @@ class FolderRenameTests(FolderRenameFixture):
             return result
 
         def git(folder: Path, *arguments: str) -> str:
-            if arguments[:2] == ("worktree", "move"):
-                events.append("folder")
-            elif arguments[:2] == ("branch", "-m"):
+            if arguments[:2] == ("branch", "-m"):
                 events.append("branch")
             return real_git(folder, *arguments)
 
+        def relocate(checkout: Path, destination: Path, identity: worktrees.FolderIdentity) -> Path:
+            events.append("folder")
+            return real_relocate(checkout, destination, identity)
+
         with (FolderSessionFixture(self.owner, live=False).installed(), displays.installed(),
               mock.patch.object(pane_reader.HerdrReader, "run", side_effect=display),
-              mock.patch.object(unit_move, "git", side_effect=git)):
+              mock.patch.object(unit_move, "git", side_effect=git),
+              mock.patch.object(unit_move, "relocate_linked_checkout", side_effect=relocate)):
             result = self.command()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(events, ["pane", "tab", "folder", "branch"])

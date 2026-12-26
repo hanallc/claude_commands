@@ -194,7 +194,7 @@ class HeldProof:
     def applied(self, name: str, items: Round, waiting: Waiting, told: str, expected: list[str]) -> None:
         """Each waiting action applies one time."""
         with self.checks.step(f"{name}: the List tool command applies one time"):
-            _, error = waiting.process.communicate(timeout=manifest.read_proof().wait_seconds)
+            _, error = waiting.process.communicate(timeout=manifest.wait_seconds())
             ended = waiting.process.returncode
             need(ended == 0, f"the command ended with {ended}: {error.strip()}")
             need(error.count(WAIT_LINE) == 1, "the command did not tell that it waits")

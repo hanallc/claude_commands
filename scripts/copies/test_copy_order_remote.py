@@ -175,7 +175,7 @@ class CopyOrderTests(CopyOrderFixture):
                 if scenario == "retry":
                     case_environment.update(TEST_RUNNER_MAC="declined", TEST_RUNNER_STATUS="75",
                         TEST_RUNNER_REASON="source_changed", TEST_PROVIDER_ALLOW_RUNNER_REFUSALS="1",
-                        TEST_REMOTE_RELEASE=str(ready), BUILDLOG_OFF="0", BUILDLOG_SYNC="1")
+                        TEST_REMOTE_RELEASE=str(ready), BUILDLOG_OFF="0")
                 else:
                     case_environment["TEST_RUNNER_BUSY_UNTIL"] = str(ready)
                 def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:

@@ -145,7 +145,7 @@ Create no commit, push, or merge request for this path.
 <StyleTicketEnd>
 Require checkpoint and release confirmation before completing a ticket.
 Apply <PhaseCleanup/> and <RecordPhaseCompletion/> after release confirmation.
-Retain worker rows and native conversations under <LongLivedWorkers/>.
+Retain worker rows under <LongLivedWorkers/>. The next ticket starts an empty conversation.
 Apply <StandingPlanRefill/> at the next boundary, even without a todo phase.
 </StyleTicketEnd>
 

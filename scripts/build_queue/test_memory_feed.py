@@ -44,7 +44,7 @@ from scripts.build_queue import (
     queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import ci_runs, kill_action, memory_trace, rustc_cpu
+from scripts.build_queue import ci_runs, kill_action, memory_trace, program_memory_feed, rustc_cpu
 from scripts.build_queue.memory_files import PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
@@ -61,7 +61,7 @@ from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
-from scripts.lib import conf, journal_files, process_start, process_stop, test_hang_guard, waits
+from scripts.lib import build_folders, conf, journal_files, process_start, process_stop, socket_test_support, test_hang_guard, waits
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -96,6 +96,8 @@ STEVE_JOURNAL = memory_feed.steve_journal
 
 
 STEVIE = Path("/fixture/bin/stevie")
+CHART_STARTED = 10 * 86_400 - 600
+CHART_POLICY = replace(TRACE_POLICY, max_samples_per_run=512, max_bytes_per_run=65_536, points_per_phase=128)
 
 
 def set_outside_cpu(root: Path, pid: int, cpu: tuple[int, int, int, int], *, parent: int | None = None) -> None:
@@ -272,7 +274,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
     def test_outside_queue_excludes_a_detached_verify_between_steps(self) -> None:
         members, step = self.outside_verify_fixture(detached=True)
-        self.assertFalse(gate.running_has_reservation(step))
+        self.assertFalse(admission_records.running_has_reservation(step))
         inputs = captured_reading(running=(step,)).explanation.decided_from
         with mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)):
             self.assertEqual(memory_feed.outside_queue_processes(inputs, memory_feed.FeedStaff(members), for_table=True), [])
@@ -1000,6 +1002,23 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertIsInstance(memory_feed.token_holders("1763270011.0 natedev steve[1304]: Device closed by PID 5\n"),
                               memory_feed.TokenHoldersUnknown)
 
+    def test_a_systemd_line_inside_a_steve_dump_does_not_hide_its_holders(self) -> None:
+        steve_lines = (
+            "1763270010.000000 natedev steve[1304]: steve: currently 26 tokens available out of 31\n",
+            "1763270010.000001 natedev steve[1304]:   PID 60 (cargo build) holds 3 tokens:\n",
+            "1763270010.000003 natedev steve[1304]:   PID 61 holds 2 tokens:\n",
+        )
+        systemd_line = "1763270010.000002 natedev systemd[1]: Reloaded Share build slots among every cargo on the machine.\n"
+
+        def journalctl(command: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
+            lines = steve_lines if "--identifier=steve" in command else (*steve_lines[:2], systemd_line, *steve_lines[2:])
+            return subprocess.CompletedProcess(command, 0, "".join(lines), "")
+
+        with (mock.patch.object(subprocess, "run", side_effect=journalctl),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ()),
+              mock.patch.object(memory_feed, "steve_journal", STEVE_JOURNAL)):
+            self.assertEqual(memory_feed.newest_token_holders(10), memory_feed.TokenHolders({60: 3, 61: 2}))
+
     def test_an_incomplete_steve_dump_gives_way_to_the_complete_one_before_it(self) -> None:
         complete = textwrap.dedent("""\
             1763270000.000000 natedev steve[1304]: steve: currently 25 tokens available out of 31
@@ -1050,32 +1069,148 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual({row["pid"]: row["tokens"] for row in rows(idle) if "tokens" in row}, {pid: 0})
         self.assertTrue(all("tokens" not in row for row in rows(known) if not local(row)))
 
-    def test_program_memory_main_publishes_a_single_reservation(self) -> None:
-        now = 10 * 86_400
-        started = now - 8
-        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", TRACE_POLICY)
-        writer = store.start(memory_trace.TraceHeader("live-trace", "a" * 64, (now - 6) * 1000, 2000, 10))
-        _ = writer.append(memory_trace.CompileSample(2000, 7, memory_trace.CargoProgress(1, 2), "hana"))
-        reservation: admission_records.Reservation = {
-            **fixture_reservation(101, 10, step="nextest"), "repo": "hana", "reservation_id": "live-trace",
-            "scoped": True, "admitted_at": datetime.fromtimestamp(started, UTC).isoformat(),
-        }
-        memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
-        step = admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
-            pid=101, run=LiveBuildRun(101, "live-trace", started), started_at=started)
-        inputs = admission_records.QueueInputs([], (step,), (reservation,),
+    def start_chart_trace(self, name: str) -> memory_trace.TraceWriter:
+        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        writer = store.start(memory_trace.TraceHeader(name, "a" * 64, CHART_STARTED * 1000, 2000, 10))
+        _ = writer.append(memory_trace.CompileSample(0, 7 * admission_records.GIB, memory_trace.CargoProgress(1, 2), "hana"))
+        return writer
+
+    def publish_charts(self, *running: str, remote: tuple[admission_records.RunningStep, ...] = ()) -> dict[str, Path]:
+        """Publish one reading with these runs. Return the chart file that each row names."""
+        reservations: list[admission_records.Reservation] = []
+        steps: list[admission_records.RunningStep] = []
+        local_runs = dict(enumerate(running, 101))
+        for pid, name in local_runs.items():
+            reservations.append({
+                **fixture_reservation(pid, 10, step="nextest"), "repo": "hana", "reservation_id": name,
+                "scoped": True, "admitted_at": datetime.fromtimestamp(CHART_STARTED, UTC).isoformat()})
+            memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
+            steps.append(admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
+                pid=pid, run=LiveBuildRun(pid, name, CHART_STARTED), started_at=CHART_STARTED))
+        steps.extend(remote)
+        queue = gate.queue_read_from(admission_records.QueueInputs([], tuple(steps), tuple(reservations),
             admission_records.HostMemory(30 * admission_records.GIB, 60 * admission_records.GIB),
-            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), now)
-        queue = gate.queue_read_from(inputs, admission_policy_fixture())
-        with (mock.patch.object(memory_trace, "read_policy", return_value=TRACE_POLICY),
+            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), CHART_STARTED + 600), admission_policy_fixture())
+        with (mock.patch.object(memory_trace, "read_policy", return_value=CHART_POLICY),
               mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queue))):
             self.assertEqual(memory_feed.main(["--once"]), 0)
         page = cast(memory_feed.MemoryPage, json.loads((self.output / "memory.json").read_text()))
-        row = next(cast(memory_feed.RunRow, row) for row in page["walk"] if row["pid"] == 101)
-        view = row.get("program_memory")
-        assert view is not None
-        self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
-        self.assertEqual(view["live"]["compile"]["peak"], [2000, 7])
+        self.assertTrue(page["ok"])
+        self.assertNotIn("read_error", page)
+        charts: dict[str, Path] = {}
+        if any(step.mac_placement for step in remote):
+            self.assertEqual({row["pid"]: row.get("program_memory") for row in page["walk"] if row.get("kind") == "mac-build"},
+                             {801: "program_memory/native.json", 802: "program_memory/native.json"})
+        for row in page["walk"]:
+            if "program_memory" not in row:
+                continue
+            path = self.output / row["program_memory"]
+            pid = row["pid"]
+            if row.get("kind") == "mac-build":
+                step, = (step for step in remote if step.mac_placement)
+                expected = step.trace_id
+            elif row.get("scaler_run"):
+                step, = (step for step in remote if not step.mac_placement)
+                expected = step.trace_id
+            else:
+                assert isinstance(pid, int)
+                expected = local_runs[pid]
+            self.assertEqual(path, self.output / "program_memory" / f"{expected}.json")
+            charts[expected] = path
+        return charts
+
+    def test_each_running_row_names_its_own_chart_file(self) -> None:
+        writer = self.start_chart_trace("run-0")
+        for index in range(1, 128):
+            _ = writer.append(memory_trace.CompileSample(index * 2000, 7 * admission_records.GIB + index,
+                                                         memory_trace.CargoProgress(1, 2), "hana"))
+        _ = writer.append(memory_trace.TestStarted(256_000, 10))
+        for index in range(128):
+            _ = writer.append(memory_trace.TestSample(256_000 + index * 2000, 7 * admission_records.GIB + index))
+        names = [f"run-{index}" for index in range(12)]
+        for name in names[1:]:
+            _ = writer.path.with_stem(name).write_text(writer.path.read_text().replace("run-0", name))
+        folder = self.output / "program_memory"
+        shape = memory_trace.GeneralTraceShape("claude-aws/16", "fixture", "test-all", ())
+        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        now = CHART_STARTED + 600
+        gate_start = now - 10
+        mac_start = now - 100
+        gate_writer = store.start(memory_trace.TraceHeader("aws", memory_trace.shape_key(shape),
+                                  gate_start * 1000, 7000, 0, shape))
+        _ = gate_writer.append(memory_trace.CompileSample(5000, 13, memory_trace.CargoProgressUnavailable(),
+                                                         memory_trace.CompilingCrateUnavailable()))
+        candidate = placement.CandidateEligibility(placement.PlacementDestination(
+            "scaler", "claude-aws", "claude-aws", RepositoryScope("fixture")), placement.AllowedHost())
+        step = admission_records.RunningStep("gate-session", "fixture", "gate", "/fixture", 0,
+            admission_records.RemoteMemoryUnavailable("remote"), pid=admission_records.PidNotRecorded(),
+            started_at=gate_start, assignment_host="claude-aws", assignment_target="claude-aws",
+            placement_candidates=(candidate,), job=StepJob("test-all"), trace_id="aws")
+        mac_shape = memory_trace.GeneralTraceShape("mac", "fixture", "nextest", ("cargo", "nextest", "run"))
+        mac_writer = store.start(memory_trace.TraceHeader("native", memory_trace.shape_key(mac_shape),
+                                 mac_start * 1000, 30000, 0, mac_shape))
+        _ = mac_writer.append(memory_trace.CompileSample(30000, 20, memory_trace.CargoProgressUnavailable(),
+                                                        memory_trace.CompilingCrateUnavailable()))
+        _ = mac_writer.append(memory_trace.TestStarted(60000, memory_trace.TestReserveUnavailable()))
+        mac = admission_records.RunningStep("mac-session", "fixture", "nextest", "/fixture", 0,
+            admission_records.RemoteMemoryUnavailable("remote"), pid=admission_records.PidNotRecorded(),
+            started_at=mac_start, assignment_host="mac", assignment_target="mac",
+            mac_placement="episode/native", trace_id="native")
+        builds = [queue_view.MacBuild(pid, "/fixture", mac_start, "cargo nextest run", resident_bytes=10,
+                  gate_label=queue_view.MacGateLabel.PLACEMENT, gate_placement=mac.mac_placement) for pid in (801, 802)]
+        _ = (self.root / "mac-builds.json").write_text(json.dumps({"read_at": now,
+            "builds": [queue_view.mac_build_record(build) for build in builds]}))
+        with mock.patch.object(time, "time", return_value=now):
+            charts = self.publish_charts(*names, remote=(step, mac))
+        self.assertEqual(set(charts), {*names, "aws", "native"})
+        self.assertEqual(set(folder.iterdir()), set(charts.values()))
+        native = cast(program_memory_feed.ProgramMemoryView, json.loads(charts.pop("native").read_text()))
+        self.assertNotIn("whole_machine", native)
+        self.assertEqual((native["compile_reserve"], native["part_name"], native["live"]["compile"]["peak"]),
+                         (None, "Compile", [30000, 20]))
+        self.assertEqual(native["live"]["compile"]["duration_ms"], 60000)
+        tests = native["live"]["test"]
+        assert tests is not None
+        self.assertEqual((tests["state"], tests["duration_ms"]), ("no_samples", 40000))
+        aws = cast(program_memory_feed.ProgramMemoryView, json.loads(charts.pop("aws").read_text()))
+        self.assertEqual((aws.get("whole_machine"), aws["compile_reserve"], aws["part_name"],
+                          aws["live"]["compile"]["peak"]), (True, None, "Test", [5000, 13]))
+        self.assertEqual(aws["live"]["compile"]["duration_ms"], 10000)
+        for name, path in charts.items():
+            with self.subTest(name=name):
+                view = cast(program_memory_feed.ProgramMemoryView, json.loads(path.read_text()))
+                self.assertNotIn("whole_machine", view)
+                self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
+                self.assertEqual(view["live"]["compile"]["peak"], [254_000, 7 * admission_records.GIB + 127])
+        written = charts["run-0"].stat()
+        _ = mac_writer.append(memory_trace.TestSample(90000, 15))
+        with mock.patch.object(time, "time", return_value=now):
+            updated = self.publish_charts(*names, remote=(step, mac))
+        tests = cast(program_memory_feed.ProgramMemoryView, json.loads(updated["native"].read_text()))["live"]["test"]
+        assert tests is not None
+        self.assertEqual((tests["duration_ms"], tests["peak"]), (40000, [30000, 15]))
+        with mock.patch.object(time, "time", return_value=now + 3):
+            later = self.publish_charts(*names, remote=(step, mac))
+        gate_view = cast(program_memory_feed.ProgramMemoryView, json.loads(later["aws"].read_text()))
+        self.assertEqual(gate_view["live"]["compile"]["duration_ms"], 13000)
+        # The other runs ended. The chart of the last run did not change, so the feed does not write it.
+        kept = self.publish_charts("run-0")["run-0"].stat()
+        self.assertEqual((kept.st_ino, kept.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
+        self.assertEqual(list(folder.iterdir()), [charts["run-0"]])
+
+    def test_a_chart_that_cannot_be_written_costs_only_its_own_row(self) -> None:
+        for name in ("damaged", "blocked"):
+            _ = self.start_chart_trace(name)
+        folder = self.output / "program_memory"
+        (folder / "blocked.json").mkdir(parents=True)
+        _ = (folder / "damaged.json").write_bytes(b"\xff")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            charts = self.publish_charts("damaged", "blocked")
+        self.assertEqual(charts, {"damaged": folder / "damaged.json"})
+        self.assertIn("live", cast(dict[str, object], json.loads((folder / "damaged.json").read_text())))
+        for action in ("write", "remove"):
+            self.assertEqual(errors.getvalue().count(f"builds: cannot {action} a program memory chart:"), 1)
 
     def test_the_feed_shows_why_token_counts_are_unknown_when_steve_refuses_a_dump(self) -> None:
         reading = reservation_reading()
@@ -1633,6 +1768,16 @@ process.stdout.write($("leftover-rows").innerHTML);
                     self.assertEqual((available.targets, available.off), ((), expected))
         self.assertEqual(machines.off_targets(), ["mac", "claude-aws", "aws"])
 
+    def test_a_mac_permission_with_no_effect_changes_only_the_reason(self) -> None:
+        # List 6427: the Mac is not in the names of the step, so it does not become a target or an off machine.
+        switches = {"natedev": limits_view.TargetSwitch("enabled", "off", True)}
+        excluded = {"natedev": "off", "mac": placement.MAC_PERMISSION_WITHOUT_PLACE}
+        off = memory_feed.WaitingMachines(switches, {}, ()).available(("natedev",), excluded)
+        self.assertEqual(off, memory_feed.RunsOn(
+            (), "natedev: the target is off · mac: " + placement.MAC_PERMISSION_WITHOUT_PLACE, ("natedev",)))
+        ready = memory_feed.WaitingMachines({}, {}, ()).available(("natedev",), {**excluded, "natedev": ""})
+        self.assertEqual((ready.targets, ready.off), (("natedev",), ()))
+
     def test_restored_candidates_count_named_and_unnamed_waits(self) -> None:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
@@ -1686,8 +1831,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         ):
             with self.subTest(cause=cause, local=local, guest=guest):
                 host, mac, scaler = gate_candidates(guest)
-                hosts = tuple(replace(host, eligibility=state, destination=replace(host.destination, slot=slot))
-                              for slot, state in enumerate(local))
+                hosts = tuple(replace(host, eligibility=state) for state in local)
                 candidates = (*hosts, mac, replace(scaler, eligibility=aws))
                 row, = self.placement_wait_page("/fixture/claude_commands", candidates, reason=cause)["waiters"]
                 self.assertEqual(row.get("because"), because)
@@ -2798,8 +2942,10 @@ process.stdout.write($("leftover-rows").innerHTML);
                 row, = (row for row in page["walk"] if row.get("machine") == target)
                 self.assertEqual(row.get("machine_name"), size)
                 self.assertNotIn("launch", row)
-        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt}))
-        _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused"}))
+        download = {"size_bytes": 10_415_295_693, "usd": "0.20830591386"}
+        _ = (box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": attempt, "download": download}))
+        _ = (first_box / "request.json").write_text(json.dumps({"instance_type": size, "attempt": "refused",
+                                                                "download": {"size_bytes": 1, "usd": "9"}}))
         _ = (first_box / "launch.json").write_text(json.dumps({"region": "us-east-2", "zone": "us-east-2a"}))
 
         region, zone, instance = "eu-south-2", "eu-south-2b", "i-current-gpu"
@@ -2835,6 +2981,7 @@ process.stdout.write($("leftover-rows").innerHTML);
                     row, = (row for row in page["walk"] if row.get("machine") == target)
                     displayed_size = launch.get("instance_type", size)
                     self.assertEqual(row.get("machine_name"), displayed_size)
+                    self.assertEqual(row.get("download"), download)
                     if seconds is None:
                         self.assertEqual(row.get("launch"), {"launch_id": launch_id})
                     else:
@@ -2848,12 +2995,23 @@ process.stdout.write($("leftover-rows").innerHTML);
                     self.assertIn(f'<span class="machine" data-machine="{target}">{displayed_size}</span>', table)
                     self.assertRegex(table, rf'class="run-cost[^"<]*"[^>]*>{re.escape(cost)}</td>')
 
+            request = {"instance_type": size, "attempt": attempt}
+            for case, saved in (("older request", {}), ("no price", {"download": {"size_bytes": 1}}),
+                                ("wrong size", {"download": {"size_bytes": -1, "usd": "0"}})):
+                with self.subTest(case=case):
+                    _ = (box / "request.json").write_text(json.dumps({**request, **saved}))
+                    page = self.read_aws_rows_without_processes(reading)
+                    row, = (row for row in page["walk"] if row.get("machine") == target)
+                    self.assertNotIn("download", row)
+                    self.assertIn("spot_price", row)
+            read_book.reset_mock()
+
             with book.transaction() as evidence:
                 evidence.gate_reservations[0] = replace(evidence.gate_reservations[0],
                     state=ledger.GateTerminated(int(now), instance))
             launch_path.unlink()
             page = self.read_aws_rows_without_processes(reading)
-            self.assertEqual(read_book.call_count, 2)
+            self.assertEqual(read_book.call_count, 1)
             row, = (row for row in page["walk"] if row.get("machine") == target)
             self.assertEqual(row.get("machine_name"), "—")
             self.assertNotIn("launch", row)
@@ -4278,19 +4436,19 @@ process.stdout.write($("leftover-rows").innerHTML);
                 del payload["fresh_until"]
                 assert_status_states(self, page, seconds, payload)
 
-    def test_page_proof_removes_chrome_files_after_exit_and_a_killed_child(self) -> None:
+    def test_page_proof_removes_chrome_files_after_exit_a_killed_child_and_a_killed_proof(self) -> None:
         executable = node_executable()
         chrome = self.root / "chrome"
         report = self.root / "chrome-report.json"
         _ = chrome.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r"""
-            import base64, hashlib, json, os, signal, socket, sys, tempfile
+            import base64, hashlib, json, os, signal, socket, subprocess, sys, tempfile
             from pathlib import Path
             profile = next(argument.split('=', 1)[1] for argument in sys.argv if argument.startswith('--user-data-dir='))
             allocated = tempfile.mkdtemp(prefix='url_fetcher_')
             record = {'profile': profile, 'temporary': os.environ['TMPDIR'], 'allocated': allocated}
             report = Path(os.environ['CHROME_REPORT'])
             report.write_text(json.dumps(record))
-            if os.environ['CHROME_END'] in ('request', 'hold'):
+            if os.environ['CHROME_END'] in ('request', 'hold', 'killed proof'):
                 with socket.socket() as server:
                     server.bind(('127.0.0.1', 0))
                     server.listen(1)
@@ -4313,10 +4471,16 @@ process.stdout.write($("leftover-rows").innerHTML);
                         payload = bytes(value ^ mask[index % 4] for index, value in enumerate(stream.read(size)))
                         record['request'] = json.loads(payload)['method']
                         report.write_text(json.dumps(record))
-                        if os.environ['CHROME_END'] == 'hold':
-                            # Chrome holds its answer; the stop comes as the hang guard sends it.
-                            os.kill(os.getppid(), signal.SIGTERM)
+                        # Chrome holds its answer; the stop comes as the hang guard sends it.
+                        stops = {'hold': signal.SIGTERM, 'killed proof': signal.SIGKILL}
+                        if os.environ['CHROME_END'] in stops:
+                            # The proof is the parent of the process that holds Chrome.
+                            proof = subprocess.check_output(['ps', '-o', 'ppid=', '-p', str(os.getppid())], text=True)
+                            os.kill(int(proof), stops[os.environ['CHROME_END']])
                             stream.read()
+                        if os.environ['CHROME_END'] == 'killed proof':
+                            # The run folder goes only after this process ends.
+                            signal.pause()
                         os.kill(os.getpid(), signal.SIGKILL)
             if os.environ['CHROME_END'] == 'kill':
                 os.kill(os.getpid(), signal.SIGKILL)
@@ -4324,7 +4488,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         """))
         chrome.chmod(0o755)
         proof = self.root / "proof"
-        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ())):
+        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ()),
+                                ("killed proof", ())):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
@@ -4341,20 +4506,27 @@ process.stdout.write($("leftover-rows").innerHTML);
                     # No proof tab is attached, so the stop names the stub's moves and reads no page state.
                     self.assertIn("\nqueue move posts to the stub: 0, last none\n", result.stderr)
                     self.assertNotIn("page state", result.stderr)
+                elif ending == 'killed proof':
+                    self.assertEqual(result.returncode, -signal.SIGKILL)
                 else:
                     self.assertIn("Chrome closed before its debugger started", result.stderr)
                 record = cast(dict[str, str], json.loads(report.read_text()))
-                if ending in ('request', 'hold'):
+                if ending in ('request', 'hold', 'killed proof'):
                     self.assertEqual(record['request'], 'Target.createTarget')
                 profile, temporary, allocated = (Path(record[key]) for key in ("profile", "temporary", "allocated"))
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
                     system_root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser()
-                self.assertEqual(profile.parent, system_root)
-                self.assertFalse(profile.is_relative_to(caller))
-                self.assertTrue(temporary.is_relative_to(profile))
+                # The fixture has its own build root, so the run folder of the proof is below the caller's TMPDIR.
+                run = profile.parents[1]
+                self.assertEqual(run.parent, caller / build_folders.TEST_RUNS_NAME)
+                self.assertEqual(temporary.parent, system_root / socket_test_support.PARENT)
                 self.assertTrue(allocated.is_relative_to(temporary))
-                self.assertFalse(profile.exists())
-                self.assertEqual(list(caller.iterdir()), [])
+                # A killed proof leaves the removal to the process that holds Chrome.
+                deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+                while (list(caller.rglob("*")) != [run.parent] or temporary.exists()) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(list(caller.rglob("*")), [run.parent])
+                self.assertFalse(temporary.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "the parent death signal is Linux only")
     def test_a_stopped_test_process_ends_its_shared_chrome_and_keeps_its_profile_in_its_temporary_folder(self) -> None:
@@ -4364,7 +4536,7 @@ process.stdout.write($("leftover-rows").innerHTML);
             from scripts.build_queue.test_memory_feed_render import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
-            address = shared_chrome_debugger(Holder)
+            address = shared_chrome_debugger(Holder).address
             signal.signal(signal.SIGTERM, lambda *_: None)
             print(address, flush=True)
             sys.stdin.read()
@@ -4596,22 +4768,35 @@ process.stdout.write($("leftover-rows").innerHTML);
         _ = (source / "memory_live.html").write_text("<html></html>")
         _ = (source / "memory.json").write_text("{}")
         _ = (source / "report.json").write_text("{}")
-        python = self.root / "unexpected-python"
-        _ = python.write_text('#!/bin/sh\ntouch "$PYTHON_REPORT"\nexit 1\n')
+        python = self.root / "python"
+        _ = python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "$PYTHON_REPORT"\nexec {sys.executable} "$@"\n')
         python.chmod(0o755)
         chrome = self.root / "chrome"
-        _ = chrome.write_text('#!/bin/sh\ntouch "$CHROME_REPORT"\nexit 1\n')
-        chrome.chmod(0o755)
-        python_report = self.root / "python-started"
-        chrome_report = self.root / "chrome-started"
-        environment = {**os.environ, "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
-                       "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
-        result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
-                                    str(self.root / "proof"), "--aws-cost-shots", str(source)],
-                                   env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        self.assertFalse(python_report.exists())
-        self.assertTrue(chrome_report.is_file(), result.stderr)
-        self.assertIn("Chrome closed before its debugger started", result.stderr)
+        caller = self.root / "caller"
+        caller.mkdir()
+        for stage, output, status, expected in (
+            ("startup", "", 1, ("Chrome closed before its debugger started",)),
+            ("debugger", "DevTools listening on ws://127.0.0.1:1/browser\nfixture crash\n", 17,
+             ("Chrome debugger connection closed", "ended with status 17", "fixture crash")),
+        ):
+            with self.subTest(stage=stage):
+                _ = chrome.write_text(f'#!/bin/sh\ntouch "$CHROME_REPORT"\nprintf "%s" "{output}" >&2\nexit {status}\n')
+                chrome.chmod(0o755)
+                python_report = self.root / f"python-started-{stage}"
+                chrome_report = self.root / f"chrome-started-{stage}"
+                environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
+                               "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
+                result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
+                                            str(self.root / "proof"), "--aws-cost-shots", str(source)],
+                                           env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                # The only Python program is the one that holds Chrome.
+                self.assertEqual(python_report.read_text(), textwrap.dedent("""\
+                    -c
+                    from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
+                    """))
+                self.assertTrue(chrome_report.is_file(), result.stderr)
+                for message in expected:
+                    self.assertIn(message, result.stderr)
 
     def test_an_interrupted_page_publication_preserves_the_previous_page(self) -> None:
         self.output.mkdir()
@@ -4922,6 +5107,21 @@ class BuildsMergeGroupTests(unittest.TestCase):
         })()"""), ["Search for the change that fails",
                     [["All 3 changes", "failed", "fail", False], ["main, without the changes", "passed", "pass", True],
                      ["Changes 1 to 2", "in test", "run", True]], 1, "this row", "No action is needed from you."])
+
+    def test_the_merge_tree_has_a_search_heading_only_while_a_search_runs(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const group = fixtureReading.walk.find(row => row.merge_group).merge_group;
+          const heading = (tests, hold = '') => {
+            const box = document.createElement('div');
+            box.innerHTML = tipRowsHtml(mergeGroupFields({...group, tests, hold}, fixtureReading.read_at));
+            return [box.querySelector('.merge-tree strong')?.textContent ?? null, box.querySelectorAll('.merge-node').length];
+          };
+          const root = {label: 'All 3 changes', parent: null, current: true, state: 'in test', description: ''};
+          const failed = {...root, state: 'failed', current: false};
+          return [heading([root]), heading([failed, {...root, label: 'Changes 1 to 2', parent: 0}]),
+            heading([failed, {...failed, label: 'main', parent: 0}], 'main fails its tests')];
+        })()"""), [[None, 1], ["Search for the change that fails", 2], [None, 2]])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()

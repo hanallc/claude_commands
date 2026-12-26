@@ -69,6 +69,7 @@ scripts/lib/package_root.py
 scripts/lib/process_group.py
 scripts/lib/py
 scripts/lib/python_startup/sitecustomize.py
+scripts/lib/run_number.py
 scripts/lib/suite_runners.py
 scripts/lib/test_phase.py
 scripts/lib/testing_folders.py
@@ -76,6 +77,7 @@ scripts/lib/time_limit.py
 scripts/lib/unit_env.sh
 scripts/lib/user_zone.py
 scripts/lib/wait.sh
+scripts/lib/waits.py
 scripts/lint/build_shape.py
 scripts/lint/doc_index.py
 scripts/lint/invoke.sh

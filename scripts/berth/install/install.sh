@@ -122,7 +122,7 @@ checkout_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -
 }
 # A detached run and an agent session put TMPDIR in a session folder, and a direct test refuses such a folder.
 # So the check gets its own folder in /tmp, as in a normal shell.
-check_directory=$(mktemp -d /tmp/cargo-berth-check.XXXXXX) || {
+check_directory=$(mkdir -p /tmp/claude && mktemp -d /tmp/claude/cargo-berth-check.XXXXXX) || {
     printf 'cargo-berth install failed during %s: cannot create the test folder\n' "$step" >&2
     exit 1
 }

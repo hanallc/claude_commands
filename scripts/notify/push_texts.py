@@ -271,13 +271,15 @@ def user_send_argv(rendered: RenderedPush, *, sender: str = "", machine: str = "
     return command
 
 
-def send_user_push(rendered: RenderedPush, *, sender: str, key: str, clears_when: str, send_timeout_s: float,
+def send_user_push(rendered: RenderedPush, *, sender: str, key: str, clears_when: str = "", send_timeout_s: float,
                    options: tuple[str, ...] = ()) -> bool:
-    """Send one outage phone push to the user, with its clear check. Print the reason when send.py refuses it."""
+    """Send one outage phone push to the user. A blocked push needs its clear check. Print the reason when send.py refuses it."""
     from scripts.lib.process_failure import failure_detail
 
     command = user_send_argv(rendered, sender=sender, key=key)
-    command.extend(["--clears-when", clears_when, *options, "--recipient-key", "user"])
+    if clears_when:
+        command.extend(["--clears-when", clears_when])
+    command.extend([*options, "--recipient-key", "user"])
     try:
         sent = subprocess.run(command, capture_output=True, text=True, timeout=send_timeout_s, check=False)
         if sent.returncode == 0:

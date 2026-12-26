@@ -586,6 +586,26 @@ ENTRIES = (
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Review ~/old-output first (recommended): deleting it frees 26.0 GiB, which covers the 10.0 GiB shortfall."})),
         purpose="A low-disk alert recommends one folder for natedev review."),
+    PushText("message.courier_stopped", "send.py", "decision", "Agent messages are stuck on {machine}",
+        ActionTemplate("Ask a session on {machine} to repair cargo-courier, the program that sends messages between agents."),
+        "cargo-courier did not start for 10 minutes. The cause is: {reason}.\n\n"
+        + "{waiting} for it. No message is lost. All mail is on the disk and goes out when the program starts again.\n\n"
+        + "This command shows them on {machine}: cat ~/.local/state/message/queue/*courier-outbox*",
+        (PushExample("absent", {"machine": "natedev", "waiting": "3 messages wait",
+            "reason": "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin"}),
+         PushExample("one_waits", {"machine": "Mac", "waiting": "1 message waits",
+            "reason": "Permission denied: /Users/natepiano/.cargo/bin/cargo-courier"})),
+        purpose="The message program does not start, and messages wait for 10 minutes."),
+    PushText("message.courier_alert_unread", "send.py", "decision", "Agent messages can be late on {machine}",
+        ActionTemplate("Ask a session on {machine} to repair cargo-courier, the program that sends messages between agents."),
+        "{holder}, the agent that repairs such faults, did not get the fault report for 15 minutes. No agent works on it. "
+        + "Messages between agents can be late until the repair.\n\nGive the session this report: \"{alert}\"",
+        (PushExample("repair", {"machine": "natedev", "holder": SAMPLE_AGENT,
+            "alert": "The wake of mailbox staff-96b016bf-87cf-4a19-af7a-77425852c2e2 failed 4 times. A repair request is open. Last error: "
+                     + "the staff record cannot be read"}),
+         PushExample("restore", {"machine": "natedev", "holder": SAMPLE_AGENT,
+            "alert": "The restore of the wakes failed again. Last error: no timer program is available"})),
+        purpose="The agent that reads the alerts of the message program does not get one for 15 minutes."),
     # GPU watch examples use the Xid codes in the user's 2026-10-30 alert request.
     PushText("nixos.gpu_stopped", "gpu", "decision", "natedev GPU stopped",
         ActionTemplate("Restart natedev."),

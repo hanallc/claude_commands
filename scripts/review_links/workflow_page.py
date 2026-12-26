@@ -118,7 +118,7 @@ SCENARIOS: dict[str, dict[str, Scenario]] = {
     "study": {
         "normal": Scenario("The normal path", "", (
             Event("list", "new", "A new {types.investigation} or {types.proposal} arrives",
-                  'No mockup. Only you ask for a {types.proposal}.'),
+                  'No mockup. You or an agent can ask for a {types.proposal}.'),
             Event("you", "queued", "You press {buttons.add_to_queue}", '{buttons.work_on_now} skips the queue.'),
             Event("agent", "investigating", "{steps.investigating}", 'The start of the work sets the step.'),
             Event("agent", "reporting", "{steps.reporting}", 'The report draft sets the step.'),

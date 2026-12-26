@@ -34,7 +34,7 @@ class VerifyMacResultPathsTests(VerifyMacOffloadFixture):
         self.assertTrue(missing.is_dir())
         self.assertEqual(len(self.local_runs()), 1)
         arguments = self.runner_events()[0]["args"]
-        self.assertEqual(Path(arguments[arguments.index("--result") + 1]).parent, missing)
+        self.assertTrue(Path(arguments[arguments.index("--result") + 1]).is_relative_to(missing), arguments)
 
     def test_lint_entry_points_create_missing_temp_roots(self) -> None:
         reader = self.root / "lint-config.sh"

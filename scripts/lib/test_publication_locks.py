@@ -1,15 +1,18 @@
 """A publication lock file stays only while a process holds it."""
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
+from contextvars import Context
 import fcntl
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from types import SimpleNamespace
 from typing import final, override
 from unittest import mock
 
@@ -21,6 +24,42 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 PROBE_HELD = 3
+
+
+@final
+class WaitClock:
+    """A clock that moves only when the lock code waits."""
+
+    def __init__(self, during_first_wait: Callable[[], None] = lambda: None) -> None:
+        self.waits: list[float] = []
+        self.during_first_wait = during_first_wait
+
+    def monotonic(self) -> float:
+        return sum(self.waits)
+
+    def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        if len(self.waits) == 1:
+            self.during_first_wait()
+
+    @contextmanager
+    def installed(self) -> Generator[None]:
+        clock = SimpleNamespace(monotonic=self.monotonic, sleep=self.sleep)
+        with mock.patch.object(build_folder_lock, "time", clock), mock.patch.object(folder_publication, "time", clock):
+            yield
+
+
+def lock_for_removal(lock: Path) -> int:
+    """Lock a free lock file exclusively, as a release does before it removes the file."""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return descriptor
+
+
+def finish_removal(lock: Path, descriptor: int) -> None:
+    lock.unlink()
+    os.close(descriptor)
 
 
 @final
@@ -56,6 +95,137 @@ class PublicationLockFileTests(unittest.TestCase):
         self.assertIn("; shared use asked by test_publication_locks.py:", text)
         self.assertIs(raised.exception.key, key)
 
+    def test_a_shared_request_waits_for_a_momentary_exclusive_hold(self) -> None:
+        lock = self.prefixes / "a.lock"
+        descriptor = lock_for_removal(lock)
+        clock = WaitClock(lambda: finish_removal(lock, descriptor))
+        with clock.installed(), self.hold("a", exclusive=False) as held:
+            self.assertTrue(os.path.samestat(os.fstat(held), lock.stat()))
+        self.assertEqual(len(clock.waits), 1)
+
+    def test_a_shared_request_is_refused_after_the_probe_limit(self) -> None:
+        key = folder_publication.PublicationKey(Path("/fixture/repository"), ())
+        clock = WaitClock()
+        with (self.hold("a", exclusive=True), clock.installed(),
+              self.assertRaises(folder_publication.PublicationNameHeld) as raised,
+              folder_publication.publication_lock(self.state, self.prefixes / "a", exclusive=False, wait=False,
+                                                  busy=folder_publication.PublicationNameHeld(key))):
+            pass
+        self.assertAlmostEqual(clock.monotonic(), folder_publication.probe_timing().wait_seconds)
+        self.assertRegex(str(raised.exception),
+                         r"\A/fixture/repository: the staff publication name is held; "
+                         + rf"held by pid {os.getpid()} \(exclusive\): .+; "
+                         + r"shared use asked by test_publication_locks\.py:\d+ "
+                         + r"test_a_shared_request_is_refused_after_the_probe_limit\Z")
+
+    def test_an_exclusive_request_is_refused_without_a_wait(self) -> None:
+        clock = WaitClock()
+        with (self.hold("a", exclusive=False), clock.installed(),
+              mock.patch.object(folder_publication, "probe_timing") as settings):
+            with self.assertRaises(BlockingIOError), self.hold("a", exclusive=True):
+                pass
+        self.assertEqual(clock.waits, [])
+        settings.assert_not_called()
+
+    def test_a_free_lock_reads_no_settings(self) -> None:
+        with mock.patch.object(folder_publication, "probe_timing") as settings, self.hold("a", exclusive=False):
+            pass
+        settings.assert_not_called()
+
+    def check_fixture(self) -> tuple[Path, folder_publication.PublicationName, Path]:
+        """Give a run folder, its name and the lock path of its shared parent."""
+        root = self.state.resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        build = build_folders.build_root()
+        run = build / "test-runs" / "run"
+        run.mkdir(parents=True)
+        state = folder_publication.publication_state((build,), paths=(run,))
+        parent = folder_publication.publication_lock_path(
+            state, folder_publication.PublicationKey(build, (run.parent.name,)))
+        return state, folder_publication.PublicationName(build, run), parent.with_name(parent.name + ".lock")
+
+    def test_check_mode_waits_for_a_momentary_hold_of_a_shared_parent(self) -> None:
+        _, name, lock = self.check_fixture()
+        descriptor = lock_for_removal(lock)
+        clock = WaitClock(lambda: finish_removal(lock, descriptor))
+        with clock.installed(), build_folders.hold_publication_names((name,), check_only=True):
+            self.assertFalse(lock.exists())
+        self.assertEqual(len(clock.waits), 1)
+
+    def test_check_mode_refuses_a_held_name_without_a_wait(self) -> None:
+        state, name, _ = self.check_fixture()
+        key = folder_publication.verify_publication_name(name).key
+        path = folder_publication.publication_lock_path(state, key)
+        descriptor = lock_for_removal(path.with_name(path.name + ".lock"))
+        _ = self.addCleanup(os.close, descriptor)
+        clock = WaitClock()
+        with (clock.installed(), self.assertRaises(build_folders.PublicationNameHeld),
+              build_folders.hold_publication_names((name,), check_only=True)):
+            pass
+        self.assertEqual(clock.waits, [])
+
+    def test_check_mode_refuses_a_name_that_changed_during_the_wait(self) -> None:
+        _, name, lock = self.check_fixture()
+        descriptor = lock_for_removal(lock)
+
+        def remove_run() -> None:
+            name.path.rmdir()
+            finish_removal(lock, descriptor)
+
+        with (WaitClock(remove_run).installed(),
+              self.assertRaisesRegex(build_folders.PublicationNameHeld, "the publication name changed during lock"),
+              build_folders.hold_publication_names((name,), check_only=True)):
+            pass
+
+    def test_check_mode_waits_for_a_momentary_hold_of_the_root_record(self) -> None:
+        state, name, _ = self.check_fixture()
+        lock = state / "roots.lock"
+        descriptor = lock_for_removal(lock)
+        clock = WaitClock(lambda: finish_removal(lock, descriptor))
+        with clock.installed(), build_folders.hold_publication_names((name,), check_only=True):
+            self.assertFalse(lock.exists())
+        self.assertEqual(len(clock.waits), 1)
+
+    @contextmanager
+    def lock_file_changes(self, lock: Path, changes: int) -> Generator[tuple[WaitClock, list[int]]]:
+        """Replace the lock file before each of the first tries. Each try takes a part of the probe limit."""
+        take = build_folder_lock.take_lock
+        step = folder_publication.probe_timing().wait_seconds / 4
+        clock = WaitClock()
+        tries: list[int] = []
+
+        def replace_then_take(descriptor: int, mode: int, timing: build_folder_lock.LockTiming) -> bool:
+            tries.append(descriptor)
+            if len(tries) <= changes:
+                clock.waits.append(step)
+                lock.unlink()
+                lock.touch()
+            return take(descriptor, mode, timing)
+
+        with clock.installed(), mock.patch.object(build_folder_lock, "take_lock", replace_then_take):
+            yield clock, tries
+
+    def test_a_shared_request_stops_at_the_limit_while_its_lock_file_changes(self) -> None:
+        with self.lock_file_changes(self.prefixes / "a.lock", 20) as (_, tries):
+            with self.assertRaises(BlockingIOError), self.hold("a", exclusive=False):
+                pass
+        # The limit starts at the first change, and each later try takes one of its four parts.
+        self.assertEqual(len(tries), 5)
+
+    def test_check_mode_stops_at_the_limit_while_a_lock_file_changes(self) -> None:
+        _, name, lock = self.check_fixture()
+        lock.parent.mkdir(parents=True)
+        lock.touch()
+        with self.lock_file_changes(lock, 20) as (_, tries):
+            with (self.assertRaises(build_folders.PublicationNameHeld),
+                  build_folders.hold_publication_names((name,), check_only=True)):
+                pass
+        self.assertEqual(len(tries), 5)
+
+    def test_an_exclusive_request_uses_the_current_file_after_many_changes(self) -> None:
+        with self.lock_file_changes(self.prefixes / "a.lock", 20) as (_, tries), self.hold("a", exclusive=True):
+            self.assertEqual(len(tries), 21)
+
     def test_release_removes_the_lock_file_that_no_process_holds(self) -> None:
         with self.hold("a", exclusive=True):
             self.assertEqual(self.lock_files(), ["a.lock"])
@@ -82,7 +252,7 @@ class PublicationLockFileTests(unittest.TestCase):
         take = build_folder_lock.take_lock
         calls: list[int] = []
 
-        def remove_first(descriptor: int, mode: int, timing: build_folder_lock.ProbeTiming) -> bool:
+        def remove_first(descriptor: int, mode: int, timing: build_folder_lock.LockTiming) -> bool:
             calls.append(descriptor)
             if len(calls) == 1:
                 (self.prefixes / "a.lock").unlink()
@@ -107,7 +277,7 @@ class PublicationLockFileTests(unittest.TestCase):
 
             build = build_folders.build_root()
             state = folder_publication.publication_state((build,), paths=(first.parent,))
-            key = folder_publication.PublicationKey(build, (first.parent.name,))
+            key = folder_publication.PublicationKey(build, first.parent.relative_to(build).parts)
             lock = folder_publication.publication_lock_path(state, key).with_suffix(".lock")
             self.assertFalse(lock.exists())
             make_folder = build_folders.tool_folder
@@ -193,6 +363,30 @@ class PublicationLockFileTests(unittest.TestCase):
                 self.assertEqual((tree / "fixture").read_text(), "snapshot\n")
             self.assertEqual(probes, [PROBE_HELD])
             self.assertEqual(self.probe_name(tree.parent), 0)
+
+    def test_a_tool_folder_and_a_checkout_hold_wait_for_each_other(self) -> None:
+        root = self.state.resolve()
+        with mock.patch.dict(os.environ, private_copy_config(root).environment):
+            checkout = build_folders.worktree_path("origin", "alpha", "probe")
+            checkout.mkdir(parents=True)
+            parent = build_folders.output_path("origin", "alpha", "probe")
+            parent.mkdir(parents=True)
+            for held, wanted in (
+                    (lambda: build_folders.hold_checkout_publication(checkout),
+                     lambda: build_folders.tool_folder("copies-source", parent)),
+                    (lambda: build_folders.hold_path_changes((parent / "copies-source",)),
+                     lambda: build_folders.hold_checkout_publication(checkout))):
+                other, holder = Context(), ExitStack()
+                _ = other.run(lambda: holder.enter_context(held()))
+
+                def release(_seconds: float) -> None:
+                    other.run(holder.close)
+
+                with (self.subTest(holder=held),
+                      mock.patch.object(time, "sleep", side_effect=release) as sleep,
+                      wanted() as folder):
+                    sleep.assert_called_once()
+                    self.assertIn(folder, (None, parent / "copies-source"))
 
     def test_prune_counts_then_removes_only_the_unheld_lock_files(self) -> None:
         self.prefixes.mkdir()

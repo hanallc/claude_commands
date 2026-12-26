@@ -25,18 +25,20 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
+from xml.etree import ElementTree
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.message import review_hold, send
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.question_test_support import legacy_question_store
 from scripts.review_links.test_page_question import question_outcome
-from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
+from scripts.production import (change_review, delivery_state, investigation, item_changes, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
@@ -300,6 +302,25 @@ def closes_idle_chrome[**P](test: Callable[P, None]) -> Callable[P, None]:
     _RUNS_LAST.add(test.__name__)
     return test
 
+
+WAIT_FOR_LIST_CHANGE = r"""
+ const changed=test=>new Promise(resolve=>{
+  const observer=new MutationObserver(ready);
+  function ready(){if(test()){observer.disconnect();resolve();}}
+  observer.observe(document.body,{attributes:true,childList:true,subtree:true,characterData:true});
+  ready();
+ });
+"""
+
+
+def sequence_section(markup: str) -> ElementTree.Element:
+    body = markup.split('<section class="item-sequence"', 1)[1].split('</section>', 1)[0]
+    return ElementTree.fromstring(re.sub(r' (data-[a-z-]+|hidden)(?=[ >])', r' \1=""', f'<section{body}</section>'))
+
+
+def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
+    return [[int(box.attrib["data-sequence-number"]) for box in column.findall("ol/li")]
+            for column in section.findall(".//ol[@class='sequence-line']/li")]
 
 
 class ListPageFixture(unittest.TestCase):
@@ -937,6 +958,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
             "clickCount": 0 if kind == "mouseMoved" else 1,
         }, browser.session)
+
+    def render_sequence_detail(self, item: list_records.ListItem) -> str:
+        root = self.root / "reviews"
+        return list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                           status=change_page.DeliveryStatus(root), review_records={}).decode()
 
     def add_after(self, item: list_records.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
         """Make an item come After the named items, as the Order choice saves it."""
@@ -1738,11 +1764,20 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  }catch(error){failures.push(String(error));}
  return failures;
 })()""".replace("__STUDIO_REVIEW_STEPS__", steps)
+        # A wait of the page ends first, so that the failure names its condition.
         result = browser.command("Runtime.evaluate",
-                                 {"expression": script, "awaitPromise": True, "returnByValue": True}, browser.session)
+                                 {"expression": script, "awaitPromise": True, "returnByValue": True}, browser.session,
+                                 timeout=TEST_HANG_GUARD_SECS + 20)
         self.assertNotIn("exceptionDetails", result, result)
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
+
+    @staticmethod
+    def clear_list_memory() -> None:
+        """Clear the List items, the rows and the changes that the process keeps, as a restart does."""
+        for module, name in ((the_list, "_after_indexes"), (the_list, "_decoded_projections"), (list_records, "_kept_items"),
+                             (list_records, "_decoded_items"), (item_changes, "_kept_changes")):
+            cast(dict[object, object], getattr(module, name)).clear()
 
     def linked_change_records(self, item: list_records.ListItem | None = None) -> tuple[
             list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
@@ -1882,6 +1917,8 @@ window.fixtureRefreshList=async()=>{
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
+ // One guard for all the waits of the steps, so that it ends before the limit of the browser command.
+ const hang=new Promise(resolve=>setTimeout(resolve,__HANG_GUARD_MS__));
  // Each condition has a name, so a timeout shows the ones that stayed false.
  const readyAll=(conditions,label,pending)=>{
   const open=()=>Object.keys(conditions).filter(name=>!conditions[name]());
@@ -1891,11 +1928,15 @@ window.fixtureRefreshList=async()=>{
   const words=()=>typeof label==='function' ? label() : label;
   // A verdict shows at the press, so a wait for the saved result starts after the change finishes.
   if(pending){
-   await new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
+   await Promise.race([
+    new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true})),
+    hang.then(()=>{throw new Error('The change did not finish: '+words());}),
+   ]);
    if(!condition()) throw new Error('The change finished without '+words()+'.');
   }
   if(condition()) return;
-  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+words()),8000)));
+  // Each change of the page checks the condition again. Only a hang reaches the guard.
+  await until(condition,hang.then(()=>'Timed out: '+words()));
  };
  const press=(number,action,text)=>{
   const control=button(number,action);
@@ -1927,7 +1968,7 @@ window.fixtureRefreshList=async()=>{
  const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const refreshList=()=>window.fixtureRefreshList();
-""" + steps)
+""".replace("__HANG_GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)) + steps)
 
     def answer_linked_change(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
                              row: str, words: str) -> None:
@@ -2393,7 +2434,7 @@ window.fixtureRefreshList=async()=>{
   'Both retries use the original signed request.');
 """)
 
-    def studio_team_question(self) -> list_records.ListItem:
+    def studio_team_question(self, *, refusal: update_registration.RefusalCard | None = None) -> list_records.ListItem:
         members = staff.snapshot()
         parts = update_registration.QuestionParts(
             ask="Which layout should the Review page use?",
@@ -2403,6 +2444,9 @@ window.fixtureRefreshList=async()=>{
         )
         question = update_registration.OutstandingItem(since=NOW.strftime("%Y-%m-%dT%H:%M"), text=parts["ask"],
             question=update_registration.question_text(parts), asked_by=DWIGHT.id, parts=parts)
+        if refusal is not None:
+            question["permission_refusals"] = ["refusal-1"]
+            question["refusal_card"] = refusal.fields()
         folder = record_store.default_question_folder(MORTY.id)
         folder.mkdir(parents=True, exist_ok=True)
         record = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-layout.md",
@@ -2462,6 +2506,7 @@ window.fixtureRefreshList=async()=>{
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="list-page-test-")))
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults", return_value=()))
         config = self.root / "config"
@@ -2838,20 +2883,25 @@ window.fixtureRefreshList=async()=>{
 })()""".replace("NUMBERS", json.dumps(numbers)))
 
     def answer_studio_question(self, item: list_records.ListItem) -> None:
-        question, = list_records.load(MORTY.id, item.id).questions
+        question = list_records.load(MORTY.id, item.id).questions[-1]
         recipient = staff.snapshot().by_id(question.recipient_id(MORTY.id))
         assert recipient is not None
         with (patch.object(staff, "caller_identity", return_value=recipient.current_session),
               redirect_stdout(io.StringIO())):
-            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--keeper", MORTY.id,
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id, "--keeper", MORTY.id,
                                             "--text", "The check passed."]), 0)
 
     def answered_item(self, title: str) -> list_records.ListItem:
-        item = self.add(title)
+        return self.answer_question_on(self.add(title))
+
+    def ask_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(list_page.submit(self.root / "reviews", urlencode(self.fields(item, "question", words="Is it ready?"))))
-        self.answer_studio_question(item)
+        return list_records.load(MORTY.id, item.id)
+
+    def answer_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
+        self.answer_studio_question(self.ask_question_on(item))
         return list_records.load(MORTY.id, item.id)
 
     def held_action_steps(self, item: list_records.ListItem, action: str, words: str, before: str, show: str) -> list[str]:

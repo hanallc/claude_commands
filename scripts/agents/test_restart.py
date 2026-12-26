@@ -567,6 +567,18 @@ class IdleRestartTests(RestartTestCase):
             self.assertEqual(shutdown.main(["restart-one", str(row.id), "--why", "Memory is high."]), 1)
         self.assertIn("agents resume alpha", output.getvalue())
 
+    def test_restart_one_names_the_staff_id_of_a_stopped_worker(self) -> None:
+        owner = staff.StaffRow(staff.native_id(fixture_runtime_id("owner-member")), "unit", "owner", staff.STAFF_ROOT,
+                               current_session=staff.native_id(fixture_runtime_id("owner-native")), unit_type=staff.UnitDetails("direct"))
+        row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "worker", "review", staff.ReportsTo(owner.id),
+                             current_session=staff.native_id(fixture_runtime_id("idle-native")), role=staff.KnownWorkerRole("review"))
+        record = staff.StaffSnapshot((owner, row))
+        with (redirect_stdout(io.StringIO()) as output, patch.object(staff, "snapshot", return_value=record),
+              patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation())):
+            self.assertEqual(shutdown.main(["restart-one", str(row.id), "--why", "Memory is high."]), 1)
+        self.assertIn(f"Run agents resume {row.id}", output.getvalue())
+
     def test_restart_one_looks_up_only_the_staff_id(self) -> None:
         native = staff.native_id(fixture_runtime_id("idle-native"))
         row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "session", "idle", staff.STAFF_ROOT, current_session=native)
@@ -7725,7 +7737,7 @@ class LiveProfileSwitchTests(RestartTestCase):
         _ = self.enterContext(patch.object(shutdown_record, "launch_folder",
                                            return_value=(remote.local_machine(), self.root)))
 
-    def account(self, family: str, _label: str) -> accounts.AccountSelection:
+    def account(self, family: str, _label: str, **_options: bool) -> accounts.AccountSelection:
         return self.codex if family == "codex" else self.claude
 
     def member(self, role: Literal["producer", "showrunner", "unit"], name: str = "switch") -> staff.StaffRow:

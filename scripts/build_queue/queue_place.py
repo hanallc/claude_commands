@@ -26,12 +26,14 @@ from typing import BinaryIO, TypedDict, Unpack
 
 from scripts.lib import build_folders, atomic_file, cancellation, conf
 from scripts.lib.descendants import reap_exited_children
+from scripts.lib.run_number import typed_run_number
 from scripts.buildlog import repository, store
 from scripts.build_queue import admission_records, placement
 from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
 from scripts.build_queue import admission_client, admission_protocol as wire
+from scripts.build_queue.admission_wire import WITHDRAWN_REASON
 import uuid
 
 
@@ -99,8 +101,11 @@ class QueuePlaceRefused(Exception):
 
 def refused_status(error: Exception) -> int:
     """Print why the program did not start, and give the exit status."""
+    if str(error).startswith("Withdrawn: "):
+        print(error, file=sys.stderr)
+        return PLACE_ONCE_REFUSED
     if admission_client.replacement_refused(str(error)):
-        # The client printed the service's refusal of the --replace run ids.
+        # The client printed the service's refusal of the --replace run numbers.
         return 2
     print(f"queue place: {error}", file=sys.stderr)
     return 1
@@ -961,9 +966,21 @@ def held_reservation(request: QueueRequest, *,
     With a resume_key, a grant that this process held before it execed wait.sh is used again."""
     output = admission_client.WaitOutput()
     inherited = _inherited_grant(resume_key) if resume_key else None
+    last_step: list[wire.AdmitRequest] = []
+    if isinstance(request, RefreshedRequest):
+        build_request = request.refresh
+
+        def refresh() -> wire.AdmitRequest:
+            last_step[:] = [build_request()]
+            return last_step[0]
+
+        request = RefreshedRequest(refresh)
     # service_admit sets the service estimate timing on the output.
     reply = inherited if inherited is not None else request_place(request, output, before_check=before_check)
     if isinstance(reply, wire.Refused):
+        if reply.reason == WITHDRAWN_REASON and last_step:
+            unit = last_step[0].identity.unit
+            raise QueuePlaceRefused(admission_client.replaced_line(reply.reason, unit) or reply.reason)
         raise QueuePlaceRefused(reply.reason)
     if not isinstance(reply, wire.Admitted):
         raise QueuePlaceRefused("left the admission queue")
@@ -1232,16 +1249,16 @@ def shell_wait(args: ShellArguments) -> int:
                 pass
 
 
-WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:start, as the submit reply prints it"
+WITHDRAW_USAGE = "usage: queue_place.py withdraw <run number>; the start message of the run shows the number"
 
 
 def withdraw(argv: list[str]) -> int:
     """Remove a waiting run or a kept place of the caller's unit."""
-    run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
-    if isinstance(run, wire.NoRun):
+    if len(argv) != 1:
         print(WITHDRAW_USAGE, file=sys.stderr)
         return 2
     try:
+        run = typed_run_number(argv[0])
         unit = admission_client.step_identity("withdraw", os.getcwd()).unit
         if not unit:
             print("Refused: this folder belongs to no unit, so it has no runs to withdraw.", file=sys.stderr)

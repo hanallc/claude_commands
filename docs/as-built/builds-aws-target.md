@@ -1147,7 +1147,10 @@ The controller packs the candidate commit and the captured `origin/main` commit 
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
 A lock in the build-targets state folder permits one source pack upload per host at a time.
-Other inputs upload in parallel with their usual timeout.
+The cargo-style pack and the small inputs upload in parallel without this lock.
+The upload timeout of the cargo-style pack is the remaining launch time. The upload does not start without remaining time.
+For a public clone run without an assignment, this timeout is the time to the request expiry.
+Each small input has the usual timeout.
 The scaler excludes variants that the placement history rules out.
 It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
 If the lock wait expires, the scaler reads the current result margin again.
@@ -1537,7 +1540,13 @@ The month breakdown shows the amount outside the daily limit in the warning colo
 The monthly limit counts spend inside and outside the daily limit.
 Alert 21 on the Alerts page says until what time the daily or monthly limit applies.
 The run count includes each launch attempt once.
-Each tile with runs divides the unrounded total by its run count.
+Today counts gate runs that started after 00:00:00 UTC today and finished by the page time.
+It divides their machine cost by their count.
+It includes runs inside and outside the daily limit.
+For a past day, the page uses the machine cost from the bill so far, the settled bill or the estimate.
+It divides that cost by the larger of the total run count and the count outside the daily limit.
+Month to date adds the unrounded machine costs and divides by the sum of the corresponding run counts.
+The page omits the cost per run when the divisor is zero.
 The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
 Both charts include Cost Explorer fees.
 The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
@@ -2492,6 +2501,7 @@ After launch, the feed uses the actual type from the selected box's `launch.json
 For older launch records, the feed uses the type from the online selection or the matching running booking.
 The box's `launch.json` supplies `launched_at` in epoch seconds and `spot_price` with `usd_per_hour` and `zone`.
 The feed uses those local records for the Cost cell.
+The worker saves `download` in the box's `request.json` before the booking: `size_bytes` of the inputs, and `usd` from the transfer price of that booking.
 The feed uses the instance ID in `launch.json` when present.
 For older journals, the feed finds the instance ID in the running booking.
 The feed caches successful ledger reads by file version.
@@ -2638,6 +2648,8 @@ Only a saved launch can continue without the pin.
 The pack includes the Nix closure for both files.
 
 The controller uploads one pack per distinct commit under the attempt's source prefix.
+For an assigned run, a failed or late upload of the pack gives the status `fallback`, and the queue tries another machine.
+A missing pack or a failed installation on the box ends the run as a failure.
 The box downloads each pack while it prepares the guest.
 Root checks the SHA-256 digest and imports the closure before the test user starts.
 Only the Python tests receive the tool folder on PATH.

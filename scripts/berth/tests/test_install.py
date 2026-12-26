@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,11 @@ INSTALL_SCRIPT = SOURCE / "scripts/berth/install/install.sh"
 CHECK_FILES = ("scripts/berth/install/install.sh", "scripts/berth/tests/check_installed_hooks.py",
                "scripts/berth/tests/installed_front_end.py", "scripts/lib/berth_release.py")
 CHECK_CLASS = "scripts.berth.tests.check_installed_hooks.HookWrapperTests"
+# Log each folder that the install makes, then make it with the real mktemp.
+LOGGED_MKTEMP = """#!/usr/bin/env bash
+set -o pipefail
+{mktemp} "$@" | tee -a {log}
+"""
 FAKE_CARGO = """#!/usr/bin/env bash
 mkdir -p "$CARGO_TARGET_DIR/release"
 printf '#!/bin/sh\\n' > "$CARGO_TARGET_DIR/release/cargo-berth"
@@ -51,6 +57,12 @@ class InstallCheckTests(unittest.TestCase):
         cargo.parent.mkdir(parents=True)
         _ = cargo.write_text(FAKE_CARGO, encoding="utf-8")
         cargo.chmod(0o755)
+        real_mktemp = shutil.which("mktemp")
+        assert real_mktemp is not None
+        mktemp = cargo.with_name("mktemp")
+        _ = mktemp.write_text(LOGGED_MKTEMP.format(
+            mktemp=shlex.quote(real_mktemp), log=shlex.quote(str(self.root / "folders"))), encoding="utf-8")
+        mktemp.chmod(0o755)
         self.home.mkdir()
         self.repository.mkdir()
         _ = (self.repository / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
@@ -99,6 +111,9 @@ class InstallCheckTests(unittest.TestCase):
         self.assertTrue(result.stderr.endswith(
             "cargo-berth install failed during installed hook check: the new engine stays installed\n"))
         self.assertTrue((self.cargo_home / "bin/cargo-berth").is_file())
+        _, check_directory = (self.root / "folders").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(check_directory.startswith("/tmp/claude/cargo-berth-check."), check_directory)
+        self.assertFalse(Path(check_directory).exists(), "the check folder is gone")
 
 
 if __name__ == "__main__":

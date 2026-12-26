@@ -13,7 +13,9 @@ import unittest
 from typing import cast
 from unittest import mock
 
+from scripts.lib import process_supervisor
 from scripts.lib.helper_tree_test_support import copy_helpers
+from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -27,8 +29,10 @@ root = Path(os.environ["GATE_TEST_ROOT"])
 records = root / ".local/state/mac-gate/records"
 with (root / "runs").open("a") as stream:
     stream.write(json.dumps({"argv":sys.argv[1:], "path":os.environ["PATH"],
-        "record":os.environ.get("MAC_GATE_RECORD"),
+        "record":os.environ.get("MAC_GATE_RECORD"), "report":os.environ.get("MAC_GATE_REPORT"),
         "records":[path.read_text() for path in records.iterdir()]}) + "\\n")
+if sys.argv[1:2] == ["metadata"]:
+    print('{"packages": [], "target_directory": "/target"}')
 if sys.argv[1:] == ["child"]:
     raise SystemExit(subprocess.call([os.environ["GATE_TEST_BIN"] + "/rustc", "quoted value"]))
 raise SystemExit(int(os.environ.get("REAL_STATUS", "0")))
@@ -36,9 +40,13 @@ raise SystemExit(int(os.environ.get("REAL_STATUS", "0")))
 CHECK = '''import os, sys, time
 from pathlib import Path
 root = Path(os.environ["GATE_TEST_ROOT"])
+saved = root / "mode"
+mode = saved.read_text().strip() if saved.exists() else os.environ.get("CHECK_MODE", "current")
 with (root / "checks").open("a") as stream:
-    stream.write("check\\n")
-mode = os.environ.get("CHECK_MODE", "current")
+    stream.write(mode + "\\n")
+if mode.startswith("status-"):
+    print("ssh: connect to host natedev port 22: Operation timed out", file=sys.stderr)
+    raise SystemExit(int(mode.removeprefix("status-")))
 if mode == "slow":
     time.sleep(10)
 if mode == "race":
@@ -47,10 +55,12 @@ if mode == "race":
             answer.with_name(answer.name + ".timeout").write_text("timeout")
 if mode == "broken":
     print("not a tab record")
-elif mode in ("unreachable", "silent-failure"):
+elif mode in ("unreachable", "service-refusal", "silent-failure"):
     if mode == "unreachable":
-        print("memory admission check failed (no socket); step refused", file=sys.stderr)
+        print("\\t".join(("unreachable", "-", "-", "-", "-", "-")))
         print("admission service unavailable: no socket", file=sys.stderr)
+    elif mode == "service-refusal":
+        print("admission service unavailable: invalid placement status answer", file=sys.stderr)
     raise SystemExit(2)
 else:
     state, target, reason, status = {
@@ -62,6 +72,19 @@ else:
     }.get(mode, ("current", "mac", "", 0))
     print("\\t".join((state, target, "fixture", "fixture", "claim", reason)))
     raise SystemExit(status)
+'''
+SCRIPTS = Path(__file__).resolve().parents[1]
+# A real lint step without the queue. set_check names the answer of each later placement check.
+STEP = f'''set -euo pipefail
+set_check() {{
+    printf '%s\\n' "$1" > "$GATE_TEST_ROOT/mode"
+    rm -f "$GATE_TEST_ROOT"/.local/state/mac-gate/checks/*.live
+}}
+export -f set_check
+source {shlex.quote(str(SCRIPTS / "lint/invoke.sh"))}
+build_hold_wait_local() {{ return 0; }}
+buildlog_admit_step_attempt() {{ set_check "$STEP_CHECK"; }}
+buildlog_finish_memory() {{ set_check "$LOG_CHECK"; }}
 '''
 
 
@@ -194,6 +217,8 @@ class CargoGateTests(unittest.TestCase):
             ("slow", "no answer in 1s"), ("broken", "invalid placement answer"),
             ("unknown", "placement not found" + route),
             ("unreachable", "placement check failed with status 2: admission service unavailable: no socket"),
+            ("service-refusal", "placement check failed with status 2: "
+             + "admission service unavailable: invalid placement status answer"),
             ("silent-failure", "placement check failed with status 2"))]
         cases += [("SSH_CONNECTION", value, "current", "no placement" + route) for value in
                   ("episode/a;touch injected", "e$(id)/a", "episode/a/b", "episode/a b")]
@@ -208,6 +233,124 @@ class CargoGateTests(unittest.TestCase):
                 if reason == "no placement":
                     self.assertFalse((root / "checks").exists())
                 self.assertEqual(list((root / ".local/state/mac-gate").glob("answer-*")), [])
+
+    def check_gate_report(self, mode: str, status: int, answer: str, *, earlier: str = "ready",
+                          placement: str = "episode/attempt") -> None:
+        with self.subTest(mode=mode, earlier=earlier), tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report = root / "attempt.gate"
+            if earlier:
+                _ = report.write_text(earlier + "\n")
+            environment = {**self.fixture(root), "SSH_CONNECTION": "1", "MAC_PLACEMENT": placement,
+                           "CHECK_MODE": mode, "MAC_GATE_REPORT": str(report)}
+            result = process_supervisor.run([str(GATE / "cargo")], env=environment, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+            self.assertEqual(report.read_text(), answer + "\n")
+            self.assertEqual((root / "runs").exists(), status == 0)
+            if status == 0:
+                row = cast(dict[str, object], json.loads((root / "runs").read_text()))
+                self.assertIsNone(row["report"])
+
+    def test_a_check_without_an_answer_reports_the_lost_link(self) -> None:
+        self.check_gate_report("slow", 125, "link_failed")
+        self.check_gate_report("unreachable", 125, "link_failed")
+        self.check_gate_report("status-255", 125, "link_failed")
+        self.check_gate_report("unreachable", 125, "link_failed", earlier="link_failed")
+
+    def test_another_failure_of_the_check_is_a_refusal(self) -> None:
+        # Status 2 without the `unreachable` record means a refusal or wrong arguments.
+        for mode in ("service-refusal", "silent-failure", "status-2", "status-3", "status-127"):
+            self.check_gate_report(mode, 125, "refused")
+
+    def test_a_refusal_about_the_placement_reports_no_lost_link(self) -> None:
+        self.check_gate_report("current", 125, "refused", placement="")
+        for mode in ("closed", "unknown", "linux", "broken"):
+            self.check_gate_report(mode, 125, "refused", earlier="link_failed")
+
+    def test_a_started_program_changes_the_answer_of_a_later_call(self) -> None:
+        for earlier in ("ready", "started", "passed", "link_failed", "link_failed_after_start"):
+            self.check_gate_report("current", 0, "started", earlier=earlier)
+        for earlier in ("passed", "link_failed_after_start"):
+            self.check_gate_report("unreachable", 125, "link_failed_after_start", earlier=earlier)
+
+    def test_an_earlier_call_without_a_known_success_prevents_a_repeat(self) -> None:
+        for earlier in ("started", "failed", "refused", ""):
+            self.check_gate_report("unreachable", 125, "refused", earlier=earlier)
+        for earlier in ("failed", "refused"):
+            self.check_gate_report("current", 0, earlier, earlier=earlier)
+
+    def test_a_failed_write_of_the_start_prevents_a_repeat(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report = root / "attempt.gate"
+            _ = report.write_text("ready\n")
+            report.chmod(0o400)
+            environment = {**self.fixture(root), "SSH_CONNECTION": "1", "MAC_PLACEMENT": "episode/attempt",
+                           "MAC_GATE_REPORT": str(report)}
+            started = self.run_gate(environment)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertTrue((root / "runs").exists())
+            self.assertFalse(report.exists())
+            next((root / ".local/state/mac-gate/checks").glob("*.live")).unlink()
+            refused = self.run_gate({**environment, "CHECK_MODE": "unreachable"})
+            self.assertEqual(refused.returncode, 125, refused.stderr)
+            self.assertEqual(report.read_text(), "refused\n")
+
+    def check_step(self, script: str, status: int, answer: str, programs: list[str], *, step_check: str = "current",
+                   log_check: str = "current", real_status: int = 0, build_log: bool = False) -> str:
+        """Run a lint step through the gate. Return its output."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report = root / "attempt.gate"
+            environment = self.fixture(root)
+            environment.update(interpreter_cache_environment(root / "cache"))
+            environment.update(SSH_CONNECTION="1", MAC_PLACEMENT="episode/attempt", MAC_GATE_REPORT=str(report),
+                STEP_CHECK=step_check, LOG_CHECK=log_check, REAL_STATUS=str(real_status), LINT_SKIP_SWEEP="1",
+                BUILDLOG_OFF=str(int(not build_log)), BUILDLOG_SYNC="1", BUILDLOG_SCOPE="0",
+                BUILDLOG_DIR=str(root / "buildlog"), TMPDIR=str(root),
+                PATH=os.pathsep.join((environment["PATH"], os.environ["PATH"])))
+            _ = environment.pop("LINT_INVOKE_SOURCED", None)
+            result = subprocess.run(["bash", "-c", STEP + script], cwd=root, env=environment,
+                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, status, output)
+            self.assertEqual(report.read_text(), answer + "\n", output)
+            rows = ([cast(dict[str, object], json.loads(line)) for line in (root / "runs").read_text().splitlines()]
+                    if (root / "runs").exists() else [])
+            calls = [" ".join(cast(list[str], row["argv"])) for row in rows]
+            if build_log:
+                # The build log reads the metadata and the compiler version. Its last call comes after the step.
+                calls = [call for call in calls if not call.startswith(("metadata", "-V"))]
+                self.assertEqual((root / "checks").read_text().splitlines()[-1], log_check, output)
+            self.assertEqual(calls, programs, output)
+            return result.stdout
+
+    def test_the_build_log_keeps_a_real_failure_when_its_own_link_fails(self) -> None:
+        _ = self.check_step("run cargo check", 101, "failed", ["check"], real_status=101,
+                            log_check="unreachable", build_log=True)
+
+    def test_the_build_log_keeps_a_lost_link_when_its_own_link_works(self) -> None:
+        _ = self.check_step("run cargo check", 125, "link_failed", [], step_check="unreachable", build_log=True)
+
+    def test_a_lost_link_after_a_passed_command_gives_the_step_back(self) -> None:
+        _ = self.check_step("run cargo build; with_gate_report cargo metadata", 125, "link_failed_after_start",
+                            ["build"], log_check="unreachable")
+
+    def test_a_lost_link_after_a_failed_command_stays_a_failure(self) -> None:
+        _ = self.check_step("run cargo build || with_gate_report cargo metadata", 125, "refused",
+                            ["build"], log_check="unreachable", real_status=101)
+
+    def test_a_lost_link_after_a_command_with_an_unknown_end_stays_a_failure(self) -> None:
+        _ = self.check_step("run bash -c 'cargo build; set_check unreachable; cargo check'", 125, "refused", ["build"])
+
+    def test_a_failed_scope_check_is_a_failed_command(self) -> None:
+        scope = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "lint/scope.py")])
+        # The metadata of the fixture has no package, so only the fallback after a failure prints flags.
+        for real_status, status, answer, flags in ((0, 0, "passed", ""), (101, 1, "failed", "--workspace\n")):
+            with self.subTest(real_status=real_status):
+                output = self.check_step("with_gate_report " + scope, status, answer,
+                                         ["metadata --no-deps --format-version 1"], real_status=real_status)
+                self.assertEqual(output, flags)
 
     def test_a_second_mac_starts_the_program_and_a_linux_target_does_not(self) -> None:
         for mode, status in (("second", 0), ("guest", 125)):

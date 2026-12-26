@@ -12,6 +12,7 @@ RENUMBER_TOOL="$HOME/.claude/scripts/prioritize/renumber.py"
 WRITER_LOCK_TOOL="$HOME/.claude/scripts/prioritize/writer_lock.py"
 RUNNER_LOCK_TOOL="$HOME/.claude/scripts/prioritize/runner_lock.py"
 SIGNATURE_TOOL="$HOME/.claude/scripts/prioritize/watch_signature.py"
+TRIM_LOG_TOOL="$HOME/.claude/scripts/lib/trim_log.py"
 ISSUES_DIR="$HOME/rust/hanadocs/issues"
 GOALS_FILE="$HOME/rust/hanadocs/prioritization goals.md"
 # The vault as a git checkout, for the index refresh after a re-rank. See
@@ -30,7 +31,7 @@ VAULT_ISSUES_PATHSPEC="issues"
 # found; orphaning it would force a needless full re-score.
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/$([ "$(uname -s)" = Darwin ] && echo Library/Caches || echo .cache)}/hanadocs-prioritize"
 SUCCESS_SNAPSHOT="$CACHE_DIR/semantic-inputs.json"
-STATE_DIR="/tmp/hanadocs-prioritize"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hanadocs-prioritize"
 RUNNER_LOCK_FILE="$STATE_DIR/runner.lock"
 PENDING_FILE="$STATE_DIR/pending"
 EVENT_LOG="$STATE_DIR/events.log"
@@ -557,6 +558,11 @@ fi
 if (( $# != 1 )); then
     log "error: invalid locked watcher invocation"
     exit 2
+fi
+
+if ! trim_output="$("$PY" "$TRIM_LOG_TOOL" "$EVENT_LOG" 2>&1)"; then
+    trim_output=${trim_output##*$'\n'}
+    log "warning: event log trim failed: $trim_output"
 fi
 
 if ! require_runtime; then

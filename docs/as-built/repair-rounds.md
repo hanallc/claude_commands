@@ -84,9 +84,9 @@ The gate reads findings, so a failed command needs a finding before it affects c
 `routing_from_round=4` requires evidence for retained findings.
 The kept categories are `regression`, `broken`, `gate`, and an explicit `ruling`.
 Other missing criteria or work outside those categories go to an owned follow-up.
-`astra_after_failed_fixes=2` requires a new Astra approach after two failed fixes.
+`review_after_failed_fixes=2` requires a new reviewer approach after two failed fixes.
 A gating open finding also needs that review from repair round four.
-The Astra record applies to its current fix-attempt count.
+The review record applies to its current fix-attempt count.
 An unavailable review can be recorded with its reason.
 The other convergence limits produce advisories and do not stop the phase.
 
@@ -97,7 +97,7 @@ Command-only verification uses the existing detached workflow without another re
 Edits, fixture decisions, and merge choices remain worker work.
 The authoritative instructions are [Repair rounds](../direct/repair_rounds.md) and [ProductionUnit](../production_format.md).
 
-`route` stores the finding's owner, Work Order, due checkpoint, evidence, and latest Astra approach.
+`route` stores the finding's owner, Work Order, due checkpoint, evidence, and latest reviewer approach.
 A `routed` finding remains unresolved but leaves the gating counts and batch.
 `history.py routed --open` shows its destination, age, and closure state.
 The receiving checkpoint records `close-route --from <run id>:<phase instance id>:<finding id> --evidence <evidence>`.
@@ -134,7 +134,7 @@ Each writes its lens result before the next lens starts.
 These commands do not start separate one-shot reviewers.
 The phase review workflow retains its own worker path.
 
-`review-trial --phase-id <id>` reads the selected instance's findings ledger and completed review work.
+`review-trial --phase-id <id>` reads the selected instance's findings ledger, completed review work and the results of subagent and UX reviews.
 Checkpoint notices name the checkpointed phase explicitly.
 Without the option, the command reports the current phase.
 The [review regime record](review-regime-trial.md) defines the counts and time fields.

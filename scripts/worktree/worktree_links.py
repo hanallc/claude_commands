@@ -52,9 +52,12 @@ class ProjectFolderRename:
     inode: int
     link: str | NoProjectLink
 
-    def require_folder(self, path: Path) -> None:
+    def is_folder(self, path: Path) -> bool:
         entry = path.lstat()
-        if not stat.S_ISDIR(entry.st_mode) or (entry.st_dev, entry.st_ino) != (self.device, self.inode):
+        return stat.S_ISDIR(entry.st_mode) and (entry.st_dev, entry.st_ino) == (self.device, self.inode)
+
+    def require_folder(self, path: Path) -> None:
+        if not self.is_folder(path):
             raise ValueError(f"{path}: the {self.kind.value} changed")
 
     def require_ready(self) -> None:
@@ -67,16 +70,29 @@ class ProjectFolderRename:
         if isinstance(self.link, str):
             self.destination.unlink()
         try:
-            os.rename(self.source, self.destination)
+            self._rename(self.source, self.destination)
+        except BaseException:
+            if not os.path.lexists(self.destination):
+                self.restore_link()
+            elif self.is_folder(self.destination):
+                # On the Mac, a changed mount table gives an error after the rename.
+                self.restore()
+            raise
+
+    def _rename(self, source: Path, destination: Path) -> None:
+        """Rename the checked folder through its open parent. Refuse an occupied destination."""
+        try:
+            build_folders.rename_checked(source, destination, (self.device, self.inode))
         except OSError as error:
-            self.restore_link()
-            raise OSError(error.errno, error.strerror or str(error), self.source, None, self.destination) from error
+            if error.errno is None:  # A failed check already names the folder.
+                raise
+            raise OSError(error.errno, error.strerror or str(error), source, None, destination) from error
 
     def restore(self) -> None:
         self.require_folder(self.destination)
         if os.path.lexists(self.source):
             raise FileExistsError(f"{self.source}: the {self.kind.value} source is occupied during rollback")
-        os.rename(self.destination, self.source)
+        self._rename(self.destination, self.source)
         self.restore_link()
 
     def restore_link(self) -> None:

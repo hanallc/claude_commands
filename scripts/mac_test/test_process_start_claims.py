@@ -279,8 +279,7 @@ class ClaimProcessStartTests(unittest.TestCase):
                 worktrees: dict[str, Path] = {}
                 for index, scope in enumerate((first_scope, second_scope)):
                     request = placement_request(fixture)
-                    destination = placement.PlacementDestination(provider, target, "fixture-host", scope,
-                        1 if provider == "ssh" else 0)
+                    destination = placement.PlacementDestination(provider, target, "fixture-host", scope)
                     request = replace(request, constraints=replace(request.constraints,
                         candidates=(placement.PlacementCandidate(destination),)))
                     _ = publish_candidate(fixture, request)

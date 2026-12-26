@@ -61,7 +61,7 @@ const appendWords=(current,returned)=>{
 _SCRIPT = r"""<script>(() => {
 if (window.pasteImageReady) return;
 window.pasteImageReady = true;
-const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, types: TYPES} = __SETTINGS__;
+const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, imageSide: SIDE, imagePixels: PIXELS, types: TYPES} = __SETTINGS__;
 const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
 const BOX = 'textarea[__ATTRIBUTE__]';
 const parts = new WeakMap();
@@ -326,6 +326,7 @@ function imageRefusal(file) {
 // Upload in the paste order, so the saved lines keep that order.
 function addPreviews(box, files) {
  const waiting = unsavedParts.get(draftKey(box));
+ if (!waiting && !files.length) return;
  // One box has all the pictures of a draft that are not saved. The box where the user pastes takes them.
  if (waiting && box.isConnected) moveParts(waiting, box);
  const found = waiting ?? partsOf(box);
@@ -403,14 +404,19 @@ function addPreview(found, file, before) {
  uploads.set(tile, {discard, take});
  return refusal ? before : save();
 }
+function attach(box, files) {
+ addPreviews(box, files);
+ if (files.length) box.dispatchEvent(new Event('input', {bubbles: true}));
+}
+// The crop tool (page_frame.py) adds its picture as a pasted picture. An empty list moves the unsaved pictures to the box.
+document.pastedPictures = {add: attach, bytes: LIMIT, side: SIDE, pixels: PIXELS};
 document.addEventListener('paste', event => {
  const box = event.target.closest?.(BOX);
  if (!box || box.disabled || box.readOnly) return;
  const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
  if (!files.length) return;
  event.preventDefault();
- addPreviews(box, files);
- box.dispatchEvent(new Event('input', {bubbles: true}));
+ attach(box, files);
 });
 })();</script>"""
 
@@ -496,6 +502,7 @@ def assets(config: conf.ConfigRead | None = None) -> str:
     """Return the style and the shared paste script for a console page."""
     limits = new_item_dialog.read_new_item_limits(config)
     settings = {"path": PATH, "prefix": LINE_PREFIX, "imageBytes": limits.image_bytes,
+                "imageSide": review_submissions.PICTURE_SIDE_PIXELS, "imagePixels": review_submissions.PICTURE_AREA_PIXELS,
                 "types": list(new_item_dialog.IMAGE_FORMATS)}
     script = _SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)
     return STYLE + script

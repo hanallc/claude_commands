@@ -16,7 +16,7 @@ from unittest.mock import patch
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
-from scripts.direct import assign, progress_history, recorder_state
+from scripts.direct import assign, progress_history
 from scripts.production import staff, test_worker, worker
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member
@@ -28,7 +28,6 @@ from scripts.direct.assign_launcher_test_support import (
 from scripts.lib import build_folders, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import commit_repository, write_fixture_git_config
-from scripts.usage import agents_log
 from scripts.lint import style_review
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -89,7 +88,7 @@ class AssignmentFixtureIsolationTests(unittest.TestCase):
 
 
 @final
-class PaneAstraReviewTests(unittest.TestCase):
+class NamedReviewTests(unittest.TestCase):
     """Run the assignment entry point with real worker and transcript paths."""
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -127,14 +126,6 @@ class PaneAstraReviewTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=run_worker_command))
         _ = self.enterContext(patch.object(assign, "require_live_director"))
-
-    def run_review(self, run_name: str = "astra-run") -> subprocess.CompletedProcess[str]:
-        run = self.command_case.fixture.root / run_name
-        run.mkdir(exist_ok=True)
-        return invoke_cli(assign, assign.main, ["--role", "review", "--operation", "astra-review",
-            "--new-worker", "astra-reviewer", "--session-dir", str(run), "--cwd", str(self.command_case.fixture.root),
-            "--prompt", str(self.command_case.prompt), "--reply-file", str(run / "review.md")],
-            os.environ.copy(), ROOT)
 
     def test_named_review_refuses_an_unreadable_staff_reread(self) -> None:
         case = self.command_case
@@ -285,198 +276,3 @@ class PaneAstraReviewTests(unittest.TestCase):
                     self.assertEqual(len(directory.name.removeprefix(f"{name}-")), 11)
                     self.assertTrue((directory / "assignment.md").read_text())
                     self.assertEqual((directory / "style-review-additions.txt").read_text(), "+The next design.\n")
-
-    def assert_review_lifetime(self, failed: bool) -> None:
-        rows: list[staff.StaffRow] = []
-        self.command_case.agent.without_done = failed
-
-        run = self.command_case.fixture.root / "astra-run"
-        world = self.command_case.fixture.world
-
-        def observe() -> None:
-            rows.extend(staff.find(kind="worker"))
-            pid = world.foreground[self.command_case.agent.submitted[0][0]][0]
-            self.assertEqual((run / "reviewer-process").read_text(), f"{pid} {world.process_start(pid)}\n")
-
-        self.command_case.agent.during_prompt = observe
-        if failed:
-            def exit_after_reply(pane: str) -> None:
-                _ = self.command_case.fixture.world.foreground.pop(pane)
-            self.command_case.agent.after_complete = exit_after_reply
-        holder_state = (self.command_case.run_dir / "progress_history_state.json").read_bytes()
-        result = self.run_review()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
-        self.assertEqual((row.name, row.parent), (
-            "astra-reviewer", staff.ReportsTo(self.command_case.fixture.parent.id)))
-        self.assertEqual(len(self.command_case.fixture.world.launches), 1)
-        self.assertEqual(len(self.command_case.agent.submitted), 1)
-        self.assertEqual(staff.by_id(row.id), row)
-        self.assertEqual(self.command_case.fixture.world.closed, [])
-        self.assertIsInstance(progress_history.active_dispatch(row.id, run), progress_history.ActiveDispatch)
-        end = worker.end
-        endings: list[str] = []
-
-        def check_end(parent: staff.StaffId, name: staff.WorkerName, *,
-                      lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
-                      retire: bool = True) -> worker.ExitCode:
-            passed = read_object(self.command_case.fixture.root / "astra-run/progress_history_state.json")
-            status = assign.object_map(assign.object_map(passed["pass"])[row.name])["status"]
-            endings.append(str(status))
-            self.assertEqual(status, "error" if failed else "completed")
-            return end(parent, name, lock=lock, retire=retire)
-
-        with patch.object(worker, "end", side_effect=check_end):
-            outcome = self.command_case.finish(row.name)
-        self.assertEqual(endings, ["error" if failed else "completed"])
-        self.assertEqual(outcome, turn_end.TurnOutcome.NO_DONE if failed else turn_end.TurnOutcome.DONE)
-        self.assertIsNone(staff.by_id(row.id))
-        self.assertEqual(len(self.command_case.fixture.world.closed), 1)
-        self.assertEqual((self.command_case.run_dir / "progress_history_state.json").read_bytes(), holder_state)
-        state = read_object(self.command_case.fixture.root / "astra-run/progress_history_state.json")
-        status = assign.object_map(assign.object_map(state["pass"])[row.name])["status"]
-        run_status = "error" if failed else "completed"
-        self.assertEqual(recorder_state.open_phase_ids(state), [])
-        self.assertEqual(state["status"], run_status)
-        events = [assign.object_map(cast(object, json.loads(line)))
-                  for line in Path(assign.text(state["history_file"])).read_text().splitlines()]
-        self.assertEqual([(event["event_type"], event["status"]) for event in events
-                          if event["event_type"] in ("phase_finished", "run_finished")],
-                         [("phase_finished", run_status), ("run_finished", run_status)])
-        self.assertEqual([event["status"] for event in events if event["event_type"] == "pass_finished"],
-                         [run_status])
-        if not failed:
-            reply = (self.command_case.fixture.root / "astra-run/review.md").read_text().splitlines()
-            self.assertEqual(reply[0], "Verdict: clear.")
-            self.assertTrue(reply[-1].startswith("DONE "))
-            self.assertEqual(status, "completed")
-            repeated = self.run_review()
-            self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-            self.assertEqual(len(self.command_case.fixture.world.launches), 1)
-            self.assertEqual(len(self.command_case.agent.submitted), 1)
-            self.assertEqual(staff.snapshot().find(kind="worker"), [])
-        else:
-            self.assertEqual(status, "error")
-            self.assertIn("no DONE", self.command_case.agent.notices[-1])
-
-    def test_managed_review_records_one_assignment_for_two_dispatches(self) -> None:
-        reviewer = self.command_case.opened("astra-reviewer", "astra-reviewer")
-        path = self.command_case.fixture.root / "usage" / "agents.jsonl"
-        with patch.object(worker, "dispatch", return_value=worker.DispatchSubmission.SUBMITTED) as dispatch:
-            for run in ("first-review", "second-review"):
-                result = self.run_review(run)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                started = cast(worker_panes.OpenWorker, dispatch.call_args.kwargs["started"])
-                self.assertEqual(started.row.current_session, reviewer.row.current_session)
-                log = agents_log.assignments(path)
-                entries = log.assignments[reviewer.row.current_session]
-                self.assertEqual([(entry.role, entry.lens) for entry in entries], [("review", None)])
-            self.assertEqual(dispatch.call_count, 2)
-
-    def test_pane_reviewer_writes_the_reply_and_ends_its_row(self) -> None:
-        self.assert_review_lifetime(False)
-
-    def test_failed_pane_review_ends_its_row(self) -> None:
-        self.assert_review_lifetime(True)
-
-    def test_failed_reviewer_setup_closes_only_its_new_pane(self) -> None:
-        for failure, existing in (("close", False), ("dispatch", False), ("dispatch", True), ("incomplete", False)):
-            with self.subTest(failure=failure, existing=existing):
-                case = PaneAstraReviewTests("runTest")
-                case.setUp()
-                try:
-                    commands = case.command_case
-                    world = commands.fixture.world
-                    if existing:
-                        opened = commands.opened("astra-reviewer", "astra-reviewer")
-                        case.assertIsNotNone(staff.by_id(opened.row.id))
-                    before = staff.snapshot()
-                    rows: list[staff.StaffRow] = []
-
-                    real_launch = assign.launch
-                    def launch(target: worker_panes.StaffWorker,
-                               policy: worker_panes.LaunchPolicy, *,
-                               lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
-                               phase: str | None = None,
-                               ) -> worker_panes.WorkerStart:
-                        result = real_launch(target, policy, lock=lock, phase=phase)
-                        assert isinstance(result, worker_panes.OpenWorker)
-                        rows.append(result.row)
-                        if failure == "incomplete":
-                            return worker_panes.IncompleteStart(result.row, result.pane, "Incomplete start.", result.created_pane)
-                        return result
-
-                    with patch.object(assign, "launch", side_effect=launch):
-                        if failure == "close":
-                            with (patch.object(world, "close_tab_confirmed", return_value=False),
-                                  patch.object(world, "close_terminal_pane", return_value=False),
-                                  patch.object(worker, "dispatch", side_effect=OSError("Dispatch error."))):
-                                result = case.run_review()
-                        elif failure == "dispatch":
-                            with patch.object(worker, "dispatch", return_value=worker.ExitCode.REFUSED):
-                                result = case.run_review()
-                        else:
-                            result = case.run_review()
-                    case.assertEqual(result.returncode, 2 if failure == "dispatch" else 8 if failure == "incomplete" else 1, result.stdout + result.stderr)
-                    row, = rows
-                    case.assertEqual(commands.agent.submitted, [])
-                    if existing or failure == "close":
-                        case.assertEqual(staff.by_id(row.id), before.by_id(row.id) if existing else row)
-                        case.assertEqual(world.closed, [])
-                    else:
-                        case.assertIsNone(staff.by_id(row.id))
-                        case.assertEqual(len(world.closed), 1)
-                    if failure == "incomplete":
-                        case.assertIn("Incomplete start.", result.stderr)
-                    if failure == "close":
-                        case.assertIn("assign.sh: Review dispatch failed. Dispatch error. "
-                                      + "Check the reviewer pane and retry the review.", result.stderr.splitlines())
-                        state = worker_panes.observe_worker(commands.fixture.parent.id, row, staff.snapshot())
-                        assert isinstance(state, worker_panes.OpenWorker)
-                        case.assertIn(f"anomaly: {state.pane}: cleanup failed:", result.stderr)
-                        case.assertEqual(result.stderr.count("anomaly:"), 1)
-                        case.assertIn("pane close is incomplete", result.stderr)
-                finally:
-                    case.doCleanups()
-
-    def test_recording_failure_returns_an_error_and_attempts_remaining_finishes(self) -> None:
-        run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
-        cases = (("finish-phase", False), ("finish-phase", True), ("finish-run", False))
-        for operation, dispatch_failed in cases:
-            with self.subTest(operation=operation, dispatch_failed=dispatch_failed):
-                def refuse_record(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-                    if len(command) > 2 and command[1] == assign.PROGRESS and command[2] == operation:
-                        command = [*command, "--status", "recording-refused"]
-                    return run_process(command, **options)
-
-                def complete(pane: str) -> None:
-                    if dispatch_failed:
-                        _ = self.command_case.fixture.world.foreground.pop(pane)
-
-                self.command_case.agent.without_done = dispatch_failed
-                self.command_case.agent.after_complete = complete
-                run_name = operation + ("-dispatch-error" if dispatch_failed else "-review")
-                with patch.object(subprocess, "run", side_effect=refuse_record):
-                    result = self.run_review(run_name)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(self.command_case.finish("astra-reviewer"), turn_end.TurnOutcome.ERROR)
-                self.assertIn("recording-refused", self.command_case.agent.notices[-1])
-                if dispatch_failed:
-                    self.assertIn("no DONE", self.command_case.agent.notices[-1])
-                state = read_object(self.command_case.fixture.root / run_name / "progress_history_state.json")
-                self.assertEqual(recorder_state.open_phase_ids(state), [])
-                self.assertEqual(state.get("status"), None if operation == "finish-run" else "error")
-
-    def test_failed_pane_end_returns_one_and_reports_the_failure(self) -> None:
-        result = self.run_review()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        row, = staff.snapshot().find(kind="worker")
-        with patch.object(self.command_case.fixture.world, "close_terminal_pane", return_value=False):
-            self.assertEqual(self.command_case.finish(row.name), turn_end.TurnOutcome.DONE)
-        self.assertEqual(self.command_case.fixture.world.closed, [])
-        self.assertEqual(len(self.command_case.agent.submitted), 1)
-        state = read_object(self.command_case.fixture.root / "astra-run/progress_history_state.json")
-        self.assertEqual(recorder_state.open_phase_ids(state), [])
-        self.assertEqual(state["status"], "error")
-        self.assertIn("pane close is incomplete", self.command_case.agent.notices[-1])
