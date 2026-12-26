@@ -7683,6 +7683,34 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_move_aligns_when_rows_and_selected_backgrounds(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  document.querySelector('[data-pilot-role=producer] [data-move-profile-entry=role]').click();
+  const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+  const radios=[...dialog.querySelectorAll('[name=when]')];
+  const left=node=>node.getBoundingClientRect().left;
+  const range=document.createRange();
+  range.selectNode(radios[0].nextSibling);
+  const starts=[left(range),left(radios[1].nextElementSibling),left(field('.move-when')),left(field('.move-measures'))];
+  if(new Set(radios.map(left)).size!==1) failures.push('Radio positions '+radios.map(left));
+  if(new Set(starts).size!==1) failures.push('Text positions '+starts);
+  const head=field('.move-head').getBoundingClientRect();
+  for(const name of ['target','when']){
+   const row=field('[name='+name+']:checked').closest('.move-choice').getBoundingClientRect();
+   if(row.left!==head.left-8 || row.right!==head.right+8) failures.push(name+' edges '+[row.left,row.right]);
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_a_new_page_shows_a_scheduled_move_that_still_waits(self) -> None:
         waiting = r"""<script>
 let store;

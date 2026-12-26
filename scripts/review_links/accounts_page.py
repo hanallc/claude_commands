@@ -3049,7 +3049,7 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] [data-move-submit]{border-color:var(--ink-2)}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
-.move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
+.move-dialog[data-profile-mode] [data-move-accounts]{margin-inline:-8px;padding-inline:8px;max-height:26dvh;min-height:0;overflow:auto}
 .move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);text-wrap:balance}
 /* The window keeps the height of its opening. The list of members takes the change of the other parts. */
 .move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
@@ -3061,10 +3061,9 @@ font:inherit;font-weight:600;cursor:pointer}
  height:calc(min(2,var(--sessions)) * var(--row-height));max-height:none;margin-bottom:0}
 [data-move-preview][data-sessions] .move-preview-status{min-height:1lh}
 [data-move-preview][data-sessions]+.move-hint [data-move-hint]{display:block}
-.move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){column-gap:5px;white-space:normal}
+.move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
 .move-dialog[data-profile-mode] .move-actions{margin-top:auto;position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
-.move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
 .move-profile-fields{position:relative;display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
 align-items:start;gap:8px 6px;margin:0 0 14px}
