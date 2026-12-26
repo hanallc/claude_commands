@@ -5261,12 +5261,20 @@ class RowWrite[Result]:
     after: Callable[[], None]
 
 
+def named_review_list(doc: Path) -> Path | NoPublicationList:
+    """Read the review list path that this production document names."""
+    if named := _line_value(doc):
+        return Path(named).expanduser()
+    return NoPublicationList()
+
+
 def named_review_lists() -> Generator[Path]:
     """Give each review list that a showrunner's document names. It can be outside lists_directory()."""
     for member in staff.initial_snapshot().find(kind="showrunner"):
         if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path.is_file():
-            if named := _line_value(member.doc.path):
-                yield Path(named).expanduser()
+            named = named_review_list(member.doc.path)
+            if isinstance(named, Path):
+                yield named
 
 
 @item_changes.session
