@@ -257,6 +257,25 @@ class ListPageTests(ListPageFixture):
                     steps = steps.replace("AFTER", json.dumps(after).replace("<", "\\u003c"))
                     self.browser_action_sequence(steps, markup=before, add_item=False, reduced_motion=True)
             before = after
+        with self.subTest(edit="start-delay", failed_read=True):
+            self.browser_action_sequence(r"""
+ const detail=recordDetails(row),choice=detail.querySelector('[data-start-delay-choice]');
+ const first=choice.value;
+ const choose=hours=>{
+  choice.value=hours;
+  choice.dispatchEvent(new Event('change',{bubbles:true}));
+ };
+ choose('24');
+ initialCards.delete(row.dataset.key);
+ finishPost({state:'saved',delivery_pending:false,detail_unavailable:true});
+ await flush();
+ const notice=detail.querySelector('[data-unlink-error]');
+ check(choice.checkVisibility() && choice.value==='24','The menu shows the saved delay.');
+ check(!notice.hidden && notice.textContent==='Saved; the item could not refresh.','The notice confirms the saved delay.');
+ choose(first);
+ check(requests[1]?.get('words')===JSON.stringify([24,Number(first)]),
+       'The second save changes the delay from 24 hours to the first choice.');
+""", markup=before, open_number=other.number, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_failed_title_save_restores_the_editor_after_the_row_reopens(self) -> None:
