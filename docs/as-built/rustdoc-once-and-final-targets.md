@@ -96,7 +96,14 @@ The copies lease prevents concurrent runs from sharing the standing checkout.
 No checkout goes in tmpfs.
 Rustdoc reads staged sources only, so unstaged and untracked files do not change the result.
 
-The record has four keys: `repo_top` (the resolved path of the original repo, not the checkout), `tree_id`, `time` (UTC ISO 8601) and `call_id` (the build-log call id, `BUILDLOG_CALL_ID`). The write goes to a temporary file and is then renamed, with fsync on the file and the folder. Each write deletes records older than 14 days. The records are outside the worker session folder, so `end_session.sh` does not delete them. Workers can run `doc` too; their Work Orders do not ask for it.
+The record has four keys.
+
+- `repo_top` gives the resolved repository path where the caller started `verify.sh doc`. This path can name a worktree copy.
+- `tree_id` identifies the tree that passed the check.
+- `time` gives the UTC time in ISO 8601 format.
+- `call_id` gives the build log call ID from `BUILDLOG_CALL_ID`.
+
+The writer saves a temporary file and renames it. It calls `fsync` on the file and the folder. Each write deletes records older than 14 days. The records are outside the worker session folder, so `end_session.sh` does not delete them. Workers can run `doc` too. Their Work Orders do not ask for it.
 
 ### The tree id
 
@@ -136,7 +143,7 @@ The hook gets every Bash call. It decides in this order:
     - `--only`, `-o` or paths: `HEAD` plus `git add` of the paths.
     - `--include` or `-i`: the index plus `git add` of the paths.
     - `--only --amend` with no paths: the tree of `HEAD`.
-12. It loads `doc_pass/<tree>.json`. The record must exist and be a JSON object. Its `repo_top` must equal the commit's repo top, and its `tree_id` must equal the tree. `time` and `call_id` must be strings.
+12. It loads `doc_pass/<tree>.json`. The record must exist and be a JSON object. Its `tree_id` must match the tree that Git will commit. `time` and `call_id` must be strings. The hook ignores `repo_top`, so a pass from a copy applies to the same tree.
 
 A refusal is a `permissionDecision: deny` with a reason. The reason names the cause and the fix: run `verify.sh doc` as the last command before the commit, run the checkpoint as the first command of its own Bash call, use a literal directory, path or git command, or write a literal subject. Any error while it parses a call that passed step 1, or while it checks a Cargo checkpoint, refuses the call: the gate fails closed.
 
@@ -202,12 +209,12 @@ It also adds `--lib` when the package has a library.
 
 - `verify.sh doc` cannot be switched off. It sets `LINT_CONFIG_FORCE=1`, and `lint.conf` `doc=off` only prints a notice.
 - `doc` always covers the whole workspace. A change in one member can break the intra-doc links of another member.
-- The doc record path is `~/.local/state/verify/doc_pass/<tree_id>.json`, and its keys are `repo_top`, `tree_id`, `time` and `call_id`. `verify.sh` and the hook must agree on both.
+- `verify.sh` and the hook use the same record path, `~/.local/state/verify/doc_pass/<tree_id>.json`.
 - `doc_tree` writes the staged tree from a private copy of the index. It runs no `git add` and never changes the real index. Unstaged and untracked files are not in the tree.
 - `doc` prepares its staged snapshot through `copies.py hold`.
   Local rustdoc runs in a numbered copy and uses the Cargo target of that copy.
   Remote rustdoc copies a scratch checkout to its mirror and uses the mirror's build output.
-  The record names the original repository top.
+  The record gives the caller's repository path for information only.
   The numbered copy stays for later reuse. The scratch checkout lasts until the step ends.
 - A staged tree that changes during a `doc` run writes no record. An unstaged edit during the run does not stop the record. A failed `doc` writes no record.
 - `lint` does not run rustdoc and refuses `--features`.

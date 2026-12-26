@@ -1290,6 +1290,107 @@ const savedStudioTop=""", 1)
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_overlay_shows_one_draft_without_a_text_box_after_refusal(self) -> None:
+        source = self.add("Open the related item", number=1)
+        _ = self.add("Check the result", number=2)
+        self.add_after(source, 2)
+        self.browser_action_sequence(r"""
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const openWindow=()=>recordDetails(row).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const listed=document.querySelector('[data-list-item][data-number="2"]');
+ const words='Keep my words.';
+ const reviewWords='Keep the Review words.';
+ const checkCopy=when=>{
+  const review=overlay.querySelector('[data-unsaved-review-key] textarea');
+  check(review?.value===reviewWords,when+' keeps the Review words. Found '+review?.value);
+  const copies=recordDetails(overlay.querySelector('[data-list-item]')).querySelectorAll(':scope>label>[data-review-draft]');
+  check(copies.length===1,when+' shows one draft copy. Found '+copies.length+'.');
+  const field=copies[0];
+  check(field?.readOnly && field.value===words && field.getClientRects().length &&
+   field.closest('label')?.textContent==='Your unsaved words',when+' shows the returned words in a read-only field.');
+ };
+ openWindow();
+ await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+ const target=overlay.querySelector('[data-feedback-form]');
+ target.elements.words.value=words;
+ target.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell',target);
+ const detail=recordDetails(listed);
+ detail.querySelector('[data-feedback-form]').remove();
+ reviewDrafts.set('review',{edit:{draft:{feedback:reviewWords}}});
+ showReviewDraftNotice('review',detail.querySelector('[data-list-item-content]'));
+ // Include the field value in the HTML of the reply.
+ const notice=detail.querySelector('[data-unsaved-review-key] textarea');
+ notice.defaultValue=notice.value;
+ readback=key=>({...itemSnapshots.get(key),detail_revision:'replacement',detail_html:detail.innerHTML});
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!target.isConnected && overlay.querySelector('[data-list-item-content]'));
+ checkCopy('The refusal');
+ document.querySelector('[data-list-review-dialog] [data-close]').click();
+ openWindow();
+ await waitForAction(()=>overlay.querySelector('[data-list-item-content]'));
+ checkCopy('The reopened window');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_item_draft_follows_its_item_across_replies_and_windows(self) -> None:
+        source = self.add("Ask about the result", number=1)
+        target = self.add("Keep the draft", number=2)
+        _ = self.add("Check the draft", number=3)
+        self.add_after(source, 2)
+        self.add_after(target, 3)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        markup = markup.replace("function giveBackWords(entry,message){",
+            "Object.assign(window,{giveBackWords,clearSavedWords,offerReturnedReview});\nfunction giveBackWords(entry,message){", 1)
+        self.browser_action_sequence(r"""
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const close=()=>document.querySelector('[data-list-review-dialog] [data-close]').click();
+ const open=(item,number)=>recordDetails(item).querySelector('[data-sequence-number="'+number+'"] [data-list-linked-card]').click();
+ const other=document.querySelector('[data-list-item][data-number="2"]'),key=other.dataset.key;
+ const words='Return these words.';
+ const copy=item=>recordDetails(item).querySelector('[data-review-draft]');
+ recordDetails(other).querySelector('[data-feedback-form]').remove();
+ open(row,2);
+ const card=()=>overlay.querySelector('[data-list-item]');
+ giveBackWords([key,{words},'words'],'Tell failed.');
+ check(copy(card())?.value===words,'The open window shows the returned Tell words.');
+ close();
+ open(row,2);
+ const covered=card();
+ check(copy(covered)?.value===words,'The window has a copy before another card covers it.');
+ covered.querySelector('[data-edit-description]').click();
+ open(covered,3);
+ check(card()?.dataset.number==='3','Item 3 covers item 2.');
+ clearSavedWords(key,{data:new URLSearchParams({words})});
+ close();
+ check(card()===covered && !copy(covered),'The restored window has no copy after delivery.');
+ giveBackWords([key,{words},'words'],'Tell failed again.');
+ open(covered,3);
+ // Supply the Review card that Undo returns while item 3 covers the editor.
+ const review={kind:'review',frame:document.createElement('iframe'),title:'Review',returnFocus:{key}};
+ document.querySelector('[data-list-review-dialog]').append(review.frame);
+ offerReturnedReview(review);
+ review.offer.querySelector('button').click();
+ clearSavedWords(key,{data:new URLSearchParams({words})});
+ check(overlay.hidden && copy(covered)?.value===words,'The two cards cover the copy during delivery.');
+ close();
+ check(!overlay.hidden && card()?.dataset.number==='3','Closing the Review restores item 3.');
+ close();
+ check(card()===covered && !copy(covered),'Closing both cards removes the delivered words from item 2.');
+ close();
+ giveBackWords([key,{words},'words'],'Another Tell failed.');
+ form.elements.words.value='What was the result?';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('question');
+ other.querySelector('.list-toggle').click();
+ check(recordIsOpen(other) && copy(other)?.value===words,'Item 2 shows the draft before the Ask reply.');
+ finishPost({item_state:'Working',detail_revision:'asked',detail_html:initialCards.get(row.dataset.key)});
+ await flush();
+ check(row.dataset.detailRevision==='asked','Item 1 receives the Ask reply.');
+ check(recordIsOpen(other) && copy(other)?.value===words,'The Ask reply for item 1 keeps the draft of item 2.');
+""", add_item=False, reduced_motion=True, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_item_window_action_changes_the_list_row(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         source = self.add("Open the related item", number=1)
