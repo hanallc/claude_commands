@@ -56,7 +56,7 @@ unit_compact_above_tokens=200000
 # whole: 1..
 routing_from_round=4
 # whole: 1..
-astra_after_failed_fixes=2
+review_after_failed_fixes=2
 # range: 0.1..0.9
 worker_split_ratio=0.667
 worker_first_turn_text=Reply with ready. Do not use tools.

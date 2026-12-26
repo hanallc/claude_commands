@@ -2249,7 +2249,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.accounts_move_post(next_job), (200, saved_job))
             self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before[1])
             with redirect_stdout(StringIO()) as output:
-                code = shutdown.main(["set-model", "astra-reviewer", "fable", "high", "--member", job_name, "--dry-run"])
+                code = shutdown.main(["set-model", "reviewer", "fable", "high", "--member", job_name, "--dry-run"])
             self.assertEqual(code, 0)
             cli = cast(moves.ModelPreview, json.loads(output.getvalue()))
             self.assertEqual((cli["key"], cli["actual_profile"]),

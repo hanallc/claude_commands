@@ -477,7 +477,7 @@ def _astra_due(entry: dict[str, object], repair_round: int, settings_read: conf.
     if _string(entry.get("state")) != STATE_OPEN:
         return False
     attempts = _integer(entry.get("fix_attempts"))
-    triggered = repair_round >= settings_read.whole("routing_from_round") or attempts >= settings_read.whole("astra_after_failed_fixes")
+    triggered = repair_round >= settings_read.whole("routing_from_round") or attempts >= settings_read.whole("review_after_failed_fixes")
     return triggered and not any(
         _integer(record.get("fix_attempts"), -1) == attempts
         for record in _object_list(entry.get("astra_reviews"))
@@ -1011,7 +1011,7 @@ def _route(args: argparse.Namespace) -> None:
         raise SystemExit(f"{finding_id} is {entry.get('state')}; only open findings can be routed")
     repair_round = _repair_round(state, session_dir)
     if _string(entry.get("severity")) in _gating_severities(state) and _astra_due(entry, repair_round, settings_read):
-        raise SystemExit(f"Astra review due for {finding_id}; record it with findings.py astra before routing")
+        raise SystemExit(f"Review due for {finding_id}; record it with findings.py astra before routing")
     records = _object_list(entry.get("astra_reviews"))
     route: dict[str, object] = {
         "finding_id": finding_id, "reason": _arg_string(args, "reason"),
@@ -1037,7 +1037,7 @@ def _astra(args: argparse.Namespace) -> None:
     entry = _finding(state, finding_id)
     note = Path(_required_text(args, "note")).expanduser().resolve()
     if not note.is_file():
-        raise SystemExit(f"Astra note does not exist: {note}")
+        raise SystemExit(f"Review note does not exist: {note}")
     approach = _arg_string(args, "approach").strip()
     unavailable = _arg_string(args, "unavailable").strip()
     if bool(approach) == bool(unavailable):
@@ -1053,7 +1053,7 @@ def _astra(args: argparse.Namespace) -> None:
     entry["astra_reviews"] = records
     _write_state(session_dir, state)
     _append_event(session_dir, state, {"event_type": "finding_astra_review", **record})
-    print(f"{finding_id} Astra review recorded")
+    print(f"{finding_id} review recorded")
 
 
 def _exposure(args: argparse.Namespace) -> None:
@@ -1121,7 +1121,7 @@ def _dispatch(args: argparse.Namespace) -> None:
     due = sorted(finding_id for finding_id in covered & expected
                  if _astra_due(_finding(state, finding_id), repair_round, settings_read))
     if due:
-        raise SystemExit("Astra review due for " + ", ".join(due) + "; record it with findings.py astra")
+        raise SystemExit("Review due for " + ", ".join(due) + "; record it with findings.py astra")
     kept = _kept_evidence(args, covered)
     if repair_round >= settings_read.whole("routing_from_round"):
         missing_kept = sorted(covered - set(kept))
@@ -1385,7 +1385,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = route.add_argument("--evidence", default="")
     route.set_defaults(handler=_route)
 
-    astra = subparsers.add_parser("astra", help="record Astra's approach at the current fix attempt")
+    astra = subparsers.add_parser("astra", help="record the reviewer's approach at the current fix attempt")
     _ = astra.add_argument("--id", required=True)
     _ = astra.add_argument("--note", required=True)
     outcome = astra.add_mutually_exclusive_group(required=True)
@@ -1437,7 +1437,7 @@ def _command_settings(args: argparse.Namespace) -> conf.ConfigRead:
 def require_configuration(settings_read: conf.ConfigRead) -> None:
     problems: list[str] = []
     for key in ("max_fix_attempts", "max_reopens", "stalled_rounds", "runaway_rounds",
-                "routing_from_round", "astra_after_failed_fixes", "min_repair_budget",
+                "routing_from_round", "review_after_failed_fixes", "min_repair_budget",
                 "max_consecutive_same_kind_passes", "max_review_cancellations", "repair_rounds_per_finding"):
         try:
             if key == "repair_rounds_per_finding":

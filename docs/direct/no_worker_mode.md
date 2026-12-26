@@ -93,7 +93,7 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
 
    Use `dispatch` only for the gate's repair batch.
    This command records the batch without launching a worker.
-   Keep its existing routing, Astra, and accepted-check requirements.
+   Keep its existing routing, review, and accepted-check requirements.
    Repair the batch yourself. Then record `findings.py landed --session-dir "${SESSION_DIR}" --phase "<id>"`.
    Give the same reviewer the repair diff and the three questions of <ClosureReview/>. It checks the changed lines only.
    Finish this closure review before `findings.py verdict --session-dir "${SESSION_DIR}" --phase "<id>" --id "<finding>" --state accepted --evidence "<repair and checks>"`.

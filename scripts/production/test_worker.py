@@ -7513,7 +7513,7 @@ class WorkerCommandTests(unittest.TestCase):
             start.assert_not_called()
         name, reason = report.failures[row.id]
         self.assertEqual(name, row.name)
-        self.assertIn("only review and astra-reviewer can run here", reason)
+        self.assertIn("only a reviewer can run here", reason)
 
     def test_restore_refuses_a_stopped_showrunner_impl_before_closing_its_pane(self) -> None:
         owner, paths = self.enrolled_showrunner()
@@ -7529,7 +7529,7 @@ class WorkerCommandTests(unittest.TestCase):
             close.assert_not_called()
             self.assertIsInstance(self.fixture.observation(row), worker_panes.StoppedWorker)
         self.assertEqual(code, worker.ExitCode.UNCERTAIN)
-        self.assertIn("only review and astra-reviewer can run here", report.failures[row.id][1])
+        self.assertIn("only a reviewer can run here", report.failures[row.id][1])
 
     def test_restore_checks_a_closed_showrunner_worker_after_reap(self) -> None:
         owner, paths = self.enrolled_showrunner()
@@ -7549,7 +7549,7 @@ class WorkerCommandTests(unittest.TestCase):
         with (patch.object(worker_panes, "resolve_production_paths", return_value=paths),
               patch.object(detached_runs, "reap_orphans", side_effect=reap)):
             self.assertEqual(worker.restore(owner.id, runs=runs, report=report), worker.ExitCode.UNCERTAIN)
-        self.assertIn("only review and astra-reviewer can run here", report.failures[row.id][1])
+        self.assertIn("only a reviewer can run here", report.failures[row.id][1])
 
     def test_enrolled_showrunner_receives_both_design_verdicts(self) -> None:
         owner, paths = self.enrolled_showrunner()
@@ -9258,8 +9258,8 @@ class WorkerCommandTests(unittest.TestCase):
             code, output, errors = self.command("add", "review")
         self.assertEqual((code, output), (2, ""))
         self.assertIn("caller is not a unit or showrunner", errors)
-        self.assertIn("~/.claude/scripts/direct/assign.sh --role designer", errors)
-        self.assertIn("/astra_review", errors)
+        self.assertIn("/designer", errors)
+        self.assertIn("/reviewer", errors)
         self.assertIn("~/.claude/docs/direct/ad_hoc_design_roles.md", errors)
         self.assertEqual(len(staff.snapshot().find(kind="worker", parent=self.fixture.parent.id)), 1)
 

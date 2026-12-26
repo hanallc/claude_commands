@@ -4064,7 +4064,7 @@ class StaffTests(StaffCommandTestCase):
                 _ = staff.reserve_document_job_host(peer, peer_job, digest, "mac", plan_paths=(plan,))
             self.assertEqual(staff.reserve_document_job_host(peer, reviewer_job, digest, "mac"), "mac")
             self.assertEqual(staff.reserve_document_job_host(peer, other_job, digest, "mac", plan_paths=(other,)), "mac")
-        self.assertTrue(staff.publish_document_job_reply(source.id, staff.DocumentJobStartupExit("natedev", digest),
+        self.assertTrue(staff.publish_document_job_reply(source.id, staff.DocumentJobHostProof("natedev", digest),
             source_job, staff.DocumentJobReply("interrupted", "The private pane closed.")))
         with self.machine("mac"):
             self.assertEqual(staff.reserve_document_job_host(peer, peer_job, digest, "mac", plan_paths=(plan,)), "mac")

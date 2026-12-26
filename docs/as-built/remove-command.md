@@ -52,5 +52,5 @@ The command gives seven steps:
 
 ## Gotchas
 
-- A test of a removed CLI path can also cover a live function. `/ask_a_friend`'s `side_pane.py open` subcommand tests also covered `side_pane.open()`, which Astra reviews still use.
+- A test of a removed CLI path can also cover a live function. `/ask_a_friend`'s `side_pane.py open` subcommand tests also covered `side_pane.open()`, which behavior reviews still use.
 - A removed config mode can hide in fixtures under another name. The `caller` assignment value and `AGENTS_CALLER_*` environment keys had no `ask_a_friend` text.
