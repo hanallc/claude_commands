@@ -9,7 +9,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from scripts.buildlog.store import root as buildlog_root
 from scripts.build_queue import admission_records, memory_trace
@@ -19,9 +19,6 @@ from scripts.lib.build_steps import GATE_STEPS, MEMORY_CHART_STEPS
 
 
 type ReservationsByOwner = dict[str, list[tuple[admission_records.Reservation, admission_records.ExplainedRunningStep]]]
-
-
-GATE_CHART_JOBS = (admission_records.TEST_JOB_FAMILY - {"verify-test"}) | {"test-nightly", "integrate"}
 
 
 type ProgramMemoryPoint = tuple[int, int]
@@ -53,6 +50,7 @@ class ProgramMemoryPeakRun(TypedDict):
 
 
 class ProgramMemoryView(TypedDict):
+    whole_machine: NotRequired[Literal[True]]
     live: ProgramMemoryRun
     past: ProgramMemoryRun | None
     peak_run: ProgramMemoryPeakRun | None
@@ -233,31 +231,39 @@ class ProgramMemoryFeed:
         return _PastRun(file.reservation_id, trace.header.scope_started_at_ms, file.ended_at_ms, peak, _test_reserve_bytes(trace),
                         _program_memory_run(trace, self.store.policy, file.ended_at_ms, past=True))
 
-    def views(self, owners: Iterable[str], reservations: ReservationsByOwner,
+    def views(self, owners: Iterable[str | admission_records.RunningStep], reservations: ReservationsByOwner,
               now: float, local_host: str) -> list[tuple[int, str, ProgramMemoryView]]:
         """Return the row index, the reservation id and the chart of each row that has a trace."""
         now_ms = int(now * 1000)
         active: set[str] = set()
         views: list[tuple[int, str, ProgramMemoryView]] = []
         for index, owner in enumerate(owners):
-            entries = reservations.get(owner, ())
-            if len(entries) != 1:
-                continue
-            reservation, entry = entries[0]
-            reservation_id = reservation.get("reservation_id", "")
-            step = reservation["step"]
-            job = reservation.get("job")
-            gate_test = step in GATE_STEPS and job is not None and job.step in GATE_CHART_JOBS
-            if step not in MEMORY_CHART_STEPS and not gate_test:
-                continue
-            if (not reservation.get("scoped", False) or not reservation_id
-                    or admission_records.execution_host(entry.step, local_host) != local_host
-                    or isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
-                continue
+            if isinstance(owner, admission_records.RunningStep):
+                reservation_id = owner.trace_id
+                gate_test = owner.step in GATE_STEPS
+                need = 0
+                started = owner.started_at
+            else:
+                entries = reservations.get(owner, ())
+                if len(entries) != 1:
+                    continue
+                reservation, entry = entries[0]
+                reservation_id = reservation.get("reservation_id", "")
+                step = reservation["step"]
+                job = reservation.get("job")
+                gate_test = step in GATE_STEPS and job is not None and job.step in admission_records.GATE_CHART_JOBS
+                if step not in MEMORY_CHART_STEPS and not gate_test:
+                    continue
+                if (not reservation.get("scoped", False) or not reservation_id
+                        or admission_records.execution_host(entry.step, local_host) != local_host
+                        or isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):
+                    continue
+                need = reservation["need"]
+                started = entry.admitted_at
             active.add(reservation_id)
             live = self._read_live(reservation_id)
-            if (live is None or live.header.compile_reserve_bytes != reservation["need"]
-                    or not int(entry.admitted_at * 1000) <= live.header.scope_started_at_ms <= now_ms):
+            if (live is None or live.header.compile_reserve_bytes != need
+                    or not int(started * 1000) <= live.header.scope_started_at_ms <= now_ms):
                 continue
             peak_run = self._peak_run(live.header, now_ms)
             test_reserve: ProgramMemoryReserve | None = None
@@ -271,8 +277,10 @@ class ProgramMemoryFeed:
                 "past": peak_run.run if peak_run is not None else None,
                 "peak_run": {"kind": "saved", "started_at_ms": peak_run.started_at_ms} if peak_run is not None else None,
                 "part_name": "Test" if gate_test else "Compile",
-                "compile_reserve": {"bytes": reservation["need"], "source": "live"} if reservation["need"] else None,
+                "compile_reserve": {"bytes": need, "source": "live"} if need else None,
                 "test_reserve": test_reserve}
+            if isinstance(owner, admission_records.RunningStep):
+                view["whole_machine"] = True
             views.append((index, reservation_id, view))
         self.live = {key: value for key, value in self.live.items() if key in active}
         return views

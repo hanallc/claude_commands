@@ -935,16 +935,23 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 ### Builds memory tooltip
 
-Hover over a running local step with a program memory trace to see one memory chart.
-The page shows charts for steps in `MEMORY_CHART_STEPS` and for gate runs that run tests (`gate` or `test-affected`).
-AWS runs and Mac runs have no chart.
-The chart shows program memory without the file cache. It fills the width of the tooltip at the normal text size.
+Hover over a running step with a memory trace to see its chart.
+The chart fills the width of the tooltip at the normal text size.
+On natedev, the chart shows program memory without the file cache for steps in `MEMORY_CHART_STEPS` and gate runs that run tests.
+Mac runs have no chart.
+
+On AWS, gate test runs and Hana GPU runs show memory use for the whole machine.
+The tooltip shows **Memory** with the value **whole machine** directly above **Reading age**.
+For a merge group or a run without a reading, **Memory** appears directly above the chart key.
+AWS runs have no reserve.
+The chart shows one point every 5 to 7 seconds for gate runs and every 60 seconds for GPU runs.
+A short peak can occur between samples and be absent from the chart.
 
 - A gate run that runs tests has one part called **Test**.
 - A nextest run has **Compile** and **Test** parts. Before tests start, a run without a peak run shows **Test** only in the table.
 - Other steps with a chart have one part called **Compile**.
 
-Only Hana nextest records a separate test reserve. The feed excludes nextest runs without a recorded test start from peak runs.
+Only Hana nextest on natedev records a separate test reserve. The feed excludes nextest runs without a recorded test start from peak runs.
 Blue shows this run. Purple shows the complete run with the highest memory peak for the same build shape within the chart age limit.
 For a gate run, the shape includes the job. For a job with named modules, it also includes the module names.
 If two peaks are equal, the feed uses the newer run.
@@ -971,7 +978,8 @@ A refresh that fails keeps the files of the last good reading. While no page is 
 The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
 A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
-On recovery, the worker saves an incomplete copy and keeps the original live trace.
+On recovery of a local run, the worker saves an incomplete copy and keeps the original live trace.
+For AWS runs after a service restart, the worker saves an incomplete copy, removes the original live trace and starts a new one.
 The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
 The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.
 While the page is paused, an open tooltip keeps its chart. A tooltip with no chart yet reads its file one time.

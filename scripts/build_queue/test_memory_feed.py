@@ -1075,17 +1075,19 @@ class MemoryFeedTests(MemoryFeedFixture):
         _ = writer.append(memory_trace.CompileSample(0, 7 * admission_records.GIB, memory_trace.CargoProgress(1, 2), "hana"))
         return writer
 
-    def publish_charts(self, *running: str) -> dict[str, Path]:
+    def publish_charts(self, *running: str, remote: tuple[admission_records.RunningStep, ...] = ()) -> dict[str, Path]:
         """Publish one reading with these runs. Return the chart file that each row names."""
         reservations: list[admission_records.Reservation] = []
         steps: list[admission_records.RunningStep] = []
-        for pid, name in enumerate(running, 101):
+        local_runs = dict(enumerate(running, 101))
+        for pid, name in local_runs.items():
             reservations.append({
                 **fixture_reservation(pid, 10, step="nextest"), "repo": "hana", "reservation_id": name,
                 "scoped": True, "admitted_at": datetime.fromtimestamp(CHART_STARTED, UTC).isoformat()})
             memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
             steps.append(admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
                 pid=pid, run=LiveBuildRun(pid, name, CHART_STARTED), started_at=CHART_STARTED))
+        steps.extend(remote)
         queue = gate.queue_read_from(admission_records.QueueInputs([], tuple(steps), tuple(reservations),
             admission_records.HostMemory(30 * admission_records.GIB, 60 * admission_records.GIB),
             admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), CHART_STARTED + 600), admission_policy_fixture())
@@ -1095,8 +1097,21 @@ class MemoryFeedTests(MemoryFeedFixture):
         page = cast(memory_feed.MemoryPage, json.loads((self.output / "memory.json").read_text()))
         self.assertTrue(page["ok"])
         self.assertNotIn("read_error", page)
-        charts = [self.output / row["program_memory"] for row in page["walk"] if "program_memory" in row]
-        return {path.stem: path for path in charts}
+        charts: dict[str, Path] = {}
+        for row in page["walk"]:
+            if "program_memory" not in row:
+                continue
+            path = self.output / row["program_memory"]
+            pid = row["pid"]
+            if row.get("scaler_run"):
+                step, = remote
+                expected = step.trace_id
+            else:
+                assert isinstance(pid, int)
+                expected = local_runs[pid]
+            self.assertEqual(path, self.output / "program_memory" / f"{expected}.json")
+            charts[expected] = path
+        return charts
 
     def test_each_running_row_names_its_own_chart_file(self) -> None:
         writer = self.start_chart_trace("run-0")
@@ -1110,12 +1125,28 @@ class MemoryFeedTests(MemoryFeedFixture):
         for name in names[1:]:
             _ = writer.path.with_stem(name).write_text(writer.path.read_text().replace("run-0", name))
         folder = self.output / "program_memory"
-        charts = self.publish_charts(*names)
-        self.assertEqual(set(charts), set(names))
+        shape = memory_trace.GeneralTraceShape("claude-aws/16", "fixture", "test-all", ())
+        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        gate_writer = store.start(memory_trace.TraceHeader("aws", memory_trace.shape_key(shape),
+                                  CHART_STARTED * 1000, 7000, 0, shape))
+        _ = gate_writer.append(memory_trace.CompileSample(5000, 13, memory_trace.CargoProgressUnavailable(),
+                                                         memory_trace.CompilingCrateUnavailable()))
+        candidate = placement.CandidateEligibility(placement.PlacementDestination(
+            "scaler", "claude-aws", "claude-aws", RepositoryScope("fixture")), placement.AllowedHost())
+        step = admission_records.RunningStep("gate-session", "fixture", "gate", "/fixture", 0,
+            admission_records.RemoteMemoryUnavailable("remote"), pid=admission_records.PidNotRecorded(),
+            started_at=CHART_STARTED, assignment_host="claude-aws", assignment_target="claude-aws",
+            placement_candidates=(candidate,), job=StepJob("test-all"), trace_id="aws")
+        charts = self.publish_charts(*names, remote=(step,))
+        self.assertEqual(set(charts), {*names, "aws"})
         self.assertEqual(set(folder.iterdir()), set(charts.values()))
+        aws = cast(program_memory_feed.ProgramMemoryView, json.loads(charts.pop("aws").read_text()))
+        self.assertEqual((aws.get("whole_machine"), aws["compile_reserve"], aws["part_name"],
+                          aws["live"]["compile"]["peak"]), (True, None, "Test", [5000, 13]))
         for name, path in charts.items():
             with self.subTest(name=name):
                 view = cast(program_memory_feed.ProgramMemoryView, json.loads(path.read_text()))
+                self.assertNotIn("whole_machine", view)
                 self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
                 self.assertEqual(view["live"]["compile"]["peak"], [254_000, 7 * admission_records.GIB + 127])
         written = charts["run-0"].stat()

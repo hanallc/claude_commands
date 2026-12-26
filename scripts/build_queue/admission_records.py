@@ -1646,6 +1646,7 @@ class RunningStep:
     assignment_target: str = field(default="", kw_only=True)
     # Older snapshots have no episode and attempt key.
     assignment_key: str = field(default="", kw_only=True)
+    trace_id: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     confirmed_guest: ConfirmedGuest | None = field(default=None, kw_only=True)
@@ -1914,6 +1915,7 @@ class QueueInputs:
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
 # A pre-merge test is a test run: its mark changes the label, not the place.
 TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "pre-merge-test", "verify-test"})
+GATE_CHART_JOBS = (TEST_JOB_FAMILY - {"verify-test"}) | {"test-nightly", "integrate"}
 
 
 def run_job_name(job: StepJob | GateJobNotRecorded, verify: VerifyStep) -> str:

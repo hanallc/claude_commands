@@ -4893,9 +4893,26 @@ try {
         const withoutTests = {...chart, test_reserve:null, live:{...chart.live, test:null},
           past:{...chart.past, test:null, hana_crate_bands:[], hana_compile_ms:0}};
         const modules = {...withoutTests, part_name:'Test'};
+        const awsRows = {
+          'program_memory/aws-gate.json':{machine:'claude-aws', scaler_run:{target:'claude-aws'}, verify:null,
+            title:{unit:'demo', step:'test all'}, targets:['claude-aws']},
+          'program_memory/aws-gpu.json':{machine:'hana-gpu', assignment_target:'hana-gpu', targets:[]},
+        };
+        awsRows['program_memory/aws-merge.json'] = {...awsRows['program_memory/aws-gate.json'],
+          merge_group:{repository:'demo', changes:2, units:2, merged:0, sent_back:0, pending:2, since:run.started_at}};
+        awsRows['program_memory/aws-unavailable.json'] = {...awsRows['program_memory/aws-gpu.json'],
+          used:{kind:'RemoteMemoryUnavailable'}, progress:null, read_at:null};
+        const gpuSamples = [[0, 1024 ** 3], [60000, 2 * 1024 ** 3]];
         const chartCases = {modules, 'no-reserve':{...modules, compile_reserve:null},
+          'aws-gate':{...modules, whole_machine:true, compile_reserve:null, past:null, peak_run:null,
+            live:{...modules.live, compile:{...modules.live.compile, segments:[[modules.live.compile.peak]]}}},
+          'aws-gpu':{...chart, whole_machine:true, compile_reserve:null, test_reserve:null,
+            live:{...chart.live, compile:{...chart.live.compile, state:'complete'},
+              test:{state:'sampling', duration_ms:60000, segments:[gpuSamples], peak:gpuSamples[1]}}},
           'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
           'two-crate-parts':{...chart, past:{...chart.past, hana_crate_bands:[[1000,4000],[8000,12000]], hana_compile_ms:7000}}};
+        chartCases['aws-merge'] = chartCases['aws-gate'];
+        chartCases['aws-unavailable'] = chartCases['aws-gpu'];
         for (const [name, value] of Object.entries(chartCases)) chartFiles.set(`/program_memory/${name}.json`, JSON.stringify(value));
         const chartPaths = [...Object.keys(chartCases), 'missing'].map(name => `program_memory/${name}.json`).concat(programMemoryPath);
         async function checkChartArrival(width) {
@@ -4903,10 +4920,23 @@ try {
           for (const path of chartPaths) {
             let release;
             chartHold = new Promise(resolve => { release = resolve; });
-            const box = `(() => { const {left, top, width, height} = document.querySelector('#tip').getBoundingClientRect();
+            const aws = awsRows[path];
+            const box = `(() => { const card = document.querySelector('#tip');
+              const {left, top, width, height} = card.getBoundingClientRect();
+              const memory = [...card.querySelectorAll('dt')].filter(dt => dt.textContent === 'Memory');
+              const scope = memory.map(dt => {
+                const value = dt.nextElementSibling, next = value.nextElementSibling;
+                return [value.textContent, next.matches('.program-keys') ? 'chart' : next.textContent,
+                  dt.classList.contains('group'), next.classList.contains('group')];
+              });
+              const table = card.querySelector('.program-phase-values');
               return {box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+                scope, reserved:card.querySelector('.program-keys').textContent.includes('Reserved') || table.textContent.includes('Reserved'),
+                tableGap:table.getBoundingClientRect().bottom - table.rows[table.rows.length - 1].getBoundingClientRect().bottom,
                 empty:!!document.querySelector('#tip .program-phase.empty'), words:document.querySelector('#tip .program-phase svg').textContent.trim()}; })()`;
-            const before = await evaluate(`(() => { hideTip(); latest.walk[0].program_memory = '${path}';
+            const before = await evaluate(`(() => { hideTip();
+              Object.assign(latest.walk[0], {scaler_run:null, assignment_target:null, read_at:null, merge_group:null}, proofData.walk[0],
+                ${JSON.stringify(aws ? {queued:false, read_at:fixtureTime-3, reserved:0, counted:0, ...aws} : {})}, {program_memory:'${path}'});
               const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
               showTip('${key}', row.left + 200, row.bottom + 8); return ${box}; })()`);
             const read = chartReads;
@@ -4916,6 +4946,22 @@ try {
             const missing = path.includes('missing');
             assert.deepEqual([before.empty, before.words, after.empty], [true, '', missing], `${width} px, ${path}: ` + JSON.stringify({before, after, read}));
             if (missing) assert.equal(after.words, 'Chart not available.');
+            const next = ['program_memory/aws-merge.json', 'program_memory/aws-unavailable.json'].includes(path)
+              ? 'chart' : 'Reading age';
+            for (const state of [before, after]) {
+              assert.deepEqual(state.scope, aws ? [['whole machine', next, true, false]] : [], path);
+              if (aws) {
+                assert.equal(state.reserved, false, path);
+                assert.ok(state.tableGap < 2, path);
+              }
+            }
+            if (path === 'program_memory/aws-gate.json') {
+              const radius = await evaluate("document.querySelector('#tip .program-phase circle.live')?.r.baseVal.value");
+              assert.ok(radius > 0, 'Show the only gate sample as a dot.');
+            } else if (path === 'program_memory/aws-gpu.json') {
+              const points = await evaluate("document.querySelector('#tip .program-phase polyline.program-live-line:last-of-type')?.points.length");
+              assert.equal(points, 2, 'Connect the two GPU test samples with a straight line.');
+            }
             if (path === 'program_memory/modules.json' || path === 'program_memory/no-reserve.json') {
               const tip = await evaluate(`(() => {
                 const card = document.querySelector('#tip');

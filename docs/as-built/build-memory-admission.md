@@ -3324,11 +3324,25 @@ An older reading leaves the request deferred.
 The reader sends exceptions to the loop and continues at the configured cadence.
 Direct test instances can supply a fixed reader.
 A second thread, `admission-memory-traces`, records program memory traces (`scripts/build_queue/memory_trace.py`).
-Admission writes one row for each traced local step in a trace table: at the grant, at the Hana test reserve, and at the release.
+Admission adds a row for each local trace at the grant. It updates the row at the Hana test reserve and at release.
 Each write wakes the trace thread. The lock covers only a dict write or a copy, with no file or process reads.
 The release keeps the end time and the exit status in the row.
 Only the trace thread deletes an ended row, after it reads the row. A scope-loss expiry deletes its row under the lock.
 The thread samples each running step every `sample.seconds`. A step that ends before its first sample gets no trace.
+For AWS gate tests and Hana GPU steps, admission adds a trace row when the caller consumes launch permission.
+The trace thread reads `<sidecar>.remote-use.json` and records whole machine use from each new timestamp since permission.
+The first sample supplies the vCPU count. The chart groups past runs by target, vCPU count, repository, step or job, and arguments.
+The expected interval includes the log or progress interval and the result poll interval from `cloud_gate.conf`.
+The gate chart has one Test part. Hana GPU nextest changes from Compile to Test at the first test counter.
+Other eligible GPU steps have one Compile part. AWS charts have no memory reserve.
+The feed uses the attempt ID in `RunningStep.trace_id` to read the same trace store as local charts.
+Admission ends the trace when it records the terminal report, even if settlement continues.
+The trace thread reads the sidecar once more. It ignores samples after the report time.
+A trace without an exit status cannot supply a peak run. A Spot retry or a change in vCPU count also excludes the run.
+After a restart, the thread saves the old segment and starts a new one with the same attempt ID and permission time.
+The feed shows the chart again after the first new sample with a timestamp later than the restart.
+Neither segment can supply a peak run.
+
 Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.
 `query_timeout_seconds` stays 0.5.
