@@ -21,7 +21,7 @@ from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from scripts.accounts import accounts, moves, pane_moves, refusals
+from scripts.accounts import accounts, moves, next_moves, pane_moves, refusals, role_map
 from scripts.accounts.pane_moves import ChangeStart
 from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
@@ -416,6 +416,78 @@ def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str
                                request_id=request.request_id, target=request.target, scope=request.scope)
 
 
+def _worker_save_state(saved: moves.ProfileSubmission, member: moves.ProfileMemberResult, target: moves.ProfileMoveTarget,
+                       row: staff.StaffRow | None, snapshot: models_registry.ReadOnlyProfileSnapshot) -> bool:
+    """Compare stored settings without changing the receipt."""
+    if row is not None and isinstance(row.role, staff.KnownWorkerRole):
+        claim = moves.read_member_move_claims(row.id).admitted
+        if (isinstance(claim, moves.MemberMoveClaim) and claim.request.operation == saved.operation_id
+                and not moves.member_move_claim_expired(row.id)):
+            member["reason"] = saved.reason or member["reason"]
+            return False
+        desired = member["profile"]
+        switch = member["actual_profile"]["family"] != desired["family"]
+        edit = bool(target.model) or target.remove_override
+        check_account = switch or not edit or bool(target.account) and target.account != member.get("actual_account")
+        family = "codex" if desired["family"] == "codex" else "claude"
+        matches = True
+        if edit:
+            try:
+                profile = models_registry.resolve_profile("worker", row.name, "", row.id, row.role.value, snapshot,
+                                                          kind=row.kind, requested_family=family)
+                matches = (models_registry.is_named_profile_key(profile.key, "worker") != target.remove_override
+                           and profile.settings[:3] == (family, desired["model"], desired["effort"]))
+            except models_registry.MissingRoleModel:
+                matches = False
+        if check_account or isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending):
+            pin = moves.stored_worker_pin(row, "workers" if family == "codex" else "showrunners")
+            if matches and check_account:
+                account = pin.label if isinstance(pin, NumberedAccountLabel) else ""
+                if not account and (family == "codex" and not switch or target.remove_override and not target.account):
+                    account = accounts.profile_preview_account(role_map.read_authoritative_role_map(), family, "showrunners",
+                                                               claude_worker=True, test_role=is_test_kind(row.kind)).label
+                matches = bool(account) and account == member["account"]
+        if matches:
+            member.update(status="scheduled", reason="")
+            return True
+    member.update(status="rolled back", reason=saved.reason or "The save did not finish. Select Move and save again.")
+    return True
+
+
+@dataclass
+class WorkerSaveRead:
+    record: staff.StaffSnapshot | None = None
+    snapshot: models_registry.ReadOnlyProfileSnapshot | None = None
+    queued: set[str] | None = None
+    queue_read: bool = False
+
+    def resolve(self, saved: moves.ProfileSubmission, report: moves.ModelPreview, target: moves.ProfileMoveTarget) -> bool:
+        """Use one queue read for the page or Clear. Keep requests pending if a read fails."""
+        try:
+            if moves.profile_submission_is_running(saved):
+                return False
+            if self.snapshot is None:
+                self.snapshot = models_registry.preview_snapshot()
+            if saved.registry and Path(saved.registry).resolve() != self.snapshot.path.resolve():
+                return False
+            if not self.queue_read:
+                self.queue_read = True
+                self.queued = {entry.controller_request for entry in next_moves.read_profile_next_moves()}
+            if self.queued is None or saved.request_id in self.queued:
+                return False
+            if self.record is None:
+                self.record = staff.initial_snapshot()
+            [item] = report.get("members", [])
+            row = self.record.by_id(staff.StaffId(item["owner"]))
+            if _worker_save_state(saved, item, target, row, self.snapshot):
+                report["status"] = item["status"]
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+                staff.StaffRefused, subprocess.SubprocessError) as error:
+            print(f"Accounts move receipt {saved.request_id}: {error}", file=sys.stderr)
+        return False
+
+
 @dataclass(frozen=True)
 class RoleMoveReceipt:
     scope: moves.ProfileMoveScope
@@ -424,7 +496,7 @@ class RoleMoveReceipt:
     ended_ns: int | None
 
 
-def _role_move_receipt(saved: moves.ProfileSubmission, modified: int, zone: tzinfo) -> RoleMoveReceipt:
+def _role_move_receipt(saved: moves.ProfileSubmission, modified: int, zone: tzinfo, workers: WorkerSaveRead) -> RoleMoveReceipt:
     """Use the same completion time for the log and both Clear actions."""
     scope, target = saved.request_target()
     key = (f"{scope.role}.{registry_rows.encode_component(scope.member)}"
@@ -436,11 +508,13 @@ def _role_move_receipt(saved: moves.ProfileSubmission, modified: int, zone: tzin
                 raise ValueError("Invalid move profile.")
         if type(item["account"]) is not str:
             raise ValueError("Invalid move account.")
+    resolved = (not saved.result and scope.role in ("worker", "workers") and bool(scope.member)
+                and workers.resolve(saved, report, target))
     reply = accounts_move_reply(report, profile_key=key, admitted=True, target=target,
                                 preview=_read_move_report(saved.preview), scope=scope)
     rows = cast(list[dict[str, object]], reply["members"])
     ended = None
-    if saved.result:
+    if saved.result or resolved:
         ended = saved.ended_ns if saved.ended_ns is not None else modified
         try:
             _ = datetime.fromtimestamp(ended // 10**9, zone)
@@ -459,7 +533,8 @@ def clear_moves(batch: str) -> accounts_page.Saved | accounts_page.Refused | acc
         return accounts_page.clear_moves(batch)
     try:
         zone = user_zone()
-        moves.clear_profile_moves(selection, lambda saved, modified: _role_move_receipt(saved, modified, zone).ended_ns)
+        workers = WorkerSaveRead()
+        moves.clear_profile_moves(selection, lambda saved, modified: _role_move_receipt(saved, modified, zone, workers).ended_ns)
     except moves.ActiveMoveNotCleared as error:
         return accounts_page.Refused(str(error))
     except (OSError, ValueError):
@@ -478,14 +553,15 @@ def _open_role_failures(progress: str, rows: list[dict[str, object]]) -> list[di
         return []
 
 
-def _move_receipts(member_names: dict[staff.StaffId, str], zone: tzinfo | None = None
-                   ) -> tuple[list[dict[str, object]], list[accounts_page.RoleMove]]:
+def _move_receipts(member_names: dict[staff.StaffId, str], zone: tzinfo | None = None,
+                   workers: WorkerSaveRead | None = None) -> tuple[list[dict[str, object]], list[accounts_page.RoleMove]]:
+    workers = workers or WorkerSaveRead()
     zone = zone or user_zone()
     history: list[accounts_page.RoleMove] = []
     receipts: list[dict[str, object]] = []
     for modified, saved in moves.ordered_profile_submissions():
         try:
-            receipt = _role_move_receipt(saved, modified, zone)
+            receipt = _role_move_receipt(saved, modified, zone, workers)
             receipts.extend(receipt.rows)
             if saved.cleared_order_ns is not None:
                 continue
@@ -645,7 +721,7 @@ def accounts_move_data() -> dict[str, object]:
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
     zone = user_zone()
-    receipts, history = _move_receipts(member_names, zone)
+    receipts, history = _move_receipts(member_names, zone, WorkerSaveRead(record, snapshot))
     model_keys.update(registry_rows.parse_role_key(f"{key}.model") for receipt in receipts
                       if receipt["state"] == "pending" and receipt.get("target") == {"remove_override": True}
                       and isinstance(key := receipt.get("profile_key"), str))

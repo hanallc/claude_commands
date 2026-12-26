@@ -4410,11 +4410,14 @@ def _restore_model_row(row: StaffRow, original: models_registry.LaunchSettings) 
         raise ValueError(f"{edit.key}: profile publication unconfirmed: {saved.detail}")
 
 
-def _save_move_result(submission: moves.ProfileSubmission, member: StaffId, result: ProfileSwitchResult) -> None:
+def _save_move_result(submission: moves.ProfileSubmission, member: StaffId, result: ProfileSwitchResult,
+                      report: moves.ModelPreview) -> None:
     """Close the Move of one member with the result of its switch."""
-    report = cast(moves.ModelPreview, json.loads(submission.preview))
     members = report.get("members", [])
-    if isinstance(result, ProfileSwitchPending) or [item["owner"] for item in members] != [member]:
+    if isinstance(result, ProfileSwitchPending):
+        report["reason"] = result.reason
+        return
+    if [item["owner"] for item in members] != [member]:
         return
     rolled_back = isinstance(result, ProfileSwitchRolledBack)
     status, reason = ("rolled back", result.reason) if rolled_back else ("confirmed", result.note)
@@ -4452,13 +4455,15 @@ def _resume_profile_switch(row: StaffRow, record: StaffSnapshot, move: OpenProfi
     continued = not isinstance(_open_switch_request(row), NoOpenProfileMove)
     account = to if to and not continued else move.request.account
     saved = move.submission
-    with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview)
-          if isinstance(saved, moves.ProfileSubmission) and not saved.result else nullcontext(saved)) as submission:
+    report = (cast(moves.ModelPreview, json.loads(saved.preview))
+              if isinstance(saved, moves.ProfileSubmission) and not saved.result else None)
+    with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview, report=report)
+          if isinstance(saved, moves.ProfileSubmission) and report is not None else nullcontext(saved)) as submission:
         result = switch_profile(row, record, settings, account, move.request.operation, move.request.revision,
                                 move.original, publish_profile=move.publish_profile, verify_profile=verify,
                                 restore_profile=move.restore_profile, pin_account=move.pin_account or bool(to))
-        if isinstance(submission, moves.ProfileSubmission) and not submission.result:
-            _save_move_result(submission, row.id, result)
+        if isinstance(submission, moves.ProfileSubmission) and report is not None:
+            _save_move_result(submission, row.id, result, report)
     if not isinstance(result, ProfileSwitchConfirmed):
         return ResumeFailed(str(row.current_session), result.reason)
     journal = ProfileSwitchJournal.read(_profile_switch_path(move.request.operation, row.id), row)
