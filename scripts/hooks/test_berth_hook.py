@@ -1597,16 +1597,26 @@ class BerthHookTests(unittest.TestCase):
         cast(dict[str, object], payload["data"])["targets"] = [{"reservations": list(entries)}]
         _ = (self.root / "answer.json.board").write_text(json.dumps(board))
 
-    def holders_command(self, command: str) -> tuple[int, str, str]:
+    def holders_command(self, command: str, stdout: int = subprocess.PIPE) -> tuple[int, str, str]:
         """Run this command text in a shell whose ~/.claude is this checkout."""
         home = self.root / "home"
         home.mkdir(exist_ok=True)
         if not (home / ".claude").is_symlink():
             (home / ".claude").symlink_to(HOOK.parents[2])
         environment = {**self.environment, "HOME": str(home), "CLAUDE_PYTHON": sys.executable}
-        result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False, cwd=self.root,
-                                env=environment, timeout=TEST_HANG_GUARD_SECS)
-        return result.returncode, result.stdout, result.stderr
+        result = subprocess.run(["sh", "-c", command], stdout=stdout, stderr=subprocess.PIPE, text=True, check=False,
+                                cwd=self.root, env=environment, timeout=TEST_HANG_GUARD_SECS)
+        return result.returncode, result.stdout or "", result.stderr
+
+    def test_the_holders_command_is_quiet_when_its_reader_ends_early(self) -> None:
+        self.board_of()
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            _, _, errors = self.holders_command(holders.show_holders([self.repo]).split("`")[1], stdout=writer)
+        finally:
+            os.close(writer)
+        self.assertEqual(errors, "")
 
     def test_the_edit_notice_of_many_holders_is_short_and_its_command_shows_them(self) -> None:
         names = self.many_holders()
