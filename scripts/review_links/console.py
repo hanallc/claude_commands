@@ -25,12 +25,13 @@ from scripts.accounts import accounts, moves, pane_moves, refusals
 from scripts.accounts.pane_moves import ChangeStart
 from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
+from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, review_link,
+    accounts_page, change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, review_link,
     review_legacy, review_submissions, save_outbox, waiting_presses,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
@@ -415,21 +416,77 @@ def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str
                                request_id=request.request_id, target=request.target, scope=request.scope)
 
 
-def _move_receipts() -> list[dict[str, object]]:
+@dataclass(frozen=True)
+class RoleMoveReceipt:
+    scope: moves.ProfileMoveScope
+    report: moves.ModelPreview
+    rows: list[dict[str, object]]
+    ended_ns: int | None
+
+
+def _role_move_receipt(saved: moves.ProfileSubmission, modified: int) -> RoleMoveReceipt:
+    """The log and both Clear actions require the same proof."""
+    scope, target = saved.request_target()
+    key = (f"{scope.role}.{registry_rows.encode_component(scope.member)}"
+           if scope.role in DOCUMENT_PROFILE_ROLES and scope.member else "")
+    report = _move_report(saved)
+    reply = accounts_move_reply(report, profile_key=key, admitted=True, target=target,
+                                preview=_read_move_report(saved.preview), scope=scope)
+    rows = cast(list[dict[str, object]], reply["members"])
+    ended = None
+    if saved.result and rows and reply["state"] == "saved":
+        ended = saved.ended_ns if saved.ended_ns is not None else modified
+    return RoleMoveReceipt(scope, report, rows, ended)
+
+
+def clear_moves(batch: str) -> accounts_page.Saved | accounts_page.Refused | accounts_page.SaveFailed:
+    selection: str | int
+    if re.fullmatch(r"role:all:-?[0-9]{1,21}", batch):
+        selection = int(batch.removeprefix("role:all:"))
+    elif re.fullmatch(r"role:[a-f0-9]{64}", batch):
+        selection = batch.removeprefix("role:")
+    else:
+        return accounts_page.clear_moves(batch)
+    try:
+        moves.clear_profile_moves(selection, lambda saved, modified: _role_move_receipt(saved, modified).ended_ns)
+    except moves.ActiveMoveNotCleared as error:
+        return accounts_page.Refused(str(error))
+    except (OSError, ValueError):
+        return accounts_page.SaveFailed("The move could not be cleared.")
+    return accounts_page.Saved()
+
+
+def _move_receipts(member_names: dict[staff.StaffId, str]) -> tuple[list[dict[str, object]], list[accounts_page.RoleMove]]:
+    history: list[accounts_page.RoleMove] = []
     receipts: list[dict[str, object]] = []
-    for saved in moves.profile_submissions():
+    for modified, saved in moves.ordered_profile_submissions():
         try:
-            role, member, model, effort, account, remove = cast(
-                tuple[str, str, str, str, str, bool], json.loads(saved.inputs))
-            profile_key = f"{role}.{registry_rows.encode_component(member)}" if role in DOCUMENT_PROFILE_ROLES and member else ""
-            report = _move_report(saved)
-            target = moves.ProfileMoveTarget(model, effort, account, remove)
-            reply = accounts_move_reply(report, profile_key=profile_key, admitted=True, target=target,
-                                       preview=_read_move_report(saved.preview), scope=moves.ProfileMoveScope(role, member))
-            receipts.extend(cast(list[dict[str, object]], reply["members"]))
+            receipt = _role_move_receipt(saved, modified)
+            receipts.extend(receipt.rows)
+            if saved.cleared_order_ns is not None:
+                continue
+            role, member = receipt.scope.role, receipt.scope.member
+            report, rows, ended = receipt.report, receipt.rows, receipt.ended_ns
+            name = next((title for key, _, _, title in moves.PROFILE_ROLES if key == role), role)
+            before, after, destination = report["actual_profile"], report["profile"], report["account"]
+            if member and rows:
+                owner = staff.StaffId(str(rows[0]["member_id"]))
+                name = member_names.get(owner, str(rows[0]["name"]) or member)
+                if items := report.get("members"):
+                    before, after, destination = items[0]["actual_profile"], items[0]["profile"], items[0]["account"]
+            state = "pending" if ended is None else "failed"
+            issue = next((row for row in rows if row["state"] == state), None)
+            reason = ""
+            if saved.result:
+                if issue:
+                    reason = str(issue.get("short_reason") or issue["reason"])
+                reason = reason or accounts.move_reason_sentence(report["reason"])
+            moved = ended is not None and issue is None and report.get("status") != "rolled back" and not report.get("exit_code")
+            history.append(accounts_page.RoleMove(saved.log_id, ended, name, before, after,
+                                                   destination, moved, reason))
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
             print(f"Accounts move receipt {saved.request_id}: {error}", file=sys.stderr)
-    return receipts
+    return receipts, history
 
 
 def _accounts_profile_choices(snapshot: models_registry.ConfigurationSources) -> list[str]:
@@ -545,7 +602,7 @@ def accounts_move_data() -> dict[str, object]:
     needs_capacity |= bool(members)
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
-    receipts = _move_receipts()
+    receipts, history = _move_receipts(member_names)
     model_keys.update(registry_rows.parse_role_key(f"{key}.model") for receipt in receipts
                       if receipt["state"] == "pending" and receipt.get("target") == {"remove_override": True}
                       and isinstance(key := receipt.get("profile_key"), str))
@@ -567,6 +624,7 @@ def accounts_move_data() -> dict[str, object]:
         capacity = {}
         capacity_error = "The account capacity could not be read."
     return dict(members=members, accounts=account_rows, profiles=profiles, receipts=receipts,
+                role_history=accounts_page.role_move_history(history, user_zone(), labels),
                 roles=role_defaults, model_labels=labels, capacity=capacity, capacity_error=capacity_error)
 
 

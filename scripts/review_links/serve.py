@@ -6778,7 +6778,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         elif action == login_fields:
             result = accounts_page.read_logins_now()
         elif action == clear_moves_fields:
-            result = accounts_page.clear_moves(fields["clear_moves"][0])
+            result = console.clear_moves(fields["clear_moves"][0])
         elif action == move_fields:
             result = accounts_page.move_group_now(fields["group"][0], fields["move_now"][0])
         elif action == clear_fields:

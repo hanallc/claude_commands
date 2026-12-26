@@ -1290,6 +1290,12 @@ class ProfileSubmission:
     progress: str = ""
     registry: str = ""
     pilot: bool | None = None
+    ended_ns: int | None = None
+    cleared_order_ns: int | None = None
+
+    @property
+    def log_id(self) -> str:
+        return _profile_submission_path(self.request_id).stem
 
     def request_target(self) -> tuple[ProfileMoveScope, ProfileMoveTarget]:
         """Read the original scope and target from a receipt."""
@@ -1336,6 +1342,18 @@ def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, di
 
 
 def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
+    cleared = fields.get("cleared_order_ns")
+    if cleared is not None and type(cleared) is not int:
+        raise ValueError("invalid profile move time")
+    ended = None
+    if "ended_ns" in fields:
+        ended = fields["ended_ns"]
+        if type(ended) is not int:
+            raise ValueError("invalid profile move time")
+        try:
+            _ = datetime.fromtimestamp(ended // 10**9, timezone.utc)
+        except (OSError, OverflowError, ValueError) as error:
+            raise ValueError("invalid profile move time") from error
     saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
     operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
     progress = fields.get("progress", "")
@@ -1353,21 +1371,60 @@ def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
     else:
         raise ValueError("invalid profile move owner")
     return ProfileSubmission(saved_id, saved_inputs, saved_preview_id, operation, preview, result, owner, progress,
-                             registry, pilot)
+                             registry, pilot, ended, cleared)
 
 
 def profile_submissions() -> Generator[ProfileSubmission]:
     """Read available move records in modification order."""
+    yield from (saved for _, saved in ordered_profile_submissions())
+
+
+def ordered_profile_submissions() -> list[tuple[int, ProfileSubmission]]:
+    """Return the original file time with each request."""
     records: list[tuple[int, ProfileSubmission]] = []
     for path in _profile_submission_path("").parent.glob("*.json"):
         try:
             modified = path.stat().st_mtime_ns
             saved = _decode_profile_submission(_read_stop_document(path))
             if path == _profile_submission_path(saved.request_id):
-                records.append((modified, saved))
+                # Clear must preserve the order that recovery uses.
+                records.append((modified if saved.cleared_order_ns is None else saved.cleared_order_ns, saved))
         except (OSError, ValueError, RecursionError) as error:
             print(f"Accounts move record {path}: {error}", file=sys.stderr)
-    yield from (saved for _, saved in sorted(records, key=lambda record: record[0]))
+    return sorted(records, key=lambda record: record[0])
+
+
+def clear_profile_moves(selection: str | int, end_time: Callable[[ProfileSubmission, int], int | None]) -> None:
+    """Keep the result for repeated requests, recovery and the queue."""
+    directory = _profile_submission_path("").parent
+    if isinstance(selection, str):
+        if not re.fullmatch(r"[a-f0-9]{64}", selection):
+            raise ValueError("invalid profile move log ID")
+        paths = (directory / f"{selection}.json",)
+    else:
+        paths = directory.glob("*.json")
+    with claim_lock():
+        for path in paths:
+            try:
+                fields = _read_stop_document(path)
+                if not fields:
+                    continue
+                saved = _decode_profile_submission(fields)
+                if saved.cleared_order_ns is not None or saved.log_id != path.stem:
+                    continue
+                modified = path.stat().st_mtime_ns
+                ended = end_time(saved, modified)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+                if isinstance(selection, str):
+                    raise ValueError("invalid profile move record") from error
+                continue
+            if isinstance(selection, int):
+                if ended is None or ended > selection:
+                    continue
+            elif ended is None:
+                raise ActiveMoveNotCleared("A running move cannot be cleared.")
+            fields["cleared_order_ns"] = modified
+            write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
 
 
 def _profile_publication_path(request_id: str) -> Path:
@@ -1432,6 +1489,8 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
     fields: dict[str, str | int] = {
         "request_id": saved.request_id, "inputs": saved.inputs, "preview_id": saved.preview_id,
         "operation_id": saved.operation_id, "preview": saved.preview, "result": saved.result}
+    if saved.ended_ns is not None:
+        fields["ended_ns"] = saved.ended_ns
     if saved.owner is not None:
         fields.update(pid=saved.owner.pid, start=saved.owner.start)
     if saved.progress:
@@ -1485,7 +1544,7 @@ def finish_profile_submission(submission: ProfileSubmission, result: str) -> Non
         current = read_profile_submission(submission.request_id, submission.inputs, submission.preview_id)
         if current != submission or submission.owner is None:
             raise ValueError("the profile move no longer owns this request")
-        _write_profile_submission(replace(submission, result=result, owner=None))
+        _write_profile_submission(replace(submission, result=result, owner=None, ended_ns=time.time_ns()))
 
 
 def record_profile_submission_progress(submission: ProfileSubmission, progress: str) -> ProfileSubmission:

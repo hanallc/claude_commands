@@ -2175,7 +2175,25 @@ It answers 409, and the page shows **The console did not finish this action. Rea
 If one of these actions or **Clear** of a group's next move fails, the 409 reply has `"fault": true`. The page then sends one report to the `save-faults` duty.
 A refusal, such as no capacity or a move in progress, has no `fault` and sends no report.
 The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
-Move results stay pending until the controller can verify the destination or record a final result.
+The **Role moves** window uses the same table and Clear action as **Moves**.
+The move data response includes the log and the member receipts for the Roles table.
+Each file in `profile-move-requests` supplies one log row, even when the request covers several members.
+The log shows pending requests first, then finished requests in reverse order of completion.
+A live session stays pending until the observed account, profile and revision match the receipt.
+`finish_profile_submission` records `ended_ns` with the result.
+For older results, the log reads the file modification time without changing the file.
+
+The page removes the row at the press of **Clear**.
+If the save fails, the page restores the row and shows the error.
+The `clear_moves` form sends `role:` and the file stem for one request.
+**Clear all** sends `role:all:` and the end time of the newest finished row in nanoseconds.
+The server clears only requests that finished at or before that time.
+Recovery uses the same time and skips unreadable files.
+Both Clear actions use the same proof as the log.
+Under the claim lock, Clear saves the original file modification time in `cleared_order_ns`.
+This field hides the row and preserves the request order for recovery.
+The queue and repeated requests can still read the result.
+Clear leaves open requests unchanged.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.
 If the receipt is missing, is on another host, or names a different registry, the member stays paused.

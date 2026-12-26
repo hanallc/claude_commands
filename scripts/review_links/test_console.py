@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import redirect_stderr
 from dataclasses import replace
+from datetime import timezone
 from io import StringIO
 import threading
 import json
@@ -20,6 +21,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.accounts import moves
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.aws_target import aws_page
@@ -35,7 +37,7 @@ from scripts.production import (
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, item_links, list_page, page_frame, record_table, review_link,
+    accounts_page, change_browser, change_page, console, for_you, item_links, list_page, page_frame, record_table, review_link,
     review_items, review_page, review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -62,6 +64,101 @@ class ConsoleMarkup(HTMLParser):
 
 
 class AccountsMoveRequestTests(unittest.TestCase):
+    def test_role_history_keeps_each_request_until_clear(self) -> None:
+        names: dict[staff.StaffId, str] = {}
+
+        def log() -> str:
+            _, history = console._move_receipts(names)  # pyright: ignore[reportPrivateUsage]
+            return accounts_page.role_move_history(history, timezone.utc, {})
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(moves, "store_file", return_value=Path(directory) / "store"):
+            inputs = moves.profile_submission_inputs(moves.ProfileMoveScope("test"), moves.ProfileMoveTarget("opus", "high"))
+            before = dict(family="claude", model="fable", effort="medium")
+            after = dict(family="claude", model="opus", effort="high")
+            ids: list[str] = []
+            for request in ("old", "new", "open"):
+                report: dict[str, object] = dict(role="test", request_id=request, preview_id="preview", source="test",
+                    eligible=True, reason="", actual_profile=before, profile=after, account="claude6", revision="rev")
+                if request == "new":
+                    report["members"] = [dict(member=name, owner=name, account="claude6", actual_profile=before,
+                        profile=after, eligible=True, reason="Full reason", short_reason="the tab closed", revision="rev",
+                        operation_id=name, status="rolled back") for name in ("first", "second")]
+                with moves.claim_profile_submission(request, inputs, "preview", json.dumps(report)) as saved:
+                    ids.append("role:" + saved.log_id)
+                    if request == "open":
+                        continue
+                    if request == "new":
+                        report.update(status="rolled back", reason="Full reason")
+                    else:
+                        report.update(status="scheduled")
+                    moves.finish_profile_submission(saved, json.dumps(report))
+            old, new, running = ids
+            path = Path(directory) / "profile-move-requests" / (old.removeprefix("role:") + ".json")
+            fields = cast(dict[str, object], json.loads(path.read_text()))
+            self.assertIsInstance(fields.pop("ended_ns"), int)
+            _ = path.write_text(json.dumps({**fields, "ended_ns": 0}))
+            os.utime(path, (3600, 3600))
+            self.assertIn("Thu 00:00 UTC", log())
+            original = json.dumps(fields)
+            _ = path.write_text(original)
+            os.utime(path, (0, 0))
+            page = log()
+            self.assertEqual(path.read_text(), original)
+            self.assertIn("Thu 00:00 UTC", page)
+            self.assertEqual(page.count("workers · test"), 3)
+            self.assertEqual(page.count("data-move-row="), 2)
+            self.assertLess(page.index("Pending"), page.index(new))
+            self.assertLess(page.index(new), page.index(old))
+            self.assertNotIn(running, page)
+            self.assertEqual(page.count(">Pending</strong>"), 1)
+            self.assertEqual(page.count(">Moved</strong>"), 1)
+            self.assertIn("Not moved.</strong> The tab closed.", page)
+            self.assertNotIn("Full reason", page)
+            self.assertIn("Claude · fable · medium", page)
+            self.assertIsInstance(console.clear_moves(running), accounts_page.Refused)
+            self.assertIsInstance(console.clear_moves(old), accounts_page.Saved)
+            self.assertNotIn(old, log())
+            self.assertIn(new, log())
+            with moves.claim_profile_submission("old", inputs, "preview", "") as repeated:
+                self.assertTrue(repeated.result)
+            self.assertEqual([item.request_id for item in moves.profile_submissions()], ["old", "new", "open"])
+            bad = path.with_name("a" * 64 + ".json")
+            _ = bad.write_text("{")
+            [action] = [match[1] for match in re.finditer(r'data-clear-move="(role:all:[0-9]+)"', page)]
+            self.assertIsInstance(console.clear_moves(action), accounts_page.Saved)
+            self.assertEqual(bad.read_text(), "{")
+            bad.unlink()
+            self.assertEqual(log().count("workers · test"), 1)
+            self.assertNotIn("data-clear-move", log())
+            with moves.claim_profile_submission("later", inputs, "preview", json.dumps(report)) as later:
+                moves.finish_profile_submission(later, json.dumps({**report, "status": "scheduled"}))
+            self.assertIsInstance(console.clear_moves(action), accounts_page.Saved)
+            self.assertIn("role:" + later.log_id, log())
+            for ended in (-62135596801 * 10**9, 253402300800 * 10**9):
+                _ = path.write_text(json.dumps({**fields, "ended_ns": ended}))
+                with self.assertRaises(ValueError):
+                    _ = moves.profile_submission_for_request("old")
+                with redirect_stderr(StringIO()):
+                    self.assertIn("role:" + later.log_id, log())
+            _ = path.write_text(original)
+
+            for team in ("alpha", "beta"):
+                director = staff.StaffRow(staff.StaffId(team), "unit", team, staff.StaffRoot(),
+                                          current_session=staff.StaffId(team + "-session"))
+                worker = staff.StaffRow(staff.StaffId(team + "-worker"), "worker", "impl", staff.ReportsTo(director.id),
+                                        current_session=staff.StaffId(team + "-pass"), role=staff.KnownWorkerRole("impl"))
+                names[worker.id] = staff.StaffSnapshot((director, worker)).name_with_runner(worker)
+                scope = moves.ProfileMoveScope("worker", f"group/{team}/impl")
+                inputs = moves.profile_submission_inputs(scope, moves.ProfileMoveTarget("opus", "high"))
+                item = dict(member=worker.name, owner=worker.id, account="claude6", actual_profile=before,
+                            profile=after, eligible=True, reason="", revision="rev", operation_id=team, status="scheduled")
+                result = json.dumps({**report, "role": "worker", "request_id": team, "members": [item], "status": "scheduled"})
+                with moves.claim_profile_submission(team, inputs, "preview", result) as saved:
+                    moves.finish_profile_submission(saved, result)
+            page = log()
+            self.assertIn("alpha/impl", page)
+            self.assertIn("beta/impl", page)
+
     def test_profile_requests_reject_account_timing_fields(self) -> None:
         request = {"action": "preview", "scope": {"role": "unit"}, "request_id": "a" * 32,
                    "target": {"profile": "codex:sol:high", "account": "codex1"}}

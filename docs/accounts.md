@@ -145,7 +145,13 @@ The role preview also lists live members of the selected role. The profile move 
 For a scoped account move, each member keeps its own profile.
 Accounts marks a saved override on its member line and shows **Remove** on that line.
 A saved profile supplies settings for the next start.
-Move results show a proved move when Accounts confirms the running profile and account.
+Select **Role moves** beside **Moves** to see one line for each request.
+The window shows pending moves first, then the latest results.
+A second move of the same role has its own line.
+A repeat of a pending request keeps the same line.
+Select **Clear** to remove one finished request from the log.
+Select **Clear all** to remove the finished requests that the window shows.
+The Roles table still shows the current status for each row.
 The `profile_publication.peer_timeout_seconds` setting limits the time to read a profile publication from the other listener.
 
 The terminal status table lists the numbered Claude and Codex accounts.

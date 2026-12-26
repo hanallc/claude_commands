@@ -974,7 +974,11 @@ class PageStatusTests(unittest.TestCase):
         action = page.index('data-page-action="accounts-moves"')
         faults = page.index('data-page-action="accounts-faults"')
         self.assertLess(owner, action)
-        self.assertLess(action, faults)
+        roles = page.index('data-page-action="accounts-role-moves"')
+        self.assertLess(action, roles)
+        self.assertLess(roles, faults)
+        self.assertIn(page_frame.icon_svg("user-cog"), page)
+        self.assertIn('aria-label="Role moves" title="Role moves" aria-haspopup="dialog" aria-controls="accounts-role-moves-dialog"', page)
         self.assertLess(faults, page.index("data-owner-new"))
         self.assertIn('aria-label="Moves" title="Moves" aria-haspopup="dialog" aria-controls="accounts-moves-dialog"', page)
         self.assertIn('aria-label="Active faults" title="Active faults" aria-haspopup="dialog"'

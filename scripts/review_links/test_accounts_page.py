@@ -2089,7 +2089,38 @@ window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve
   answer({reason:'Fixture refusal.'},400);await until(row);
   check(row(),'a refused Clear puts the move back');
   check(document.getElementById('moves-clear-failure').textContent==='Fixture refusal.',
-   'a refused Clear shows the reason');""".replace("BATCH", ended.batch_id)
+   'a refused Clear shows the reason');
+  const role=()=>document.querySelector('[data-role-history] [data-move-row]');
+  document.querySelector('[data-role-history] [data-earlier-moves]').innerHTML=ROLE_LOG;
+  role().querySelector('[data-clear-move]').click();
+  check(!role() && row(),'Clear removes only the role move at the press.');
+  check(new URLSearchParams(posts.at(-1)[0]).get('clear_moves')==='role:'+'d'.repeat(64),'Clear sends the request ID.');
+  answer({reason:'Role refusal.'},400);await until(role);
+  check(role() && document.getElementById('role-moves-clear-failure').textContent==='Role refusal.',
+   'A refused Clear restores the role move and shows the reason.');
+  const log=document.querySelector('[data-role-history] [data-earlier-moves]');
+  log.innerHTML=TWO_ROWS;
+  const first=role();
+  first.querySelector('button').click();
+  role().querySelector('button').click();
+  await until(()=>answers.length===2);
+  answers.pop().resolve(Response.json({state:'saved'}));
+  await paint();
+  answer({reason:'First refusal.'},400);await until(role);
+  check(role()===first && log.querySelectorAll('[data-move-row]').length===1,
+   'A refused Clear restores only its own row.');
+  log.innerHTML=TWO_ROWS;
+  log.querySelector('[data-clear-move^="role:all:"]').click();
+  await until(()=>answers.length);
+  check(new URLSearchParams(posts.at(-1)[0]).get('clear_moves')==='role:all:1700000000000000001',
+   'Clear all sends the exact end time of the newest finished move.');
+  answer({state:'saved'});await paint();""".replace("BATCH", ended.batch_id)
+        profile = moves.PreviewProfile(family="claude", model="opus", effort="high")
+        entry = accounts_page.RoleMove("d" * 64, 1, "workers · test", profile, profile, "claude6", True, "")
+        clear = clear.replace("ROLE_LOG", json.dumps(accounts_page.role_move_history([entry], timezone.utc, {})))
+        pair = accounts_page.role_move_history([entry, replace(entry, log_id="e" * 64, ended_ns=1700000000000000001)],
+                                               timezone.utc, {})
+        clear = clear.replace("TWO_ROWS", json.dumps(pair))
         stopped = replace(running, batch_id="b" * 32, selection_id="b" * 32, stop_allowed=False,
                           members=tuple(replace(row, state=moves.MemberMoved(AT, timedelta(), "start", "claude5"))
                                         for row in running.members),
@@ -6935,7 +6966,9 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             markup = re.sub(r"<script\b[^>]*>.*?</script>", "", accounts_page.page().decode(), flags=re.S)
         self.assertIn('<dialog class="move-dialog"', markup)
         self.assertIn('<section class="card role-profiles" hidden>', markup)
-        for attribute in ("data-move-results", "data-pilot-fields", "data-move-preview"):
+        self.assertNotIn("data-move-results", markup)
+        self.assertIn('id="accounts-role-moves-dialog"', markup)
+        for attribute in ("data-queued-profiles", "data-pilot-fields", "data-move-preview"):
             with self.subTest(attribute=attribute):
                 self.assertIsNotNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
 
@@ -8990,6 +9023,7 @@ const claudeCapacity=[
 const capacity={'claude:opus':claudeCapacity,'claude:fable':claudeCapacity,
  'codex:sol':[{label:'codex1',left:'60.0%',picked:true}]};
 const previews=[],applies=[],publications=new Map(),runs=new Map();
+let roleHistory='';
 let previewRows=[],resultRows=[],refuse='',applyReason='',moving=false,lost=false;
 const row=(member,profile,account,source,revision)=>({
  member_id:member.id,name:member.name,actual_profile:member.profile,desired_profile:profile,
@@ -9002,7 +9036,7 @@ window.fetch=async(path,options)=>{
   const setting=refreshed.querySelector('[data-job-profile=designer] [data-job-setting]');
   return data({members:[...unitMembers,worker,producer,{...designer,profile:setting.textContent,source:setting.title}],
    roles,profiles:[actual,desired,worker.profile,'codex:sol:high','codex:astra:xhigh','codex:astra:medium'],
-   model_labels:{},capacity,receipts:[...publications.values()],accounts:[],moves:[...runs.values()]});
+   model_labels:{},capacity,role_history:roleHistory,receipts:[...publications.values()],accounts:[],moves:[...runs.values()]});
  }
  if(String(path).endsWith('/confirm')) return Response.json({});
  if(options?.method!=='POST' || new Headers(options.headers).get('Content-Type')!=='application/json') return fixtureFetch(path,options);
@@ -9035,7 +9069,6 @@ window.fetch=async(path,options)=>{
  const target=label=>field('[name=target][value="'+label+'"]');
  const submit=field('[data-move-submit]'),cancel=field('[data-move-cancel]');
  const preview=field('[data-move-preview]'),alert=field('[data-move-error]');
- const results=()=>document.querySelector('[data-move-results]').textContent;
  const openRole=()=>document.querySelector('[data-pilot-role=unit] [data-move-profile-entry]').click();
  const openMember=(member,action='change')=>{
   const button=document.querySelector('[data-move-selected-member="'+member.id+'"][data-move-profile-entry='+action+']');
@@ -9047,10 +9080,7 @@ window.fetch=async(path,options)=>{
   model.value=value;model.dispatchEvent(new Event('input',{bubbles:true}));
   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
  }
- const receipt=(member,state)=>document.querySelector(
-  '[data-move-results] [data-move-member-id="'+member.id+'"][data-move-state="'+state+'"]');
  const mark=member=>document.querySelector('[data-move-member-mark="'+member.id+'"]')?.textContent.toLowerCase();
- const counts=()=>document.querySelector('[data-move-counts]').textContent;
  const jobSetting=()=>document.querySelector('[data-job-profile=designer] [data-job-setting]');
  const refresh=async()=>{document.dispatchEvent(new Event('visibilitychange'));await flush();};
  const same=(actual,expected)=>JSON.stringify(actual)===JSON.stringify(expected);
@@ -9064,10 +9094,23 @@ window.fetch=async(path,options)=>{
  };
  try{
   await flush();
+  const log=document.getElementById('accounts-role-moves-dialog');
+  roleHistory='<button data-clear-move="role:a">Clear</button>';
+  await refresh();
+  log.showModal();
+  const clear=log.querySelector('[data-clear-move]');
+  clear.focus();
+  roleHistory='<button data-clear-move="role:b">Clear</button>'+roleHistory;
+  await refresh();
+  check(!clear.isConnected && document.activeElement.dataset.clearMove==='role:a','Refresh keeps focus on the same request.');
+  roleHistory='';
+  await refresh();
+  check(document.activeElement===log,'The dialog receives focus when the request disappears.');
+  log.close();
   const initialPage=freshPage, initialJob=jobSetting();
   freshPage=SAVED_SETTINGS;await refresh();
   check(!initialJob.isConnected && jobSetting().textContent==='codex:astra:medium' &&
-   jobSetting().title===designer.source && !receipt(designer,'saved'),'A refresh reads a job profile without a receipt.');
+   jobSetting().title===designer.source && !mark(designer),'A refresh reads a job profile without a receipt.');
   freshPage=initialPage;await refresh();
 
   previewRows=unitMembers.map(unit=>row(unit,desired,'claude2','unit','account-rev'));
@@ -9160,9 +9203,7 @@ window.fetch=async(path,options)=>{
   const failure={...failed,operation_id:prefix+'-failed-op',state:'failed',reason:'The unit did not restart.'};
   resultRows=[pending,failure];
   await send(accountPreview);
-  check(!dialog.open && receipt(unitMembers[0],'pending') &&
-   receipt(unitMembers[3],'failed') && counts()==='1 pending · 1 failed' &&
-   mark(unitMembers[0])==='pending' && mark(unitMembers[3])==='not moved: the unit did not restart.','Results and member rows show the same failure.');
+  check(!dialog.open && mark(unitMembers[0])==='pending' && mark(unitMembers[3])==='not moved: the unit did not restart.','The member rows show the pending move and the failure.');
   cancel.click();openRole();await flush();
   selectModel('fable');await flush();
   const beforeRetry=previews.length;
@@ -9170,13 +9211,8 @@ window.fetch=async(path,options)=>{
   resultRows=[{...pending,state:'proved',proof:{...proof(pending),account:'claude1'}},
    {...failure,state:'proved',proof:proof(failure),reason:''}];
   await send(accountPreview);
-  check(previews.length===beforeRetry && !dialog.open && receipt(unitMembers[0],'pending') &&
-   counts()==='1 pending · 1 proved' && mark(unitMembers[3])==='proved','The retry keeps its IDs and requires exact proof.');
-  const provedText=receipt(unitMembers[3],'proved').textContent;
-  check(provedText.includes('Before move · claude1 · opus · high') && !provedText.includes('Current') &&
-   receipt(unitMembers[0],'pending').textContent.includes('Current'),'Only a moved member shows its old account as Before move.');
-  check(!provedText.includes(failed.revision) && !provedText.includes(failure.operation_id),
-   'The result shows no revision and no operation ID.');
+  check(previews.length===beforeRetry && !dialog.open && mark(unitMembers[0])==='pending' &&
+   mark(unitMembers[3])==='proved','The retry keeps its IDs and requires exact proof.');
 
   const added=row(producer,desired,producer.account,'producer.'+producer.id,'add-rev');
   previewRows=[added];openMember(producer);selectModel('fable');await flush();
@@ -9186,22 +9222,21 @@ window.fetch=async(path,options)=>{
    'The member preview includes the current account with the new profile.');
   const producerPending={...added,operation_id:prefix+'-producer-op',state:'pending'};
   resultRows=[producerPending];await send(addPreview);
-  check(addPreview.request_id!==accountPreview.request_id && results().includes(failure.name) &&
-   results().includes(producer.name),'A profile save keeps earlier results.');
+  check(addPreview.request_id!==accountPreview.request_id,'A new move has a new request ID.');
   for(const [key,value] of [['profile',actual],['account','claude1'],['revision','earlier-rev']]){
    publications.set(pending.operation_id,{...publications.get(pending.operation_id),state:'proved',
     proof:{...proof(pending),[key]:value}});
    await refresh();
-   check(receipt(unitMembers[0],'pending') && counts().includes('2 pending'),'A different '+key+' keeps the result pending.');
+   check(mark(unitMembers[0])==='pending','A different '+key+' keeps the result pending.');
   }
   publications.set(pending.operation_id,{...publications.get(pending.operation_id),state:'proved',proof:proof(pending)});
   await refresh();
-  check(receipt(unitMembers[0],'proved') && counts().includes('1 pending'),'Matching proof clears one pending result.');
+  check(mark(unitMembers[0])==='proved','Matching proof clears one pending result.');
   publications.set(producerPending.operation_id,{...publications.get(producerPending.operation_id),state:'proved',
    proof:proof(producerPending)});
   await refresh();
   const memberRow=()=>document.querySelector('[data-profile-member="'+producer.id+'"]');
-  check(receipt(producer,'proved') && !memberRow().hasAttribute('data-profile-override'),
+  check(mark(producer)==='proved' && !memberRow().hasAttribute('data-profile-override'),
    'Proof does not replace the profile from the current registry.');
   Object.assign(producer,{override:true,profile:desired});await refresh();
   check(memberRow().hasAttribute('data-profile-override') &&
@@ -9214,7 +9249,7 @@ window.fetch=async(path,options)=>{
    combinedPreview.scope.member===unit.id,'One preview contains both changed fields.');
   resultRows=[{...combined,operation_id:prefix+'-combined-op',state:'saved'}];
   await send(combinedPreview);
-  check(receipt(unit,'saved') && mark(unit)==='saved' && !receipt(unit,'pending'),'A saved move has no pending mark.');
+  check(mark(unit)==='saved','A saved move has no pending mark.');
 
   const removed=row(worker,'codex:sol:high',worker.account,'worker.review',10);
   previewRows=[removed];openMember(worker,'remove');await flush();
@@ -9235,24 +9270,20 @@ window.fetch=async(path,options)=>{
    preview.textContent.includes('Next job · Codex · astra · medium'),
    'The job preview shows the current and next profile.');
   resultRows=[{...nextJob,operation_id:prefix+'-job-op',state:'saved'}];await send(jobPreview);
-  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===designer.profile,
+  check(!dialog.open && mark(designer)==='saved' && jobSetting().textContent===designer.profile,
    'The current job profile comes from the server.');
   freshPage=SAVED_SETTINGS;await refresh();
   check(jobSetting().textContent===nextJob.desired_profile && jobSetting().title===nextJob.source,
    'The saved job profile appears after a refresh.');
   freshPage=LATER_SETTINGS;await refresh();
-  check(receipt(designer,'saved') && jobSetting().textContent===designer.profile,
-   'The newer registry profile leaves the saved receipt in history.');
+  check(mark(designer)==='saved' && jobSetting().textContent===designer.profile,
+   'The job row keeps its saved mark after a registry change.');
 
   const moved=unitMembers[0],newMove={...row(moved,desired,moved.account,'unit.'+moved.id,'new-rev'),
    state:'pending',operation_id:prefix+'-second-account-op'};
   previewRows=[newMove];resultRows=[newMove];
   openMember(moved);selectModel('fable');await flush();await send(previews.at(-1));
-  const previous=receipt(moved,'proved'),history=previous?.closest('details');
-  check(mark(moved)==='pending' && receipt(moved,'pending') && history?.querySelector('summary').textContent===
-   'Earlier moves for this member' && !history.open,'The earlier proved result stays in history.');
-  history?.querySelector('summary').click();
-  check(previous?.textContent.includes('Before move'),'The earlier result shows the account before the move.');
+  check(mark(moved)==='pending','The member row shows the latest move.');
 
   openMember(unit);selectModel('opus');selectModel('fable');await flush();
   resultRows=[];moving=true;
