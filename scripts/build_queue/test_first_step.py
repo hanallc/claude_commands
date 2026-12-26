@@ -1,6 +1,6 @@
 """Test first-step admission and handoff."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 import os
@@ -39,7 +39,7 @@ from scripts.lib.build_steps import (
 from scripts.mac_test import claim_state
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.build_queue.admission_test_support import GIB
+from scripts.build_queue.admission_test_support import FakeClock, GIB
 from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 
 
@@ -991,8 +991,28 @@ class FirstStepTests(unittest.TestCase):
             acquire.assert_not_called()
 
     def test_named_gate_places_one_request_and_exports_the_assignment(self) -> None:
-        self.check_gate_placement((*GATE_COMMAND[:2], "--affected"),
-                                  ("test-affected", "test-affected", "test affected"), use_default=False)
+        clock = FakeClock()
+        git = treekey.git
+
+        def slow_status(directory: str, *args: str, environment: Mapping[str, str] | None = None,
+                        stdin: int = subprocess.DEVNULL) -> subprocess.Popen[bytes]:
+            process = git(directory, *args, environment=environment, stdin=stdin)
+            if args[0] == "status":
+                communicate = process.communicate
+
+                def finish(data: bytes | None, *, timeout: float) -> tuple[bytes, bytes]:
+                    clock.advance(12)
+                    if timeout < 12:
+                        raise subprocess.TimeoutExpired(process.args, timeout)
+                    return communicate(data, timeout=timeout - 12)
+
+                _ = self.enterContext(mock.patch.object(process, "communicate", finish))
+            return process
+
+        with mock.patch.object(treekey, "time", clock), mock.patch.object(treekey, "git", slow_status):
+            self.check_gate_placement((*GATE_COMMAND[:2], "--affected"),
+                                      ("test-affected", "test-affected", "test affected"), use_default=False)
+        self.assertGreater(clock.monotonic(), 11)
 
     def test_default_claude_gate_places_one_request_and_exports_the_assignment(self) -> None:
         self.check_gate_placement(GATE_COMMAND, ("gate", "test-all", "test all"), use_default=True)

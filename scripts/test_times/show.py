@@ -39,7 +39,7 @@ else:
     from scripts.buildlog.mac_outcome import DURATION_NOT_RECORDED, DurationNotRecorded
 
 TOOL_REPOSITORY = Path(__file__).resolve().parents[2]
-from scripts.lib import conf, file_lock, git_files
+from scripts.lib import conf, file_lock, git_files, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.terminal_cells import print_table, seconds
 from scripts.lib.user_zone import user_zone
@@ -153,7 +153,7 @@ def ranking_git(repo: Path, *arguments: str, input_text: str | None = None,
     """Read Git history without fetching missing objects."""
     result = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(repo), *arguments],
-        input=input_text, capture_output=True, text=True, check=False, timeout=treekey.GIT_TIMEOUT_S,
+        input=input_text, capture_output=True, text=True, check=False, timeout=waits.read(waits.WaitSize.STANDARD).seconds,
         env={**os.environ, **treekey.NO_FETCH_ENVIRONMENT},
     )
     if result.returncode == 1 and missing_ok:

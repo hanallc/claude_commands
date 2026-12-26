@@ -5087,41 +5087,54 @@ window.fetch=async(url,options)=>{
             finally:
                 _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_a_result_after_failed_saves_gives_the_words_back_once(self) -> None:
+    def check_failed_save_result(self, error: Exception, *, reloads: bool, new_tab: bool = False) -> None:
         words = "Make the line shorter."
-        for error, reloads, new_tab in (
-                (list_records.ListError("The test refuses these words."), False, False),
-                (list_records.ListError("The test refuses these words."), True, False),
-                (list_records.ListError("The test refuses these words."), True, True),
-                (the_list.ActionChanged("The item changed."), False, False), (the_list.ActionChanged("The item changed."), True, False)):
-            with self.subTest(error=str(error), reloads=reloads, new_tab=new_tab):
-                kept = isinstance(error, the_list.ActionChanged)
-                item = self.answered_item("Check the page layout")
-                with self.failing_saves() as (origin, errors, _, sends):
-                    self.open_studio_review_fixture(origin, "#show=answered")
-                    self.send_words(item.number, "tell", words)
-                    self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
-                    if new_tab:
-                        # A new tab has the storage of the browser, but not the storage of the closed tab.
-                        _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.clear())")
-                    if reloads:
-                        self.reload_item(item.number)
-                        self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
-                    errors.append(error)
-                    # The item keeps the words of an action that was not applied, so the box is empty.
-                    self.wait_for_words(item.number, count=1, line="", words="" if kept else words, locked=False)
-                    for text in (str(error), *([words] if kept else [])):
-                        self.studio_wait("recordDetails(document.querySelector('[data-number=\"" + str(item.number)
-                                         + f"\"]')).textContent.includes({json.dumps(text)})")
-                    if not kept:
-                        self.reload_item(item.number)
-                        self.wait_for_words(item.number, count=1, line="", words=words, locked=False)
-                        self.assertEqual(self.studio_evaluate(
-                            "Object.keys(localStorage).filter(key=>key.startsWith('console-refused:')).length"), 0)
-                    # The one message is the note about the words that were not applied.
-                    self.assertEqual(sends, ["tell"] if kept else [])
-                _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+        kept = isinstance(error, the_list.ActionChanged)
+        item = self.answered_item("Check the page layout")
+        with self.failing_saves() as (origin, errors, _, sends):
+            self.open_studio_review_fixture(origin, "#show=answered")
+            self.send_words(item.number, "tell", words)
+            self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
+            if new_tab:
+                # A new tab has the storage of the browser, but not the storage of the closed tab.
+                _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.clear())")
+            if reloads:
+                self.reload_item(item.number)
+                self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
+            errors.append(error)
+            # The item keeps the words of an action that was not applied, so the box is empty.
+            self.wait_for_words(item.number, count=1, line="", words="" if kept else words, locked=False)
+            for text in (str(error), *([words] if kept else [])):
+                self.studio_wait("recordDetails(document.querySelector('[data-number=\"" + str(item.number)
+                                 + f"\"]')).textContent.includes({json.dumps(text)})")
+            if not kept:
+                self.reload_item(item.number)
+                self.wait_for_words(item.number, count=1, line="", words=words, locked=False)
+                self.assertEqual(self.studio_evaluate(
+                    "Object.keys(localStorage).filter(key=>key.startsWith('console-refused:')).length"), 0)
+            # The one message is the note about the words that were not applied.
+            self.assertEqual(sends, ["tell"] if kept else [])
+        _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_result_after_failed_saves_gives_the_words_back_once_refusal(self) -> None:
+        self.check_failed_save_result(list_records.ListError("The test refuses these words."), reloads=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_result_after_failed_saves_gives_the_words_back_once_refusal_after_reload(self) -> None:
+        self.check_failed_save_result(list_records.ListError("The test refuses these words."), reloads=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_result_after_failed_saves_gives_the_words_back_once_refusal_in_a_new_tab(self) -> None:
+        self.check_failed_save_result(list_records.ListError("The test refuses these words."), reloads=True, new_tab=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_result_after_failed_saves_gives_the_words_back_once_changed_item(self) -> None:
+        self.check_failed_save_result(the_list.ActionChanged("The item changed."), reloads=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_result_after_failed_saves_gives_the_words_back_once_changed_item_after_reload(self) -> None:
+        self.check_failed_save_result(the_list.ActionChanged("The item changed."), reloads=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_long_refusal_in_a_full_browser_store_gives_the_words_back(self) -> None:

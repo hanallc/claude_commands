@@ -149,11 +149,12 @@ Its end names the length limit of each text field and each fixed rule, so the co
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
 Each new item of a caller has its own `add` draft, and the title identifies it.
-An `add` with another title can be an edit or a different item. It gets no model review when it shares one text of a refused draft, or its owner, unit, type, requester and related items.
-That `add` takes the shared texts and all settings from the draft. The refusal of the first item stays with the texts that remain.
-The corrected `add` of the first item passes when it keeps its title or another remaining text. If it keeps none of them, the model can refuse it again.
+An `add` with another title skips model review if it shares a text with a refused draft.
+It also skips review if the owner, unit, type, requester and related items match within `refused_add.settings_keep_minutes` minutes of that draft’s last refusal.
+Settings without a refusal time do not match. Text matches have no time limit.
+A save or refusal with another title takes only the shared texts. The earlier draft keeps its settings while any text remains.
 A successful `add` clears all refusals of the draft with its title.
-The List checks character limits and fixed text rules on every call.
+After one refusal, `add` and `update` skip the three-sentence rule. All other fixed rules and length limits apply on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The New item page and `/new_item` keep nate's words as the description. They skip the title limit and text review for his words.
@@ -1382,6 +1383,11 @@ Add `--to REMOVED_ID=SHOWRUNNER` for each removed owner and `--write` to move th
 The move changes only the owner and keeps the state, also Closed. Each moved item gets one `owner-move` log entry.
 
 ### Owner move
+
+The owner move reads each phase with no status as open, even when the heading has a dash.
+`owner_mapping.py read` and `show` mark these phases in their rows.
+The `owner_transfer.py` report lists their titles and available item numbers under **Phases with no status**.
+The JSON report sets `no_status` to `true` on each such entry.
 
 `scripts/production/owner_move.py --out <folder>` reads the List and changes no record (List 1103 Phase 3).
 It writes `<holder>.md` for each showrunner or producer that owns open items.

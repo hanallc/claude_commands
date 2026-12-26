@@ -257,15 +257,16 @@ def plan_phase_details(plan_path: Path) -> PlanPhaseDetails:
     snapshot = _history_snapshot.get()
     if isinstance(snapshot, HistorySnapshot) and plan_path in snapshot.plans:
         return snapshot.plans[plan_path]
-    details, _ = _parse_plan_phases(plan_path.read_text(encoding="utf-8"))
+    details, _, _ = _parse_plan_phases(plan_path.read_text(encoding="utf-8"))
     if isinstance(snapshot, HistorySnapshot):
         snapshot.plans[plan_path] = details
     return details
 
 
-def _parse_plan_phases(text: str) -> tuple[PlanPhaseDetails, dict[str, range]]:
+def _parse_plan_phases(text: str) -> tuple[PlanPhaseDetails, dict[str, range], set[str]]:
     phases: list[PlanPhase] = []
     sections: dict[str, range] = {}
+    no_status: set[str] = set()
     duplicates: list[str] = []
     unknown_statuses: list[UnknownPhaseStatus] = []
     fenced_ranges = _fenced_ranges(text)
@@ -299,6 +300,7 @@ def _parse_plan_phases(text: str) -> tuple[PlanPhaseDetails, dict[str, range]]:
                 if not any(body_status.start() in fence for fence in fenced_ranges)
             ), None)
         if status_match is None:
+            no_status.add(identifier)
             # An as-built heading has a dash and no recorded status.
             done = separator is not None and separator["dash"] is not None
         else:
@@ -315,12 +317,32 @@ def _parse_plan_phases(text: str) -> tuple[PlanPhaseDetails, dict[str, range]]:
         if depends:
             phase["depends_on"] = tuple(re.findall(rf"(?<![\w.]){PHASE_ID}\b(?!\.\d)", depends.group(1)))
         phases.append(phase)
-    return PlanPhaseDetails(phases, duplicates, unknown_statuses), sections
+    return PlanPhaseDetails(phases, duplicates, unknown_statuses), sections, no_status
+
+
+class OwnerMovePhases(NamedTuple):
+    phases: list[PlanPhase]
+    open_sections: dict[str, str]
+    no_status: set[str]
+
+
+def owner_move_phases(text: str) -> OwnerMovePhases:
+    """Keep phases without a status open for the owner move."""
+    details, sections, no_status = _parse_plan_phases(text)
+    open_sections: dict[str, str] = {}
+    for phase in details.phases:
+        identifier = phase["id"]
+        if identifier in no_status:
+            phase["done"] = False
+        if not phase["done"]:
+            section = sections[identifier]
+            open_sections[identifier] = text[section.start:section.stop]
+    return OwnerMovePhases(details.phases, open_sections, no_status)
 
 
 def pending_phase_sections(text: str) -> dict[str, str]:
     """Return the original text of each pending phase section."""
-    details, sections = _parse_plan_phases(text)
+    details, sections, _ = _parse_plan_phases(text)
     pending: dict[str, str] = {}
     for phase in details.phases:
         if not phase["done"]:
