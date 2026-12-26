@@ -3049,9 +3049,10 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] [data-move-submit]{border-color:var(--ink-2)}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
-.move-dialog[data-profile-mode] [data-move-accounts]{margin-inline:-8px;padding-inline:8px;max-height:26dvh;min-height:0;overflow:auto}
+.move-dialog[data-profile-mode] [data-move-accounts]{margin-inline:-8px;padding-inline:8px}
+.move-dialog[data-profile-mode] [data-move-capacity-note]{min-height:1lh}
 .move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);text-wrap:balance}
-/* The window keeps the height of its opening. The list of members takes the change of the other parts. */
+/* The session list shrinks first when the window reaches the viewport limit. */
 .move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
 .move-dialog[data-profile-mode] form>*{flex-shrink:0}
 .move-dialog[data-profile-mode] form>[data-move-preview]:not([hidden]){flex-shrink:1;min-height:76px}
@@ -3064,6 +3065,10 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
 .move-dialog[data-profile-mode] .move-actions{margin-top:auto;position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+@media(max-height:840px){
+ .move-dialog[data-profile-mode] .move-choice{padding-block:3px}
+ .move-dialog[data-profile-mode] :is(.move-group,.move-current,.move-profile-fields,.move-hint){margin-bottom:8px}
+}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
 .move-profile-fields{position:relative;display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
 align-items:start;gap:8px 6px;margin:0 0 14px}
@@ -4964,12 +4969,29 @@ async function refreshMoveReceipts(version){
 function moveSessions(liveRole,role){
  return liveRole ? moveEndpoint.members.filter(member=>member.live && member.group===role.group && !member.override) : [];
 }
-// The window opens with room for the sessions and the times that a choice can add, so its height stays the same.
+// Measure the longest account list with the optional lines and sessions before the first paint.
 function fixMoveHeight(){
  moveDialog.style.height='';
  if(!pilotEntry) return;
  const {scope,member,liveRole,entry}=pilotEntry;
- const added=[...(liveRole ? [] : [movePreview]),
+ const note=moveForm.querySelector('[data-move-capacity-note]');
+ let longest=[];
+ if(liveRole || liveCodexWorker(member)){
+  const targets=pilotMoveTargets();
+  for(const {family,words} of pilotModels()){
+   const accounts=targets.filter(([label])=>pilotAccountFamily(label)===family);
+   if(liveRole){
+    if(accounts.length>longest.length) longest=accounts;
+   }else for(const wire of words.keys()){
+    const ready=moveEndpoint.capacity[family+':'+wire] ?? [];
+    const choices=workerChoices(member,accounts,ready);
+    if(choices.length>longest.length) longest=choices;
+   }
+  }
+ }
+ const extra=longest.slice(moveChoices.childElementCount).map(choice=>moveChoice(choice,null,true));
+ moveChoices.append(...extra);
+ const added=[note,...(liveRole ? [] : [movePreview]),
   ...(member?.live || scope.profile_key || entry==='remove' ? [] :
    [moveReset.closest('label'),moveWhenChoice('percent').closest('.move-percent')])].filter(part=>part.hidden);
  const measureRow=added.includes(movePreview);
@@ -4981,7 +5003,12 @@ function fixMoveHeight(){
  const text=movePreviewCount.textContent;
  if(!liveRole) movePreviewCount.textContent='0';
  for(const part of added) part.hidden=false;
+ const instructions=moveHint.parentElement;
+ // A worker hint can also describe the account change for all four roles.
+ if(liveRole && pilotEntry.role.group==='workers') instructions.style.minHeight='calc(11px + 5*1.45em)';
  const height=moveDialog.offsetHeight;
+ instructions.style.minHeight='';
+ for(const row of extra) row.remove();
  for(const part of added) part.hidden=true;
  if(!liveRole) movePreviewCount.textContent=text;
  if(measureRow) movePreviewRows.replaceChildren(...rows);

@@ -2079,6 +2079,7 @@ Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
 **Move** on a role row changes the role default, names each session that restarts and offers the three times.
+The **Move** window reserves space for the longest account list across the available models so **Save** and **Cancel** stay in place.
 The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
 It shows **Pending:** and the reason while a session of the role did not confirm its restart.
 On the pilot registry, a role move changes only test members.

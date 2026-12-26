@@ -7683,6 +7683,66 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_worker_move_keeps_the_buttons_in_place_across_models(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const pick=async words=>{
+  const model=field('[data-pilot-model]');
+  model.value=words;model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await flush();
+ };
+ try{
+  const card=document.querySelector('[data-scheduled-targets]');
+  const targets=JSON.parse(card.dataset.scheduledTargets).filter(([name])=>name!=='codex3');
+  for(const label of ['claude4','claude5','claude6','claude7']){
+   targets.push([label,...targets.find(([name])=>name==='claude1').slice(1)]);
+   claudeCapacity.push({label,left:'50.0%',picked:false});
+  }
+  card.dataset.scheduledTargets=JSON.stringify(targets);
+  previewFields={actual_account:'codex1'};
+  releaseMoveData();await flush();
+  frameElement.style.width='1440px';
+  for(const height of [1000,800]){
+   frameElement.style.height=height+'px';await flush();
+   document.querySelector('[data-pilot-role=impl] [data-move-profile-entry=role]').click();await flush();
+   const measure=count=>{
+    const box=dialog.getBoundingClientRect(), save=field('[data-move-submit]').getBoundingClientRect();
+    const cancel=field('[data-move-cancel]').getBoundingClientRect(), hint=field('[data-move-hint]').getBoundingClientRect();
+    const accounts=field('[data-move-accounts]');
+    const position=[box.height,save.x,save.y,cancel.x,cancel.y].join();
+    if(dialog.querySelectorAll('[name=target]').length!==count) failures.push('Wrong account count.');
+    if(dialog.scrollHeight>dialog.clientHeight || accounts.scrollHeight>accounts.clientHeight) failures.push('Scroll bar.');
+    if(!hint.height || hint.top<box.top || hint.bottom>save.top || save.bottom>box.bottom) failures.push('Hidden hint or Save.');
+    return position;
+   };
+   const start=measure(2);
+   await pick('opus');
+   const claude=measure(7);
+   if(claude!==start) failures.push(height+' px Claude layout '+claude+' differs from '+start);
+   if(field('[data-move-hint]').textContent!=='Choose an account that can run this model.') failures.push('Wrong hint.');
+   field('[name=target][value=claude2]').click();await flush();
+   if(measure(7)!==start) failures.push('The account changes the layout.');
+   const effort=field('[data-pilot-effort]');
+   effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await flush();
+   if(measure(7)!==start) failures.push('The effort changes the layout.');
+   field('[name=when][value=percent]').click();await flush();
+   if(measure(7)!==start) failures.push('The time changes the layout.');
+   await pick('sol');
+   const codex=measure(2);
+   if(codex!==start) failures.push(height+' px Codex layout '+codex+' differs from '+start);
+   field('[data-move-cancel]').click();
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_move_aligns_when_rows_and_selected_backgrounds(self) -> None:
         probe = r"""<script>
 (async()=>{
