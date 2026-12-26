@@ -7668,7 +7668,7 @@ window.fetch=async(path,options)=>{
    check(shown(field('[data-move-when]'))===(start==='now') && shown(note())===(start==='next task'),'Show the start: '+start);
    delayPreview=true;
    await pick(start==='now' ? 'sonnet' : 'opus');
-   check(previews.length===1 && field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
+   check(previews.length===1 && !field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
     shown(note())===(start==='next task'),'Keep the start while a preview loads: '+start);
    delayPreview=false;previews.pop()();await flush();
    check(!field('[data-move-submit]').disabled && shown(field('[data-move-when]'))===(start==='now') &&
