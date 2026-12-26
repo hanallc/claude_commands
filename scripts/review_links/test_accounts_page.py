@@ -9139,6 +9139,14 @@ window.fetch=async(path,options)=>{
    dialog.scrollTop=edge;await flush();
    const windowBox=dialog.getBoundingClientRect(), text=hint.getBoundingClientRect();
    const save=submit.getBoundingClientRect(), close=cancel.getBoundingClientRect();
+   if(edge===0){
+    const footer=field('.move-footer').getBoundingClientRect();
+    const selected=[field('[name=target]:checked'),field('[name=when]:checked')];
+    check(selected.every(input=>{
+     const row=input.closest('.move-choice').getBoundingClientRect();
+     return row.bottom>footer.top && row.top<footer.bottom && footer.left<=row.left && footer.right>=row.right;
+    }),'Cover both edges of the selected account and timing rows behind the footer.');
+   }
    const inside=box=>box.width>0 && box.height>0 && box.top>=windowBox.top && box.bottom<=windowBox.bottom &&
     box.left>=windowBox.left && box.right<=windowBox.right;
    check(windowBox.height===openingHeight && [text,save,close].every(inside) && text.bottom<=Math.min(save.top,close.top),

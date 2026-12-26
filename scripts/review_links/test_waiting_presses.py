@@ -13,9 +13,9 @@ from urllib.parse import urlencode
 from scripts.production import list_records, list_settings, plan_document, staff, the_list
 from scripts.review_links import (
     change_page, for_you, for_you_page, go_ledger, list_page, new_item_dialog, page_frame, review_page, serve, studio_page,
-    waiting_presses,
+    unapplied_saves, waiting_presses,
 )
-from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
+from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture, complete_studio_detail
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.waiting_presses import WaitingPress
 
@@ -483,7 +483,7 @@ class SavedAnswerTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=all")
             records: dict[str, str] = {}
             for action, words in (("edit-title", '["Old","New title"]'), ("edit-description", '["","New description"]'),
-                                  ("bad", "{"), ("tell", "Read it again.")):
+                                  ("bad", "{"), ("tell", "Read it again."), ("retry-words", "")):
                 body = urlencode({"keeper": MORTY.id, "id": item.id, "action": "edit-title" if action == "bad" else action,
                                   "words": words})
                 records["console-refused:" + action] = json.dumps({
@@ -494,6 +494,9 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_review_check(f"await openRow(row({item.number}));")
             self.studio_wait("['edit-title','edit-description','tell'].every(action=>"
                              + "document.body.innerText.includes('Cannot save '+action))")
+            text = str(self.studio_evaluate("document.body.innerText"))
+            for action in ("tell", "retry-words"):
+                self.assertEqual(text.count("Cannot save " + action), 1, action)
             self.assertEqual(self.studio_evaluate("""[...document.querySelectorAll('input,textarea')]
  .filter(box=>box.getClientRects().length).map(box=>box.value).filter(value=>value.startsWith('New ') || value==='Read it again.').sort()"""),
                              ["New description", "New title", "Read it again."])
@@ -874,10 +877,94 @@ window.setTimeout=(run,ms,...args)=>setPageTimer(run,ms===5000 ? 0 : ms,...args)
  await paint();
 """.replace("PATH", json.dumps(path)).replace("FIELDS", json.dumps(fields)))
                 self.reload_studio()
-                self.studio_review_check(f"await openRow(row({item.number}));")
-                self.studio_wait("document.body.innerText.includes('The item changed.')")
-                self.request_studio_refresh()
-                self.studio_wait("document.body.innerText.split('The item changed.').length===2")
+                self.studio_review_check(f"""
+ const item=row({item.number}),reason='The item changed.';
+ const checkClosed={json.dumps(fields.get("action") == "retry-words")};
+ const above=document.querySelector('[data-hidden-action-status]');
+ const onceAbove=()=>!above.hidden && above.innerText.split(reason).length===2;
+ if(checkClosed) check(onceAbove(),'Show the reason once above the rows before opening.');
+ const detail=await openRow(item);
+ const lines='[data-feedback-form],[data-send-status],.go-failure';
+ await until(()=>[...detail.querySelectorAll(lines)].some(line=>line.checkVisibility() && line.innerText.includes(reason)));
+ check(document.body.innerText.split(reason).length===2,'Show the reason only once when the item opens.');
+ if(checkClosed){{
+  item.querySelector('.list-toggle').click();
+  check(onceAbove(),'Show the reason once above the rows after closing.');
+ }}
+""")
+
+    def test_a_failed_read_of_the_current_detail_restores_the_refusal_above_the_rows(self) -> None:
+        item = self.add("Check the change")
+        page = self.root / "cached.html"
+        _ = page.write_bytes(self.render_card_fixture(self.root / "reviews", include_counts=False))
+        record = {"path": studio_page.PAGE_PATH,
+                  "body": urlencode({"keeper": MORTY.id, "id": item.id, "action": "retry-words"}),
+                  "reply": {"status": 400, "body": json.dumps({"reason": "Retry refused."})}}
+        self.chrome().navigate(page.as_uri() + "#show=all")
+        _ = self.studio_evaluate(f"localStorage.setItem('console-refused:retry',JSON.stringify({json.dumps(record)}))")
+        self.reload_studio()
+        self.studio_review_check(f"""
+ const item=row({item.number}),read=window.fetch,current=Promise.withResolvers();
+ const above=document.querySelector('[data-hidden-action-status]'),reason='Retry refused.';
+ recordDetails(item).firstElementChild.dataset.oldDetail='cached';
+ window.fetch=(url,options)=>new URL(url,location.href).searchParams.has('detail') ? current.promise : read(url,options);
+ item.querySelector('.list-toggle').click();
+ const detail=recordDetails(item);
+ check(detail.innerText.includes(reason) && above.hidden,'Show the reason in the cached detail.');
+ current.resolve(new Response(null,{{status:404}}));
+ await until(()=>detail.querySelector('[data-list-loading]')?.innerText.includes('The item is unavailable.'));
+ check(above.checkVisibility() && above.innerText.includes(reason),'Restore the reason after the failed read.');
+""")
+
+    def test_a_refusal_stays_above_the_rows_until_the_question_card_loads(self) -> None:
+        item = self.studio_team_question()
+        exchange, = the_list.displayed_exchanges(item)
+        record = {"path": review_page.PAGE_PATH,
+                  "body": urlencode({"outcome": "answer", "list_item": f"{MORTY.id}/{item.id}", "row": exchange.source_key}),
+                  "reply": {"status": 400, "body": json.dumps({"reason": "Answer refused."})}}
+        root = self.root / "reviews"
+        page = self.root / "question.html"
+        _ = page.write_bytes(self.render_card_fixture(root, include_counts=False))
+        fields: dict[str, list[str]] = {"keeper": [MORTY.id], "id": [item.id], "words": ["The message was Answer refused."]}
+        _ = unapplied_saves.keep(root, fields, "old", "Tell", "The item changed.", datetime.now(UTC))
+        note = unapplied_saves.note_html(MORTY.id, item.id)
+        card = review_page.build_snapshot(root).body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                                     studio_item=f"{MORTY.id}/{item.id}")
+        self.chrome().navigate(page.as_uri() + "#show=all")
+        for switch in (False, True):
+            with self.subTest(switch=switch):
+                _ = self.studio_evaluate(f"localStorage.setItem('console-refused:answer',JSON.stringify({json.dumps(record)}))")
+                self.reload_studio()
+                self.studio_review_check(f"""
+ const read=window.fetch,release=Promise.withResolvers(),requested=Promise.withResolvers();
+ window.fetch=(url,options)=>{{
+  const target=new URL(url,location.href);
+  if(target.pathname==={json.dumps(list_page.STUDIO_CARD_PATH)} &&
+     target.searchParams.get('body')==={json.dumps(exchange.source_key)}){{
+   requested.resolve();
+   return release.promise;
+  }}
+  return read(url,options);
+ }};
+ const detail=await openRow(row({item.number}));
+ await requested.promise;
+ const reason='Answer refused.',once=()=>document.body.innerText.split(reason).length===2;
+ const above=document.querySelector('[data-hidden-action-status]');
+ check(above.checkVisibility() && above.innerText.includes(reason) && once(),'Show the reason once while the question loads.');
+ detail.insertAdjacentHTML('beforeend',{json.dumps(note)});
+ await paint();
+ check(detail.querySelector('.unapplied-save')?.innerText.includes(reason),'Show the earlier words in the note.');
+ check(above.checkVisibility() && above.innerText.includes(reason),'Keep the refusal above the rows despite the quote.');
+ detail.querySelector('.unapplied-save').remove();
+ const switchView={json.dumps(switch)};
+ if(switchView) document.querySelector('[data-studio-view-button="org-chart"]').click();
+ release.resolve(new Response({json.dumps(complete_studio_detail(card.decode()))}));
+ await until(()=>detail.querySelector('[data-studio-question-card] [data-review-form]'));
+ if(switchView) document.querySelector('[data-studio-view-button="list"]').click();
+ const line=detail.querySelector('[data-studio-question-card] [data-send-status]');
+ check(line.checkVisibility() && line.innerText.includes(reason) && once(),'Show the reason once in the question.');
+ if(!switchView) row({item.number}).querySelector('.list-toggle').click();
+""")
 
     def test_an_item_with_no_composer_says_that_a_change_is_not_saved(self) -> None:
         for kind in (list_records.ItemType.BUG, list_records.ItemType.TASK):
