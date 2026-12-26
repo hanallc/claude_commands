@@ -277,6 +277,7 @@ def _holder_lines(root: Path, files: Sequence[str]) -> list[str]:
 
 def main() -> int:
     import argparse
+    import signal
     import sys
 
     from scripts.lib import git_files
@@ -297,6 +298,8 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
+    # A reader such as head can close the output early. This ends the command without an error text.
+    _ = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     # A file name can have bytes that are not UTF-8.
     print("\n".join(lines or ["No other work holds these files."]).encode(errors="backslashreplace").decode())
     return 0
