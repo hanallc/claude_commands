@@ -526,6 +526,14 @@ SCRIPT = r'''window.saveOutbox || (() => {
   view.addEventListener('pagehide',release,{once:true});
   return receive;
  }
+ function editMatches(id,words){
+  const record=read(refusedPrefix+id);
+  if(!record || record===unavailable) return false;
+  try{
+   const pair=JSON.parse(new URLSearchParams(record.body).get('words'));
+   return Array.isArray(pair) && pair.length===2 && pair[1]===words;
+  }catch{return false;}
+ }
  function updateEdit(id,words){
   if(!id) return;
   const key=refusedPrefix+id,record=read(key);
@@ -759,7 +767,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,readHere,refusals,handlesRefusal,refusalShown,updateEdit,
+ window.saveOutbox={start,send,readHere,refusals,handlesRefusal,refusalShown,editMatches,updateEdit,
   wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id) || storedRefusal(id)),
   resume,takeRefusals,active,lastPress,waiting,unanswered,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});

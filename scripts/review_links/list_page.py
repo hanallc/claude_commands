@@ -9491,7 +9491,8 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  tagSaves.set(key,queue);
  queue.edits.push(edit);
  queue.latest=edit;
- if(tagErrors.delete(key)) tableView.showHiddenActionResults();
+ const addsTag=action==='add-tag' && !undo;
+ if((addsTag || tagErrors.get(key)?.action!=='add-tag') && tagErrors.delete(key)) tableView.showHiddenActionResults();
  startListSave();
  const hadFocus=rowHasFocus(key);
  syncTagEditors(key);
@@ -9563,7 +9564,7 @@ async function saveListTag(key,edit,draft,undo,answer){
   }
  }
  if(!saved){
-  if(tagSaves.get(key).latest===edit) tagErrors.set(key,{message});
+  if(tagSaves.get(key).latest===edit) tagErrors.set(key,{action,message});
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
  }
@@ -10697,7 +10698,7 @@ function showRefusal(press,{path,body},reason){
   const newer=tagDrafts.get(key)?.text;
   if(!newer) tagDrafts.set(key,{text:press.tag});
   const message=reason+' You wrote: “'+press.tag+'”';
-  tagErrors.set(key,{message:newer && newer!==press.tag ? message : reason,
+  tagErrors.set(key,{action:press.value,message:newer && newer!==press.tag ? message : reason,
    hiddenMessage:'Item '+key.split('/L').at(-1)+': '+message});
   syncTagEditors(key);
   tableView.showHiddenActionResults();
@@ -16614,6 +16615,10 @@ function discardShownEdits(item){
  if(!item || item.dataset.state!=='Closed' && !closedKeys.has(item.dataset.key)) return false;
  const key=item.dataset.key,message=closedEditMessage(key),status=actionNoticeStatus(item);
  if(!message || status?.textContent!==message || !status.getClientRects().length) return false;
+ // Another window can change either draft while this status line stays open.
+ for(const edit of [failedTitles.get(key),failedDescriptions.get(key)]){
+  if(edit?.id && !saveOutbox.editMatches(edit.id,edit.draft)) return false;
+ }
  discardEdit(failedTitles,key);
  discardEdit(failedDescriptions,key);
  for(const copy of studioCopies(key)){

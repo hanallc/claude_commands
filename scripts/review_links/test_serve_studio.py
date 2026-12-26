@@ -1891,7 +1891,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
 const submit=fetch.bind(window);
 const heldFetch=(url,options)=>window.fetch(url,options);
 heldFetch.newId=()=>'a'.repeat(24);
-const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply:()=>{}};
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply(){},clearActionNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1903,7 +1903,7 @@ tagSaves.set(key,{edits:[edit],latest:edit});
 window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status:202});
 (async()=>{
  await saveListTag(key,edit,{},false);
- const reason=tagErrors.get(key);
+ const reason=tagErrors.get(key).message;
  tagErrors.clear();
  let reads=0;
  window.fetch=async(url,options)=>{
@@ -1924,7 +1924,8 @@ const submit=fetch.bind(window);
 const heldFetch=(url,options)=>window.fetch(url,options);
 const row=document.createElement('div');
 let drawing=false;
-const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},apply:()=>{}};
+const activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>{drawing=true;draw();drawing=false;},
+ apply(){},clearActionNotice(){},showHiddenActionResults(){}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1950,13 +1951,13 @@ window.fetch=(url,options)=>{
  const saved=await newer;
  replies.read.resolve(Response.json({tags:[]}));
  await older;
- const late=[tagErrors.get(key) ?? '',row.dataset.tags];
+ const late=[tagErrors.get(key)?.message ?? '',row.dataset.tags];
  replies.red=Promise.withResolvers();
  replies.red.resolve(Response.json({reason:'The red tag is refused.'},{status:409}));
  replies.read=Promise.withResolvers();
  replies.read.resolve(Response.json({tags:['blue']}));
  await queueTagSave(key,'add-tag','red');
- const refused=tagErrors.get(key) ?? '';
+ const refused=tagErrors.get(key)?.message ?? '';
  for(const tag of ['red','blue']) replies[tag]=Promise.withResolvers();
  const slow=queueTagSave(key,'add-tag','red'), quick=queueTagSave(key,'add-tag','blue');
  replies.blue.resolve(Response.json({tags:['blue']}));

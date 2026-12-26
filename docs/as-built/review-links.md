@@ -839,7 +839,9 @@ A Studio frame that shows only an item reads the refusal when that item opens.
 If a picture row is absent, the List shows the reason for the refused deletion.
 If the sender closes before it gets the reply, the open List reads the refusal.
 When the page returns words to a draft, it removes the refusal.
-A later reload keeps the words with their reason. An edit or a new press ends the reason.
+If the page is open when the refusal arrives, a reload keeps the words but loses the reason.
+Words that came back after a reload keep their reason through each later reload. An edit or a new press ends it.
+A refused tag stays in its field only until the next reload.
 After a reload, a newer repair draft keeps both texts if it lacks the submitted words.
 If the server refuses a repair while the page stays open, a different draft keeps only the newer words.
 A failed Undo of a title shows the reason without creating a draft.
@@ -852,6 +854,7 @@ A refused tag goes back to the tag field with its reason, also after a reload. A
 The editor keeps the exact input when it receives the refusal. Before then, the stored request has the text without outer spaces.
 Each change in the editor updates that draft until nate saves again or cancels the edit.
 A closed item shows the reason and the draft on its status line. When the user closes that open item, the page discards the refused text.
+If a different window changed the refused text, it stays.
 If the page closes the item, or if the status line did not show the text, the text stays.
 If you open a closed item through Builds, the item can hide the words that the page returned.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.

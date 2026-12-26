@@ -575,6 +575,18 @@ class SavedAnswerTests(ListPageFixture):
 """)
             self.assertIsNone(self.studio_evaluate("localStorage.getItem('console-refused:description')"))
 
+            record["body"] = body
+            _ = self.studio_evaluate(f"localStorage.setItem('console-refused:shared',JSON.stringify({json.dumps(record)}))")
+            self.open_studio_review_fixture(origin, "?show=closed")
+            self.studio_review_check(f"""
+ const item=row({item.number}),detail=await openRow(item);
+ check(detail.innerText.includes('New title'),'The status line must show the earlier title.');
+ saveOutbox.updateEdit('shared','Title from another window');
+ item.querySelector('.list-toggle').click();
+""")
+            self.reload_studio()
+            self.assertIn("Title from another window", str(self.studio_evaluate("document.body.innerText")))
+
     def test_a_save_ends_only_the_matching_refusal_after_reload(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         tagged = self.add("Read the plan")
@@ -626,6 +638,9 @@ class SavedAnswerTests(ListPageFixture):
 
     def test_a_refused_tag_returns_to_its_field_without_replacing_newer_text(self) -> None:
         item = self.add("Read the plan")
+        _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("report"), source="nate")
+        config = self.root / "config" / "review_links.conf"
+        _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
             record = {"path": studio_page.PAGE_PATH,
@@ -639,6 +654,13 @@ class SavedAnswerTests(ListPageFixture):
  const editor=item.querySelector('[data-open-tag-editor]'),input=editor.querySelector('input');
  check(input.value==='layout' && editor.innerText.includes('Tag refused.'),'The tag field lost the refused text or reason.');
  check(!detail.querySelector('[data-feedback-form]').elements.words.value,'The tag reached the message box.');
+ const undo=()=>document.querySelector('[aria-label="Undo removal of report"]');
+ editor.querySelector('[data-value-pill="report"] button').click();
+ await until(undo);
+ check(input.value==='layout' && editor.innerText.includes('Tag refused.'),'Removing another tag cleared the refusal.');
+ undo().click();
+ await until(()=>!undo() && editor.querySelector('[data-value-pill="report"]'));
+ check(input.value==='layout' && editor.innerText.includes('Tag refused.'),'Undo cleared the refusal.');
  input.value='newer';
  input.dispatchEvent(new Event('input',{bubbles:true}));
  localStorage.setItem('console-refused:another',JSON.stringify(RECORD));
