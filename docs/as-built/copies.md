@@ -208,6 +208,7 @@ Ordinary removal keeps the copy for any of these reasons.
 - The checkout has an ignored file that no build or tool makes again.
 - The checkout holds a lint copy that must stay.
 - The `target/` folder contains a file or a Git repository that no build tool makes.
+  The check reads the top folder and one level of `tmp`, `test-runs` and each Cargo profile, as for other build outputs.
 - The HEAD reflog is absent, empty or damaged, or Git cannot read an existing commit.
 - Git cannot report the status, the process scan fails, or a process works in the checkout.
 
