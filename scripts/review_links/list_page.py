@@ -13382,7 +13382,7 @@ function bindFeedbackForm(form,view=tableView){
     data.set('until','');
    }
 '''), r'''   if(action==='schedule') sendDraftWords(schedule.words,true);
-   else if(!workAction && action!=='approve-plan') sendDraftWords(data.get('words'));
+   else if(!workAction''', WorkPreview(" && action!=='approve-plan'"), r''') sendDraftWords(data.get('words'));
    let repair;
    if(rejectsRepair){
     data.set('words',submittedWords);
