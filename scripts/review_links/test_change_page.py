@@ -4041,6 +4041,20 @@ class ChangePageTests(unittest.TestCase):
         self.assertIn(f"no staff record for {showrunner.id}", errors.getvalue())
         self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
 
+    def test_a_server_on_a_list_copy_keeps_the_alert_and_does_not_try_again(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        path = status.closeout_path(self.page, "C1")
+        fields = status.closeout_fields(self.page, "C1")
+        alert: change_page.PendingDeliveryAlert = {
+            "recipient": showrunners.owner_for("page-owner").id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}
+        fields["pending_alerts"] = [alert]
+        status.write_closeout(path, fields)
+        with patch.object(change_page, "send_message") as send, patch.object(session_send, "on_record_copy", return_value=True):
+            status.send_pending_alerts(path)
+        send.assert_not_called()
+        self.assertFalse(status.has_deferred_alerts())
+        self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
+
     def test_question_with_no_staff_row_keeps_the_main_refusal(self) -> None:
         with (staff.supplied_snapshot(staff.StaffSnapshot(())),
               patch.object(change_page, "console_words_outcome") as send):
