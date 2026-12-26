@@ -1907,7 +1907,7 @@ window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status
  tagErrors.clear();
  let reads=0;
  window.fetch=async(url,options)=>{
-  if(options.method==='POST') return Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
+  if(options.method==='POST') return Response.json({state:'saved',answer:'',delivery_pending:false,detail_unavailable:true});
   if(new URL(url,location.href).searchParams.get('item-state')==='L1') reads++;
   return Response.json({tags:['red']});
  };
