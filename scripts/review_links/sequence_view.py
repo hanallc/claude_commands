@@ -698,7 +698,7 @@ function closeSequencePicker(detail){
  const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
  const input=add.querySelector('[data-link-add-input]');
  // A copy for a dialog starts with an empty box. Only a live box can keep a row visible.
- if(input.isConnected && input.value.trim()) queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
+ if(input.isConnected) queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
  button.setAttribute('aria-expanded','false');
  add.hidden=true;input.value='';
  hideLinkMatches(add);sequenceError(section,'');
@@ -782,9 +782,7 @@ async function linkListItem(add,picked=null){
 }
 document.addEventListener('input',event=>{
  const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');
- if(!(input instanceof HTMLInputElement)) return;
- showLinkMatches(input);
- if(!input.value.trim()) queueMicrotask(releaseDraftRows);
+ if(input instanceof HTMLInputElement) showLinkMatches(input);
 });
 document.addEventListener('keydown',event=>{
  const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');

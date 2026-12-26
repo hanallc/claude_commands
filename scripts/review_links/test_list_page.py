@@ -5457,14 +5457,36 @@ addEventListener('load',async()=>{
                     self.chrome().navigate("about:blank")
                     self.check_filtered_answer(origin, item, action)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_dialog_answer_keeps_sequence_words_in_the_row(self) -> None:
+    def linked_studio_question(self) -> list_records.ListItem:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         studio = self.studio_team_question()
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         linked = self.add('Check the linked card')
         self.add_after(studio, linked.number)
         _ = the_list.update(MORTY.id, linked.id, {'related_to': (studio.number,)}, source='morty')
+        return studio
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_hidden_sequence_words_do_not_keep_the_answer_dialog_open(self) -> None:
+        _ = self.linked_studio_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(TYPE_IN_FIELD + """
+ window.card=()=>recordDetails(row(1));
+ await openRow(row(1));
+""" + WORDS_IN_ADD_BOX + """
+ row(1).querySelector('.list-toggle').click();
+ row(1).querySelector('[data-wait-answer]').click();
+ const choice=()=>dialog.querySelector('input[name=choice]');
+ await until(choice);
+ choice().click();
+ dialog.querySelector('[value=answer]').click();
+ await until(()=>!dialog.open,new Promise(done=>setTimeout(()=>done('The hidden words kept the answer dialog open.'),5000)));
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_dialog_answer_keeps_sequence_words_in_the_row(self) -> None:
+        studio = self.linked_studio_question()
         with self.studio_review_server() as origin:
             self.check_filtered_answer(origin, studio, 'answer', in_dialog=True)
 
@@ -5511,7 +5533,17 @@ addEventListener('load',async()=>{
  }
  check(recordIsOpen(itemRow()) && !itemRow().hidden && used()?.checkVisibility() && used().value==='#2',
   'The answer must keep the item open and show #2 in the add box.');
- card().querySelector('[data-sequence-add][aria-expanded="true"]').click();
+""")
+        if action == 'answer-question':
+            self.studio_review_check("""
+ used().focus();used().select();document.execCommand('delete');
+ await paint();
+ check(used().checkVisibility() && !used().value,'The empty add box must stay open while nate edits it.');
+ used().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+""")
+        else:
+            self.studio_review_check("""card().querySelector('[data-sequence-add][aria-expanded="true"]').click();""")
+        self.studio_review_check("""
  await paint();
  check(!itemRow()?.getClientRects().length,'The item must leave Questions to me when the add box closes.');
 """)
