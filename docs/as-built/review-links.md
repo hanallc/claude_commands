@@ -3362,6 +3362,8 @@ A refresh restores open Evidence Details by item and log entry.
 Each Details summary has a stable ID based on its item and log entry.
 Each log writer saves a typed event.
 A log line for an action of nate on the Studio names the source `nate via Studio`.
+When an agent files a question, the filing entries use the agent's staff ID as the source.
+The Studio shows the agent's name.
 Old lines keep `nate via List`, and each reader accepts both names.
 The table and log use the same format for staff names, local ETAs, and field values.
 The table, log, and Park response show parking times in the user zone.
