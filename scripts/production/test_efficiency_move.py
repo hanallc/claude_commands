@@ -325,7 +325,7 @@ class EfficiencyMoveTests(ListPageFixture):
             return scans.call_count, sum(call.args[1] == other.id for call in loads.call_args_list)
 
         one, many = read_work(0), read_work(0, 1, 2, 3)
-        self.assertEqual((one, many), ((2, 0), (2, 0)))
+        self.assertEqual((one, many), ((1, 0), (1, 0)))
         found = list(candidates.list_candidates())
         self.assertCountEqual([saved.key for saved in found], map(self.key, range(3)))
         # A scan without the key decodes each row.

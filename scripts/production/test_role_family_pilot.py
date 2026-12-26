@@ -773,6 +773,11 @@ status.accounts.age_limit_seconds=45
             observe_command("codex", argv[argv.index("--") + 1:], shell_environment)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
+        def result_reply(*arguments: str) -> dict[str, object]:
+            if arguments[:2] == ("agent", "get") and not foreground:
+                raise HerdrFailure("no agent", "agent_not_found")
+            return {"agent": {"agent": "claude", "agent_status": "idle", "terminal_id": "pilot-terminal"}}
+
         def prepare(_name: str, directory: str, env: dict[str, str], _removed: frozenset[str]
                     ) -> herdr.PreparedAgentEnvironment:
             return herdr.PreparedAgentEnvironment(Path(directory), env)
@@ -797,8 +802,7 @@ status.accounts.age_limit_seconds=45
             _ = patches.enter_context(patch.object(client, "pane_activity", return_value=herdr.PaneAtShell()))
             _ = patches.enter_context(patch.object(client, "pane_row", return_value=pane_row))
             _ = patches.enter_context(patch.object(client, "run", return_value=""))
-            _ = patches.enter_context(patch.object(client, "result", return_value={"agent": {
-                "agent": "claude", "agent_status": "idle", "terminal_id": "pilot-terminal"}}))
+            _ = patches.enter_context(patch.object(client, "result", side_effect=result_reply))
             _ = patches.enter_context(patch.object(client, "composer", return_value=herdr.ComposerInput("")))
             _ = patches.enter_context(patch.object(client, "start_command", side_effect=start_command))
             _ = patches.enter_context(patch.object(client, "run_in_pane", side_effect=run_in_pane))

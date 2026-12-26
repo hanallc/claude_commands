@@ -274,11 +274,18 @@ class HeldRunLookup:
         row = self._record.by_current_session(session_id)
         folders = [row.run.path] if row is not None and isinstance(row.run, staff.OpenRun) else []
         for folder in folders:
-            if unit_runs.director(folder, record=self._record) != session_id:
+            path = folder / unit_runs.STATE_FILE
+            try:
+                fields = recorder_state.read_state(path)
+            except FileNotFoundError:
                 continue
-            path = runs_dir() / (Path(folder).name + ".jsonl")
-            if path not in self._histories:
+            except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+                return HeldRunUnknown(path, str(error))
+            if unit_runs.director(folder, record=self._record, read=lambda _: fields) != session_id:
+                continue
+            if folder not in self._histories:
                 try:
+                    path = recorder_state.run_events_path(folder)
                     with path.open("rb") as handle:
                         first = _event(handle.readline().decode("utf-8"))
                     if first is None or first.get("event_type") != "run_started":
@@ -286,11 +293,11 @@ class HeldRunLookup:
                     row = self._record.by_member_reference(session_id)
                     if row is None or isinstance(row.worktree, staff.WorktreeUnfilled):
                         raise ValueError(f"{session_id}: the staff worktree is unavailable")
-                    state = UnitState.RUNNING if unit_runs.run_is_open(Path(folder)) else UnitState.RUN_FINISHED
-                    self._histories[path] = HeldRun(path, row.worktree.path, state, Path(folder))
-                except (OSError, UnicodeError, ValueError) as error:
-                    self._histories[path] = HeldRunUnknown(path, str(error))
-            run = self._histories[path]
+                    state = UnitState.RUNNING if unit_runs.run_is_open(folder) else UnitState.RUN_FINISHED
+                    self._histories[folder] = HeldRun(path, row.worktree.path, state, folder)
+                except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+                    self._histories[folder] = HeldRunUnknown(path, str(error))
+            run = self._histories[folder]
             if isinstance(run, HeldRunUnknown) or run.state is UnitState.RUNNING:
                 return run
         return NoUnfinishedRun()

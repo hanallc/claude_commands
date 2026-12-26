@@ -30,7 +30,7 @@ from scripts.whoami import agent_accounts
 from scripts.accounts import accounts, moves, refusal_watch, refusals
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall, write_claude_move_credentials
-from scripts.agents import stop_resume
+from scripts.agents import stop_resume, stop_results
 from scripts.agents.test_restart import showrunner, top_level, unit
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.agents.test_support import write_machine_config
@@ -410,6 +410,45 @@ class AccountMoveTests(ShutdownTestCase):
             "failed: not moved: stop refused", "ok: Claude is up on claude3 in w1:p1 (0.0 s)",
             "worker: Claude is up on claude3 in w1:p1 (0.0 s)"])
         self.assertEqual(error.getvalue(), "accounts: anomaly: missing: no saved session was found\n")
+
+    def test_the_short_reason_of_a_waiting_move_has_no_session_id_and_no_command(self) -> None:
+        command = "agents move held claude2"
+        for outcome, short in (
+                (moves.MoveWaitingForRow("held", "another operation holds this row (pid 4711)", command),
+                 "Another operation uses this session now."),
+                (moves.MoveInProgress("held", "claude2", command), "A move to claude2 already runs."),
+                (stop_results.ResumePending("held", "claude2", "The pane did not start."),
+                 "The session stopped and waits to start on claude2."),
+                (stop_results.WorkerKeptStopped("held", "The worker is paused and stays stopped. Run `agents resume held`", "claude2"),
+                 "The worker is paused and stays stopped."),
+                (accounts.SessionMoveRefused("held", "nothing to move"), "Nothing to move.")):
+            with self.subTest(outcome=type(outcome).__name__):
+                line = accounts.move_result_line(outcome)
+                self.assertTrue(line.startswith("held: "), line)
+                self.assertEqual(line.endswith(f"Run again: {command}"), isinstance(outcome, moves.MoveWaitingForRow | moves.MoveInProgress))
+                self.assertEqual(accounts.move_result_short_reason(outcome), short)
+
+    def test_the_short_reason_is_a_sentence_and_keeps_a_name(self) -> None:
+        for reason, short in (
+                ("session has several live processes", "Session has several live processes."),
+                ("anomaly: the pane is gone", "Anomaly: the pane is gone."),
+                ("codex1 has 0% left this week", "codex1 has 0% left this week."),
+                ("morty: the pane changed", "morty: the pane changed."),
+                ("w1:p1: the terminal changed", "w1:p1: the terminal changed."),
+                ("git push timed out", "git push timed out."),
+                ("accounts: claude2 has no sign-in on this machine; sign in first",
+                 "claude2 has no sign-in on this machine; sign in first."),
+                ("next: cannot read profile moves: timed out", "Cannot read profile moves: timed out."),
+                ("The pane is busy.", "The pane is busy."),
+                ("is the pane open?", "Is the pane open?"),
+                ("the start waits…", "The start waits…"),
+                ("", "")):
+            with self.subTest(reason=reason):
+                refused = accounts.SessionMoveRefused("held", reason)
+                self.assertEqual(accounts.move_result_short_reason(refused), short)
+                self.assertEqual(accounts.move_reason_sentence(reason), short)
+                self.assertEqual(accounts.move_reason_sentence(short), short)
+                self.assertEqual(accounts.move_result_line(refused), f"held: not moved: {reason}")
 
     def test_group_preview_and_empty_selection_do_not_move(self) -> None:
         with patch("scripts.accounts.accounts._read_local_role_sessions", return_value=self.role_sessions()):
