@@ -1895,25 +1895,25 @@ def _number(row_text: str) -> int:
     return int(found.group(1)) if found else 0
 
 
-def _merged_day(row: dict[str, str], *, sources: list[Path] | None = None) -> datetime | None:
-    """The day the row's Merged cell starts with: the row's age."""
+def _row_day(row: dict[str, str], *, sources: list[Path] | None = None) -> datetime | None:
+    """The day the row's Merged cell starts with, or the day of its verdict: the row's age."""
     merged = row.get("Merged", "")
-    if merged in ("", NOT_YET, "—"):
-        return None
     try:
         return datetime.fromisoformat(merged.split(" ", 1)[0])
     except ValueError:
-        if sources is not None:
+        with suppress(ValueError):
+            return datetime.fromisoformat(row.get("Date", ""))
+        if sources is not None and merged not in ("", NOT_YET, "—"):
             raise
         return None
 
 
 def row_entries(rows: list[dict[str, str]], *, sources: list[Path] | None = None) -> list[urgency.Entry[dict[str, str]]]:
-    """The rows as urgency.py entries, by C number: each with its level, merge day and prerequisite."""
+    """The rows as urgency.py entries, by C number: each with its level, day and prerequisite."""
     entries: list[urgency.Entry[dict[str, str]]] = []
     for row in sorted(rows, key=lambda row: _number(row.get("#", ""))):
         level, after = _rank(row)
-        entries.append(urgency.Entry(row.get("#", ""), row, level, _merged_day(row, sources=sources), after=after))
+        entries.append(urgency.Entry(row.get("#", ""), row, level, _row_day(row, sources=sources), after=after))
     return entries
 
 
