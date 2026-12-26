@@ -600,10 +600,10 @@ ENTRIES = (
         ActionTemplate("Ask a session on {machine} to repair cargo-courier, the program that sends messages between agents."),
         "{holder}, the agent that repairs such faults, did not get the fault report for 15 minutes. No agent works on it. "
         + "Messages between agents can be late until the repair.\n\nGive the session this report: \"{alert}\"",
-        (PushExample("repair", {"machine": "natedev", "holder": "sdlc",
+        (PushExample("repair", {"machine": "natedev", "holder": SAMPLE_AGENT,
             "alert": "The wake of mailbox staff-96b016bf-87cf-4a19-af7a-77425852c2e2 failed 4 times. A repair request is open. Last error: "
                      + "the staff record cannot be read"}),
-         PushExample("restore", {"machine": "natedev", "holder": "sdlc",
+         PushExample("restore", {"machine": "natedev", "holder": SAMPLE_AGENT,
             "alert": "The restore of the wakes failed again. Last error: no timer program is available"})),
         purpose="The agent that reads the alerts of the message program does not get one for 15 minutes."),
     # GPU watch examples use the Xid codes in the user's 2026-10-30 alert request.
