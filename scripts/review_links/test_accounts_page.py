@@ -7579,7 +7579,8 @@ window.fetch=async(path,options)=>{
    field('[name=target][value=claude3]').checked,'Offer the accounts of the selected program only.');
   check([...dialog.querySelectorAll('[name=when]')].every(input=>input.getClientRects().length && !input.disabled),
    'Offer the three times.');
-  check(hint()==='There are no changes to save.' && field('[data-move-preview]').hidden && !requests.length,
+  check(hint()==='There are no changes to save.' && !field('[data-move-preview]').hidden &&
+   count()==='0 sessions restart' && !field('[data-move-preview-rows]').childElementCount && !requests.length,
    'An unchanged role asks for no preview.');
   field('[data-move-submit]').click();await flush();
   check(!dialog.open && !requests.length,'Save closes an unchanged window with no request.');

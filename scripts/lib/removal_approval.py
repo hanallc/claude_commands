@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import Enum
+from enum import Enum, StrEnum
 import hashlib
 from importlib import import_module
 import json
@@ -41,6 +41,10 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 INITIAL_UID_MAP = ["0", "0", "4294967295"]
 
 
+class SweepCause(StrEnum):
+    UNUSED_PICTURE = "unused change picture"
+
+
 class RemovalKind(Enum):
     BUILD_OUTPUT = "build-output"
     IDLE_WORKTREE_OUTPUT = "idle-worktree-output"
@@ -50,6 +54,7 @@ class RemovalKind(Enum):
     FINISHED_WORKTREE_EQUAL = "finished-worktree-equal"
     IDLE_COPY = "idle-copy"
     SESSION = "session"
+    UNUSED_PICTURE = "unused-picture"
     OLD_UNIT = "old-unit"
     MAC = "mac"
     OUTSIDE = "outside"
@@ -77,6 +82,7 @@ KIND_WORDS = {
         + "the checkout, the build folder, the local branch and the branch on origin",
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",
+    RemovalKind.UNUSED_PICTURE: "unused pictures of changes",
     RemovalKind.OLD_UNIT: "old build parts",
     RemovalKind.MAC: "the Mac",
     RemovalKind.OUTSIDE: "folders outside the model",

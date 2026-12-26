@@ -120,6 +120,8 @@ class MoveSaveTests(unittest.TestCase):
         page = pages.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True)
         for old, new in (("'producer-1'", "'staff-morty'"), ("'worker-1'", "'staff-impl'"),
                          ("'claude:fable':[{label:'claude2',left:'60.0%',fable:'68.0%',picked:true}]", "'claude:fable':claudeCapacity"),
+                         ("'codex:sol:high','codex:astra:xhigh'];",
+                          "'codex:sol:low','codex:sol:high','codex:sol:persistent','codex:astra:xhigh'];"),
                          # The page fixture answers all reads. A preview goes to the real server code.
                          (" if(request.action==='preview'){\n",
                           " if(request.action==='preview') return realFetch(path,options);\n if(false){\n"),
@@ -261,6 +263,58 @@ class MoveSaveTests(unittest.TestCase):
             self.assertEqual((window.text(DIALOG + "[data-move-preview-count]"), window.text(DIALOG + "[data-move-preview-rows]")),
                              ("1 session restarts", "morty"))
             self.assertTrue(window.save_is_active())
+
+    def test_the_window_keeps_its_height_during_a_change(self) -> None:
+        window_box = f"document.querySelector({json.dumps(DIALOG.strip())}).getBoundingClientRect()"
+        with self.move_window() as window:
+            preview = f"document.querySelector({json.dumps(DIALOG + '[data-move-preview]')})"
+
+            def places() -> tuple[int, int, float, float]:
+                save = f"document.querySelector({json.dumps(SAVE)}).getBoundingClientRect().top"
+                hint = f"document.querySelector({json.dumps(DIALOG + '[data-move-hint]')}).getBoundingClientRect().top"
+                return (round(cast(float, window.read(window_box + ".height"))), round(cast(float, window.read(save))),
+                        cast(float, window.read(preview + ".getBoundingClientRect().top")), cast(float, window.read(hint)))
+
+            for role, model in (("producer", "fable"), ("impl", "astra")):
+                with self.subTest(role=role):
+                    window.server.release.clear()
+                    window.browser.refresh(window.address)
+                    window.open(f"[data-pilot-role={role}] [data-move-profile-entry=role]")
+                    self.assertTrue(window.read(preview + ".getClientRects().length"))
+                    self.assertEqual(window.text(DIALOG + "[data-move-preview-count]"), "0 sessions restart")
+                    opened = places()
+                    window.click(DIALOG + "[data-pilot-model]")
+                    self.assertEqual(places(), opened, "The list of models covers the window and does not push it.")
+                    window.model(model)
+                    self.assertEqual(window.text(DIALOG + "[data-move-preview-count]"), "")
+                    self.assertEqual(places(), opened, "The window waits at the same height.")
+                    window.server.release.set()
+                    self.assertTrue(window.wait(f"document.querySelector({json.dumps(DIALOG + '[data-move-hint]')}).textContent"))
+                    self.assertEqual(places(), opened, "The names of the sessions use the room of the window.")
+
+                    if role == "producer":
+                        self.assertEqual(window.text(DIALOG + "[data-move-preview-rows]"), "morty")
+                        window.server.release.clear()
+                        with patch.object(accounts, "preview_move", side_effect=ValueError("The account is not ready.")):
+                            window.account("claude1")
+                            self.assertEqual(window.text(DIALOG + "[data-move-preview-count]"), "1 session restarts")
+                            self.assertEqual(window.text(DIALOG + "[data-move-preview-rows]"), "morty")
+                            window.server.release.set()
+                            error = f"document.querySelector({json.dumps(DIALOG + '[data-move-error]')})"
+                            self.assertTrue(window.wait(f"!{error}.hidden"))
+                            self.assertEqual(window.text(DIALOG + "[data-move-error]"), "The account is not ready.")
+                        self.assertTrue(window.read(preview + ".getClientRects().length"))
+                        self.assertEqual(window.text(DIALOG + "[data-move-preview-count]"), "")
+                        self.assertEqual(window.text(DIALOG + "[data-move-preview-rows]"), "")
+
+    def test_a_model_without_the_selected_effort_selects_high(self) -> None:
+        with self.move_window() as window:
+            window.open("[data-pilot-role=producer] [data-move-profile-entry=role]")
+            window.effort("medium")
+            window.model("sol")
+            efforts = f"document.querySelector({json.dumps(DIALOG + '[data-pilot-effort]')})"
+            self.assertEqual(window.read(f"[...{efforts}.options].map(option=>option.value)"), ["low", "high", "persistent"])
+            self.assertEqual(window.read(efforts + ".value"), "high")
 
     def test_a_preview_without_an_answer_ends_with_a_reason(self) -> None:
         entry = "[data-pilot-role=producer] [data-move-profile-entry=role]"

@@ -81,7 +81,7 @@ After a transfer:
 
 - A duty can move to a transferred member. No check stops this move. The notices of that duty that only `send.py` delivers then go to the other holder of `MESSAGE_OWNER_NOTICES` or `UNROUTED_ALERTS`.
 - The account move of a transferred Codex member can stop, because `send.py` refuses to save the inputs of the old session in the old mailbox.
-- After `mailbox_transfer.py rollback`, the mail in cargo-courier stays there, except mail that `--take-mail` already took. cargo-courier delivers it when the member is active and the route is on. No command lists it. The rollback prints the folders with the waiting messages. It also prints the `wake` commands, which start only the work that is due.
+- After `mailbox_transfer.py rollback`, the mail in cargo-courier stays there, except mail that `--take-mail` already took. cargo-courier delivers it when the member is active and the route is on. No command lists it. The rollback prints the folders with the messages that have no confirmed delivery. Failed messages and messages with an uncertain delivery also stay there. It also prints the `wake` commands, which start only the work that is due.
   While a message waits there, the member gets the wakes, the restore and the notices of a member of cargo-courier. `staff-accessors.md` gives the rule.
   Mail in `session-<conversation id>` or `codex-<conversation id>` counts only while that is the current conversation of the member. If the member starts a new conversation after the rollback, the mail in the mailbox of the former conversation counts no more, and nothing starts its delivery. Mail in `staff-<id>` is not affected.
 - If cargo-courier does not work, `mailbox_transfer.py rollback MEMBER --take-mail` brings its mail back. See "The way back from a cargo-courier that does not work".
@@ -243,8 +243,45 @@ If there is no next reader, `send.py` writes the message to `undelivered-message
 
 If the program is absent and each reader is transferred, a row waits in the outbox until the program is back. `send.py` also writes the message to `undelivered-messages` and prints one line.
 The notice about the absent program itself follows the same rules. It goes first to a duty holder whose mailbox stays with `send.py`.
-If the holder of `MESSAGE_OWNER_NOTICES` is transferred, the holder of `UNROUTED_ALERTS` gets it. If both are transferred, the notice waits in the outbox and arrives when the program is back. Until then, only the log line and the file in `undelivered-messages` show the fault.
+If the holder of `MESSAGE_OWNER_NOTICES` is transferred, the holder of `UNROUTED_ALERTS` gets it. If both are transferred, the notice waits in the outbox and arrives when the program is back. Until then, the log line, the file in `undelivered-messages` and the push to nate show the fault.
 Thus one of the two duties must stay with a member whose mailbox stays with `send.py`. `mailbox_transfer.py start` refuses to transfer the last such member. A change of the duties has no such check.
+
+`courier_alarm.py` sends one push to the phone of nate when `cargo-courier` does not start. The push needs these two conditions:
+
+- The first failed start is 10 minutes old (`courier_index.DUE_NOTICE_SECONDS`), and no send of `send.py` started the program after it.
+- The oldest row in the outboxes of this machine is 10 minutes old.
+
+Each failed try of a saved message checks the conditions, so no timer is necessary. A new send does not check them, because its message is not on the disk yet and its caller can have a short time limit.
+The push names the cause, the number of rows and the command that shows them. The number includes the notices that wait.
+The file `courier-fault` in the state folder of `send.py` has the time of the first failed start. The next start of the program removes it, also if the program refuses the message. The file `courier-fault.told` has the time of the fault that nate knows.
+Thus one fault gives one push, and a new fault after a good start gives a new push. If the push fails, the next failed start sends it again. A stop between the push and the save of `courier-fault.told` can give a second push.
+If a queue row lacks a text value for `time`, `read_queue` skips it. The row stays on disk.
+If the alert check cannot read a time or prepare the phone text, `send.py` prints one error line.
+The release worker continues with the other messages.
+Alert 83, **cargo-courier stopped**, on the Alerts page controls this push.
+
+`cargo-courier` and `courier_unread.py` read the alert duty from `courier.alert.duty` in `config/send.conf`.
+The default is `message-owner-notices`. For an unknown duty, `courier_unread.py` prints one error line and exits with code 1.
+`cargo-courier` saves each alert in the `pending/` folder of the duty holder's mailbox, `staff-<id>`.
+Only a holder with a mailbox in `cargo-courier` can receive an alert. An alert without a file gives no push.
+
+`courier_unread.py` sends nate a push when an urgent message with the identity reason `service_notice` waits for 15 minutes.
+The file `courier-unread.told` in the state folder of `send.py` lists the IDs of the late alerts that nate knows.
+At each tick, `notifier.sh` starts the check only if one of these conditions applies.
+
+- A late urgent service notice in a staff mailbox has an ID outside the list.
+- An ID on the list has no file in any pending folder.
+
+The check removes old IDs even when it sends no push.
+While a known alert still waits for delivery, the check adds new late alerts to the list without another push.
+An uncertain delivery or a rejection without a retry does not prevent a push for a new late alert.
+The check reads the claims again for each new alert because a late refusal can permit another try.
+If a claim in the mailbox has damage, the check permits another push for a new late alert.
+
+Alert 84, **cargo-courier alert not read**, on the Alerts page controls this push.
+If the push fails or alert 84 is off, the next tick starts the check again.
+Each tick can also start the check if the duty has no valid holder or the new file belongs to another holder.
+The same rule applies if `send.py` took the mailbox or the file matches the text check but contains invalid data.
 
 A `SENT` result of a notice proves that its reader received it. A saved run result can then leave its queue.
 A `KEPT` result gives no such proof. The saved result stays in its queue, without more tries.

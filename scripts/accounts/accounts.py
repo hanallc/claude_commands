@@ -4889,7 +4889,8 @@ class PaneMoves(Protocol):
     def select_workers(self, rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> WorkerMoveSelection: ...
 
     def move_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                    why: str, run: Path, *, operation: str = "", restart: bool = False) -> SessionMoveOutcome: ...
+                    why: str, run: Path, *, operation: str = "", restart: bool = False,
+                    intent: moves.ExplicitMoveTarget = moves.ExplicitMoveTarget.REQUESTED_ACCOUNT) -> SessionMoveOutcome: ...
 
     def run_for_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> Path: ...
 
@@ -5182,7 +5183,7 @@ def restart_workers(restart: Mapping[staff.StaffId, str], target: str, *, why: s
     def move(row: staff.StaffRow) -> SessionMoveOutcome:
         try:
             return _move_worker_row(pane_moves, row, record, target, why, cause="by hand", user_command=True,
-                                    restart=restart[row.id])
+                                    restart=restart[row.id], intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT)
         except Exception as error:
             return SessionMoveRefused(row.id, " ".join(str(error).splitlines()) or type(error).__name__)
 
@@ -5309,7 +5310,8 @@ def workers_to_restart(record: staff.StaffSnapshot, target: str, restart: frozen
 
 def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.StaffSnapshot,
                      target: str, why: str, *, cause: moves.MoveCause, user_command: bool,
-                     restart: str = "") -> SessionMoveOutcome:
+                     restart: str = "", intent: moves.ExplicitMoveTarget = moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
+                     ) -> SessionMoveOutcome:
     from scripts.production import staff
 
     try:
@@ -5331,7 +5333,7 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
                 return result
             return SessionMoveRefused(row.current_session, result.reason)
         run = pane_moves.run_for_worker(row, record)
-        return pane_moves.move_worker(row, record, target, why, run, operation=restart, restart=bool(restart))
+        return pane_moves.move_worker(row, record, target, why, run, operation=restart, restart=bool(restart), intent=intent)
     except (OSError, ValueError, AccountsError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
         return SessionMoveRefused(row.id, str(error).replace("\n", " "))
 
@@ -5596,7 +5598,8 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                                 return destination_label, SessionMoveRefused(
                                     row.id, block.reason, failure_kind=moves.MoveFailureKind.NO_USAGE)
                         return destination_label, _move_worker_row(
-                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command)
+                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command,
+                            intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT)
                 except Exception as error:
                     return destination_label, raised_worker_move(row.id, error)
 
@@ -7904,9 +7907,14 @@ class NamedSession:
     in_code_mode: bool = False
 
 
-MODEL_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+MODEL_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 MODEL_ROLES = ("producers", "showrunners", "units", "workers")
 DOCUMENT_ROLES = ("designer", "reviewer")
+
+
+def effort_rank(effort: str) -> int:
+    """Place an effort from least to most, with an unknown effort at the end."""
+    return MODEL_EFFORTS.index(effort) if effort in MODEL_EFFORTS else len(MODEL_EFFORTS)
 
 
 @dataclass(frozen=True)
@@ -8972,9 +8980,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
         return isinstance(model, ObservedSessionModel) == reverse, model_name(model)
 
     def effort_order(model: SessionModel) -> int:
-        if isinstance(model, ObservedSessionModel) and model.effort in MODEL_EFFORTS:
-            return MODEL_EFFORTS.index(model.effort)
-        return len(MODEL_EFFORTS)
+        return effort_rank(model.effort if isinstance(model, ObservedSessionModel) else "")
 
     def count_cells(counts: Counter[str]) -> dict[str, list[BoardSpan]]:
         values = {key: counts[key] for key in model_roles}

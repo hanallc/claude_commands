@@ -180,7 +180,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicati
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
 from scripts.notify.push_catalog import NEEDS_GO_ASK, NEEDS_GO_TEXT
-from scripts.message import courier_move, courier_send, mailbox_guard, review_hold, send_budget, session_send
+from scripts.message import courier_alarm, courier_move, courier_send, mailbox_guard, review_hold, send_budget, session_send
 from scripts.message.review_hold import (
     log_release_wait as log_release_wait, machine as machine, now as now, report_release_error as report_release_error,
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
@@ -16347,7 +16347,7 @@ def _ask_for_proof(options: Options, message: Message, attempt: CourierAttempt) 
     try:
         answer = _ask_courier(options, message, attempt.claim, status=True)
     except (OSError, conf.Unusable) as error:
-        return _courier_not_started(message, attempt, error, repeated=True, sent_again=False)
+        return _courier_not_started(options, message, attempt, error, repeated=True, sent_again=False)
     if answer.outcome in ("sent", "kept", "failed"):
         return _settle_courier(message, attempt, answer)
     return CourierUnproved("pending", f"{answer.detail}. The arrival of the earlier message is unknown",
@@ -16400,7 +16400,7 @@ def _run_courier(options: Options, message: Message, attempt: CourierAttempt, *,
             status = True
             answer = _ask_courier(options, message, attempt.claim, status=True)
     except (OSError, conf.Unusable) as error:
-        return _courier_not_started(message, attempt, error, repeated=repeated,
+        return _courier_not_started(options, message, attempt, error, repeated=repeated,
                                     sent_again=status and not attempt.claim["urgent"])
     if status and answer.outcome not in ("sent", "kept", "failed") or repeated and answer.outcome == "refused":
         # A refusal or an absent record says nothing about the first copy.
@@ -16432,6 +16432,7 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
         text = handoff["heading"] + message.text + (f" {LATE_PAUSE_RULE}" if is_pause else "")
         returncode, stdout, stderr = run(command, "" if status else text,
                                          courier_send.time_limit(options.timeout), env=environment)
+        courier_alarm.clear(STATE)
     except UnicodeDecodeError:
         # The program ran, so it can have sent the message.
         return courier_send.CourierAnswer("pending", "cargo-courier printed bytes that are not text",
@@ -16441,7 +16442,14 @@ def _ask_courier(options: Options, message: Message, handoff: courier_send.Couri
     return courier_send.read_answer(returncode, stdout, handoff["id"])
 
 
-def _courier_not_started(message: Message, attempt: CourierAttempt, error: OSError | conf.Unusable, *,
+def _outbox_times() -> list[float]:
+    """The time of each message that waits for cargo-courier on this machine."""
+    outbox = queue_path(staff_queue_key(outbox_identity("")))
+    return [datetime.fromisoformat(entry["time"]).timestamp()
+            for path in outbox.parent.glob(f"{outbox.stem}*{outbox.suffix}") for entry in read_queue(path)]
+
+
+def _courier_not_started(options: Options, message: Message, attempt: CourierAttempt, error: OSError | conf.Unusable, *,
                          repeated: bool, sent_again: bool) -> Result:
     member = attempt.claim["staff_id"]
     # The program is not at fault when the time of the operation ends before its start.
@@ -16464,6 +16472,13 @@ def _courier_not_started(message: Message, attempt: CourierAttempt, error: OSErr
     except (OSError, ValueError, conf.Unusable, staff.StaffRefused, mailbox_guard.MailboxNotOwned) as fault:
         # No fault in the notice changes the result of the send.
         print(f"send.py: no notice about {member}: {fault}", file=sys.stderr)
+    if not options.kept_handoff:
+        # The message is not on the disk yet. The push can take longer than the caller waits.
+        return result
+    try:
+        courier_alarm.report_fault(STATE, now().timestamp(), error, _outbox_times)
+    except (OSError, ValueError, KeyError, TypeError) as fault:
+        print(f"send.py: no alert for nate about cargo-courier: {one_line(str(fault))}", file=sys.stderr)
     return result
 
 

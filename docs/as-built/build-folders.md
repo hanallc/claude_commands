@@ -1054,11 +1054,41 @@ The unused inventory and the removal checks continue to treat the kept copy as i
 
 See [Repository copies](copies.md) for the copy commands and [Worktrees](worktrees.md) for worktree removal.
 
+### Change pictures
+
+A full Linux sweep checks folders under `<review root>/change-images` before it publishes the removal list.
+The folder name must have 12 lower-case hexadecimal digits.
+The folder can hold only regular files. The guard refuses hard links, symbolic links and mounts.
+Each row gives the disk space that the files use.
+
+The sweep lists a folder only after `change_image_unclaimed_days` days and only if none of these sources names it.
+
+- Saved List items
+- Pending and reviewed rows in review lists
+- Commits that are not on `origin/main`
+- Publication plans
+- Review lists that local production documents name
+
+Only the full sweep can remove these folders. Removal needs the proof of three lists and nate's approval for this kind.
+Before the first removal, the sweep reads all sources again without the lock. A damaged List item stops removal here.
+The sweep then takes `image_reference_lock` for one picture at a time.
+It checks all sources for that name again and releases the lock before the next picture.
+The List scan checks for item files and decodes matching items. An empty List stops removal.
+A failed read or a lock timeout keeps all remaining pictures.
+A new reference or a change to the folder keeps that picture.
+List writers can save text without the picture lock.
+Immediately before deletion, the sweep searches the saved List items for the picture name again.
+It then checks the stop request and approval. A stop or lost approval ends the batch.
+After each removal, the sweep records `unused change picture` in the build log.
+It then prints the result before the next removal.
+The record gives the bytes freed and the extent `whole` or `partial`.
+A partial removal, a failed record or a print error gives exit status 1. The sweep continues with the other folders.
+
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
 A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
-The kinds are `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are change pictures, `build-output`, `idle-worktree-output`, `cargo-berth-output`, `finished-worktree`, `finished-worktree-equal`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
@@ -1207,7 +1237,10 @@ The record alone approves nothing. The command and each later removal check use 
 2. The transcript is in the project folder of a producer's worktree. The transcript of a unit, a showrunner or a subagent does not count.
 3. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate. A peer message, a hook text, a pasted block, a script line and a tool result do not count.
 4. The words are a plain yes. The first word is `yes`, `ok`, `okay`, `approve` or `approved`. Each other word is in `removal_yes.OTHER_WORDS`: `for`, `sure`, `to`, `all`, `that's`, `thats`, `it's`, `fine`, `good`, `please`, `delete`, `remove`, `them`, `it`, `go`, `ahead`, `recommended`, `thanks`. Case, dots, commas and brackets do not count. All other text is no yes, also `yes?`, an emoji or the name of a kind. The command prints the words that are not permitted, and the producer asks nate again for a plain yes.
-5. The last text of the producer before the yes shows the list mark of each kind. A text is one text block. The time gives the order, then the place in the file. The time of a prompt from the queue is the time when nate typed it, from its `enqueue` row. With no such row, nate must type the yes again. A text that is empty or only `—` does not count. The text must be after nate's turn before the yes. A command, a pasted block and a prompt with no line in the prompt record are also turns. If a mark is absent, the producer shows the list line of each kind again in one text and asks again.
+5. The last producer text before the yes must show the list mark of each kind. It must follow the previous human turn. Each text block counts as one text. The check ignores empty text and a single `—`. Time sets the order. File order resolves ties between texts.
+   A command, a paste and a prompt outside the prompt record each count as a turn. The check uses `sentAtMs` on each human user row that has this key, even without `promptSource`. The value must be a whole number of Unix milliseconds from zero through the row time.
+   Each delivery consumes the newest unused `enqueue` row with the same words, if one exists. A queued prompt uses that time only when it lacks `sentAtMs`. Commands and pastes without `sentAtMs` keep their row time.
+   All turns with the same delivery time must agree on one valid time of typing. If the time is missing, invalid or ambiguous, the user must type the yes again. If a mark is absent, the producer shows all list lines again in one text and asks again.
 
 A process checks each record one time. It reads only the `transcript_bytes` part, and the whole transcript only if that part does not prove the yes.
 The yes record stops a fault and a wrong record. A program that types into the producer's terminal can forge a yes. Only the root record stops that.

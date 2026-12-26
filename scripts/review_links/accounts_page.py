@@ -3050,13 +3050,23 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
 .move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
-.move-dialog[data-profile-mode] .move-hint{text-wrap:balance}
+.move-dialog[data-profile-mode] .move-hint{min-height:calc(11px + 3*1.45em);text-wrap:balance}
+/* The window keeps the height of its opening. The list of members takes the change of the other parts. */
+.move-dialog[data-profile-mode] form{display:flex;flex-direction:column;height:100%}
+.move-dialog[data-profile-mode] form>*{flex-shrink:0}
+.move-dialog[data-profile-mode] form>[data-move-preview]:not([hidden]){flex-shrink:1;min-height:76px}
+.move-dialog[data-profile-mode] form>[data-move-preview][data-sessions]{
+ --row-height:calc(1lh + 9px);min-height:calc(1lh + 8px + var(--row-height))}
+.move-dialog[data-profile-mode] [data-sessions] .move-preview-rows{
+ height:calc(min(2,var(--sessions)) * var(--row-height));max-height:none;margin-bottom:0}
+[data-move-preview][data-sessions] .move-preview-status{min-height:1lh}
+[data-move-preview][data-sessions]+.move-hint [data-move-hint]{display:block}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){column-gap:5px;white-space:normal}
 .move-dialog[data-profile-mode] [data-move-reset-time]{flex-shrink:0;max-width:55%}
-.move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
+.move-dialog[data-profile-mode] .move-actions{margin-top:auto;position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
-.move-profile-fields{display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
+.move-profile-fields{position:relative;display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
 align-items:start;gap:8px 6px;margin:0 0 14px}
 .move-profile-fields[hidden]{display:none}
 .move-profile-fields label{display:grid;gap:4px;min-width:0}
@@ -3070,8 +3080,8 @@ color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-rad
 .move-model-width{visibility:hidden;overflow:hidden;white-space:nowrap;padding-inline:25px 8px}
 .move-model-input input{width:0;min-width:100%;padding-inline-start:24px}
 .move-model-input svg{width:13px;height:13px;align-self:center;margin-inline-start:7px;color:var(--ink-2);pointer-events:none}
-.move-model-options{grid-column:1/-1;width:max-content;max-width:100%;max-height:min(165px,32dvh);
-box-sizing:border-box;overflow:auto;list-style:none;margin:-4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
+.move-model-options{position:absolute;z-index:1;top:100%;left:0;width:max-content;max-width:100%;max-height:min(165px,32dvh);
+box-sizing:border-box;overflow:auto;scrollbar-gutter:stable;list-style:none;margin:4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
 border-radius:5px;box-shadow:0 3px 12px var(--edge)}
 .move-model-options li{padding:6px 4px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
@@ -3562,6 +3572,7 @@ const moveEndpoint={
  apply_move:fields=>requestMove('submit',fields),
 };
 const movePreview=moveForm.querySelector('[data-move-preview]');
+const movePreviewCount=movePreview.querySelector('[data-move-preview-count]');
 const movePreviewRows=movePreview.querySelector('[data-move-preview-rows]');
 const pilotFields=moveForm.querySelector('[data-pilot-fields]');
 const pilotModel=pilotFields.querySelector('[data-pilot-model]');
@@ -4335,7 +4346,12 @@ function configurePilotMove(button,accountRole){
  const target=pending?.target.account ?? queuedAccount;
  pilotEntry={entry,member,liveRole,live:liveRole || Boolean(member?.live),currentAccount:account,role,profile,family,profileMembers,scope,targetFamily:nextFamily,
   account:target ?? (liveRole ? account : undefined),profileEdited:Boolean(pending?.target.profile),
-  groupTiming:false,groupDraft:null,retry:pending,timing:'now'};
+  groupTiming:false,groupDraft:null,retry:pending,timing:'now',
+  sessions:moveSessions(liveRole,role).length,hasSessionPreview:false};
+ if(pilotEntry.sessions){
+  movePreview.setAttribute('data-sessions','');
+  movePreview.style.setProperty('--sessions',pilotEntry.sessions);
+ }
  moveDialog.setAttribute('data-profile-mode','');
  moveForm.querySelector('#move-title').textContent=key ? 'Next '+(member?.name ?? key)+' job' :
   'Move '+(member?.name ?? role.name);
@@ -4400,7 +4416,8 @@ function selectPilotModel(wire,effort=pilotEffort.value,useFirst=false){
  pilotModel.defaultValue=model?.label ?? '';
  const efforts=model?.words.get(pilotModelKey) ?? [];
  pilotEffort.replaceChildren(...efforts.map(effort=>moveOption(effort,effort)));
- if(efforts.includes(effort)) pilotEffort.value=effort;
+ const picked=[effort,'high'].find(effort=>efforts.includes(effort));
+ if(picked) pilotEffort.value=picked;
  pilotEffort.disabled=!efforts.length;
  closeModelOptions();
 }
@@ -4493,7 +4510,7 @@ function pilotSelection(){
    !Object.keys(target).length && validProfile};
 }
 function renderPilotMembers(rows,label){
- movePreview.querySelector('[data-move-preview-count]').textContent=label;
+ movePreviewCount.textContent=label;
  movePreviewRows.replaceChildren(...rows.map(member=>{
   const row=document.createElement('li');
   row.textContent=member.name;row.dataset.moveMemberId=member.id;
@@ -4623,6 +4640,7 @@ function showMoveBeforePreview({target}){
 }
 
 function sessionCount(count){return count+(count===1 ? ' session' : ' sessions');}
+function restartCount(count){return sessionCount(count)+(count===1 ? ' restarts' : ' restart');}
 function describePilotMove(preview){
  const {members,target}=preview, destination=members[0];
  const eligible=members.filter(member=>member.eligible).length;
@@ -4715,15 +4733,24 @@ function requestMovePreview({scope,target,key}){
  return {...request,reply:moveEndpoint.preview_move({scope,target,request_id}).then(({preview_id,members,actual_account})=>
   ({...request,preview_id,members,actual_account}))};
 }
+function clearSessionPreview(label){
+ pilotEntry.hasSessionPreview=false;
+ movePreviewRows.replaceChildren();
+ movePreviewCount.textContent=label;
+ updateMoveScrollCue();
+}
 async function previewMove(){
  if(!pilotEntry || moveSaving) return;
  moveHint.classList.remove('error');
  const sequence=++movePreviewRequest;
  const selection=pilotSelection();
- const {profileMembers,scope,liveRole}=pilotEntry;
+ const {profileMembers,scope,liveRole,sessions}=pilotEntry;
  moveDraft=null;movePending=null;moveError.hidden=true;
- // The names of a live role stay until the next preview replaces them.
- if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
+ if(sessions){
+  if(selection.unchanged) clearSessionPreview(restartCount(0));
+  else if(!selection.ready || !pilotEntry.hasSessionPreview) clearSessionPreview('');
+  movePreview.hidden=false;
+ }else if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
  if(!liveRole && !scope.profile_key && !roleAccountMove(selection)){
   const count=profileMembers.length;
   renderPilotMembers(profileMembers,count+' '+(count===1 ? 'member moves' : 'members move'));
@@ -4745,10 +4772,10 @@ async function previewMove(){
   moveDraft=preview;
   const {members}=preview;
   const eligible=members.filter(member=>member.eligible).length;
-  const count=movePreview.querySelector('[data-move-preview-count]');
+  if(sessions) pilotEntry.hasSessionPreview=true;
   const rows=members.filter(member=>!member.member_id.startsWith('role:') && !member.next_job);
   const accountChange=target.account && !target.profile;
-  count.textContent=eligible===members.length ? liveRole ? sessionCount(rows.length)+(rows.length===1 ? ' restarts' : ' restart') :
+  movePreviewCount.textContent=eligible===members.length ? liveRole ? restartCount(rows.length) :
     rows.length+' '+(rows.length===1 ? 'member moves' : 'members move') :
    eligible+' of '+members.length+' eligible';
   movePreviewRows.replaceChildren(...rows.map(member=>{
@@ -4764,16 +4791,17 @@ async function previewMove(){
   }),...pilotLiveMemberRows());
   describePilotMove(preview);
   if(pilotEntry.scope.profile_key){
-   count.textContent='Next job';
+   movePreviewCount.textContent='Next job';
    movePreviewRows.replaceChildren(...members.map(member=>moveMemberRow(member)));
   }
-  movePreview.hidden=liveRole && !rows.length;
+  movePreview.hidden=liveRole && !sessions && !rows.length;
   movePreviewRows.scrollTop=0;
  }catch(error){
   if(sequence!==movePreviewRequest) return;
   // The server refused this choice. After a different failure, Save asks one more time.
   movePending=null;moveSubmit.disabled=error instanceof PageSaveRefusal;
-  movePreview.hidden=movePreview.hidden || liveRole;
+  if(sessions) clearSessionPreview('');
+  else if(liveRole) movePreview.hidden=true;
   moveError.textContent=error.message || 'The preview could not be read.';
   moveError.hidden=false;
  }
@@ -4934,6 +4962,32 @@ async function refreshMoveReceipts(version){
  renderMemberProfiles();
  renderQueuedProfiles();
 }
+function moveSessions(liveRole,role){
+ return liveRole ? moveEndpoint.members.filter(member=>member.live && member.group===role.group && !member.override) : [];
+}
+// The window opens with room for the sessions and the times that a choice can add, so its height stays the same.
+function fixMoveHeight(){
+ moveDialog.style.height='';
+ if(!pilotEntry) return;
+ const {scope,member,liveRole,entry}=pilotEntry;
+ const added=[...(liveRole ? [] : [movePreview]),
+  ...(member?.live || scope.profile_key || entry==='remove' ? [] :
+   [moveReset.closest('label'),moveWhenChoice('percent').closest('.move-percent')])].filter(part=>part.hidden);
+ const measureRow=added.includes(movePreview);
+ const rows=measureRow ? [...movePreviewRows.children] : [];
+ if(measureRow){
+  const row=document.createElement('li');row.textContent=pilotEntry.role.name;
+  movePreviewRows.replaceChildren(row);
+ }
+ const text=movePreviewCount.textContent;
+ if(!liveRole) movePreviewCount.textContent='0';
+ for(const part of added) part.hidden=false;
+ const height=moveDialog.offsetHeight;
+ for(const part of added) part.hidden=true;
+ if(!liveRole) movePreviewCount.textContent=text;
+ if(measureRow) movePreviewRows.replaceChildren(...rows);
+ moveDialog.style.height=height+'px';
+}
 function positionMoveDialog(){
  if(!moveDialog.open) return;
  if(pilotEntry || movePreview.hidden===false){
@@ -5041,6 +5095,7 @@ function openMoveDialog(button){
  }
  moveButton=button;button.setAttribute('aria-expanded','true');
  moveDialog.removeAttribute('data-profile-mode');
+ movePreview.removeAttribute('data-sessions');
  moveDialog.removeAttribute('data-profile-fable');
  movePreview.hidden=true;
  showMoveCapacityNote();
@@ -5049,7 +5104,7 @@ function openMoveDialog(button){
   configurePilotMove(button,accountRole);
   refreshPilotMove();
  }else showAccountMove();
- moveDialog.showModal();positionMoveDialog();
+ moveDialog.showModal();fixMoveHeight();positionMoveDialog();
  const focus=pilotEntry ? (pilotFields.hidden ? moveCancel : pilotModel) :
   moveChoiceFocus() ?? moveCancel;
  focus.focus({preventScroll:true});
