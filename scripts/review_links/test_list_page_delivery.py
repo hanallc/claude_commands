@@ -5026,6 +5026,24 @@ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_refusal_after_a_failure_shows_one_text(self) -> None:
+        # Shorten the hold read and the retry of the failed save.
+        _ = self.enterContext(patch.object(send_hold, "result_wait", return_value=0.05))
+        start_timer = send_hold.Holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def retry(holds: send_hold.Holds, hold_id: str, seconds: float) -> None:
+            start_timer(holds, hold_id, min(seconds, 0.1))
+
+        _ = self.enterContext(patch.object(send_hold.Holds, "_start_timer", retry))
+
+        # Each reload starts a new loop that reads the pending result.
+        browser = self.chrome()
+        added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+{
+ const later=window.setTimeout;
+ window.setTimeout=(run,ms,...args)=>later(run,run.name==='wake' && [250,500,1000].includes(ms) ? 10 : ms,...args);
+}
+"""}, browser.session)
+        self.addCleanup(browser.command, "Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
         for action, reloads in (("go", False), ("read", False), ("go", True), ("read", True), ("not works", True)):
             with self.subTest(action=action, reloads=reloads):
                 item, press = self.item_to_press(action)

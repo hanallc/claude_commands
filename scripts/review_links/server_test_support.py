@@ -13,7 +13,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links import change_page, serve
+from scripts.review_links import change_page, serve, start_order
 
 
 class OpenConnections:
@@ -108,7 +108,8 @@ def started_review_server(address: tuple[str, int], root: Path, *,
                           initialize_review: bool = False) -> Generator[ReviewLinksTestServer]:
     """Finish startup recovery before handing the server to the test."""
     # The Review root is the served root, as in serve.main, so startup recovery reads no live attachment folder.
-    with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+    # The test reads no item before the start jobs finish, so they need no quiet time.
+    with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), patch.object(start_order, "QUIET_SECONDS", 0.0):
         constructor_thread = threading.current_thread()
         startup_workers: list[threading.Thread] = []
 
