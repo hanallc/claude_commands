@@ -452,11 +452,16 @@ class CourierPromptTests(StaffTestCase):
                 Path(machine, name).touch(0o755)
             # The empty entry is the current folder.
             environment = {"PATH": f"{os.pathsep}{machine}"}
+            programs: list[Path] = []
             with (chdir(machine), patch.dict(os.environ, environment),
                   isolated_staff_file(Path(fixture) / "staff.json", environment)):
                 for search in (os.environ["PATH"], environment["PATH"]):
                     self.assertIsNone(shutil.which("cargo-courier", path=search))
-                    self.assertIsNotNone(shutil.which("cargo-other", path=search))
+                    program = shutil.which("cargo-other", path=search)
+                    self.assertIsNotNone(program)
+                    programs.append(Path(cast(str, program)))
                 self.assertRaises(courier_index.CourierAbsent, courier_index.find_courier)
                 environment["PATH"] += f"{os.pathsep}/added"
             self.assertEqual(environment["PATH"], f"{os.pathsep}{machine}{os.pathsep}/added")
+            for program in programs:
+                self.assertTrue(program.is_file(), program)

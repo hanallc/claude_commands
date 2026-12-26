@@ -21,6 +21,7 @@ import time
 import traceback
 import types
 import unittest
+from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -646,29 +647,54 @@ def private_publication_peer(root: Path) -> Generator[None]:
         yield
 
 
+# Programs such as cargo-style can keep a path after the fixture ends.
+_PROGRAM_FOLDERS: dict[tuple[int, Path], Path] = {}
+
+
+def _remove_program_folder(owner: int, folder: Path) -> None:
+    # A fork also copies the exit callbacks.
+    if os.getpid() == owner:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _programs_without_courier(source: Path) -> str:
+    key = (os.getpid(), source)
+    folder = _PROGRAM_FOLDERS.get(key)
+    if folder is None or not folder.is_dir():
+        # A test can set TMPDIR or tempfile.tempdir to a folder that it removes.
+        folder = Path(tempfile.mkdtemp(prefix="programs-", dir=active_test_run_folder() or "/tmp"))
+        _ = atexit.register(_remove_program_folder, key[0], folder)
+        for program in source.iterdir():
+            if program.name != "cargo-courier":
+                (folder / program.name).symlink_to(program)
+        _PROGRAM_FOLDERS[key] = folder
+    return str(folder)
+
+
 def _hide_courier(variables: dict[str, str], root: Path, contexts: ExitStack) -> None:
-    """Hide the cargo-courier of this machine in PATH until the exit. A program that a test puts below its root stays."""
+    """Hide the machine's cargo-courier during the fixture. Keep programs below the test root visible."""
     if "PATH" not in variables:
         return
-    hidden: dict[str, str] = {}
+    # An empty entry and an absolute path can name the same folder.
+    hidden: dict[str, deque[str]] = {}
     folders: list[str] = []
     for folder in variables["PATH"].split(os.pathsep):
-        if os.path.exists(os.path.join(folder, "cargo-courier")) and not Path(folder).resolve().is_relative_to(root):
-            # The other programs of the folder stay available.
-            others = contexts.enter_context(tempfile.TemporaryDirectory(prefix="programs-"))
-            hidden[others] = folder
-            # An empty entry of PATH is the current folder.
-            for name in os.listdir(folder or "."):
-                if name != "cargo-courier":
-                    os.symlink(os.path.abspath(os.path.join(folder, name)), os.path.join(others, name))
-            folder = others
+        if os.path.exists(os.path.join(folder, "cargo-courier")):
+            source = Path(folder).resolve()
+            if not source.is_relative_to(root):
+                others = _programs_without_courier(source)
+                hidden.setdefault(others, deque()).append(folder)
+                folder = others
         folders.append(folder)
     variables["PATH"] = os.pathsep.join(folders)
 
     def restore() -> None:
         # A folder that the caller added to PATH stays.
         if "PATH" in variables:
-            variables["PATH"] = os.pathsep.join(hidden.get(folder, folder) for folder in variables["PATH"].split(os.pathsep))
+            variables["PATH"] = os.pathsep.join(
+                hidden[entry].popleft() if hidden.get(entry) else entry
+                for entry in variables["PATH"].split(os.pathsep)
+            )
 
     if hidden:
         _ = contexts.callback(restore)
