@@ -5036,6 +5036,8 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
 
     def test_no_question_goes_to_natedev_while_a_ledger_command_holds_the_lock(self) -> None:
         """A second writer gets the ledger lock while each ledger command on the Mac waits for natedev."""
+        # The commands on the Mac send their ticket counts to the List on natedev.
+        _ = self.enterContext(mock.patch.object(staff, "record_command"))
         seed, issue, ids = self.refusal_ticket()
         record = staff.snapshot()
         proposal = proposal_issue.read_proposal(issue)
@@ -5109,11 +5111,12 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
         self.assertIn("staff", questions)
 
         # A unit without a worktree and a production document also have facts on natedev.
-        unit = record.rows[0]
-        for name, row in (
-            ("removed worktree", replace(unit, worktree=staff.RemovedWorktree("natedev", self.root / "removed"))),
-            ("production document", replace(unit, worktree=staff.WorktreeUnfilled(),
-                                            doc=staff.LiveDoc("natedev", self.root / "production.md"))),
+        document = staff.LiveDoc("natedev", self.root / "production.md")
+        for name, rows in (
+            ("removed worktree", tuple(replace(row, worktree=staff.RemovedWorktree("natedev", self.root / "removed"))
+                                       for row in record.rows)),
+            ("production document", tuple(replace(row, worktree=staff.WorktreeUnfilled(), doc=document)
+                                          for row in record.rows)),
         ):
             def remote_facts(_arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
                 ask("facts")
@@ -5122,7 +5125,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(sys.argv[4])
             questions.clear()
             with (self.subTest(remote=name), closing(style_ledger.open_ledger(self.repo)) as ledger,
                   mock.patch.object(staff, "is_owner", return_value=False),
-                  mock.patch.object(staff, "authority_snapshot", return_value=replace(record, rows=(row, *record.rows[1:]))),
+                  mock.patch.object(staff, "authority_snapshot", return_value=replace(record, rows=rows)),
                   mock.patch.object(remote, "local_machine", return_value="mac"),
                   mock.patch.object(remote, "other_machine", return_value="natedev"),
                   mock.patch.object(session_staff, "subprocess", mock.Mock(wraps=subprocess, run=remote_facts))):
