@@ -4688,6 +4688,8 @@ class SnapshotSweepTests(unittest.TestCase):
     def test_sweep_keeps_all_change_images_and_expires_a_snapshot(self) -> None:
         pictures = self.root / image_store.CHANGE_FOLDER
         old = self.old_change_image("111111111111")
+        recent = self.old_change_image("222222222222")
+        os.utime(recent)
         os.utime(pictures, (1, 1))
         expired = self.snapshot("", "abc123", 1)
         listing, state = self.root / "lists", Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -4698,7 +4700,8 @@ class SnapshotSweepTests(unittest.TestCase):
                                      "CHANGE_REVIEW_DIR": str(listing)}):
             self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
         self.assertFalse(expired.exists())
-        self.assertEqual((old / "image.png").read_bytes(), b"fixture image")
+        for folder in (old, recent):
+            self.assertEqual((folder / "image.png").read_bytes(), b"fixture image")
 
     def snapshot(self, session: str, name: str, modified: float) -> Path:
         directory = self.root / session / name

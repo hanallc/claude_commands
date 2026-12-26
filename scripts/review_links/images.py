@@ -2843,6 +2843,8 @@ def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
              if path.match(change_review.PREFIX + "*.md")}
     if not lists:
         raise ValueError(f"{reviews} has no review lists.")
+    # named_review_lists() gives no list when the staff record is missing. This read gives the error.
+    _ = staff.snapshot()
     for path in map(change_review.review_list_source, change_review.named_review_lists()):
         # A document can name a list that has no row yet. Its folder must be there.
         if path.exists() or not path.parent.is_dir():

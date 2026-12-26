@@ -7887,6 +7887,7 @@ window.fetch=()=>new Promise(resolve=>{
                 ("missing List root", state, "none"), ("empty List", state, "folder"),
                 ("unreadable item", item, "broken"), ("missing review folder", listing.parent, "none"),
                 ("no review list", listing, "none"), ("unreadable review list", listing, "broken"),
+                ("missing staff record", self.root / "staff.json", "none"),
                 ("missing picture folder", pictures, "none"), ("picture symlink", pictures, "link")):
             with self.subTest(fault=fault):
                 saved = path.rename(self.root / "saved")
