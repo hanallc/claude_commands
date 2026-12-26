@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 
-from scripts.lib import conf, conf_fixture, conf_reads
+from scripts.lib import conf, conf_fixture, conf_reads, git_files
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -807,6 +807,36 @@ conf_reads.record('disabled')
                     _ = conf.read("example").whole("amount")
                 self.assertIn(str(self.path), str(caught.exception))
                 self.assertIn("amount", str(caught.exception))
+
+    def test_missing_key_outside_a_checkout_reports_the_fault_without_git(self) -> None:
+        self.write("other=2\n")
+        _ = os.environ.pop("GIT_DIR", None)
+        with (mock.patch.object(git_files, "locate", side_effect=git_files.NotACheckout),
+              mock.patch.object(conf, "_git", side_effect=AssertionError("unexpected Git recovery")),
+              redirect_stderr(io.StringIO()), self.assertRaises(conf.Unusable) as caught):
+            _ = conf.read(self.path).text("amount")
+        self.assertIn(str(self.path), str(caught.exception))
+        self.assertIn("amount", str(caught.exception))
+        self.assertIn("key is missing", str(caught.exception))
+        self.assertIn("no usable committed value", str(caught.exception))
+
+    def test_recovery_checks_git_for_head_with_refs_or_commondir(self) -> None:
+        _ = os.environ.pop("GIT_DIR", None)
+        for layout, expect_git in (("refs", True), ("commondir", True), ("head_only", False)):
+            with self.subTest(layout=layout):
+                folder = self.root / layout
+                folder.mkdir()
+                if layout == "refs":
+                    (folder / "refs").mkdir()
+                    (folder / "HEAD").symlink_to("refs/heads/main")
+                else:
+                    (folder / "HEAD").touch()
+                    if layout == "commondir":
+                        (folder / "commondir").touch()
+                with (mock.patch.object(git_files, "locate", side_effect=git_files.NotACheckout),
+                      mock.patch.object(conf, "_git", return_value=subprocess.CompletedProcess(["git"], 1)) as git):
+                    _ = conf.capture_recovery_commits((folder,))
+                self.assertEqual(git.called, expect_git)
 
     def test_fault_uses_the_newest_committed_value_that_passes_its_own_limits(self) -> None:
         self.history()
