@@ -10,6 +10,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.alerts import switch
+from scripts.lib import machines
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import courier_alarm, review_hold, send
 from scripts.message.courier_result_test_support import FAILED, HELD, RESULT_TABLE, SAVED, UNCERTAIN
@@ -244,7 +245,7 @@ class CourierOutboxTests(CourierSendFixture):
         notices = [entry["text"] for entry in self.queued(reader)]
         self.assertEqual(len(notices), 2, notices)
         for text in notices:
-            self.assertIn("cargo-courier delivers no message from ", text)
+            self.assertEqual(text.splitlines()[-1], f"Install cargo-courier on {machines.this_machine()}.")
 
     def release_without_program(self, *minutes: float, sent: bool = True) -> list[str]:
         """Try the outbox at each time without cargo-courier, and return the text of each push to nate."""

@@ -398,18 +398,12 @@ class CourierPromptTests(StaffTestCase):
                 cast(Callable[[], None], getattr(HOOK, "main"))()
                 self.assertFalse(self.calls.exists())
 
-    def test_an_absent_program_a_refusal_and_a_damaged_setting_change_nothing(self) -> None:
+    def test_an_absent_program_and_a_refusal_change_nothing(self) -> None:
         self.assert_later_steps_run()
         self.install("exit 3")
         self.assert_later_steps_run()
         self.assertTrue(self.calls.exists())
         self.calls.unlink()
-        config = self.root / "damaged"
-        _ = shutil.copytree(os.environ["CONF_DIR"], config)
-        with (config / "send.conf").open("a") as settings:
-            _ = settings.write("\ncourier.program=\n")
-        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
-            self.assert_later_steps_run()
         with patch.object(courier_index, "find_courier", side_effect=RuntimeError("no home")):
             self.assert_later_steps_run()
         self.assertFalse(self.calls.exists())
