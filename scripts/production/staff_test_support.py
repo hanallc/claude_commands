@@ -21,6 +21,7 @@ import time
 import traceback
 import types
 import unittest
+from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -58,7 +59,8 @@ _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # The import makes no folder. The first fixture makes it below the run folder, when the run starts
 # before the import. The cleanup of that folder removes it after a stop (List 6475). A TemporaryDirectory
 # that is collected during a test writes a ResourceWarning into the stderr that the test reads (List 2840).
-_FIXTURE_ACCOUNTS = (active_test_run_folder() or Path(tempfile.gettempdir())) / f"staff-test-accounts-{secrets.token_hex(8)}"
+_FIXTURE_PARENT = active_test_run_folder() or Path(tempfile.gettempdir())
+_FIXTURE_ACCOUNTS = _FIXTURE_PARENT / f"staff-test-accounts-{secrets.token_hex(8)}"
 _ = atexit.register(shutil.rmtree, _FIXTURE_ACCOUNTS, ignore_errors=True)
 _PRIVATE_STAFF_FILE: ContextVar[Path | None] = ContextVar("private_staff_file", default=None)
 
@@ -646,32 +648,61 @@ def private_publication_peer(root: Path) -> Generator[None]:
         yield
 
 
+# Programs such as cargo-style can keep a path after the fixture ends.
+_PROGRAM_FOLDERS: dict[tuple[int, Path], Path] = {}
+
+
+def _remove_program_folder(owner: int, folder: Path) -> None:
+    # A fork also copies the exit callbacks.
+    if os.getpid() == owner:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _programs_without_courier(source: Path) -> str:
+    key = (os.getpid(), source)
+    folder = _PROGRAM_FOLDERS.get(key)
+    if folder is None:
+        folder = Path(tempfile.mkdtemp(prefix="programs-", dir=_FIXTURE_PARENT))
+        _ = atexit.register(_remove_program_folder, key[0], folder)
+        _PROGRAM_FOLDERS[key] = folder
+    else:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    present = set(os.listdir(folder))
+    for name in os.listdir(source):
+        if name != "cargo-courier" and name not in present:
+            (folder / name).symlink_to(source / name)
+    return str(folder)
+
+
 def _hide_courier(variables: dict[str, str], root: Path, contexts: ExitStack) -> None:
-    """Hide the cargo-courier of this machine in PATH until the exit. A program that a test puts below its root stays."""
+    """Hide the machine's cargo-courier during the fixture. Keep programs below the test root visible."""
     if "PATH" not in variables:
         return
-    hidden: dict[str, str] = {}
+    # A nested fixture can already have the folder of links in PATH.
+    originals: dict[str, deque[str]] = {}
     folders: list[str] = []
-    for folder in variables["PATH"].split(os.pathsep):
-        if os.path.exists(os.path.join(folder, "cargo-courier")) and not Path(folder).resolve().is_relative_to(root):
-            # The other programs of the folder stay available.
-            others = contexts.enter_context(tempfile.TemporaryDirectory(prefix="programs-"))
-            hidden[others] = folder
-            # An empty entry of PATH is the current folder.
-            for name in os.listdir(folder or "."):
-                if name != "cargo-courier":
-                    os.symlink(os.path.abspath(os.path.join(folder, name)), os.path.join(others, name))
-            folder = others
+    for entry in variables["PATH"].split(os.pathsep):
+        folder = entry
+        if os.path.exists(os.path.join(entry, "cargo-courier")):
+            source = Path(entry).resolve()
+            if not source.is_relative_to(root):
+                folder = _programs_without_courier(source)
+        originals.setdefault(folder, deque()).append(entry)
         folders.append(folder)
-    variables["PATH"] = os.pathsep.join(folders)
+    search = os.pathsep.join(folders)
+    if search == variables["PATH"]:
+        return
+    variables["PATH"] = search
 
     def restore() -> None:
         # A folder that the caller added to PATH stays.
         if "PATH" in variables:
-            variables["PATH"] = os.pathsep.join(hidden.get(folder, folder) for folder in variables["PATH"].split(os.pathsep))
+            variables["PATH"] = os.pathsep.join(
+                originals[entry].popleft() if originals.get(entry) else entry
+                for entry in variables["PATH"].split(os.pathsep)
+            )
 
-    if hidden:
-        _ = contexts.callback(restore)
+    _ = contexts.callback(restore)
 
 
 @contextmanager
