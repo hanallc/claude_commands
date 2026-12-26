@@ -45,7 +45,8 @@ from scripts.list_copy.validation_actions import (
 )
 from scripts.list_copy.validation_list import PARTS
 from scripts.list_copy.validation_result import (
-    Names, NotBuilt, OperationResult, PartResult, item_numbers, read_report, write_joined_report, write_report,
+    Names, NotBuilt, OperationResult, PartResult, empty_report, item_numbers, read_report, write_joined_report,
+    write_report,
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import (
@@ -88,8 +89,10 @@ def run_part(copy: SealedCopy, part: Part, revision: str, first: int, deadline: 
                 return False
             finally:
                 process.kill()
-                results.append(PartResult(part.name, process.wait(), len(first_operations(part, first)),
-                                          time.monotonic() - start, read_report(own.work / REPORT.name)))
+                result = PartResult(part.name, process.wait(), len(first_operations(part, first)),
+                                    time.monotonic() - start, empty_report())
+                results.append(result)
+                results[-1] = replace(result, report=read_report(own.work / REPORT.name))
 
 
 def print_results(results: Sequence[PartResult]) -> None:

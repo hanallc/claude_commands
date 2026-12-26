@@ -1699,7 +1699,7 @@ raise SystemExit(status)
 
     def test_a_stop_saves_the_complete_operations_and_removes_each_copy(self) -> None:
         parts = tuple(Part(name, (), (Operation(f"{name}.1", (), NotBuilt("")),)) for name in ("first", "second"))
-        for moment, second_count in (("copy", 0), ("save", 1)):
+        for moment, second_count in (("copy", 0), ("save", 1), ("read", 0)):
             copy = self.unused_copy()
             folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
             write_report(copy.work / "report", "revision", [OperationResult("done", {}, [], {}, {})], expected=1)
@@ -1721,20 +1721,33 @@ raise SystemExit(status)
 
             def read(path: Path, moment: str = moment, events: list[str] = events,
                      stop: Callable[[], None] = stop) -> Report:
+                if moment == "read" and len(copies) == 2:
+                    raise OSError("Cannot read the second report.")
                 if moment == "save" and len(copies) == 2 and not events:
                     stop()
                 return read_report(path)
 
+            second = "raise SystemExit(7)" if moment == "read" else "pass"
             with (self.subTest(moment=moment), patch.object(subprocess, "check_output", return_value="revision"),
                   patch.object(validation, "PARTS", parts), patch.object(validation, "same_start", start),
                   patch.object(validation, "read_report", read),
                   patch.object(SealedCopy, "validation_command",
-                               return_value=[sys.executable, "-c", "pass"]),
+                               side_effect=[[sys.executable, "-c", "pass"], [sys.executable, "-c", second]]),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-                with self.assertRaises(SystemExit):
-                    _ = validation.validate(copy, folder)
+                if moment == "read":
+                    with self.assertRaisesRegex(OSError, "Cannot read the second report"):
+                        _ = validation.validate(copy, folder)
+                else:
+                    with self.assertRaises(SystemExit):
+                        _ = validation.validate(copy, folder)
                 self.assertEqual(events, ["continued"] if moment == "save" else [])
-                rows = cast(JoinedReport, read_report(folder))["parts"]
+                report = cast(JoinedReport, read_report(folder))
+                rows = report["parts"]
+                if moment == "read":
+                    self.assertEqual([row["name"] for row in report["operations"]], ["done"])
+                    self.assertEqual(rows[1]["exit_code"], 7)
+                    detail = "The part ended with exit code 7 after 0 of 1 operations."
+                    self.assertEqual(report["failures"], [{"operation": "second", "detail": detail}])
                 self.assertEqual([(row["name"], row["count"]) for row in rows], [("first", 1), ("second", second_count)])
                 self.assertIn("first: 1 of 1 operations", output.getvalue())
                 self.assertIn(f"second: {second_count} of 1 operations", output.getvalue() + errors.getvalue())
