@@ -680,6 +680,27 @@ class QueuePlaceTests(unittest.TestCase):
     def test_leaving_placement_closes_the_mac_busy_terminal_line(self) -> None:
         self.check_terminal_line_closes_on_placement_end(client.LeftQueue())
 
+    def test_place_once_explains_only_known_gate_refusals(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import gate_names, placement_request
+
+        with AdmissionFixture() as fixture:
+            files = queue.PlaceOnceFiles(fixture.root / "request.json", fixture.root / "assignment.json")
+            step = placement_request(fixture)
+            gate = replace(step, identity=replace(step.identity, gate_targets=gate_names(("natedev",))))
+            for request, reason, expected in (
+                    (step, "repo; off", "repo; off"),
+                    (gate, "no capacity", "no capacity"),
+                    (gate, "repo; off", "The queue cannot place the gate because the target does not support "
+                     + "this repository and the target is off. Check the command and target settings before you retry the gate.")):
+                _ = files.request.write_text(wire.encode_request(request))
+                refusal = wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
+                    placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason)
+                with (self.subTest(reason), mock.patch.object(client, "acquire_placement", return_value=refusal),
+                      mock.patch.object(client, "cancel_placement")):
+                    self.assertEqual(queue.place_once(files, "placement ended"), queue.PLACE_ONCE_REFUSED)
+                    self.assertEqual(files.refusal.read_text(), expected + "\n")
+
     def test_dispatch_refusal_closes_the_mac_busy_terminal_line(self) -> None:
         from scripts.build_queue import placement
 
