@@ -32,6 +32,7 @@ from scripts.build_queue import memory_feed, queue_place, queue_snapshot
 from scripts.build_queue.admission_records import GIB
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
+from scripts.build_queue.named_machines import local_machine
 from scripts.build_queue.memory_feed_test_support import MemoryFeedFixture, fixture_published_view
 from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, local_candidate,
                                                         mac_linux_candidate, mac_linux_fixture, placement_request,
@@ -880,6 +881,36 @@ class RealReadingTests(unittest.TestCase):
         self.assertEqual({candidate.destination.target: candidate.eligibility for candidate in saved.constraints.candidates},
                          {"mac": placement.FixedExclusion(reason), "natedev": placement.AllowedHost()})
 
+        server = self.fixture.server
+        self.case.role_for(named_machines.NotProducer("the showrunner builds", "builds-id"))
+        # Use the real local target lookup so a missing remote settings file affects the route.
+        _ = self.enterContext(mock.patch.object(named_machines, "local_machine", local_machine))
+        registry = self.fixture.root / "build_targets.conf"
+        for machine, missing in (("mac", False), ("natedev", False), ("natedev", True), ("mac-linux", False)):
+            with self.subTest(machine=machine, missing=missing):
+                if missing:
+                    _ = write_config_fixture(registry, "settings.mac=missing.conf\n")
+                if machine == "mac-linux":
+                    _ = mac_linux_fixture(self.fixture)
+                    _ = write_config_fixture(registry, "lanes.mac-linux.claude_commands=1\n")
+                    lane = target_config.enabled_lane_limit(target_config.read_registry(), machine, "claude_commands")
+                    self.assertEqual(lane, target_config.CappedLane(1))
+                permission = wire.MachinePermission("builds-id", "builds", "bob", machine, "proof",
+                                                    self.fixture.clock.now() + 3600)
+                key = service.permission_key("builds-id", machine)
+                server.machine_permissions = {key: permission}
+                asked = replace(request, episode=uuid.uuid4().hex)
+                self.assertEqual(self.refusals(asked), [])
+                kept = server.placement_requests[asked.episode]
+                if machine == "mac":
+                    self.assertEqual((kept.route, kept.constraints), (saved.route, saved.constraints))
+                    self.assertNotIn(asked.episode, server.pinned_episodes)
+                    self.assertEqual(server.machine_permissions.pop(key), permission)
+                else:
+                    self.assertEqual(kept.constraints.selection, placement.PinnedHost(machine))
+                    if missing:
+                        self.assertEqual(kept.route, target_config.PinnedTarget(machine))
+
     def test_a_step_the_queue_cannot_read_is_refused(self) -> None:
         request = self.step()
         unreadable = REFUSAL_HEAD + "The queue cannot read this step's configuration: {}, and the caller is the unit verify."
@@ -1172,6 +1203,77 @@ class MachinePermissionTests(unittest.TestCase):
             _ = self.case.fixture.server.handle_request(self.case.fixture.request(), service.Connection(peer))
         self.assertIn(service.permission_key(str(self.showrunner.id), "mac"), self.case.fixture.server.machine_permissions,
                       "an admission with no run identity leaves the permission for the run")
+
+    def test_a_gate_leaves_an_open_mac_lane_for_the_next_step(self) -> None:
+        from scripts.build_queue.admission_jobs import StepJob
+        from scripts.build_targets import gate_targets
+
+        self.private_builds_page()
+        fixture = cast(PlacementFixture, self.case.fixture)
+        _ = self.producer_messages
+        _ = write_config_fixture(fixture.root / "build_targets.conf",
+            "targets=mac,natedev\nenabled.mac=on\nlanes.mac.claude_commands=1\nlanes.natedev.claude_commands=1\n")
+        _ = self.enterContext(mock.patch.object(gate_targets, "is_claude_gate_source", return_value=True))
+        mirror = fixture_mac_mirror(fixture.root, "claude_commands", "https://fixture.invalid/claude_commands")
+        _ = self.enterContext(mock.patch.object(claim_state, "mac_repository_identity", return_value=mirror))
+        fixture.server.gate_request = gate_targets.queue_gate_request
+        gate = self.case.request(names=("natedev",), command=("scripts/lib/py", "scripts/production/gate.py", "--affected"))
+        gate = replace(gate, profile=replace(gate.profile, step="test-affected", repo="claude_commands"),
+            identity=replace(gate.identity, step="test-affected", job=StepJob("test-affected")),
+            constraints=replace(gate.constraints, command_kind="final", package="", candidates=(local_candidate(fixture),)))
+        fixture.free(GIB)
+        self.as_showrunner()
+        earlier = self.case.request()
+        plain = replace(gate, episode=earlier.episode, since=gate.since - 1, owner=earlier.owner, run=earlier.run)
+        _ = self.send(plain)
+        expected = fixture.server.placement_requests[plain.episode]
+        _ = self.allow()
+        self.as_showrunner()
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        permission = fixture.server.machine_permissions[key]
+        pinned = named_machines.pinned_request(fixture.server.permitted_candidates(expected, permission), permission)
+        assert isinstance(pinned, wire.PlacementRequest), pinned
+        mac, = pinned.constraints.candidates
+        self.assertEqual(mac.destination.scope, claim_state.RepositoryScope("claude_commands", mirror.key))
+        lane = target_config.enabled_lane_limit(target_config.read_registry(), mac.destination.target, "claude_commands")
+        self.assertEqual(lane, target_config.CappedLane(1))
+
+        def send_gate() -> str:
+            _ = self.send(gate)
+            kept = fixture.server.placement_requests[gate.episode]
+            self.assertEqual(kept.constraints.selection, expected.constraints.selection, f"Mac lane {lane}")
+            self.assertEqual(kept.constraints.candidates, expected.constraints.candidates)
+            self.assertEqual(kept.route, expected.route)
+            self.assertNotIn(gate.episode, fixture.server.pinned_episodes)
+            permission = fixture.server.machine_permissions[key]
+            self.assertEqual((permission.pinned, permission.run, permission.without_place), (wire.NO_RUN, wire.NO_RUN, ()))
+            for text in self.wait_texts(gate):
+                self.assertNotIn(placement.MAC_PERMISSION_WITHOUT_PLACE, text)
+            self.assert_no_message()
+            published = fixture.server.published
+            assert isinstance(published, service.PublishedReplies)
+            first, second = (published.wait_positions[admission_records.run_owner(owner.pid, owner.start_time)]
+                             for owner in (plain.owner, gate.owner))
+            self.assertEqual(second, first + 1)
+            return next(place.move_id for place in fixture.server.places.values() if place.episode == gate.episode)
+
+        place = send_gate()
+        fixture.restart()
+        fixture.server.gate_request = gate_targets.queue_gate_request
+        self.assertEqual(send_gate(), place)
+        # Restore the pin that an older queue gave this waiting gate.
+        server = fixture.server
+        permission = server.machine_permissions[key]
+        server.placement_requests[gate.episode] = replace(server.placement_requests[gate.episode],
+            route=pinned.route, constraints=pinned.constraints)
+        server.pinned_episodes[gate.episode] = key
+        server.machine_permissions[key] = replace(permission, pinned=gate.run)
+        server.persist()
+        fixture.restart()
+        fixture.server.gate_request = gate_targets.queue_gate_request
+        self.assertEqual(send_gate(), place)
+        step, _ = self.step(assign=True)
+        self.assertEqual(fixture.server.machine_permissions[key].run, step.run)
 
     def test_a_gate_or_hand_command_goes_elsewhere_while_the_permitted_machine_is_closed(self) -> None:
         # List 2754: a gate of verify waited without end for natedev, whose claude_commands lane is 0.
