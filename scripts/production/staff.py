@@ -7598,21 +7598,31 @@ def _missing_duty_recipients(record: StaffSnapshot, row: StaffRow, duties: Seque
     return StaffRefused(f"{row.name} holds {', '.join(row.duties)}. {' '.join(recipients)} Run {shlex.join(command)}.")
 
 
-def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: Sequence[str] = (), *,
-                               list_to: str | None = None) -> bool:
-    """Move each duty before retirement continues. Check each recipient before the first move."""
+def retirement_duties(row: StaffRow) -> tuple[Duty, ...]:
+    """Return the duties that retirement must transfer."""
     _require_known_retirement_duties(row)
-    if not row.duties or not _current_staff_row(row):
-        return False
-    duties = tuple(dict.fromkeys(row.duties))
+    return tuple(dict.fromkeys(row.duties)) if _current_staff_row(row) else ()
+
+
+def retirement_duty_recipients(record: StaffSnapshot, row: StaffRow, to: Sequence[str] = (), *,
+                               list_to: str | None = None) -> dict[Duty, StaffId]:
+    """Check all recipients and return their staff IDs in transfer order."""
+    duties = retirement_duties(row)
+    if not duties:
+        return {}
     recipients = _named_duty_recipients(duties, to)
     if missing := [duty for duty in duties if duty not in recipients]:
         raise _missing_duty_recipients(record, row, missing, to, list_to)
-    for duty, target in recipients.items():
-        _ = _duty_recipient(record, duty, target, holder=row.id)
+    return {duty: _duty_recipient(record, duty, target, holder=row.id).id for duty, target in recipients.items()}
+
+
+def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: Sequence[str] = (), *,
+                               list_to: str | None = None) -> bool:
+    """Check all recipients before the first move."""
+    recipients = retirement_duty_recipients(record, row, to, list_to=list_to)
     for duty, target in recipients.items():
         _ = move_duty(duty, target, expected_holder=row.id)
-    return True
+    return bool(recipients)
 
 
 def retire(staff_id: StaffId) -> StaffRow | None:

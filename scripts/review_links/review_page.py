@@ -1203,7 +1203,7 @@ SUBMISSION_EVIDENCE_STYLE = """
 """
 
 
-def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
+def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *, screenshot_url: str = "",
                       failure: item_details.UnavailableScreenshot = item_details.NO_SCREENSHOT_FAILURE,
                       list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY) -> str:
     """Render the saved evidence and references for one lazy card."""
@@ -1234,15 +1234,17 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission, *,
         body += submission_screenshot(key, title, list_copy=list_copy)
         images = tuple(image for image in images if image != screenshot)
     reason = ""
-    if screenshot not in origin.images:
+    if screenshot not in origin.images and not screenshot_url:
         reason = failure.cause.sentence(failure.seconds)
-    if images or reason:
+    if images or reason or screenshot_url:
         links: list[str] = []
         if reason:
             links.append('<p class="description-empty">There is no screenshot of the page that you sent this from. '
                          + html.escape(reason) + '</p>')
-        for at, image in enumerate(images, 1):
-            url = attachment_url(key, image, list_copy=list_copy)
+        urls = [attachment_url(key, image, list_copy=list_copy) for image in images]
+        if screenshot_url:
+            urls.append(html.escape(screenshot_url, quote=True))
+        for at, url in enumerate(urls, 1):
             links.append(f'<a href="{url}" target="_blank" rel="noopener"><img loading="lazy" '
                          + f'src="{url}" alt="Attachment {at}"></a>')
         body += '<section class="review-attachments"><h3>Attachments</h3>'+''.join(links)+'</section>'

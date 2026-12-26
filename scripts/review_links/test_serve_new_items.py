@@ -5237,6 +5237,111 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(row.report.evidence_key, confirmed["key"])
             deliver.assert_called_once()
 
+    def test_question_attachments_in_item_detail(self) -> None:
+        from scripts.review_links import moved_saves
+        from scripts.review_links.test_pasted_image import PNG as preview
+        from scripts.review_links.test_review_submissions import EVIDENCE, PNG, identify_fixture_image
+
+        _, cache, request = self.page_bug_fixture()
+        keeper = self.map_list_recipient(request.recipient_id)
+        server = self.server
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\npage.review.owner={request.recipient_id}\n")
+        image = base64.b64decode(PNG)
+        prefix = "There is no screenshot of the page that you sent this from."
+
+        def detail(identity: str) -> str:
+            answer = server.kept_item_detail(identity) or server.item_details.read(identity, time.monotonic())
+            assert isinstance(answer, item_details.ItemDetail)
+            return answer.body().decode()
+
+        def version(identity: str) -> str:
+            body = server.studio_cache.read("").body.decode()
+            row = body.split(f'data-key="{identity}"', 1)[1]
+            return row.split('data-list-card-version="', 1)[1].split('"', 1)[0]
+
+        with (patch.object(change_page, "send_to_staff"),
+              patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve, "page_screenshot", return_value=preview)):
+            for case in ("none", "ready", "pasted", "late", "message", "damaged", "damaged time"):
+                with self.subTest(case=case):
+                    draft = replace(request, kind=new_item_dialog.SubmissionKind.QUESTION, request_id="r6-" + uuid4().hex,
+                                    page_recipient=new_item_dialog.PageRecipient.PRODUCER,
+                                    page_state=None, evidence=new_item_dialog.NoEvidence(),
+                                    images=(new_item_dialog.PastedImage("image/png", PNG),) if case == "pasted" else ())
+                    fields = {**asdict(draft), "token": server.new_item_token}
+                    hold = send_hold.new_hold_id()
+                    headers = {send_hold.REQUEST_HEADER: hold}
+                    if case in ("late", "message"):
+                        headers.update({send_hold.PICTURES_HEADER: "1", send_hold.PAGE_COPY_HEADER: draft.request_id + uuid4().hex})
+                    elif case != "none":
+                        key = self.start_page_capture()
+                        self.assertEqual(self.page_capture_preview(key).body, preview)
+                        fields["capture_key"] = key
+                    status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, json.dumps(fields).encode(), headers=headers)
+                    self.assertEqual(status, 200, reply)
+                    if case != "ready":
+                        _ = cache.get()
+                    identity = f"{keeper.id}/L{reply['list_number']}"
+                    if case in ("damaged", "damaged time"):
+                        store = list_records.item_store(keeper.id)
+                        item_id = f"L{reply['list_number']}"
+                        header, body = store.read(item_id)
+                        registration = header["question_registration"]
+                        if case == "damaged time":
+                            metadata = update_registration.read_question_metadata(item_id, registration)
+                            submission = cast(dict[str, object], metadata.fields["review_submission"])
+                            submission["evidence"] = new_item_dialog.evidence_fields(replace(EVIDENCE, captured_at="invalid"))
+                            header["question_registration"] = json.dumps(metadata)
+                        else:
+                            header["question_registration"] = registration.replace("image.png", "bad.png")
+                        store.write(item_id, header, body)
+                        with redirect_stderr(StringIO()) as errors:
+                            content = self.studio_detail(keeper.id, list_records.load(keeper.id, item_id)).body.decode()
+                        self.assertIn(draft.words, content)
+                        self.assertNotIn("<h3>Attachments</h3>", content)
+                        self.assertEqual(errors.getvalue().count(f"{item_id}: Question attachments"), 1)
+                        continue
+                    if case == "none":
+                        self.assertNotIn("<h3>Attachments</h3>", detail(identity))
+                        continue
+                    if case == "late":
+                        path = f"/console/save-picture?hold={hold}&number=1&name=Screenshot.png"
+                        options = {"Content-Type": "image/png"}
+                        self.assertNotIn(prefix, detail(identity))
+                        before = version(identity)
+                        server.page_captures.missing_copy(headers[send_hold.PAGE_COPY_HEADER], str(reply["picture_submission"]))
+                        with self.subTest(step="Studio version"):
+                            self.assertNotEqual(before, version(identity))
+                        with self.subTest(step="missing"):
+                            missing = detail(identity).partition("<h3>Attachments</h3>")[2].partition("</section>")[0]
+                            self.assertIn(prefix + " Your browser did not send a copy of the page.", missing)
+                        status, _, result = self.held_http("POST", path, image, headers=options)
+                        self.assertEqual((status, result["result"]), (200, "stored"))
+                        # Publish the current List stamp with the earlier Review copy.
+                        snapshot = cache.retained()
+                        question = snapshot.records[str(reply["key"])]
+                        source = review_items.source_path(question)
+                        refreshed = review_page.refresh_list_handoffs(
+                            snapshot, {source: record_store.file_stamp(source)}, review_root=cache.root)
+                        _ = cache.publish_item(refreshed, question.key, question, refreshed.members)
+                    if case == "message":
+                        picture = review_submissions.save_picture_bytes("image/png", image)
+                        target = new_item_dialog.read_submission_key(str(reply["picture_submission"]))
+                        _ = moved_saves.save_message(server.delivery_status, str(reply["key"]),
+                                                     "screenshot/" + target.request_id, "Screenshot", str(picture))
+                    content = detail(identity)
+                    self.assertNotIn(prefix, content)
+                    attachments = content.partition("<h3>Attachments</h3>")[2].partition("</section>")[0]
+                    sources = attachments.split('src="')[1:]
+                    self.assertEqual(len(sources), 2 if case == "pasted" else 1)
+                    self.assertEqual(content.count("<img "), len(sources))
+                    expected = [preview] if case == "ready" else [image]
+                    if case == "pasted":
+                        expected.append(preview)
+                    pictures = [self.request(html.unescape(tag.partition('"')[0])) for tag in sources]
+                    self.assertCountEqual(pictures, [HttpReply(200, "image/png", data) for data in expected])
+
     def test_page_screenshot_failure_in_item_detail(self) -> None:
         from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
 

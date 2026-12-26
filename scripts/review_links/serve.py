@@ -545,6 +545,9 @@ class PageCapture:
 
 
 def capture_evidence_key(target: new_item_dialog.ScopedSubmissionKey) -> str:
+    # Studio keeps the Question source key in the row. It omits the registration.
+    if target.kind is new_item_dialog.SubmissionKind.QUESTION:
+        return f"submission/question/{target.request_id}"
     return f"investigation/{target.recipient_id}/{target.item_id}"
 
 
@@ -4977,10 +4980,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                           legacy="", copies=snapshot.completed_copies)
                     if item is None:
                         raise FileNotFoundError()
+                image_id = fields["id"][0]
                 origin = review_items.submission_origin(item)
+                # A List refresh can update the file stamp and keep an older Question.
+                if ("list-copy" not in fields and route.path == review_page.SAVED_ATTACHMENT_PATH
+                        and key.startswith("question/") and re.fullmatch(r"[0-9a-f]{12}", image_id)
+                        and isinstance(origin, new_item_dialog.ReviewSubmission)
+                        and not any(image.id == image_id for image in origin.images)):
+                    current = review_items.read_current(server.review_cache.root, item, snapshot.members,
+                                                        include_filed=True)
+                    origin = review_items.submission_origin(current)
                 if not isinstance(origin, new_item_dialog.ReviewSubmission):
                     raise FileNotFoundError()
-                image = next((image for image in origin.images if image.id == fields["id"][0]), None)
+                image = next((image for image in origin.images if image.id == image_id), None)
                 if image is None:
                     raise FileNotFoundError()
                 return origin, image

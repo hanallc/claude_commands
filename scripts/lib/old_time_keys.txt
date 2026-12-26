@@ -175,7 +175,6 @@ mac_test.conf kept_run_cleanup_minutes
 mac_test.conf leftover_timeout_s
 mac_test.conf mirror_busy_backoff_s
 mac_test.conf probe_timeout_s
-mac_test.conf push_seconds
 mac_test.conf send_timeout_s
 mac_test.conf unreachable_backoff_s
 machines.conf peer.connect_seconds
