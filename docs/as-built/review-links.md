@@ -6703,27 +6703,40 @@ It waits at most 15 seconds for its turn. A server close during this wait runs n
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.
 One sweep runs at a time. If a sweep still runs when the next one is due, the server waits for the next interval.
-After a server close, the sweep stops at the next List item, or before the next delete. No sweep starts after the close.
+When the server closes, the sweep stops before it checks the next folder. No sweep starts after the close.
 The close waits for the sweep, and for all other workers together, at most `page_request_timeout_seconds`.
-The sweep does not check for a close while it waits for the image lock or reads the review lists.
 A code restart ends the sweep with the process image. A folder that is only partly deleted expires again after its retention time.
 The accept loop still expires Review receipts, page captures and send holds itself.
 
-On both routes, `sweep_change_images` keeps pictures from pending rows and reviewed rows with an Item.
-It also keeps each picture that a List item names in `record_details[key]["image"]`.
-If the sweep cannot read the List root, any item or a review list, it logs one line and deletes no change picture.
-It still deletes the expired snapshots.
-It removes other change pictures after `change_image_unclaimed_days`.
+The sweep skips `change-images/` at any age. It deletes no change picture.
 
-1. The sweep lists the old pictures. If there are none, it does not read the List.
-2. It reads the names in use without the image lock.
-   A full List read in the server at that time waits for this read and then uses its items.
-3. If an old picture has no name in use, it takes `change_review.image_reference_lock`, reads the names again and deletes.
+Run `scripts/lib/py scripts/review_links/images.py unclaimed` to list old pictures that no item or review row names.
+This command only reads. A save can name a picture after the first read.
+Before removal, read the names a second time under `change_review.image_reference_lock`.
+Keep the lock and remove only pictures that still have no name.
 
-A save of a change row checks its picture and writes the row under the same lock.
-So a picture that a save links during the first read stays, and a save after the delete reports that the picture is unavailable.
-The server keeps the decoded List items (`read_kept_items`), so the second read decodes only the items that changed.
-A save of a change row can wait for this second read and the delete.
+The command takes no lock. It counts real picture folders with names that match `image_store.IDENTITY`.
+It skips symlinks. It prints the count of unclaimed folders older than `change_image_unclaimed_days` and the total count.
+It prints the counts even for zero matches. Then it prints each full path in name order.
+
+These sources can name a picture.
+
+- A pending review row.
+- A reviewed row with or without an Item.
+- The saved text of an open or closed List item. This text includes its changes.
+
+The review rows come from each list in the review folder and from each list that a showrunner's document names.
+A named list with no file has no row yet, so the command skips it.
+
+The command checks all sources even when no picture qualifies.
+It returns 1 with one line on stderr and nothing on stdout for these errors.
+
+- The picture folder is missing, is a symlink or cannot be read.
+- The command cannot read a candidate folder. It skips a folder that disappears during the read.
+- The List root is missing, the scan finds no item or the command cannot read an item.
+- The review folder is missing or contains no review list.
+- A review list is not a regular file, cannot be read or is in a missing folder.
+- The staff list or a showrunner's document cannot be read.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.

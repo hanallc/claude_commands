@@ -7,6 +7,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -27,7 +28,7 @@ from typing import Literal, cast, overload, override
 from urllib.parse import parse_qs
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_records
+from scripts.production import change_review, list_records
 from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
@@ -2798,7 +2799,72 @@ VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
-@admitted
+@dataclass(frozen=True)
+class UnclaimedChangeImages:
+    days: float
+    total: int
+    folders: tuple[Path, ...]
+
+
+def unclaimed_change_images(root: Path, now: float) -> UnclaimedChangeImages:
+    """List old change pictures that no saved item or review row names."""
+    directory = root.absolute() / image_store.CHANGE_FOLDER
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError(f"{directory} must be a folder and cannot be a symlink.")
+    days = conf.read("review_links").number("change_image_unclaimed_days")
+    total = 0
+    candidates: set[str] = set()
+    for folder in directory.iterdir():
+        if not image_store.IDENTITY.fullmatch(folder.name):
+            continue
+        try:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            if info.st_mtime < now - days * 86400:
+                _ = os.listdir(folder)
+                candidates.add(folder.name)
+            total += 1
+        except FileNotFoundError:
+            continue
+
+    items = list_records.scan_list_records(require_root=True)
+    if not items:
+        raise ValueError("The List has no items.")
+    # Picture names can overlap in a longer string of hexadecimal digits.
+    names = re.compile(f"(?=({image_store.IDENTITY.pattern}))")
+    for record in items:
+        path = list_records.item_store(record.keeper).path(record.item.id)
+        candidates.difference_update(names.findall(path.read_text(encoding="utf-8")))
+
+    # The saved text of each item covers the changes on items. Read only the tables here.
+    reviews = change_review.lists_directory()
+    lists = {change_review.review_list_source(path) for path in reviews.iterdir()
+             if path.match(change_review.PREFIX + "*.md")}
+    if not lists:
+        raise ValueError(f"{reviews} has no review lists.")
+    # named_review_lists() gives no list when the staff record is missing. This read gives the error.
+    _ = staff.snapshot()
+    for path in map(change_review.review_list_source, change_review.named_review_lists()):
+        # A document can name a list that has no row yet. Its folder must be there.
+        if path.exists() or not path.parent.is_dir():
+            lists.add(path)
+    for path in sorted(lists):
+        snapshot = change_review.source_snapshot(path)
+        # A missing source gives an empty template to callers that create review lists.
+        _ = path.stat()
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            candidates.discard(row.get(change_review.IMAGE, ""))
+    return UnclaimedChangeImages(days, total, tuple(directory / name for name in sorted(candidates)))
+
+
+UNCLAIMED_HELP = (
+    "This command only reads. A save can name a picture after the first read. "
+    "Before removal, read the names a second time under change_review.image_reference_lock. "
+    "Keep the lock and remove only pictures that still have no name."
+)
+
+
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Register an image for the console's Mockups page, or delete one.")
     actions = parser.add_subparsers(dest="action", required=True)
@@ -2822,6 +2888,7 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--design-run", help="the run that made the design for --list-item")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")
     _ = remove.add_argument("--id", required=True, help="the image id")
+    _ = actions.add_parser("unclaimed", help=UNCLAIMED_HELP, description=UNCLAIMED_HELP)
     clean = actions.add_parser("clean-links", help="find links to deleted pictures in the List")
     _ = clean.add_argument("--write", action="store_true", help="update the links")
     reply = actions.add_parser('answer', help='answer a question and return the image to the user')
@@ -2830,6 +2897,21 @@ def main(arguments: list[str]) -> int:
     _ = reply.add_argument('--text', required=True, help='the answer for the user')
     _ = reply.add_argument(new_item_answer.NEW_ITEM_OPTION, default='', help=new_item_answer.NEW_ITEM_HELP)
     args = parser.parse_args(arguments)
+    if cast(str, args.action) == "unclaimed":
+        try:
+            report = unclaimed_change_images(review_link.review_root().resolve(), time.time())
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            print(f"images: {' '.join(str(error).splitlines())}", file=sys.stderr)
+            return 1
+        print(f"{len(report.folders)} of {report.total} picture folders have no name and are older than {report.days:g} days")
+        for folder in report.folders:
+            print(folder)
+        return 0
+    return _run_admitted(args, parser)
+
+
+@admitted
+def _run_admitted(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         if cast(str, args.action) == "register":
             design_run = cast(str | None, args.design_run)
