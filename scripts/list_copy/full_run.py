@@ -20,10 +20,12 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stdout
 from copy import deepcopy
 from datetime import date, datetime
+from os.path import commonprefix
 from pathlib import Path
 from typing import TypedDict, cast
 from unittest.mock import patch
 
+from scripts.direct import plan_history
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import shown_time
@@ -90,8 +92,13 @@ class PlanEntry(TypedDict):
     reasons: list[str]
 
 
+class SourceEntry(TypedDict):
+    key: str
+
+
 class MovedEntry(TypedDict):
     """The keys of one entry in the report of an owner move that the report uses."""
+    entry: SourceEntry
     items: list[int]
     made: bool
 
@@ -474,6 +481,37 @@ class Camera:
             self.data["recording_failure"] = str(error)
 
 
+def original_words(owner: staff.StaffRow, mapping: owner_mapping.OwnerMapping) -> dict[str, tuple[str, str]]:
+    """Read the titles and descriptions before the move changes the plan documents."""
+    transfer = owner_transfer.Transfer(owner, mapping)
+    # The transfer module keeps these text rules private. Use the same functions before it writes the plan.
+    transfer_title = cast(Callable[[str], str], getattr(owner_transfer, "_title"))
+    phase_body = cast(Callable[[str], str], getattr(owner_transfer, "_phase_body"))
+    goal = cast(Callable[[str], str], getattr(owner_transfer, "_goal"))
+    sections = {plan: plan_history.pending_phase_sections(transfer.entries[plan].path.read_text()) for plan in transfer.plans}
+    limit = conf.read_or_repository("the_list", missing_keys_from_repository=True).whole("max_chars.title")
+    expected: dict[str, tuple[str, str]] = {}
+    for key, entry in transfer.entries.items():
+        words, result = entry.words, transfer.results[key]
+        if isinstance(result, owner_mapping.StyleTeamItem):
+            expected[key] = ("Style tickets", "")
+            continue
+        if isinstance(result, (owner_mapping.NewProposal, owner_mapping.MakePlan)):
+            title = transfer_title(words)
+        else:
+            title = words if len(words) <= limit else words[:limit - 1].rstrip() + "…"
+        description = words if title != words and not isinstance(result, owner_mapping.MakePlan) else ""
+        if key in transfer.lines:
+            description = words
+            if entry.phase:
+                section = sections[transfer.lines[key]][entry.phase]
+                description = goal(phase_body(section))
+            extras = (transfer.entries[extra].words for extra in transfer.extras.get(key, ()))
+            description = "\n\n".join(filter(None, (description, *extras)))
+        expected[key] = (title, description)
+    return expected
+
+
 class BoxRun:
     """Parts (b) to (e) on one copy."""
 
@@ -633,6 +671,7 @@ class BoxRun:
                            "--done-when", "The work is done.", program=MAPPING)
         print(owner.tool("show", row.id, program=MAPPING).stdout, flush=True)
         mapping = owner_mapping.load(row.id)
+        expected = original_words(row, mapping)
         dropped: list[str] = []
         for entry in mapping.reviewed:
             result = mapping.results[entry.entry.key]
@@ -654,7 +693,21 @@ class BoxRun:
             raise
         report = owner_transfer.report_path(row.id).with_suffix(".json")
         data = cast(MoveData, json.loads(report.read_text(encoding="utf-8")))
-        move["made"] = [number for entry in data["entries"] if entry["made"] for number in entry["items"]]
+        errors: list[str] = []
+        for made in data["entries"]:
+            if not made["made"]:
+                continue
+            title, description = expected[made["entry"]["key"]]
+            for number in made["items"]:
+                move["made"].append(number)
+                item = list_records.load(self.keeper, f"L{number}")
+                for field, before, after in (("title", title, item.title), ("Description", description, item.description)):
+                    if before != after and (before or field == "title"):
+                        start = max(0, len(commonprefix((before, after))) - 30)
+                        excerpt = slice(start, start + 100)
+                        errors.append(f"L{number} {field} changed from {before[excerpt]!r} to {after[excerpt]!r}.")
+        if errors:
+            raise Failed(" ".join(errors))
         return move["entries"]
 
     def role(self, _failures: list[str]) -> None:

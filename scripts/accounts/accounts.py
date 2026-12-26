@@ -3862,7 +3862,7 @@ class NoGroupTransition:
 
 
 @dataclass(frozen=True)
-class UnitsResetSoonest:
+class EarliestWeeklyReset:
     """Spend the allowance with the earliest weekly renewal first."""
 
 
@@ -3879,10 +3879,10 @@ class GroupNoRoom:
 
 @dataclass(frozen=True)
 class GroupPlacement:
-    group: ClaudeGroup
+    group: ClaudeGroup | Literal["workers"]
     label: str | GroupNotConfigured
     dir: Path | GroupNotConfigured
-    reason: UnitsResetSoonest | MostWeeklyQuotaLeft | GroupNoRoom
+    reason: EarliestWeeklyReset | MostWeeklyQuotaLeft | GroupNoRoom
     reasons: tuple[PickReason, ...] = ()
 
 
@@ -4132,7 +4132,7 @@ def account_labels_for_logins(logins: frozenset[str]) -> frozenset[str]:
     return frozenset(labels)
 
 
-def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS,
+def placement(group: ClaudeGroup | Literal["workers"], now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS,
               reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
               family: refusals.ModelFamily | refusals.UnknownFamily = refusals.UNKNOWN_FAMILY) -> GroupPlacement:
     """Rank Claude accounts with room for a group's model family using the picker's reading rules."""
@@ -4143,7 +4143,11 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
                   family=family, require_fable_weekly=refusals.FABLE_FAMILY in group_model_families(group))
     if isinstance(chosen, NoAccountWithRoom):
         routes = read_role_map()
-        label = group_label(_group_accounts(routes.groups), group)
+        if group == "workers":
+            route = routes.workers_claude
+            label = route.label if isinstance(route, role_map.NamedWorkersClaudeAccount) else GROUP_NOT_CONFIGURED
+        else:
+            label = group_label(_group_accounts(routes.groups), group)
         directory = claude_account_dir(label) if isinstance(label, str) and _label_is(label, "claude") else GROUP_NOT_CONFIGURED
         return GroupPlacement(group, label, directory, GroupNoRoom(chosen), chosen.reasons)
     eligible: list[PickedAccount] = []
@@ -4163,12 +4167,16 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
     def order(candidate: PickedAccount) -> tuple[datetime, float, str]:
         reset = candidate.weekly_reset.at if isinstance(candidate.weekly_reset, KnownReset) else datetime.max.replace(tzinfo=timezone.utc)
         return (reset, -candidate.weekly_left, f"{_label_number(candidate.label):020d}")
-    selected = min(eligible, key=order) if group == "units" else min(eligible, key=lambda item: (-item.weekly_left, *order(item)))
-    reason = UnitsResetSoonest() if group == "units" else MostWeeklyQuotaLeft()
+    if group in ("units", "workers"):
+        selected = min(eligible, key=order)
+        reason = EarliestWeeklyReset()
+    else:
+        selected = min(eligible, key=lambda item: (-item.weekly_left, *order(item)))
+        reason = MostWeeklyQuotaLeft()
     return GroupPlacement(group, selected.label, selected.dir, reason, chosen.reasons)
 
 
-def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownFamily:
+def group_family(group: ClaudeGroup | Literal["workers"]) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Read the group's model family from the staff model setting in the model registry.
 
     An unreadable setting gives an unknown family.
@@ -4177,7 +4185,7 @@ def group_family(group: ClaudeGroup) -> refusals.ModelFamily | refusals.UnknownF
     return next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
 
 
-def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
+def group_model_families(group: ClaudeGroup | Literal["workers"]) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
     """Read every Claude model family the group launches."""
     try:
         # Resolve the registry from this call's HOME, as a launch does.
@@ -4189,16 +4197,19 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
     except (OSError, ValueError):
         return frozenset()
     known = refusals.registry_families(sections)
-    role = {"units": "unit", "showrunners": "showrunner", "producers": "producer"}[group]
+    role = {"units": "unit", "showrunners": "showrunner", "producers": "producer", "workers": "worker"}[group]
     families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
     for (section, key), value in roles.items():
         if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
             continue
         try:
-            profile = models_registry.parse_role_profiles(value)[0]
+            profiles = models_registry.parse_role_profiles(value)
         except ValueError:
             families.add(refusals.UNKNOWN_FAMILY)
         else:
+            # A worker can run on its Claude profile while the default profile is Codex.
+            profile = (next((item for item in profiles if item.family == "claude"), profiles[0])
+                       if group == "workers" else profiles[0])
             if profile.family == "claude":
                 families.add(refusals.model_family(profile.model, known))
     if ("roles", f"{role}.model") not in roles:
@@ -4570,7 +4581,7 @@ def placement_report(now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW, 
             excluded |= account_labels_for_logins(frozenset({identity.login.casefold()}))
         chosen = placement(group, at, exclude=excluded, account_config=account_config, family=group_family(group))
         reason_text = (no_room_line("claude", chosen.reason.outcome) if isinstance(chosen.reason, GroupNoRoom) else
-                       "soonest weekly reset" if isinstance(chosen.reason, UnitsResetSoonest) else "most weekly left")
+                       "soonest weekly reset" if isinstance(chosen.reason, EarliestWeeklyReset) else "most weekly left")
         lines.append(f"{group} on refusal: {chosen.label}; {reason_text}")
     return "\n".join(lines)
 
@@ -5194,6 +5205,20 @@ class FixedClaudeWorkersTarget:
     label: str
 
 
+def select_claude_workers_account(account: str, why: str, *, clear_pins: bool) -> None:
+    """Serialize a role Save with command moves. The page restarts workers after this lock closes."""
+    with _worker_moves_run():
+        _write_claude_workers_account(account, why, clear_pins=clear_pins)
+
+
+def _write_claude_workers_account(account: str, why: str, *, clear_pins: bool) -> None:
+    """The caller holds the run lock. Save the route before clearing any pins."""
+    role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+        role_map.claude_workers_route(account), why, datetime.now(timezone.utc).isoformat()))
+    if clear_pins:
+        moves.clear_claude_worker_pins()
+
+
 def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                  follow_role: bool = False, cause: moves.MoveCause = "by hand", user_command: bool = False,
                  account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
@@ -5294,7 +5319,8 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
         else:
             nothing += 1
     if nothing:
-        lines.append(f"{nothing} workers: nothing to move")
+        next_task = f" now; their next task starts on {target}" if family == "claude" else ""
+        lines.append(f"{nothing} workers: nothing to move{next_task}")
     return GroupMoveDryRun(identities, tuple(lines))
 
 
@@ -5603,7 +5629,9 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
     attempted: dict[staff.StaffId, str] = {}
     family = "codex" if isinstance(destination, FollowWorkersRole) else "claude"
     with _worker_moves_run(), ExitStack() as record_end:
-        if isinstance(destination, FollowWorkersRole):
+        if isinstance(destination, FixedClaudeWorkersTarget):
+            _write_claude_workers_account(destination.label, why, clear_pins=True)
+        else:
             with _workers_move_lock("schedule"):
                 if isinstance(_read_pending_worker_moves(), NoPendingWorkerMoves):
                     _queue_worker_moves(_resolve_worker_move_target(destination))
@@ -12347,6 +12375,8 @@ def _member_pin_command(arguments: list[str]) -> int:
     if not role_map.is_role_map_host():
         raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
     match arguments:
+        case ["member-pin-write", "clear-claude-workers"]:
+            moves.clear_claude_worker_pins()
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group, *mode] if mode in ([], ["test-role"]):
             row = moves.move_member(identity) if mode else None
             if mode and row is None:

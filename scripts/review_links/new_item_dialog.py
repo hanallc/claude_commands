@@ -3515,8 +3515,8 @@ function bindDraft(dialog, fresh = false) {
   const previewState = capturePreview();
   const include = includesPageCapture() && hasCaptureSpace(previewState.status === 'ready' ? previewState : undefined);
   let key = '';
-  const deferredCaptureKey = include && previewState.status === 'pending' && pageCapture.status === 'prepared'
-   ? captureSession?.requestKey : undefined;
+  const deferredCaptureKey = include && previewState.status !== 'ready' && pageCapture.status === 'prepared'
+   ? captureSession?.requestKey ?? payload.request_id + randomNonce() : undefined;
   if (include && previewState.status === 'ready') key = previewState.key;
   const bug = isPageBug();
   const fallbackData = includesPageCapture() && !key;

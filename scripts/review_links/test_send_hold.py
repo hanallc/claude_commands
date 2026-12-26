@@ -128,6 +128,9 @@ class HoldsTests(unittest.TestCase):
 
     def test_a_picture_result_and_its_alert_keep_each_other(self) -> None:
         def receipt(count: str, saved: send_hold.PendingFile, _response: HeldResponse) -> send_hold.PictureBatch:
+            if count == "1":
+                return send_hold.PictureBatch(count=1, target=send_hold.FiledSubmission(kind="submission", submission="item"),
+                                              results={}, page_copy_key="copy")
             target = send_hold.UnknownDestination(kind="unknown", path=saved["path"])
             return send_hold.PictureBatch(count=int(count), target=target, results={})
 
@@ -159,6 +162,16 @@ class HoldsTests(unittest.TestCase):
         saved = holds.pictures(key)
         self.assertEqual(saved["results"], {"1": {"result": "stored"}, "2": {"result": "stored"}})
         self.assertEqual(saved.get("alert"), {**alert, "sent": "alert"})
+
+        expired = apply("1")
+        holds.confirm(expired)
+        self.assertEqual(holds.record_page_copy("copy"), ("item",))
+        _ = holds.update_picture_alert(expired, {**alert, "sent": "alert"})
+        with patch.object(send_hold, "result_keep_seconds", return_value=-1):
+            holds.expire()
+        with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+            self.assertEqual(holds.record_page_copy("copy"), ())
+            read.assert_not_called()
 
     def test_expiry_ignores_a_temporary_file_that_goes_away_during_the_check(self) -> None:
         holds = Holds(self.folder, Replays())

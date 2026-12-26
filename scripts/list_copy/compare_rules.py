@@ -11,16 +11,11 @@ from typing import cast
 _PICTURE = r"(?:(?<=\bpicture )|(?<=\bImage )|(?<=/images/))(?P<picture>[0-9a-f]{12})(?![0-9a-f])"
 # The page joins a random word and the mark of the shown update. Names does not name this length.
 _QUESTION_BACK = r"(?<=question-back/)(?P<question>W\d+/)(?P<request>[0-9a-f]{96})(?![0-9a-f])"
-# plan_results.py writes the number and the title of one item. The title names the test item.
-_TITLED_ITEM = r"#(?P<titled>\d+)(?= Validate the )"
-_RUN_VALUE = re.compile("|".join((_PICTURE, _QUESTION_BACK, _TITLED_ITEM)))
-# The answer to found work holds the number of its new item. In other fields, "number" can be the number of a scheduled run.
-_FOUND_WORK_VALUE = re.compile(_RUN_VALUE.pattern + r'|(?<="number": )(?P<found>\d+)')
-_FOUND_WORK_FIELD = "agent_questions"
+_RUN_VALUE = re.compile("|".join((_PICTURE, _QUESTION_BACK)))
 
 _LATE_HEADING = re.compile(r"(?P<heading>Late Working items for \d{4}-\d\d-\d\d) \((?P<count>\d+)\)")
-# A test item has its name in place of its number. With its number, it has the title of a test item.
-_COPIED_ITEM_LINE = re.compile(r"L\d+ (?!Validate the ).* — Late: (?:no ETA|the ETA passed)")
+# The run marks each line that agrees with the copied List.
+_COPIED_ITEM_LINE = re.compile(r"Copied L\d+ .* — Late: (?:no ETA|the ETA passed)")
 # The run gives a name to each of its own roles. Only a real producer keeps its ID.
 _REAL_PRODUCER = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
@@ -30,7 +25,7 @@ def _comparable_records(records: Mapping[str, object]) -> dict[str, object]:
     return {name: fields for name, fields in records.items() if PurePosixPath(name).parent.name != ".list-projection"}
 
 
-def _late_recipient(line: object) -> str:
+def late_recipient(line: object) -> str:
     """Give the recipient of a late notice, or no text for another line."""
     if not isinstance(line, dict):
         return ""
@@ -58,8 +53,8 @@ def _comparable_notice(line: Mapping[str, object]) -> dict[str, object]:
 
 def _comparable_outbox(outbox: Sequence[object]) -> list[object]:
     """Put the late notices in the order of their recipients. Each other message keeps its place."""
-    places = [index for index, line in enumerate(outbox) if _late_recipient(line)]
-    notices = sorted((outbox[index] for index in places), key=_late_recipient)
+    places = [index for index, line in enumerate(outbox) if late_recipient(line)]
+    notices = sorted((outbox[index] for index in places), key=late_recipient)
     comparable = list(outbox)
     for index, notice in zip(places, notices):
         comparable[index] = _comparable_notice(cast(dict[str, object], notice))
@@ -68,14 +63,14 @@ def _comparable_outbox(outbox: Sequence[object]) -> list[object]:
 
 def _copied_receipt(notice: object) -> tuple[str, dict[str, object]] | None:
     """Give the record that the List writes for a notice to a real producer with only copied items."""
-    recipient = _late_recipient(notice)
+    recipient = late_recipient(notice)
     if not _REAL_PRODUCER.fullmatch(recipient):
         return None
     line = cast(dict[str, object], notice)
     # Only a correct notice with no line of a test item becomes a list with the heading alone.
-    match _comparable_notice(line)["text"]:
+    match _comparable_notice(line).get("text"):
         case [str(heading)] if cast(list[object], line["arguments"])[:2] == ["--to", recipient]:
-            return f"/.late-working/{recipient}", {"text": heading.rpartition(" ")[2] + "\n"}
+            return f"keeper/list/.late-working/{recipient}", {"text": heading.rpartition(" ")[2] + "\n"}
         case _:
             return None
 
@@ -89,12 +84,10 @@ def _without_copied_notices(records: Mapping[str, object], outbox: Sequence[obje
     kept_records, kept_lines = dict(records), list[object]()
     for line in outbox:
         receipt = _copied_receipt(line)
-        name = next((name for name, fields in kept_records.items()
-                     if receipt is not None and name.endswith(receipt[0]) and fields == receipt[1]), None)
-        if name is None:
-            kept_lines.append(line)
+        if receipt is not None and kept_records.get(receipt[0]) == receipt[1]:
+            del kept_records[receipt[0]]
         else:
-            del kept_records[name]
+            kept_lines.append(line)
     return kept_records, kept_lines
 
 
@@ -112,13 +105,13 @@ def comparable(operation: Mapping[str, object]) -> dict[str, object]:
 def _late_producers(operation: Mapping[str, object]) -> set[str]:
     outbox = operation.get("outbox")
     lines = cast(list[object], outbox) if isinstance(outbox, list) else []
-    return {recipient for recipient in map(_late_recipient, lines) if _REAL_PRODUCER.fullmatch(recipient)}
+    return {recipient for recipient in map(late_recipient, lines) if _REAL_PRODUCER.fullmatch(recipient)}
 
 
 def late_notes(part: str, approved: Mapping[str, object], new: Mapping[str, object]) -> list[str]:
     """Name each real producer that gets a late notice from this operation in only one report.
 
-    This is not a difference, because the compare cannot tell a lost notice from a producer with no late item.
+    Each run checks its own notices. The two copies can have different late items.
     """
     before, after = _late_producers(approved), _late_producers(new)
     return [f"Late notice only in {report}: {producer}, part {part}."
@@ -128,55 +121,47 @@ def late_notes(part: str, approved: Mapping[str, object], new: Mapping[str, obje
 
 @dataclass
 class RunValues:
-    """The values of one part of a run and their partners in the other run.
-
-    Each part makes its own copy of the List. A partner is valid for the complete part, so a reference to another
-    picture, request or item is a difference.
-    """
+    """Pair the picture and request IDs across all operations of one part."""
     _new_ids: dict[str, str] = field(default_factory=dict, init=False)
     _approved_ids: dict[str, str] = field(default_factory=dict, init=False)
-    # Each part gives its new items the next numbers, so the first distance is correct for all of them.
-    _distances: list[int] = field(default_factory=list, init=False)
 
     def same(self, approved: object, new: object) -> bool:
-        """Compare one part of an operation, for example its records or its outbox."""
-        return self._same(approved, new, "")
-
-    def distance_note(self, part: str) -> str:
-        """Give the distance of the item numbers. The compare cannot tell if the distance is correct."""
-        distances = ", ".join(str(distance) for distance in sorted(self._distances))
-        return f"Item numbers of part {part}: " + (f"distance {distances}." if distances else "no number compared.")
-
-    def _same(self, approved: object, new: object, key: str) -> bool:
+        """Compare one field of an operation across two runs."""
         if isinstance(approved, dict) and isinstance(new, dict):
             old_fields, new_fields = cast(dict[str, object], approved), cast(dict[str, object], new)
             return old_fields.keys() == new_fields.keys() and all(
-                self._same(value, new_fields[name], name) for name, value in old_fields.items())
+                self.same(value, new_fields[name]) for name, value in old_fields.items())
         if isinstance(approved, list) and isinstance(new, list):
             old_values, new_values = cast(list[object], approved), cast(list[object], new)
             return len(old_values) == len(new_values) and all(
-                self._same(old, other, key) for old, other in zip(old_values, new_values))
+                self.same(old, other) for old, other in zip(old_values, new_values))
         if isinstance(approved, str) and isinstance(new, str):
-            return self._same_text(approved, new, _FOUND_WORK_VALUE if key == _FOUND_WORK_FIELD else _RUN_VALUE)
+            return self._same_text(approved, new)
         return approved == new
 
-    def _same_text(self, approved: str, new: str, run_value: re.Pattern[str]) -> bool:
-        old_matches, new_matches = list(run_value.finditer(approved)), list(run_value.finditer(new))
-        if not old_matches and not new_matches:
+    def _same_text(self, approved: str, new: str) -> bool:
+        old_matches, new_matches = list(_RUN_VALUE.finditer(approved)), list(_RUN_VALUE.finditer(new))
+        if len(old_matches) != len(new_matches):
+            return False
+        if not old_matches:
             return approved == new
-
-        def form(match: re.Match[str]) -> str:
-            return f"{match['question'] or ''}<{match.lastgroup}>"
-
-        return (run_value.sub(form, approved) == run_value.sub(form, new)
-                and all(self._partners(old, other) for old, other in zip(old_matches, new_matches)))
-
-    def _partners(self, approved: re.Match[str], new: re.Match[str]) -> bool:
-        kind = str(approved.lastgroup)
-        old, other = approved[kind], new[kind]
-        if kind in ("titled", "found"):
-            distance = int(other) - int(old)
-            if distance not in self._distances:
-                self._distances.append(distance)
-            return distance == self._distances[0]
-        return self._new_ids.setdefault(old, other) == other and self._approved_ids.setdefault(other, old) == old
+        # Save the pairs only after the whole text agrees.
+        forward: dict[str, str] = {}
+        reverse: dict[str, str] = {}
+        start = 0
+        for old, other in zip(old_matches, new_matches):
+            if old.span() != other.span() or approved[start:old.start()] != new[start:other.start()]:
+                return False
+            if old["question"] != other["question"] or old.lastgroup != other.lastgroup:
+                return False
+            kind = str(old.lastgroup)
+            left, right = old[kind], other[kind]
+            if (forward.setdefault(left, self._new_ids.get(left, right)) != right
+                    or reverse.setdefault(right, self._approved_ids.get(right, left)) != left):
+                return False
+            start = old.end()
+        if approved[start:] != new[start:]:
+            return False
+        self._new_ids.update(forward)
+        self._approved_ids.update(reverse)
+        return True
