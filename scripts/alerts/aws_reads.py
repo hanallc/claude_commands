@@ -18,7 +18,7 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.message import send_budget, send_result
-from scripts.message.session_send import send_argv
+from scripts.message.session_send import refuses_on_record_copy, send_argv
 from scripts.production import duty_alert
 
 AWS_PAGE_READ_ALERT = 69
@@ -39,6 +39,9 @@ class OutageState(TypedDict):
 
 
 def send_notice(key: str, message: str, settings: conf.ConfigRead) -> NoticeResult:
+    if refuses_on_record_copy():
+        # The notice stays pending, so the live console or the hourly publisher sends it.
+        return False
     if not switch.allowed(AWS_PAGE_READ_ALERT):
         return 'off'
     try:

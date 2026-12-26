@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from scripts.alerts import aws_reads, switch
-from scripts.lib import conf
+from scripts.lib import conf, showrunner_state
 from scripts.message import send_budget
 from scripts.production import duty_alert, staff
 
@@ -71,6 +71,19 @@ class AwsReadNoticeTests(unittest.TestCase):
             aws_reads.record(directory, {name: None})
             aws_reads.deliver(directory, settings, notice_sender=send)
         self.assertEqual(deliveries[2:], [(deliveries[0][0] + ':clear', f'{name} works again.')])
+
+    def test_a_program_on_a_list_copy_keeps_the_notice_for_the_live_publisher(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = self.settings(directory)
+        with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(directory)}),
+              mock.patch.object(aws_reads, '_live_state_directory', return_value=directory),
+              mock.patch.object(showrunner_state, 'on_record_copy', return_value=True),
+              mock.patch.object(subprocess, 'run') as run):
+            aws_reads.record(directory, {'Image storage read in us-east-1': 'other'})
+            saved = (directory / aws_reads.STATE_NAME).read_bytes()
+            aws_reads.deliver(directory, settings, notice_sender=aws_reads.send_notice)
+        run.assert_not_called()
+        self.assertEqual((directory / aws_reads.STATE_NAME).read_bytes(), saved)
 
     def test_non_live_state_keeps_saved_notices_and_runs_no_send_command(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))

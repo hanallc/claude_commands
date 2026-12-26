@@ -298,6 +298,7 @@ If natedev cannot open a plan key that is not locked, the notice gives only this
 The default publisher records notices in private state.
 The hourly publisher, the console, and `publish --notice-route=live` use the live sender.
 The settings reader starts `publish --notice-route=private`.
+A console server on a copy of the List sends no notice. The notice stays pending for the live console or the hourly publisher.
 
 ### AWS service restart alert
 
