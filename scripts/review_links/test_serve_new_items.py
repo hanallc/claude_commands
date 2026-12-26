@@ -5240,7 +5240,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_question_attachments_in_item_detail(self) -> None:
         from scripts.review_links import moved_saves
         from scripts.review_links.test_pasted_image import PNG as preview
-        from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
+        from scripts.review_links.test_review_submissions import EVIDENCE, PNG, identify_fixture_image
 
         _, cache, request = self.page_bug_fixture()
         keeper = self.map_list_recipient(request.recipient_id)
@@ -5263,7 +5263,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image),
               patch.object(shutil, "which", side_effect=fake_firefox),
               patch.object(serve, "page_screenshot", return_value=preview)):
-            for case in ("none", "ready", "pasted", "late", "message", "damaged"):
+            for case in ("none", "ready", "pasted", "late", "message", "damaged", "damaged time"):
                 with self.subTest(case=case):
                     draft = replace(request, kind=new_item_dialog.SubmissionKind.QUESTION, request_id="r6-" + uuid4().hex,
                                     page_recipient=new_item_dialog.PageRecipient.PRODUCER,
@@ -5274,7 +5274,7 @@ addEventListener('DOMContentLoaded', async () => {
                     headers = {send_hold.REQUEST_HEADER: hold}
                     if case in ("late", "message"):
                         headers.update({send_hold.PICTURES_HEADER: "1", send_hold.PAGE_COPY_HEADER: draft.request_id + uuid4().hex})
-                    elif case in ("ready", "pasted", "damaged"):
+                    elif case != "none":
                         key = self.start_page_capture()
                         self.assertEqual(self.page_capture_preview(key).body, preview)
                         fields["capture_key"] = key
@@ -5283,11 +5283,18 @@ addEventListener('DOMContentLoaded', async () => {
                     if case != "ready":
                         _ = cache.get()
                     identity = f"{keeper.id}/L{reply['list_number']}"
-                    if case == "damaged":
+                    if case in ("damaged", "damaged time"):
                         store = list_records.item_store(keeper.id)
                         item_id = f"L{reply['list_number']}"
                         header, body = store.read(item_id)
-                        header["question_registration"] = header["question_registration"].replace("image.png", "bad.png")
+                        registration = header["question_registration"]
+                        if case == "damaged time":
+                            metadata = update_registration.read_question_metadata(item_id, registration)
+                            submission = cast(dict[str, object], metadata.fields["review_submission"])
+                            submission["evidence"] = new_item_dialog.evidence_fields(replace(EVIDENCE, captured_at="invalid"))
+                            header["question_registration"] = json.dumps(metadata)
+                        else:
+                            header["question_registration"] = registration.replace("image.png", "bad.png")
                         store.write(item_id, header, body)
                         with redirect_stderr(StringIO()) as errors:
                             content = self.studio_detail(keeper.id, list_records.load(keeper.id, item_id)).body.decode()

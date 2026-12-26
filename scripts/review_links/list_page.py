@@ -4142,7 +4142,7 @@ def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
             if "review_submission" not in registration.fields:
                 return ""
             submission = new_item_dialog.read_submission(registration.fields["review_submission"])
-        except (list_records.ListError, record_store.SubmissionError) as error:
+        except (ValueError, TypeError, KeyError) as error:
             print(f"list_page: {item.id}: Question attachments: {error}", file=sys.stderr)
             return ""
         key = f"question/{registration.owner}/{item.id}.md"
